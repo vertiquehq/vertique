@@ -13,6 +13,8 @@ import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import dev.vertique.core.json.JsonCodecException;
 import dev.vertique.core.json.JsonProfileId;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
 import io.vertx.core.json.jackson.DatabindCodec;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -50,16 +52,18 @@ class BufferStreamingTest {
         return recs;
     }
 
-    /** Either the decoded value or the failure message, so a failure compares by its fixed message. */
+    /** Either the decoded value or the failure's type, message and cause type, so failures compare in full. */
     private static Object outcome(Supplier<Object> decode) {
         try {
             return decode.get();
         } catch (JsonCodecException e) {
-            return "JsonCodecException:" + e.getMessage();
+            Throwable cause = e.getCause();
+            return "JsonCodecException:" + e.getMessage() + ":"
+                    + (cause == null ? "none" : cause.getClass().getName());
         }
     }
 
-    private static void assertFormsAgree(Jackson2JsonProfileCodec codec, String json, Type type) {
+    private static Object assertFormsAgree(Jackson2JsonProfileCodec codec, String json, Type type) {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         byte[] before = bytes.clone();
         Buffer padded = Buffer.buffer("xx" + json + "yy").slice(2, 2 + bytes.length);
@@ -73,10 +77,19 @@ class BufferStreamingTest {
         assertEquals(fromBytes, fromBuffer, "Buffer form differs from byte[] form");
         assertEquals(fromBytes, fromSlice, "sliced Buffer form differs from byte[] form");
         assertArrayEquals(before, bytes, "decode must not modify the caller's array");
+        return fromBytes;
+    }
+
+    private static void assertFailureAgrees(Jackson2JsonProfileCodec codec, String json, Type type) {
+        Object result = assertFormsAgree(codec, json, type);
+        assertTrue(
+                result instanceof String text && text.startsWith("JsonCodecException:JSON decoding failed:"),
+                "all forms must fail with a decoding failure, got: " + result);
     }
 
     @Test
-    @DisplayName("encode holds exactly the bytes of encodeToBytes, and decode(Buffer) matches decode(byte[]) and String")
+    @DisplayName(
+            "encode holds exactly the bytes of encodeToBytes, and decode(Buffer) matches decode(byte[]) and String")
     void bufferFormsMatchTheByteAndStringFormsAcrossTheCorpus() {
         Jackson2JsonProfileCodec snake = snakeCodec();
         Jackson2JsonProfileCodec vertx = vertxCodec();
@@ -85,12 +98,8 @@ class BufferStreamingTest {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("first_name", "ada");
         map.put("count", 3);
-        List<Object> encodeValues = List.of(
-                new Rec("ada", 3),
-                List.of(new Rec("a", 1), new Rec("b", 2)),
-                map,
-                "text-ä€",
-                largeRecs());
+        List<Object> encodeValues =
+                List.of(new Rec("ada", 3), List.of(new Rec("a", 1), new Rec("b", 2)), map, "text-ä€", largeRecs());
 
         // When/Then: the Buffer holds exactly the bytes of the byte[] form.
         for (Object value : encodeValues) {
@@ -102,18 +111,30 @@ class BufferStreamingTest {
         assertTrue(large.length() > 200_000, "the large document must exceed 200 KB: " + large.length());
 
         // When/Then: every form returns the same value or fails with the same message.
-        assertFormsAgree(snake, "{\"first_name\":\"ada\",\"count\":3}", Rec.class);
-        assertFormsAgree(snake, "[{\"first_name\":\"a\",\"count\":1},{\"first_name\":\"b\",\"count\":2}]", REC_LIST);
-        assertFormsAgree(snake, large, REC_LIST);
-        assertFormsAgree(snake, "{\"first_name\":\"a\",\"count\":1} x", Rec.class);
-        assertFormsAgree(snake, "{\"first_name\":\"hunter2\" oops", Rec.class);
-        assertFormsAgree(snake, "", Rec.class);
-        assertFormsAgree(vertx, "{\"a\":1} x", Object.class);
-        assertFormsAgree(vertx, "{} {}", Object.class);
-        assertFormsAgree(vertx, "{}", Object.class);
-        assertFormsAgree(vertx, "[]", Object.class);
-        assertFormsAgree(vertx, large, Object.class);
-        assertFormsAgree(vertx, "{\"a\":\"" + "x".repeat(200_000) + "\"}", Object.class);
-        assertFormsAgree(vertx, "{\"a\":\"" + "x".repeat(200_000) + "\"} x", Object.class);
+        List<Rec> twoRecs = List.of(new Rec("a", 1), new Rec("b", 2));
+        assertEquals(new Rec("ada", 3), assertFormsAgree(snake, "{\"first_name\":\"ada\",\"count\":3}", Rec.class));
+        assertEquals(
+                twoRecs,
+                assertFormsAgree(
+                        snake, "[{\"first_name\":\"a\",\"count\":1},{\"first_name\":\"b\",\"count\":2}]", REC_LIST));
+        assertEquals(largeRecs(), assertFormsAgree(snake, large, REC_LIST));
+        assertEquals(new JsonObject(), assertFormsAgree(vertx, "{}", Object.class));
+        assertEquals(new JsonArray(), assertFormsAgree(vertx, "[]", Object.class));
+        assertEquals(6000, ((JsonArray) assertFormsAgree(vertx, large, Object.class)).size());
+        String longValue = "x".repeat(200_000);
+        assertEquals(
+                new JsonObject().put("a", longValue),
+                assertFormsAgree(vertx, "{\"a\":\"" + longValue + "\"}", Object.class));
+
+        // Failures: every form fails the same way (message and cause type), none succeeds.
+        assertFailureAgrees(snake, "{\"first_name\":\"a\",\"count\":1} x", Rec.class);
+        assertFailureAgrees(snake, "{\"first_name\":\"hunter2\" oops", Rec.class);
+        assertFailureAgrees(snake, "", Rec.class);
+        assertFailureAgrees(vertx, "{\"a\":1} x", Object.class);
+        assertFailureAgrees(vertx, "{} {}", Object.class);
+        assertFailureAgrees(vertx, "{\"a\":\"" + longValue + "\"} x", Object.class);
+
+        // A stream-read constraint breach (nesting deeper than the default 1000) fails identically in every form.
+        assertFailureAgrees(vertx, "[".repeat(1001) + "]".repeat(1001), Object.class);
     }
 }
