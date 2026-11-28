@@ -129,8 +129,8 @@ class WebSocketEndpointRegistrar {
     /**
      * Wire &rarr; Java property-name projection for object message bodies.
      *
-     * <p>{@link WebSocketMessageCodec} binds every message through
-     * {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}, so that is the mapper whose naming decides which declared
+     * <p>{@link WebSocketMessageCodec} binds every message through the process JSON
+     * profile, so the process profile's mapper is the one whose naming decides which declared
      * policies apply: a field renamed by {@code @JsonProperty}, by a naming strategy, or reached
      * through a {@code @JsonAlias} arrives in the intermediate under its wire name, while the
      * input-processing engine keys its per-field metadata on the Java property name. Without this
@@ -140,7 +140,7 @@ class WebSocketEndpointRegistrar {
      * <p>Created once per registrar, and every declared message type's projection is composed at
      * registration by {@link #warmMessageNameProjections}, so no introspection happens on the message
      * path. The bare-{@code String} call sites keep {@link InputFieldNameResolver#IDENTITY}: there is
-     * no object whose fields could be renamed. The field captures {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} once
+     * no object whose fields could be renamed. The field captures the process profile's mapper once
      * at construction rather than reading it per call; this is permitted because the registrar is
      * built during the {@code EDGE} startup phase, after {@code CONFIGURE} has installed the process
      * mapper — the capture rule's exception for router/registrar construction.
@@ -1466,9 +1466,9 @@ class WebSocketEndpointRegistrar {
             return null;
         } catch (Exception e) {
             log.warn(
-                    "Failed to deserialize WebSocket message to {}",
+                    "Failed to deserialize WebSocket message to {}: {}",
                     meta.messageType().getSimpleName(),
-                    e);
+                    e.getClass().getName());
             if (meta.onError() != null) {
                 invokeLifecycleMethod(meta.onError(), meta.instance(), session, meta, null, e);
             }

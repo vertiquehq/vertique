@@ -3,11 +3,10 @@
 
 package dev.vertique.rest.websocket;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import dev.vertique.context.ContextSnapshot;
 import dev.vertique.core.context.ContextHolder;
+import dev.vertique.core.json.JsonCodecException;
 import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
@@ -156,10 +155,9 @@ class DefaultWebSocketSession implements WebSocketSession {
     @Override
     public Future<Void> send(Object message) {
         try {
-            String json =
-                    Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).writeValueAsString(message);
+            String json = VertiqueJson.codec().encodeToString(message);
             return ws.writeTextMessage(json);
-        } catch (JsonProcessingException e) {
+        } catch (JsonCodecException e) {
             return Future.failedFuture(e);
         }
     }
