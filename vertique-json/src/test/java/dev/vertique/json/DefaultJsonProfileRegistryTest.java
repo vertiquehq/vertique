@@ -482,6 +482,16 @@ class DefaultJsonProfileRegistryTest {
         }
 
         @Override
+        public byte[] encodeToBytes(Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T decode(byte[] json, java.lang.reflect.Type type) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public <T> T convert(Object value, java.lang.reflect.Type type) {
             throw new UnsupportedOperationException();
         }

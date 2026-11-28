@@ -1139,8 +1139,10 @@ public interface JsonProfileCodec {
     Buffer encode(@Nullable Object value);
     String encodeToString(@Nullable Object value);
     void encodeTo(@Nullable Object value, OutputStream out);
+    byte[] encodeToBytes(@Nullable Object value);
     <T> T decode(Buffer json, Type type);
     <T> T decode(String json, Type type);
+    <T> T decode(byte[] json, Type type);
     <T> T convert(@Nullable Object value, Type type);
     <T> Optional<T> unwrap(Class<T> type);
     default List<JsonSchemaTypeOverride> jsonSchemaTypeOverrides();
@@ -1159,6 +1161,10 @@ The contract names no Jackson type. The Jackson 2 implementation is `Jackson2Jso
 `dev.vertique:vertique-json`; build one with `Jackson2JsonProfiles.of(id, mapper)` or extend it. The
 registry refuses any other implementation, naming its id. `decode` rejects content after the value
 whatever the mapper's own setting, and for an `Object` target returns `JsonObject` or `JsonArray`.
+Pick the form by what the caller holds: a caller that already holds or needs a `byte[]` (a Kafka serde,
+a byte-array cache entry) uses `encodeToBytes` and `decode(byte[], Type)`, which produce or read the array in
+place; a caller that holds a `Buffer` uses `encode` and `decode(Buffer, Type)`. `encode` returns a new
+`Buffer` the caller owns, which may hold capacity above its length.
 Failures throw `JsonCodecException` with a fixed message (`JSON encoding failed`, `JSON decoding
 failed`, `JSON conversion failed`) and the Jackson exception as the cause; the cause may quote the
 input, so never return it to a client.

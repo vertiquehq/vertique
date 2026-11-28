@@ -185,22 +185,25 @@ The Vert.x module the recipe registers is `VertxJsonSupport.module()`, whose `Js
 **Behaviour change: trailing tokens are rejected.** Row 4 is read-side only. Vert.x's own
 `Json.decodeValue` and `JsonObject` parsing already rejected text after the value, so they are
 unchanged; the change reaches code that parses through the mapper itself. Because `vertique` and the
-sanctioned application seed (`applySystem(new ObjectMapper())`) build on the same recipe, every mapper
-below stops accepting a value followed by junk (`{"a":1} junk`, or two values in one body):
+sanctioned application seed (`applySystem(new ObjectMapper())`) build on the same recipe, and because every
+framework boundary decodes through a profile's neutral `decode`, which rejects content after the value whatever
+the mapper's setting, every surface below rejects a value followed by junk (`{"a":1} junk`, or two values in one
+body):
 
-| Surface | Mapper it reads with |
+| Surface | Profile it decodes with |
 |---|---|
 | REST request bodies on the profiled path (a route on the fast path is parsed by the process codec, which already rejected trailing tokens) | the route's resolved profile (`vertique` unless selected otherwise) |
 | REST client response bodies | the client's resolved profile |
 | Kafka JSON serde (`JacksonKafkaDeserializer`) | the Kafka profile |
 | Cache values (Caffeine and Redis stores) | the cache store's profile |
-| WebSocket messages, the correlation context decoded from durable message metadata, delayed-job payloads, workflow state read for history | `Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())`, the process codec's installed profile |
+| WebSocket messages, the correlation context decoded from durable message metadata, delayed-job payloads, workflow state read for history | `VertiqueJson.codec()`, the process codec's installed profile |
 
 MCP is unaffected: its envelope codec already enabled the feature, and tool arguments bind from a parsed
 tree. A payload that was accepted only because its tail was ignored is now rejected with the surface's
-usual malformed-body failure (HTTP 400 on REST). An application that must keep accepting such input turns the
-feature off on its own profile; the install step then logs `FAIL_ON_TRAILING_TOKENS is off` at `WARN`
-for the process codec's profile.
+usual malformed-body failure (HTTP 400 on REST). Turning `FAIL_ON_TRAILING_TOKENS` off on a profile no longer
+lets these surfaces accept a tail, because their neutral decode rejects it regardless; it affects only code
+that reads the profile's mapper directly. The install step still logs `FAIL_ON_TRAILING_TOKENS is off` at
+`WARN` for the process codec's profile.
 
 **The one delta from the raw Vert.x mapper.** `java.util.Date` and `java.util.Calendar` move from
 epoch millis to ISO-8601:
@@ -423,9 +426,14 @@ accept. Subclass it and implement `protected ObjectMapper mapper()`, or use `Jac
 
 - The base calls `mapper()` once, on first use, and runs every operation and `unwrap` on that instance, so
   a subclass whose `mapper()` builds a new mapper per call still behaves as one profile.
-- `encode`, `encodeToString`, `encodeTo`, `decode`, `convert` and `unwrap` are `final`. `decode` rejects
-  content after the value whatever the mapper's own setting, and for an `Object` target returns a
-  top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream.
+- `encode`, `encodeToString`, `encodeTo`, `encodeToBytes`, `decode`, `convert` and `unwrap` are `final`.
+  `decode` rejects content after the value whatever the mapper's own setting, and for an `Object` target
+  returns a top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream.
+- The byte forms (`encodeToBytes`, `decode(byte[], Type)`) serve a caller that holds a `byte[]`: they
+  produce or parse the array in place, and never modify the caller's array. The `Buffer` forms stream
+  through the public `Buffer` API: `decode(Buffer, Type)` reads the buffer in chunks and `encode` writes
+  into the `Buffer` it returns, so neither builds a full-size intermediate array. All forms give the same
+  results, failures and messages.
 - Failures throw `JsonCodecException` with a fixed message (`JSON encoding failed`, `JSON decoding
   failed`, `JSON conversion failed`) and the Jackson exception as the cause; the cause may quote the
   input, so never return it to a client.

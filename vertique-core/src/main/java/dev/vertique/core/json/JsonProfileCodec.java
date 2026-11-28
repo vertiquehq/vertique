@@ -35,10 +35,11 @@ public interface JsonProfileCodec {
     JsonProfileId id();
 
     /**
-     * Encodes {@code value} as UTF-8 JSON.
+     * Encodes {@code value} as UTF-8 JSON. Use it when the caller sends or stores a {@code Buffer}; a caller
+     * that needs a {@code byte[]} uses {@link #encodeToBytes(Object)}.
      *
      * @param value the value to encode; may be {@code null}
-     * @return the encoded bytes
+     * @return a new buffer the caller owns; it may hold capacity above its length
      * @throws JsonCodecException if encoding fails
      */
     Buffer encode(@Nullable Object value);
@@ -61,6 +62,17 @@ public interface JsonProfileCodec {
      * @throws JsonCodecException if encoding fails
      */
     void encodeTo(@Nullable Object value, OutputStream out);
+
+    /**
+     * Encodes {@code value} as UTF-8 JSON into a new byte array. Use it when the caller holds or needs a
+     * {@code byte[]}, such as a Kafka serializer or a byte-array cache entry; a caller that sends or
+     * stores a {@code Buffer} uses {@link #encode(Object)}.
+     *
+     * @param value the value to encode; may be {@code null}
+     * @return a new array the caller owns
+     * @throws JsonCodecException if encoding fails
+     */
+    byte[] encodeToBytes(@Nullable Object value);
 
     /**
      * Decodes exactly one complete JSON value from {@code json} into {@code type}, a {@code Class} or a
@@ -86,6 +98,19 @@ public interface JsonProfileCodec {
      * @throws JsonCodecException on malformed input, trailing content or a binding failure
      */
     <T> T decode(String json, Type type);
+
+    /**
+     * Decodes exactly one complete JSON value from {@code json}, as {@link #decode(Buffer, Type)}. Use it
+     * when the caller already holds a {@code byte[]}, such as a Kafka deserializer or a byte-array cache
+     * entry; the array is read in place and never modified.
+     *
+     * @param <T> the target type
+     * @param json the UTF-8 JSON input
+     * @param type the target type
+     * @return the decoded value
+     * @throws JsonCodecException on malformed input, trailing content or a binding failure
+     */
+    <T> T decode(byte[] json, Type type);
 
     /**
      * Converts {@code value} into {@code type} through this profile's binding rules. For an

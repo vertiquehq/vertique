@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,6 +32,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -269,6 +272,65 @@ class Jackson2JsonProfileCodecTest {
         }
     }
 
+    public record Item(String itemName, int itemCount) {}
+
+    @Test
+    @DisplayName("encodeToBytes equals encode and returns a fresh array on every call")
+    void encodeToBytes_equalsEncode_andIsDefensivelyFresh() {
+        // Given: a SNAKE_CASE codec and a record.
+        Jackson2JsonProfileCodec codec = codecOver(strictSnakeMapper());
+        Item item = new Item("a", 1);
+        byte[] expected = "{\"item_name\":\"a\",\"item_count\":1}".getBytes(StandardCharsets.UTF_8);
+
+        // When: encoded to bytes and to a Buffer, then the returned array is mutated.
+        byte[] first = codec.encodeToBytes(item);
+        byte[] viaBuffer = codec.encode(item).getBytes();
+        Arrays.fill(first, (byte) 0);
+        byte[] second = codec.encodeToBytes(item);
+
+        // Then: both forms hold the expected bytes and the mutation did not reach the second result.
+        assertArrayEquals(expected, viaBuffer);
+        assertArrayEquals(expected, second);
+        assertNotSame(first, second);
+    }
+
+    @Test
+    @DisplayName("decode(byte[]) equals decode(Buffer) and leaves the caller's array unchanged")
+    void decodeBytes_equalsDecodeBuffer_andLeavesArrayUnchanged() {
+        // Given: a SNAKE_CASE codec and a caller-owned array.
+        Jackson2JsonProfileCodec codec = codecOver(strictSnakeMapper());
+        byte[] bytes = "{\"item_name\":\"a\",\"item_count\":1}".getBytes(StandardCharsets.UTF_8);
+        byte[] before = bytes.clone();
+
+        // When: decoded from the array and from a Buffer over the same bytes.
+        Item fromBytes = codec.decode(bytes, Item.class);
+        Item fromBuffer = codec.decode(Buffer.buffer(bytes), Item.class);
+
+        // Then: the results are equal and the array is byte-for-byte unchanged.
+        assertEquals(new Item("a", 1), fromBytes);
+        assertEquals(fromBuffer, fromBytes);
+        assertArrayEquals(before, bytes);
+    }
+
+    @Test
+    @DisplayName("decode(byte[]) rejects trailing content with the fixed message")
+    void decodeBytes_rejectsTrailingContent_withFixedMessage() {
+        Jackson2JsonProfileCodec codec = codecOver(DatabindCodec.mapper());
+        byte[] bytes = "{} x".getBytes(StandardCharsets.UTF_8);
+
+        JsonCodecException ex = assertThrows(JsonCodecException.class, () -> codec.decode(bytes, Object.class));
+
+        assertEquals("JSON decoding failed", ex.getMessage());
+    }
+
+    @Test
+    @DisplayName("decode(byte[]) into an Object target yields a JsonObject")
+    void decodeBytes_objectTarget_yieldsJsonObject() {
+        Jackson2JsonProfileCodec codec = codecOver(DatabindCodec.mapper());
+
+        assertInstanceOf(JsonObject.class, codec.decode("{}".getBytes(StandardCharsets.UTF_8), Object.class));
+    }
+
     private static final class TrackingStream extends ByteArrayOutputStream {
         boolean closed;
         int flushes;
@@ -321,6 +383,16 @@ class Jackson2JsonProfileCodecTest {
 
         @Override
         public <T> T decode(String json, Type type) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public byte[] encodeToBytes(Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public <T> T decode(byte[] json, Type type) {
             throw new UnsupportedOperationException();
         }
 
