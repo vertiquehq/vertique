@@ -20,6 +20,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.ext.web.client.WebClientOptions;
@@ -278,6 +279,37 @@ public class ProfiledBodyParseIT {
         }
     }
 
+    /**
+     * Body DTO holding a Vert.x {@link JsonObject} member, so binding it needs the profile mapper to read
+     * a nested {@code JsonObject} while the enclosing object is still open.
+     */
+    public static class NotePayload {
+        public String title;
+        public JsonObject meta;
+    }
+
+    /**
+     * Resource with NO {@code @JsonProfile} whose body DTO carries a {@link JsonObject} member, bound
+     * by the {@code vertique} floor profile, which rejects trailing tokens after the document.
+     */
+    @Path("/note")
+    public static class NoteResource {
+
+        /**
+         * Echoes the bound title and the nested {@code meta.k} value.
+         *
+         * @param note the request body bean with a nested {@code JsonObject} member
+         * @return the echoed title and nested value
+         */
+        @POST
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.TEXT_PLAIN)
+        @Operation(operationId = "noteEcho")
+        public String echo(NotePayload note) {
+            return "title=" + note.title + "|k=" + note.meta.getInteger("k");
+        }
+    }
+
     // --- Test 1: strict profile rejects duplicate keys with 400 ---
 
     @Test
@@ -395,6 +427,27 @@ public class ProfiledBodyParseIT {
                         "/plain",
                         Buffer.buffer("{\"name\":\"alice\",\"count\":\"5\"}"),
                         status -> assertEquals(200, status, "the floor path must coerce the string scalar")));
+    }
+
+    // --- Test 7: a nested JsonObject member binds under the floor profile ---
+
+    @Test
+    @DisplayName("A body DTO with a nested JsonObject member binds under the floor profile (2xx)")
+    void floorProfile_bindsNestedJsonObjectMember(VertxTestContext ctx) {
+        // The floor profile rejects trailing tokens after the document. Binding the nested "meta"
+        // object must read it as part of the enclosing body, not as a document of its own whose
+        // "trailing" content is the rest of the body.
+        deploy(vertx, ctx, Set.of(new NoteResource()), (port, c) -> {
+            c.post(port, "127.0.0.1", "/note")
+                    .putHeader("Content-Type", "application/json")
+                    .sendBuffer(Buffer.buffer("{\"title\":\"a\",\"meta\":{\"k\":1}}"))
+                    .map(resp -> resp.statusCode() + "|" + String.valueOf(resp.bodyAsString()))
+                    .onComplete(ctx.succeeding(result -> {
+                        ctx.verify(
+                                () -> assertEquals("200|title=a|k=1", result, "a nested JsonObject member must bind"));
+                        ctx.completeNow();
+                    }));
+        });
     }
 
     // --- Helpers ---

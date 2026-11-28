@@ -127,7 +127,9 @@ public final class JacksonDefaults {
      *   <li>Enable {@code FAIL_ON_TRAILING_TOKENS}, so a body such as {@code {"a":1} junk} is rejected
      *       instead of its tail being ignored. Vert.x's own {@code Json.decodeValue} and
      *       {@code JsonObject} parsing already reject trailing tokens; this makes every mapper built
-     *       from the recipe, including those that parse a body directly, agree with it.</li>
+     *       from the recipe, including those that parse a body directly, agree with it. A
+     *       {@code JsonObject} or {@code JsonArray} <em>member</em> of a bound type is unaffected:
+     *       the module registered in the next step reads it as part of the enclosing read.</li>
      *   <li>Re-register {@link VertxJsonSupport#module()} <strong>last</strong> so that Vert.x's
      *       {@code Instant} serializer overrides the one from {@code JavaTimeModule} — keeping
      * {@code Instant} output byte-identical to the raw Vert.x mapper.
