@@ -44,7 +44,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * Integration test that JAX-RS JSON <em>response</em> serialization is symmetric with request
  * binding — a resource method's response serializes through the same effective profile resolved
  * for its request (the per-method mapper the request path stashes under {@code
- * BoundRequest.KEY_RESOLVED_BODY_MAPPER}), while a method with no profile and no configured default serializes through the {@code vertique} floor — the
+ * BoundRequest.KEY_RESOLVED_BODY_PROFILE}), while a method with no profile and no configured default serializes through the {@code vertique} floor — the
  * effective default for every managed edge — whose opinions include omitting {@code null} fields.
  *
  * <p>The encoder under test is the <strong>production</strong> {@code JsonBodyEncoder}, reached through
@@ -203,7 +203,7 @@ public class ProfiledResponseSerializationIT {
     @DisplayName("A @JsonProfile method serializes its response via the profile (omits the null field)")
     void profiledMethod_serializesViaProfile(Vertx vertx, VertxTestContext ctx) {
         // The class-level @JsonProfile resolves the opinionated mapper, which the request path stashes
-        // under KEY_RESOLVED_BODY_MAPPER ahead of dispatch. Because JsonBodyEncoder reads that stash,
+        // under KEY_RESOLVED_BODY_PROFILE ahead of dispatch. Because JsonBodyEncoder reads that stash,
         // the response body OMITS the null "missing" field: the profile's omit-nulls behavior reaches
         // the wire.
         get(vertx, ctx, new ProfiledResource(), "/profiled", body -> {

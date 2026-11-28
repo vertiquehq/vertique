@@ -6,6 +6,7 @@ package dev.vertique.rest.jaxrs;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
@@ -13,9 +14,13 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.rest.core.response.BufferedBody;
 import dev.vertique.rest.core.response.SerializedBody;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
+import io.vertx.core.json.EncodeException;
 import io.vertx.core.json.Json;
 import io.vertx.ext.web.RoutingContext;
 import java.util.Map;
@@ -29,7 +34,7 @@ import org.junit.jupiter.api.Test;
  * priority {@code 1100}, and that entities are JSON-encoded into a {@link BufferedBody}
  * with {@code application/json} as the default content type. The encode tests also pin the
  * stash-read contract: when no per-method mapper is stashed under
- * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} the encoder stays on {@link Json#encode}, and when one
+ * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} the encoder stays on {@link Json#encode}, and when one
  * is present the entity is serialized through that resolved profile mapper instead.
  */
 class JsonBodyEncoderTest {
@@ -95,7 +100,8 @@ class JsonBodyEncoderTest {
         Map<String, String> entity = Map.of("k", "v");
         ObjectMapper profileMapper = JsonMapper.builder().build();
         RoutingContext ctx = mock(RoutingContext.class);
-        when(ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(profileMapper);
+        when(ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE))
+                .thenReturn(Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
 
         SerializedBody body = encoder.encode(ctx, null, entity);
 
@@ -103,6 +109,29 @@ class JsonBodyEncoderTest {
         BufferedBody buffered = (BufferedBody) body;
         assertEquals("application/json", buffered.contentType());
         assertEquals(expectedJson(profileMapper, entity), buffered.buffer().toString());
+    }
+
+    /** An entity whose getter throws, so serializing it fails with text a caller must never see. */
+    public static class Unserializable {
+        public String getBoom() {
+            throw new IllegalStateException("secret-serializer-text");
+        }
+    }
+
+    @Test
+    @DisplayName("An encode failure carries exactly the constant message and the neutral codec exception")
+    void encodeFailureMessageIsExactlyTheConstant() {
+        // Given an entity the process codec cannot serialize
+        RoutingContext ctx = mock(RoutingContext.class); // nothing stashed => process-codec path
+
+        // When it is encoded
+        EncodeException failure =
+                assertThrows(EncodeException.class, () -> encoder.encode(ctx, null, new Unserializable()));
+
+        // Then the message is exactly the constant, with no serializer text
+        assertEquals("Failed to encode as JSON", failure.getMessage());
+        // And the cause is the neutral codec exception
+        assertInstanceOf(JsonCodecException.class, failure.getCause());
     }
 
     /**

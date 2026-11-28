@@ -3,8 +3,8 @@
 
 package dev.vertique.rest.jaxrs;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.extension.OrderedExtension;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.core.json.VertiqueJson;
@@ -524,16 +524,16 @@ public class JaxRsRouterMount implements RouterMount {
             apiRouter.route(m.path()).order(routeOrder).handler(m);
         }
 
-        // Resolve the no-matched-method error-body default mapper once, at router-build
+        // Resolve the no-matched-method error-body default profile once, at router-build
         // time. The no-method failure path (pre-routing 404s, request-interceptor rejections) reaches
-        // the failure handler with NO per-method KEY_RESOLVED_BODY_MAPPER stash, so the boundary+global
+        // the failure handler with NO per-method KEY_RESOLVED_BODY_PROFILE stash, so the boundary+global
         // default (jaxrs.jsonProfile -> json.jsonProfile -> the vertique floor) is folded in here and
         // stashed before the error body is serialized. A default that resolves to the process codec's
-        // own mapper yields null => no stash => Json.encode (which then runs that very mapper, so the
+        // own mapper yields null => no stash => the process profile (which then runs that very mapper, so the
         // bytes are the same either way). An unknown configured id fails fast here at startup
         // (registry.mapper throws), matching the request-resolution fail-fast.
-        ObjectMapper noMethodDefaultMapper =
-                resolveNoMethodDefaultMapper(factory.jaxRsConfig, factory.jsonConfig, factory.jsonProfileRegistry);
+        JsonProfileCodec noMethodDefaultProfile =
+                resolveNoMethodDefaultProfile(factory.jaxRsConfig, factory.jsonConfig, factory.jsonProfileRegistry);
 
         // Observe (failure, statusCode) before the terminal handler so a Vert.x fail(int) that rewrites
         // status without clearing failure cannot stash a stale 4xx over an older cause. See
@@ -544,7 +544,7 @@ public class JaxRsRouterMount implements RouterMount {
         });
         apiRouter
                 .route()
-                .failureHandler(ctx -> handleFailure(ctx, errorPipeline, responsePipeline, noMethodDefaultMapper));
+                .failureHandler(ctx -> handleFailure(ctx, errorPipeline, responsePipeline, noMethodDefaultProfile));
 
         if (publications == null) {
             return Future.succeededFuture(apiRouter);
@@ -603,15 +603,15 @@ public class JaxRsRouterMount implements RouterMount {
     }
 
     /**
-     * Resolves the boundary+global default error-body mapper for the no-matched-method failure path.
+     * Resolves the boundary+global default error-body profile for the no-matched-method failure path.
      * The effective id is the non-blank {@code jaxrs.jsonProfile}, else
      * {@link JsonConfig#effectiveProfile()} — the non-blank {@code json.jsonProfile}, else the
      * reserved {@code vertique} floor. Every id, {@code system} included, is resolved against the
      * registry, which fails fast at this router-build time when the id is unknown.
      *
      * <p>The result is {@code null} — "no override; the error body serializes through
-     * {@code Json.encode}" — <em>iff</em> the resolved mapper is the same instance as
-     * {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}, exactly the identity rule
+     * the process profile" — <em>iff</em> the resolved profile's mapper is the same instance as
+     * the process profile's mapper, exactly the identity rule
      * {@code RequestBodyProfileResolver} applies per route, so a boundary default and a route default
      * that name the same profile behave the same way. The comparison is a router-build ({@code EDGE})
      * capture against the built-in registry's stable per-profile instances: it runs after
@@ -622,16 +622,19 @@ public class JaxRsRouterMount implements RouterMount {
      * @param jsonConfig the global JSON config supplying the {@code json.jsonProfile} default and the
      *     {@code vertique} floor
      * @param registry the profile registry every effective id is resolved through
-     * @return the resolved default mapper, or {@code null} when it is the process codec's own mapper
+     * @return the resolved default profile, or {@code null} when it is the process codec's own mapper
      * @throws dev.vertique.core.json.JsonProfileConfigurationException if the effective id is not
      *     registered
      */
-    private static @Nullable ObjectMapper resolveNoMethodDefaultMapper(
+    private static @Nullable JsonProfileCodec resolveNoMethodDefaultProfile(
             JaxRsConfig jaxRsConfig, JsonConfig jsonConfig, JsonProfileRegistry registry) {
         String boundary = Strings.firstNonBlank(jaxRsConfig.jsonProfile());
         JsonProfileId effectiveId = boundary != null ? JsonProfileId.of(boundary) : jsonConfig.effectiveProfile();
-        ObjectMapper resolved = Jackson2JsonProfileCodec.objectMapper(registry.profile(effectiveId));
-        return resolved == Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()) ? null : resolved;
+        JsonProfileCodec resolved = registry.profile(effectiveId);
+        return Jackson2JsonProfileCodec.objectMapper(resolved)
+                        == Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())
+                ? null
+                : resolved;
     }
 
     /**
@@ -681,53 +684,53 @@ public class JaxRsRouterMount implements RouterMount {
      * older server-error cause. The observation is cleared when the failure is handed to mapping, so it
      * cannot freeze a later cycle that reuses the same Throwable after {@code reroute()}.
      *
-     * <p>Before dispatching, the resolved no-matched-method error-body default mapper — when
+     * <p>Before dispatching, the resolved no-matched-method error-body default profile — when
      * non-{@code null} and not already stashed by an upstream per-method handler — is placed under
-     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_RESOLVED_BODY_MAPPER} so the JSON body
+     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_RESOLVED_BODY_PROFILE} so the JSON body
      * encoder serializes the error body through the boundary+global default profile. When the default
      * is {@code null} — the default profile's mapper <em>is</em> the process codec's mapper — nothing is
-     * stashed and the encoder falls back to {@code Json.encode}, which runs that same mapper. The
+     * stashed and the encoder falls back to the process profile, which runs that same mapper. The
      * boundary default is applied <em>only</em> when no matched operation route
-     * already decided the error-body mapper: a matched route's per-route failure handler
+     * already decided the error-body profile: a matched route's per-route failure handler
      * ({@code JaxRsRouteRegistrar} step (e)) runs first and sets
-     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_ERROR_BODY_MAPPER_DECIDED},
+     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_ERROR_BODY_PROFILE_DECIDED},
      * so a route's own decision — including a route whose profile is the process codec's and must
-     * therefore serialize via {@code Json.encode} — is preserved over the boundary default. This closes
+     * therefore serialize via the process profile — is preserved over the boundary default. This closes
      * the error-path profiling asymmetry for auth/415 rejections and for process-codec routes under a
      * different global default.
      *
      * @param ctx                   the current routing context
      * @param errorPipeline         the error mapping pipeline
      * @param responsePipeline      the response sending pipeline
-     * @param noMethodDefaultMapper the boundary+global default error-body mapper, or {@code null} when
-     *                              that default is the process codec's own mapper
+     * @param noMethodDefaultProfile the boundary+global default error-body profile, or {@code null} when
+     *                              that default is the process codec's own profile
      */
     private static void handleFailure(
             RoutingContext ctx,
             ErrorPipeline errorPipeline,
             ResponsePipeline responsePipeline,
-            @Nullable ObjectMapper noMethodDefaultMapper) {
+            @Nullable JsonProfileCodec noMethodDefaultProfile) {
         Throwable cause = ctx.failure();
         if (ctx.response().ended() || ctx.response().headWritten()) {
             return;
         }
-        // Stash the no-method boundary+global default mapper before the error body is
-        // serialized, but ONLY when no matched operation route already decided the error-body mapper.
+        // Stash the no-method boundary+global default profile before the error body is
+        // serialized, but ONLY when no matched operation route already decided the error-body profile.
         // A matched route's per-route failure handler (JaxRsRouteRegistrar step (e)) runs first and sets
-        // KEY_ERROR_BODY_MAPPER_DECIDED: it either stashed its own profile mapper under
-        // KEY_RESOLVED_BODY_MAPPER (a route whose profile differs from the process codec's) or stashed
-        // nothing (a route whose profile IS the process codec's — must serialize via Json.encode, NOT
+        // KEY_ERROR_BODY_PROFILE_DECIDED: it either stashed its own profile under
+        // KEY_RESOLVED_BODY_PROFILE (a route whose profile differs from the process codec's) or stashed
+        // nothing (a route whose profile IS the process codec's — must serialize via the process profile, NOT
         // the boundary default). The marker therefore distinguishes "a matched route decided (honor it,
         // including a process-codec route)" from "no operation route matched — a pre-routing 404 /
         // request-interceptor rejection" (apply the boundary+global default). This closes the error-path
         // asymmetry where an auth/415 rejection or a process-codec route under a different global
-        // default was serialized with the global default mapper. A null default also leaves the stash
-        // absent => Json.encode, i.e. the process codec.
-        boolean matchedRouteDecided = Boolean.TRUE.equals(ctx.get(BoundRequest.KEY_ERROR_BODY_MAPPER_DECIDED));
+        // default was serialized with the global default profile. A null default also leaves the stash
+        // absent => the process profile.
+        boolean matchedRouteDecided = Boolean.TRUE.equals(ctx.get(BoundRequest.KEY_ERROR_BODY_PROFILE_DECIDED));
         if (!matchedRouteDecided
-                && noMethodDefaultMapper != null
-                && ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER) == null) {
-            ctx.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, noMethodDefaultMapper);
+                && noMethodDefaultProfile != null
+                && ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE) == null) {
+            ctx.put(BoundRequest.KEY_RESOLVED_BODY_PROFILE, noMethodDefaultProfile);
         }
         if (cause == null) {
             cause = new jakarta.ws.rs.WebApplicationException(errorStatusOrServerError(ctx.statusCode()));
@@ -912,7 +915,7 @@ public class JaxRsRouterMount implements RouterMount {
          *                                     and {@code uploadsDirectory} to the body handler
          * @param jaxRsConfig                  JAX-RS routing configuration (operationId strictness, media type validation mode)
          * @param jsonProfileRegistry    registry of named JSON mapper profiles, used to resolve the
-         *                                     effective request-body {@code ObjectMapper} per resource method
+         *                                     effective request-body profile per resource method
          *                                     ({@code @JsonProfile} method/class &rarr; {@code jaxrs.jsonProfile}
          *                                     &rarr; {@code json.jsonProfile} &rarr; {@code vertx}); always present via
          *                                     {@link dev.vertique.json.JsonRuntimeModule}
@@ -1039,7 +1042,7 @@ public class JaxRsRouterMount implements RouterMount {
          *                                     and {@code uploadsDirectory} to the body handler
          * @param jaxRsConfig                  JAX-RS routing configuration (operationId strictness, media type validation mode)
          * @param jsonProfileRegistry    registry of named JSON mapper profiles, used to resolve the
-         *                                     effective request-body {@code ObjectMapper} per resource method
+         *                                     effective request-body profile per resource method
          *                                     ({@code @JsonProfile} method/class &rarr; {@code jaxrs.jsonProfile}
          *                                     &rarr; {@code json.jsonProfile} &rarr; {@code vertx}); always present via
          *                                     {@link dev.vertique.json.JsonRuntimeModule}

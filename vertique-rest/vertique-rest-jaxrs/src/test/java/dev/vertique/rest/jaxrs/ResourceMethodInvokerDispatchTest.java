@@ -18,6 +18,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.rest.core.context.RestContextResolution;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
 import dev.vertique.rest.jaxrs.runtime.ResourceExecutionPlan;
@@ -167,27 +170,27 @@ class ResourceMethodInvokerDispatchTest {
     class ResolvedBodyMapperFallback {
 
         @Test
-        @DisplayName("constructor mapper is stashed when KEY_RESOLVED_BODY_MAPPER is absent")
+        @DisplayName("constructor mapper is stashed when KEY_RESOLVED_BODY_PROFILE is absent")
         void constructorMapper_stashedWhenAbsent() throws Throwable {
             FixtureResource resource = new FixtureResource();
             Method method = FixtureResource.class.getMethod("greetNoArgs");
-            ObjectMapper profileMapper = new ObjectMapper();
+            JsonProfileCodec profileMapper = Jackson2JsonProfiles.of(JsonProfileId.of("route"), new ObjectMapper());
             ResourceMethodInvoker invoker = invokerFor(resource, method, null, profileMapper);
 
             RoutingContext ctx = ctxWithData();
-            assertNull(ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER));
+            assertNull(ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE));
 
             Future<Object> result = invokeMethod(invoker, ctx);
             assertTrue(result.succeeded());
             assertSame(
                     profileMapper,
-                    ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER),
+                    ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE),
                     "invoker fallback must stash the constructor mapper before binding");
-            verify(ctx).put(eq(BoundRequest.KEY_RESOLVED_BODY_MAPPER), eq(profileMapper));
+            verify(ctx).put(eq(BoundRequest.KEY_RESOLVED_BODY_PROFILE), eq(profileMapper));
         }
 
         @Test
-        @DisplayName("null constructor mapper leaves KEY_RESOLVED_BODY_MAPPER unset")
+        @DisplayName("null constructor mapper leaves KEY_RESOLVED_BODY_PROFILE unset")
         void nullConstructorMapper_doesNotStash() throws Throwable {
             FixtureResource resource = new FixtureResource();
             Method method = FixtureResource.class.getMethod("greetNoArgs");
@@ -197,27 +200,27 @@ class ResourceMethodInvokerDispatchTest {
 
             Future<Object> result = invokeMethod(invoker, ctx);
             assertTrue(result.succeeded());
-            assertNull(ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER));
-            verify(ctx, never()).put(eq(BoundRequest.KEY_RESOLVED_BODY_MAPPER), any());
+            assertNull(ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE));
+            verify(ctx, never()).put(eq(BoundRequest.KEY_RESOLVED_BODY_PROFILE), any());
         }
 
         @Test
-        @DisplayName("pre-stashed KEY_RESOLVED_BODY_MAPPER is not overwritten by constructor mapper")
+        @DisplayName("pre-stashed KEY_RESOLVED_BODY_PROFILE is not overwritten by constructor mapper")
         void preStashedMapper_isPreserved() throws Throwable {
             FixtureResource resource = new FixtureResource();
             Method method = FixtureResource.class.getMethod("greetNoArgs");
-            ObjectMapper constructorMapper = new ObjectMapper();
-            ObjectMapper alreadyStashed = new ObjectMapper();
+            JsonProfileCodec constructorMapper = Jackson2JsonProfiles.of(JsonProfileId.of("route"), new ObjectMapper());
+            JsonProfileCodec alreadyStashed = Jackson2JsonProfiles.of(JsonProfileId.of("route"), new ObjectMapper());
             ResourceMethodInvoker invoker = invokerFor(resource, method, null, constructorMapper);
 
             RoutingContext ctx = ctxWithData();
-            ctx.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, alreadyStashed);
+            ctx.put(BoundRequest.KEY_RESOLVED_BODY_PROFILE, alreadyStashed);
 
             Future<Object> result = invokeMethod(invoker, ctx);
             assertTrue(result.succeeded());
-            assertSame(alreadyStashed, ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER));
-            verify(ctx, times(1)).put(eq(BoundRequest.KEY_RESOLVED_BODY_MAPPER), eq(alreadyStashed));
-            verify(ctx, never()).put(eq(BoundRequest.KEY_RESOLVED_BODY_MAPPER), eq(constructorMapper));
+            assertSame(alreadyStashed, ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE));
+            verify(ctx, times(1)).put(eq(BoundRequest.KEY_RESOLVED_BODY_PROFILE), eq(alreadyStashed));
+            verify(ctx, never()).put(eq(BoundRequest.KEY_RESOLVED_BODY_PROFILE), eq(constructorMapper));
         }
     }
 
@@ -279,7 +282,7 @@ class ResourceMethodInvokerDispatchTest {
     }
 
     private static ResourceMethodInvoker invokerFor(
-            FixtureResource resource, Method method, ResourceExecutionPlan plan, ObjectMapper resolvedBodyMapper) {
+            FixtureResource resource, Method method, ResourceExecutionPlan plan, JsonProfileCodec resolvedBodyMapper) {
         ResourceMethodMeta meta = new ResourceMethodMeta(
                 resource,
                 method,
@@ -346,7 +349,7 @@ class ResourceMethodInvokerDispatchTest {
 
     /**
      * RoutingContext whose {@code get}/{@code put} are backed by a map so tests can assert
-     * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} stash behavior without a real Vert.x context.
+     * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} stash behavior without a real Vert.x context.
      */
     private static RoutingContext ctxWithData() {
         RoutingContext ctx = ctx();

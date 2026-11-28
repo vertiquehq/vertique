@@ -22,6 +22,9 @@ import dev.vertique.core.exception.ValidationException;
 import dev.vertique.core.input.InputFieldNameResolver;
 import dev.vertique.core.input.InputLocation;
 import dev.vertique.core.input.InputValueContext;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.core.context.RestContextResolution;
@@ -52,7 +55,7 @@ import org.slf4j.LoggerFactory;
  * Unit tests for the TWO-PHASE materialization site in {@link ParameterExtractor#deserializeBody}. When an {@link InputObjectProcessor} is active, a structured JSON body
  * is intercepted, processed into an intermediate map, and then materialized to the DTO. This test
  * proves the final materialization uses the RESOLVED PROFILE MAPPER stashed on the
- * {@link RoutingContext} under {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} — not the process codec's
+ * {@link RoutingContext} under {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} — not the process codec's
  * mapper — and that a strict-profile materialization failure surfaces as a {@link ValidationException}
  * (HTTP 400 via {@code DefaultExceptionMapper}).
  *
@@ -141,7 +144,7 @@ class ParameterExtractorTwoPhaseProfileTest {
 
     /**
      * Builds a mocked {@link RoutingContext} for a JSON POST, stashing {@code profileMapper} under
-     * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} (or none when {@code profileMapper} is {@code null}).
+     * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} (or none when {@code profileMapper} is {@code null}).
      *
      * @param profileMapper the resolved profile mapper to stash, or {@code null} for the process-codec path
      * @return the mocked routing context
@@ -151,7 +154,11 @@ class ParameterExtractorTwoPhaseProfileTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(profileMapper);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE))
+                .thenReturn(
+                        profileMapper == null
+                                ? null
+                                : Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
         return ctx;
     }
 
@@ -345,7 +352,11 @@ class ParameterExtractorTwoPhaseProfileTest {
         when(request.getHeader("Content-Type")).thenReturn(contentType);
         when(request.formAttributes())
                 .thenReturn(MultiMap.caseInsensitiveMultiMap().add("user_name", "ada"));
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(profileMapper);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE))
+                .thenReturn(
+                        profileMapper == null
+                                ? null
+                                : Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
         return ctx;
     }
 }

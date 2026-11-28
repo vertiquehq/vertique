@@ -8,6 +8,7 @@ import dev.vertique.rest.core.RestExceptionMapper;
 import dev.vertique.rest.core.config.HttpConfig;
 import dev.vertique.rest.core.config.JaxRsConfig;
 import dev.vertique.rest.core.context.RestContextResolution;
+import dev.vertique.rest.core.context.RestContextResolver;
 import dev.vertique.rest.core.convert.ParamConversionResolver;
 import dev.vertique.rest.core.convert.ParamConverterRegistry;
 import dev.vertique.rest.core.interceptor.ErrorInterceptor;
@@ -73,6 +74,7 @@ final class TestFactories {
         private dev.vertique.core.json.JsonProfileRegistry jsonProfileRegistry =
                 new dev.vertique.json.DefaultJsonProfileRegistry(Set.of());
         private ExceptionMapperRegistry exceptionMapperRegistry = null;
+        private Set<RestContextResolver> contextResolvers = Set.of();
         private ParamConversionResolver paramConversionResolver =
                 ParamConversionResolver.of(ParamConverterRegistry.of(Set.of()), Set.of());
         private SecurityPolicyValidator securityPolicyValidator = null;
@@ -226,6 +228,17 @@ final class TestFactories {
         }
 
         /**
+         * Sets the context resolvers (defaults to none, so a {@code @Context} parameter cannot be resolved).
+         *
+         * @param resolvers the resolvers
+         * @return this builder
+         */
+        Builder contextResolvers(Set<RestContextResolver> resolvers) {
+            this.contextResolvers = resolvers;
+            return this;
+        }
+
+        /**
          * Sets the JSON mapper profile registry used to resolve per-method request-body profiles
          * (defaults to a registry carrying only the reserved built-ins, so every route resolves the
          * {@code vertique} floor). Override to register an application profile a resource selects via
@@ -366,7 +379,7 @@ final class TestFactories {
                     ? exceptionMapperRegistry
                     : new ExceptionMapperRegistry(defaultMapper, Set.of());
             RestExceptionMapper restExceptionMapper = new RestExceptionMapper();
-            RestContextResolution restContextResolution = new RestContextResolution(Set.of());
+            RestContextResolution restContextResolution = new RestContextResolution(contextResolvers);
             DefaultResponseSerializer responseSerializer = new DefaultResponseSerializer(List.of(), encoders);
             HttpConfig httpConfig = HttpConfig.builder().build();
 

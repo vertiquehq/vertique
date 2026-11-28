@@ -11,9 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.input.InputValueContext;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.rest.core.context.RestContextResolution;
 import dev.vertique.rest.core.request.RequestBodyDecoder;
@@ -145,7 +145,7 @@ class ParameterExtractorApplicationDecoderOrderTest {
         when(request.getHeader("Content-Type")).thenReturn(contentType);
         when(request.formAttributes())
                 .thenReturn(MultiMap.caseInsensitiveMultiMap().add("name", "ada"));
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
         return ctx;
     }
 

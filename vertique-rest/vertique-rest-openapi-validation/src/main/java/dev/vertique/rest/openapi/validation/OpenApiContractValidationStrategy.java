@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.openapi.validation;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.json.schema.validation.ViolationDetails;
 import dev.vertique.rest.core.RestConfigurationException;
 import dev.vertique.rest.core.RestValidationException;
@@ -463,11 +463,11 @@ public final class OpenApiContractValidationStrategy implements RequestValidatio
         String operationId = op.operationId();
         return ctx -> {
             // Profile first-parse contract. When a non-vertx JSON
-            // profile mapper was stashed on the context (by JaxRsRouteRegistrar, ahead of this gate, for
-            // EVERY strategy), the profile mapper must own the FIRST PARSE of the request body — applying
+            // profile was stashed on the context (by JaxRsRouteRegistrar, ahead of this gate, for
+            // EVERY strategy), the profile must own the FIRST PARSE of the request body — applying
             // its strict parser features — BEFORE OpenAPI schema validation runs. Trigger it here so a
             // strict-parse rejection surfaces as a 400 uniformly across strategies (the web-validation
-            // strategy already does this via its DefaultBoundRequest construction). When no profile mapper
+            // strategy already does this via its DefaultBoundRequest construction). When no profile
             // is present (the vertx default), this is a no-op and the path below is unchanged.
             if (!triggerProfileFirstParse(ctx, op)) {
                 return; // profile parse rejected the body; ctx already failed with a 400 ValidationException
@@ -602,8 +602,8 @@ public final class OpenApiContractValidationStrategy implements RequestValidatio
     }
 
     /**
-     * Triggers the JSON-profile request-body FIRST PARSE when a non-{@code vertx} profile mapper is
-     * stashed on the routing context under {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER}
+     * Triggers the JSON-profile request-body FIRST PARSE when a non-{@code vertx} profile is
+     * stashed on the routing context under {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE}
      * The production {@code JaxRsRouteRegistrar} installs that
      * stash ahead of this gate for <em>every</em> validation strategy, so a non-{@code vertx} profile's
      * strict parser features must apply to the body's first parse here — before OpenAPI schema
@@ -612,28 +612,28 @@ public final class OpenApiContractValidationStrategy implements RequestValidatio
      *
      * <p>The shared per-request {@link BoundRequest} is reused when already stashed (so the downstream
      * invoker does not re-parse), or constructed and stashed otherwise. {@link DefaultBoundRequest}'s
-     * constructor first-parses the body eagerly through the profile mapper; a strict-parse rejection
+     * constructor first-parses the body eagerly through the profile; a strict-parse rejection
      * surfaces as a {@code dev.vertique.core.exception.ValidationException} (HTTP 400), which this method
      * routes to {@code ctx.fail(...)} so the OpenAPI schema validation is skipped.
      *
-     * <p>When no profile mapper is stashed (the {@code vertx} default), this is a no-op returning
+     * <p>When no profile is stashed (the {@code vertx} default), this is a no-op returning
      * {@code true}, leaving the existing OpenAPI-validation path byte-for-byte unchanged.
      *
-     * @param ctx the routing context; carries the optional stashed profile mapper and shared bound request
+     * @param ctx the routing context; carries the optional stashed profile and shared bound request
      * @param op  the operation descriptor used to construct the {@link DefaultBoundRequest}
      * @return {@code true} when the body was accepted (or no profile applies) and OpenAPI validation
      *     should proceed; {@code false} when the profile first parse rejected the body and the routing
      *     context was already failed with a 400
      */
     private boolean triggerProfileFirstParse(RoutingContext ctx, JaxRsOperationDescriptor op) {
-        ObjectMapper profileMapper = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
-        if (profileMapper == null) {
+        JsonProfileCodec profile = ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE);
+        if (profile == null) {
             return true; // vertx default: no profile first parse, OpenAPI validation runs unchanged
         }
         BoundRequest bound = ctx.get(BoundRequest.KEY_META_DATA_BOUND_REQUEST);
         try {
             if (bound == null) {
-                // Constructing DefaultBoundRequest first-parses the body through the profile mapper; a
+                // Constructing DefaultBoundRequest first-parses the body through the profile; a
                 // strict-parse rejection throws a 400 ValidationException here.
                 bound = new DefaultBoundRequest(ctx, op, paramConversionResolver);
                 ctx.put(BoundRequest.KEY_META_DATA_BOUND_REQUEST, bound);

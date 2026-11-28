@@ -18,11 +18,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import dev.vertique.core.input.InputFieldNameResolver;
+import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.core.validation.ParameterViolation;
 import dev.vertique.core.validation.PropertyPath;
 import dev.vertique.core.validation.ViolationDetail;
 import dev.vertique.json.Jackson2JsonProfileCodec;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.rest.core.RestValidationException;
 import dev.vertique.rest.core.ValidationErrorDetail;
@@ -745,7 +747,8 @@ class ConstraintViolationMapperTest {
         }
 
         Request routeMapper(ObjectMapper mapper) {
-            data.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, mapper);
+            data.put(
+                    BoundRequest.KEY_RESOLVED_BODY_PROFILE, Jackson2JsonProfiles.of(JsonProfileId.of("route"), mapper));
             return this;
         }
 

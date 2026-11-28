@@ -394,7 +394,7 @@ stay inside the covered set.
 
 ### JSON profiles are symmetric
 
-A resource method's request body and its response body use the same effective `ObjectMapper`. The
+A resource method's request body and its response body use the same effective JSON profile. The
 profile is resolved once at router-build time and reused for both directions; with nothing configured
 that is the `vertique` floor, so a zero-config route binds `Optional` and `java.time` components and
 renders without `null` fields — see [Configuration](#configuration).
@@ -624,8 +624,8 @@ custom validation strategy is the reason this type is public.
 ```java
 public interface BoundRequest {
     String KEY_META_DATA_BOUND_REQUEST     = "vertique.rest.jaxrs.boundRequest";
-    String KEY_RESOLVED_BODY_MAPPER        = "vertique.rest.jaxrs.resolvedBodyMapper";
-    String KEY_ERROR_BODY_MAPPER_DECIDED   = "vertique.rest.jaxrs.errorBodyMapperDecided";
+    String KEY_RESOLVED_BODY_PROFILE       = "vertique.rest.jaxrs.resolvedBodyProfile";
+    String KEY_ERROR_BODY_PROFILE_DECIDED  = "vertique.rest.jaxrs.errorBodyProfileDecided";
 
     Map<String, RequestValue> pathParameters();
     Map<String, RequestValue> query();
@@ -635,6 +635,13 @@ public interface BoundRequest {
     HttpServerRequest raw();
 }
 ```
+
+`KEY_RESOLVED_BODY_PROFILE` holds the route's resolved `dev.vertique.core.json.JsonProfileCodec`, and
+is absent when the route's profile is the process codec's own. A custom validation strategy that read
+the previous mapper-valued entry as an `ObjectMapper` reads this one as a
+`JsonProfileCodec` and parses through `decode` and `convert`; both old constants are removed, so a stale
+reader fails to compile. `KEY_ERROR_BODY_PROFILE_DECIDED` marks that a matched route has decided its
+error-body profile.
 
 `DefaultBoundRequest` is the shared implementation every bundled strategy constructs; binding is
 deliberately independent of validation, so a value binds even when a gate would have rejected it.
@@ -1054,9 +1061,14 @@ Both SPIs are declared in `dev.vertique:vertique-rest-core`; the implementations
 | `TextRequestBodyDecoder` | 1000 | `text/*` | `String` |
 | `BinaryRequestBodyDecoder` | 1000 | `application/octet-stream` | `Buffer`, `byte[]` |
 | `FormUrlencodedRequestBodyDecoder` | 1000 | `application/x-www-form-urlencoded` | any POJO (not `String`, `Buffer`, `byte[]`, `JsonObject`) |
-| `JsonRequestBodyDecoder` | 1100 (fallback) | absent, or containing `"json"` | `JsonObject` / `JsonArray` → raw; `String` → raw; collection/array → typed elements (see note); other → the JSON object bound to `targetType` by the route's mapper |
+| `JsonRequestBodyDecoder` | 1100 (fallback) | absent, or containing `"json"` | `JsonObject` / `JsonArray` → raw; `String` → raw; collection/array → typed elements (see note); other → the JSON object converted to `targetType` by the route's profile |
 
-Collection and array JSON bodies resolve their element type through Jackson's `TypeFactory`. A
+**`Object` bodies.** A body parameter declared `Object` receives the profile's `JsonObject` for a JSON
+object body, not a `Map`, and `null` for a JSON array body. Declare the type you want: `Map<String, ...>`
+for a map, `List<...>` for a list, `JsonObject` or `JsonArray` for the Vert.x wrappers, or a DTO.
+
+Collection and array JSON bodies classify their declared type through Jackson's default `TypeFactory`
+and convert it through the route's profile. A
 non-static (owner-bound) inner collection body type — for example `Outer<Dto>.Inner` where
 `Inner extends ArrayList<T>` — cannot be constructed without an enclosing instance, so the decoder
 fails closed with `ValidationException` (HTTP 400) rather than materializing an `ArrayList` /
@@ -1923,7 +1935,7 @@ them, and `OFF` skips the check.
 
 ### JSON profile selection
 
-The `ObjectMapper` used for a resource method is resolved once at router-build time, highest first:
+The JSON profile used for a resource method is resolved once at router-build time, highest first:
 
 1. `@JsonProfile("id")` on the resource **method**;
 2. `@JsonProfile("id")` on the resource **class**;
@@ -1931,7 +1943,7 @@ The `ObjectMapper` used for a resource method is resolved once at router-build t
 4. `json.jsonProfile` when non-blank (global default);
 5. `vertique` — the framework's opinionated profile, and the floor every managed edge shares.
 
-Every id resolved above, the reserved `system` included, is resolved to its mapper through the
+Every id resolved above, the reserved `system` included, is resolved to its profile through the
 `JsonProfileRegistry`. An unknown profile id fails at **startup**, not on the first request.
 `JaxRsDefaultProfileValidator` additionally resolves `jaxrs.jsonProfile` during the `VALIDATE` phase,
 so a bad boundary default fails even when no resource method would have used it.
@@ -1994,21 +2006,22 @@ public class OrderResource {
 { "jaxrs": { "jsonProfile": "strict" } }
 ```
 
-**Requests.** Unless the route took the fast path above, the resolved mapper performs the **first
+**Requests.** Unless the route took the fast path above, the resolved profile performs the **first
 parse** of a JSON-content-type body — raw bytes to `JsonObject`, `JsonArray`, or a scalar — under that
-mapper's parser features (`STRICT_DUPLICATE_DETECTION`, `FAIL_ON_TRAILING_TOKENS`, and so on),
+profile's parser features (`STRICT_DUPLICATE_DETECTION`, `FAIL_ON_TRAILING_TOKENS`, and so on),
 uniformly for object, array, and scalar bodies. It then performs POJO/collection materialization from
-the parsed value. A route on the fast path is parsed by the process codec, which is the same mapper
-its profile resolved to. Non-JSON content types take the Vert.x path.
+the parsed value. A route on the fast path is parsed by the process codec, which is the same profile
+the route resolved to. Non-JSON content types take the Vert.x path.
 
-A body the route's binding mapper rejects — on the profiled path and on the fast path alike — becomes a
+A body the route's profile rejects — on the profiled path and on the fast path alike — becomes a
 value-free HTTP 400 with the detail `"Request body rejected by JSON profile"`, routed through the
 standard problem-detail pipeline. The
-original rejection is kept as the exception `cause` for server-side diagnosis and is **never**
+original rejection, a `JsonCodecException`, is kept as the exception `cause` for server-side diagnosis and is **never**
 serialized to the client.
 
-**Responses.** `JsonBodyEncoder` reads the same resolved mapper, so a method's response uses exactly
-the profile its request used. Errors raised inside a matched method use the method's mapper; errors
+**Responses.** `JsonBodyEncoder` reads the same resolved profile, so a method's response uses exactly
+the profile its request used. A response that cannot be encoded fails with the constant message
+`Failed to encode as JSON` and a `JsonCodecException` cause. Errors raised inside a matched method use the method's profile; errors
 raised before a method match — a pre-routing 404, a schema rejection — use the boundary-plus-global
 default resolved inline at router-build time.
 
@@ -2429,7 +2442,7 @@ These types left this module and have no forwarding type here. Change the import
 | `dev.vertique:vertique-sanitization` | the neutral `InputObjectProcessor` / `EffectiveInputPolicies` contracts the body pipeline and the optional sanitization binding are typed against |
 | `dev.vertique:vertique-security-core` | `SecurityContext` and the authorization references the security policy resolves against |
 | `dev.vertique:vertique-json` | the `JsonProfileRegistry` binding (the type is declared in `vertique-core`), `JsonConfig` (its `effectiveProfile()` is the `vertique` floor), and `JsonRuntimeModule` for per-method profile resolution; `JacksonFieldNameResolver` — the `dev.vertique.core.input.InputFieldNameResolver` implementation supplying the body wire-name projection input processing keys its policies on |
-| `com.fasterxml.jackson.core:jackson-databind` | `ObjectMapper`, `JavaType` and `TypeFactory` for body decoding and encoding with the profile mappers |
+| `com.fasterxml.jackson.core:jackson-databind` | `TypeFactory` to classify collection and array bodies, and the profile mapper for field-name introspection and the binding identity check |
 | `io.swagger.core.v3:swagger-annotations-jakarta` | `@Operation` / `@ApiResponse` read at scan time for the operationId and, at build time, by the spec generator |
 | `org.projectlombok:lombok` | `provided` scope — logging and accessors; not a runtime dependency |
 

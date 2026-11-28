@@ -19,9 +19,11 @@ import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.input.InputFieldNameResolver;
+import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.validation.ParameterViolation;
 import dev.vertique.core.validation.PropertyPath;
 import dev.vertique.core.validation.ViolationDetail;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.rest.core.request.RequestValue;
 import dev.vertique.rest.core.security.SecurityPolicy;
@@ -161,7 +163,9 @@ class ConstraintViolationMapperLoggingTest {
         BoundRequest bound = mock(BoundRequest.class);
         when(bound.body()).thenReturn(RequestValue.of(document));
         data.put(BoundRequest.KEY_META_DATA_BOUND_REQUEST, bound);
-        data.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, routeMapperInContext);
+        data.put(
+                BoundRequest.KEY_RESOLVED_BODY_PROFILE,
+                Jackson2JsonProfiles.of(JsonProfileId.of("route"), routeMapperInContext));
         if (markedWith != null) {
             BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, markedWith);
         }
@@ -501,7 +505,9 @@ class ConstraintViolationMapperLoggingTest {
         // Given JSON marks whose document cannot be read: none stashed, a scalar, a failing read
         Map<String, Object> noDocument = new HashMap<>();
         RoutingContext withoutBoundRequest = context(noDocument);
-        noDocument.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, routeMapper);
+        noDocument.put(
+                BoundRequest.KEY_RESOLVED_BODY_PROFILE,
+                Jackson2JsonProfiles.of(JsonProfileId.of("route"), routeMapper));
         BodyBindingMark.record(withoutBoundRequest, BodyBindingMark.Kind.JSON, routeMapper);
         RoutingContext scalarBody = markedRequest("not a document");
         Map<String, Object> failingData = new HashMap<>();
@@ -509,7 +515,9 @@ class ConstraintViolationMapperLoggingTest {
         BoundRequest failing = mock(BoundRequest.class);
         when(failing.body()).thenThrow(new IllegalStateException("unreadable"));
         failingData.put(BoundRequest.KEY_META_DATA_BOUND_REQUEST, failing);
-        failingData.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, routeMapper);
+        failingData.put(
+                BoundRequest.KEY_RESOLVED_BODY_PROFILE,
+                Jackson2JsonProfiles.of(JsonProfileId.of("route"), routeMapper));
         BodyBindingMark.record(failingRead, BodyBindingMark.Kind.JSON, routeMapper);
         List<ParameterViolation> violations = List.of(structured(path(prop("items"), idx(0), prop("name"))));
 
@@ -531,7 +539,9 @@ class ConstraintViolationMapperLoggingTest {
         // Given a form-urlencoded body and violations on it
         Map<String, Object> data = new HashMap<>();
         RoutingContext ctx = context(data);
-        data.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, routeMapper);
+        data.put(
+                BoundRequest.KEY_RESOLVED_BODY_PROFILE,
+                Jackson2JsonProfiles.of(JsonProfileId.of("route"), routeMapper));
         BodyBindingMark.record(ctx, BodyBindingMark.Kind.FORM, routeMapper);
         List<ParameterViolation> violations = new ArrayList<>(IntStream.range(0, 150)
                 .mapToObj(i -> structured(path(prop("items"), idx(i))))

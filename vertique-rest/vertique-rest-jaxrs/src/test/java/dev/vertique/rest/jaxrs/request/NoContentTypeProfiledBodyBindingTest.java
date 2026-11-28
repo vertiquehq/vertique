@@ -14,6 +14,10 @@ import com.fasterxml.jackson.core.exc.StreamReadException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.jaxrs.routing.JaxRsOperationDescriptor;
 import dev.vertique.rest.jaxrs.routing.StubOperationDescriptor;
@@ -34,7 +38,7 @@ import org.junit.jupiter.api.Test;
  *
  * <p>This exercises {@code DefaultBoundRequest.bindBody}'s missing-content-type branch directly: when
  * a resolved profile mapper is stashed on the routing context under
- * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} and the body's first significant byte is {@code '{'}
+ * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} and the body's first significant byte is {@code '{'}
  * or {@code '['}, {@code bindBody} deliberately pre-empts the lenient
  * {@code JsonRequestBodyDecoder}-style shape probe (whose {@code canDecode} returns {@code true} for a
  * {@code null} content type) and routes the body through {@code bindProfiledJsonBody} instead, so the
@@ -77,7 +81,7 @@ class NoContentTypeProfiledBodyBindingTest {
     /**
      * Builds a mocked {@link RoutingContext} whose request carries {@code rawBody} with NO {@code
      * Content-Type} header, and which stashes {@code profileMapper} under
-     * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} — the missing-content-type, profile-active
+     * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} — the missing-content-type, profile-active
      * combination {@link DefaultBoundRequest#bindBody} pre-empts to the profile mapper.
      *
      * @param rawBody       the raw request body bytes
@@ -93,7 +97,8 @@ class NoContentTypeProfiledBodyBindingTest {
         when(request.headers()).thenReturn(MultiMap.caseInsensitiveMultiMap());
         when(request.cookies()).thenReturn(Set.of());
         when(request.getHeader("Content-Type")).thenReturn(null);
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(profileMapper);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE))
+                .thenReturn(Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
         RequestBody body = mock(RequestBody.class);
         when(body.buffer()).thenReturn(rawBody);
         when(ctx.body()).thenReturn(body);
@@ -137,9 +142,11 @@ class NoContentTypeProfiledBodyBindingTest {
 
         // And the underlying Jackson rejection is retained as the cause — proving the strict parse ran
         // rather than the body being rejected before it reached the profile mapper.
+        JsonCodecException codecFailure = assertInstanceOf(
+                JsonCodecException.class, rejection.getCause(), "the cause must be the neutral codec exception");
         assertInstanceOf(
                 StreamReadException.class,
-                rejection.getCause(),
+                codecFailure.getCause(),
                 "STRICT_DUPLICATE_DETECTION must be what rejected the body");
     }
 }

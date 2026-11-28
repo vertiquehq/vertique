@@ -589,11 +589,11 @@ class ResponsePipeline {
      * resolved profile mapper throws.
      *
      * <p>The status code, the {@code application/problem+json} media type, and all response headers are
-     * already set on the wire by {@link #applyToWire}; the profile mapper throws inside
+     * already set on the wire by {@link #applyToWire}; the profile throws inside
      * {@link dev.vertique.rest.core.response.ResponseBodyEncoder#encode} <em>before</em> any byte is
-     * written, so on a throw we remove the stashed profile mapper (key
-     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_RESOLVED_BODY_MAPPER}) — which makes the
-     * JSON body encoder fall back to {@code Json.encode} — and re-serialize, preserving the mapped status
+     * written, so on a throw we remove the stashed profile (key
+     * {@link dev.vertique.rest.jaxrs.request.BoundRequest#KEY_RESOLVED_BODY_PROFILE}) — which makes the
+     * JSON body encoder fall back to the process profile — and re-serialize, preserving the mapped status
      * and media type. The fail-open is confined to the body bytes; it never alters the status, the RFC
      * 9457 media type, or the exception-mapping chain, and never escalates to a bare 500.
      *
@@ -621,9 +621,9 @@ class ResponsePipeline {
                             + "(status {} and media type preserved)",
                     response.getStatus(),
                     profileFailure);
-            // Drop the resolved profile mapper so the JSON body encoder uses Json.encode (vertx), then
+            // Drop the resolved profile so the JSON body encoder uses the process profile (vertx), then
             // re-serialize the same mapped response (status + media type already set on the wire).
-            ctx.data().remove(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
+            ctx.data().remove(BoundRequest.KEY_RESOLVED_BODY_PROFILE);
             return serializer.serialize(ctx, response);
         }
     }

@@ -3,7 +3,6 @@
 
 package dev.vertique.rest.jaxrs;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.json.JsonProfile;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
@@ -13,12 +12,14 @@ import dev.vertique.core.util.Strings;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.JsonConfig;
 import dev.vertique.rest.core.config.JaxRsConfig;
+import dev.vertique.rest.jaxrs.request.BoundRequest;
+import io.vertx.ext.web.RoutingContext;
 import jakarta.annotation.Nullable;
 import java.lang.annotation.Annotation;
 import java.util.List;
 
 /**
- * Resolves the effective request-body {@link ObjectMapper} for a single JAX-RS resource method.
+ * Resolves the effective request-body {@link JsonProfileCodec} for a single JAX-RS resource method.
  *
  * <p>The effective profile id is selected by precedence, highest first. A blank annotation value
  * ({@code ""} or whitespace) is treated as <em>absent</em> and falls through to the next tier
@@ -34,32 +35,32 @@ import java.util.List;
  * </ol>
  *
  * <p><strong>Every</strong> effective id, {@code system} included, is resolved to its
- * {@link ObjectMapper} through the registry, which throws a
+ * {@link JsonProfileCodec} through the registry, which throws a
  * {@link dev.vertique.core.json.JsonProfileConfigurationException} at router-build time when the id
  * is unknown (the desired fail-fast).
  *
  * <p><strong>The {@code null} sentinel is an identity rule.</strong> The resolver returns
  * {@code null} — "no override: the Vert.x fast paths through the process JSON codec are already
- * correct for this route" — <em>iff</em> the resolved mapper is the same instance as
- * {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}, the mapper the process codec runs on. It is never keyed on the
+ * correct for this route" — <em>iff</em> the resolved profile's mapper is the same instance as
+ * the mapper the process profile runs on. It is never keyed on the
  * profile id: an explicit {@code system} selection collapses to {@code null} only while the
- * registry's {@code system} mapper is what is installed as the process codec. Under a
- * {@code json.systemProfile} that selects another profile the resolved {@code system} mapper is a
- * different instance and is returned, so the route binds and renders through the profile it asked
+ * registry's {@code system} profile is what is installed as the process codec. Under a
+ * {@code json.systemProfile} that selects another profile the resolved {@code system} profile has a
+ * different mapper and is returned, so the route binds and renders through the profile it asked
  * for rather than silently through the process codec's.
  *
  * <p><strong>Capture time.</strong> The comparison happens once per route, at router build (the
  * {@code EDGE} phase), which is after the {@code CONFIGURE} phase has installed the process mapper;
  * the built-in registry hands out one stable instance per profile, so the comparison is stable for
- * the router's lifetime. A custom registry that returns a fresh mapper per call never matches and
+ * the router's lifetime. A custom registry whose profiles wrap a fresh mapper per call never matches and
  * therefore never takes the fast path, and a same-id process-codec swap performed after a router was
  * built no longer matches the routes that router already decided.
  *
  * <p><strong>Outside a booted application</strong> — a test harness that builds a router without
  * running the {@code CONFIGURE} startup phase — nothing has been installed, the process codec still
- * runs Vert.x's raw mapper, and no registry mapper equals it: an explicit {@code system} selection
- * then resolves to the registry's {@code system} mapper instead of {@code null}. Such a harness that
- * needs the fast path installs {@code objectMapper(registry.profile(SYSTEM))} through
+ * runs Vert.x's raw mapper, and no registry profile's mapper equals it: an explicit {@code system} selection
+ * then resolves to the registry's {@code system} profile instead of {@code null}. Such a harness that
+ * needs the fast path installs {@code registry.profile(SYSTEM)} through
  * {@link VertiqueJson#install(dev.vertique.core.json.JsonProfileCodec)} in setup.
  *
  * <p>This is a stateless helper; it is not instantiated.
@@ -73,26 +74,26 @@ final class RequestBodyProfileResolver {
      * the process-codec identity verdict read once, at router build.
      *
      * <p>The profile is what the schema seam needs — a schema source synthesizes a body schema for the
-     * very profile whose mapper parses that body. The verdict is what the request path needs, through
-     * {@link #stashMapper()}: the nullable "no override" sentinel described in the class javadoc.
+     * very profile that parses that body. The verdict is what the request path needs, through
+     * {@link #stashProfile()}: the nullable "no override" sentinel described in the class javadoc.
      * Splitting them means the identity read happens exactly once per route, here, and nowhere else.
      *
      * @param profile the registry-resolved profile for the route; never {@code null}
-     * @param processCodec whether {@code objectMapper(profile)} is the same instance as
-     *     {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} — the mapper the process JSON codec runs on
+     * @param processCodec whether the profile's mapper is the same instance as the mapper the process
+     *     JSON codec runs on
      */
     record ResolvedRequestBodyProfile(JsonProfileCodec profile, boolean processCodec) {
 
         /**
-         * Returns the nullable request-body mapper override every registrar consumer expects:
+         * Returns the nullable request-body profile override every registrar consumer expects:
          * {@code null} when the route's mapper IS the process codec's (the Vert.x fast paths already
-         * produce this profile's bytes), otherwise the profile's mapper.
+         * produce this profile's bytes), otherwise the profile.
          *
-         * @return the profile's mapper, or {@code null} when it is the process codec's own mapper
+         * @return the profile, or {@code null} when its mapper is the process codec's own mapper
          */
         @Nullable
-        ObjectMapper stashMapper() {
-            return processCodec ? null : Jackson2JsonProfileCodec.objectMapper(profile);
+        JsonProfileCodec stashProfile() {
+            return processCodec ? null : profile;
         }
     }
 
@@ -109,6 +110,18 @@ final class RequestBodyProfileResolver {
      * @throws dev.vertique.core.json.JsonProfileConfigurationException if the effective id is not
      *     registered
      */
+    /**
+     * Returns the profile in force for this request: the route's stashed profile, or the process
+     * codec's profile when none was stashed.
+     *
+     * @param ctx the routing context of the request
+     * @return the effective profile; never {@code null}
+     */
+    static JsonProfileCodec effectiveProfile(RoutingContext ctx) {
+        JsonProfileCodec stashed = ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE);
+        return stashed != null ? stashed : VertiqueJson.codec();
+    }
+
     static ResolvedRequestBodyProfile resolveRequestBodyProfile(
             ResourceMethodMeta meta, JaxRsConfig config, JsonConfig jsonConfig, JsonProfileRegistry registry) {
         JsonProfileCodec profile = registry.profile(JsonProfileId.of(resolveEffectiveId(meta, config, jsonConfig)));

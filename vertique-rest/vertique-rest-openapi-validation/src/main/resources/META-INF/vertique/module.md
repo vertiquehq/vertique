@@ -106,7 +106,7 @@ WARN for each mount that selects this strategy; `@FilePart` and verifier executi
 
 **Error sanitization.** Validation errors produced by the `openapi-contract` strategy are sanitized before reaching the client: submitted values and the validator's raw error text are stripped. Each entry carries only the violation location in `pointer` (an RFC 6901 JSON Pointer, percent-decoded), the failed keyword as `type`, and a stable `detail` message. For an `additionalProperties` violation the undeclared key is cut back to its parent, so that key is never echoed. Other client-chosen member names are not removed: a key of a map in the body, a `patternProperties`, `propertyNames`, `unevaluatedProperties` or schema-valued `additionalProperties` member (the strategy cuts only an `additionalProperties` key), and the key of an object-valued parameter (deepObject or form-exploded query object) can all appear in `pointer`. A segment holding a control character or a line or paragraph separator ends the pointer before that segment. A control character below `0x10` in a client key can appear as the engine's escape text (for example `%A` for a line feed), which is not decoded. Every entry is labelled `location: "body"`, including one for a parameter schema violation, and none carries `parameter`.
 
-**JSON profile first-parse.** When a route's resolved JSON mapper is not the same instance as the process codec's mapper (see `dev.vertique:vertique-rest-jaxrs` → request-body profiles, whose resolver returns that identity sentinel), the `openapi-contract` strategy runs that profile mapper's **first parse** of the request body — applying its strict parser features and rejecting a non-conforming body with a 400 — *before* OpenAPI schema validation, consistent with the default `web-validation` strategy. No profile is stashed when the route's mapper is the process codec's own instance, in which case this is a no-op and OpenAPI validation runs unchanged.
+**JSON profile first-parse.** When a route's resolved JSON profile does not run on the process codec's mapper (see `dev.vertique:vertique-rest-jaxrs` → request-body profiles, whose resolver returns that identity sentinel), the `openapi-contract` strategy runs that profile's **first parse** of the request body — applying its strict parser features and rejecting a non-conforming body with a 400 — *before* OpenAPI schema validation, consistent with the default `web-validation` strategy. No profile is stashed (`BoundRequest.KEY_RESOLVED_BODY_PROFILE`) when the route's profile runs on the process codec's own mapper, in which case this is a no-op and OpenAPI validation runs unchanged.
 
 ---
 
@@ -267,6 +267,5 @@ not an application SPI.
 - `dev.vertique:vertique-rest-jaxrs` (for `RequestValidationStrategy`, descriptors, config, and REST error types)
 - `dev.vertique:vertique-json-schema-validation` (for `ViolationDetails.rfc6901`, which turns the validator's instance location into the reported `pointer`)
 - `io.vertx:vertx-openapi`
-- `com.fasterxml.jackson.core:jackson-databind` (for `ObjectMapper`)
 - `com.google.dagger:dagger`
 - `jakarta.inject:jakarta.inject-api`

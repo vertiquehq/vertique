@@ -35,32 +35,32 @@ public interface BoundRequest {
 
     /**
      * Routing-context data key under which {@code ResourceMethodInvoker} stashes the per-request
-     * resolved request-body {@code ObjectMapper} when a non-{@code vertx} JSON profile applies to the
+     * resolved request-body {@code JsonProfileCodec} when a non-{@code vertx} JSON profile applies to the
      * dispatched resource method. The key is absent when the effective profile is
      * {@code vertx} (the default), so a reader treats absence as "use the existing default body
      * path". Consumers in the binding/materialization layers read this to (de)serialize the request
-     * body with the selected profile mapper.
+     * body with the selected profile.
      */
-    String KEY_RESOLVED_BODY_MAPPER = "vertique.rest.jaxrs.resolvedBodyMapper";
+    String KEY_RESOLVED_BODY_PROFILE = "vertique.rest.jaxrs.resolvedBodyProfile";
 
     /**
      * Routing-context data key set by a matched operation route's per-route failure handler to mark
-     * that the <em>error</em>-body mapper has already been decided for the matched route.
-     * The marker is independent of {@link #KEY_RESOLVED_BODY_MAPPER}: a matched
-     * route whose effective profile is a non-{@code vertx} profile stashes its mapper under
-     * {@code KEY_RESOLVED_BODY_MAPPER} <em>and</em> sets this marker; a matched route whose effective
-     * profile is {@code vertx} sets only this marker (leaving {@code KEY_RESOLVED_BODY_MAPPER} absent
-     * so the encoder uses {@code Json.encode}).
+     * that the <em>error</em>-body profile has already been decided for the matched route.
+     * The marker is independent of {@link #KEY_RESOLVED_BODY_PROFILE}: a matched
+     * route whose effective profile is a non-{@code vertx} profile stashes its profile under
+     * {@code KEY_RESOLVED_BODY_PROFILE} <em>and</em> sets this marker; a matched route whose effective
+     * profile is {@code vertx} sets only this marker (leaving {@code KEY_RESOLVED_BODY_PROFILE} absent
+     * so the encoder uses the process profile).
      *
      * <p>The router-level failure handler reads this marker to distinguish "a matched route already
-     * decided the error-body mapper (honor its decision — including an explicit {@code vertx})" from
+     * decided the error-body profile (honor its decision — including an explicit {@code vertx})" from
      * "no operation route matched (apply the boundary+global default)". This closes the error-path
      * profiling asymmetry where an auth/415 rejection or an explicit-{@code vertx} route under a
-     * non-{@code vertx} global default would otherwise be serialized with the global default mapper.
+     * non-{@code vertx} global default would otherwise be serialized with the global default profile.
      *
      * <p>The value is the constant {@link Boolean#TRUE}; only its presence is significant.
      */
-    String KEY_ERROR_BODY_MAPPER_DECIDED = "vertique.rest.jaxrs.errorBodyMapperDecided";
+    String KEY_ERROR_BODY_PROFILE_DECIDED = "vertique.rest.jaxrs.errorBodyProfileDecided";
 
     /**
      * Returns the bound path parameters, keyed by declared parameter name.
