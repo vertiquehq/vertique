@@ -178,6 +178,10 @@ That is the whole recipe: no inclusion, number, or enum opinion is applied. Ever
 mapper already handled — `JsonObject`, `JsonArray`, `Buffer`, `byte[]`, `Instant`, plain POJOs
 including their `null`-valued properties — serializes byte-identically under `system`.
 
+The Vert.x module the recipe registers is `VertxJsonSupport.module()`, whose `JsonObject` and
+`JsonArray` deserializers read a nested value as part of the enclosing read, so row 4 never rejects a
+`JsonObject` or `JsonArray` member of a bound type (see [VertxJsonSupport](#vertxjsonsupport)).
+
 **Behaviour change: trailing tokens are rejected.** Row 4 is read-side only. Vert.x's own
 `Json.decodeValue` and `JsonObject` parsing already rejected text after the value, so they are
 unchanged; the change reaches code that parses through the mapper itself. Because `vertique` and the
@@ -448,6 +452,17 @@ no overrides.
 mapper so `JsonObject` and `JsonArray` round-trip with their values intact rather than binding to an
 empty object. This helper exists so an application references a stable framework symbol instead of the
 Vert.x class name directly.
+
+The returned module is Vert.x's `VertxModule` (same Jackson module type id) with its `JsonObject` and
+`JsonArray` deserializers replaced. Vert.x's own deserializers read the value as a new top-level
+document, so under `FAIL_ON_TRAILING_TOKENS` the rest of the enclosing object counts as trailing
+content and a `JsonObject` or `JsonArray` **member** of a bound type (`record Note(String title,
+JsonObject meta)`) cannot bind any non-null value. The replacements read the value as part of the
+enclosing read, so members bind under every built-in profile, and under an application profile that
+registers this module, through `decode`, `convert`, `ObjectMapper.readValue` and `convertValue` alike.
+Root-level values, `null`, number handling (`USE_BIG_DECIMAL_FOR_FLOATS`), wrong-shape errors and
+serialization are unchanged. A mapper that registers Vert.x's `VertxModule` directly, rather than
+through this helper or `JacksonDefaults.applySystem`, keeps Vert.x's deserializers and the limitation.
 
 ### Opt-in serdes
 

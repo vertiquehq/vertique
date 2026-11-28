@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.json.jackson.VertxModule;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -36,5 +37,11 @@ class VertxJsonSupportTest {
         JsonObject decoded = mapper.readValue(bytes, JsonObject.class);
 
         assertEquals(original, decoded);
+    }
+
+    @Test
+    @DisplayName("module() keeps VertxModule's type id, so a mapper carrying either one is recognized")
+    void module_keepsVertxModuleTypeId() {
+        assertEquals(new VertxModule().getTypeId(), VertxJsonSupport.module().getTypeId());
     }
 }
