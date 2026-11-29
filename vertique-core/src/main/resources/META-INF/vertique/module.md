@@ -1232,6 +1232,24 @@ identifiers above — so a transport, an encoder, and a policy all read one voca
 
 ---
 
+## Framework seams (INTERNAL)
+
+The types below are public only so sibling framework modules can call them. Their Javadoc marks them
+INTERNAL; they are not an application contract and sit outside this module's maturity promise.
+Applications must not construct or catch them.
+
+### CanonicalJson
+
+The one canonical JSON writer, on Vert.x's streaming codec (no data-binding library). `read(String)`
+returns `Map`, `List` and scalars (floating-point numbers as `Double`) and throws an
+`IllegalArgumentException` that never quotes the input. `write(Object)` takes `Map`, `List`,
+`JsonObject`, `JsonArray` and scalars and returns compact JSON with every object's keys recursively
+ordered by `String.compareTo` and array order kept; each number is written by its own class
+(`BigDecimal`, `BigInteger`, `Long`, `Integer`, `Double`, `Float`), so a `BigDecimal` of `0.1000`
+stays `0.1000`. `JsonSchemaFragment` and `vertique-json-schema` write their canonical text through it.
+
+---
+
 ## Configuration
 
 `vertique-core` reads no configuration section of its own. It defines the contract every other

@@ -5,30 +5,31 @@ package dev.vertique.json.schema;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.vertique.core.json.CanonicalJson;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Turns a freshly generated schema tree into this package's canonical document text.
  *
- * <p>Canonicalization is two rewrites and one serialization:
+ * <p>Canonicalization is one rewrite, one conversion and one serialization:
  *
  * <ol>
  *   <li>every object member whose key is {@code default} and whose value is exactly the string
  *       {@code ##default} — the Swagger 2 sentinel for an unset annotation default — is removed,
  *       recursively, preserving the behavior REST has today;
- *   <li>every object's keys are ordered by {@link String#compareTo(String)} (UTF-16 code-unit
- *       order), recursively; array element order is <strong>never</strong> changed; and
- *   <li>the rebuilt tree is written as compact JSON through the neutral writer in
- *       {@link NeutralJson} — never through a profile's payload mapper.
+ *   <li>the tree is converted node by node into {@code Map}, {@code List} and scalar values, each number
+ *       keeping its class and exact text (a {@code DecimalNode} stays a {@link BigDecimal}); and
+ *   <li>the converted value is written by core's {@link CanonicalJson}, which orders every object's keys by
+ *       {@link String#compareTo(String)} (UTF-16 code-unit order), recursively, never reorders arrays, and
+ *       writes compact JSON — never through a profile's payload mapper.
  * </ol>
  *
- * <p>The rewrite builds fresh nodes rather than mutating the supplied tree, so the caller's tree is
+ * <p>The conversion builds fresh values rather than mutating the supplied tree, so the caller's tree is
  * untouched and every intermediate is call-local. All state used here is call-local, which is what
  * lets the generator hold only one instance-wide lock over the whole operation.
  */
@@ -50,56 +51,62 @@ final class SchemaCanonicalizer {
      * @throws JsonProcessingException if the rebuilt tree cannot be serialized
      */
     static String canonicalize(JsonNode document) throws JsonProcessingException {
-        return NeutralJson.writeCompact(canonicalNode(document));
+        return CanonicalJson.write(convert(document));
     }
 
     /**
-     * Rebuilds one node in canonical form.
+     * Converts one node into plain values, dropping the Swagger sentinel default from every object.
      *
      * <p>{@code node} is never {@code null}: the top-level call passes the generated document itself,
      * and every recursive call passes either an array element (Jackson never yields a {@code null}
-     * array element — an explicit JSON {@code null} is a non-null {@code NullNode} instance) or the
-     * value read back for a key {@link #canonicalObject(JsonNode)} just observed present.
+     * array element — an explicit JSON {@code null} is a non-null {@code NullNode} instance) or an object
+     * member's value.
      *
-     * @param node the node to rebuild
-     * @return a fresh canonical node, or the node itself when it is a scalar
+     * @param node the node to convert
+     * @return a fresh {@code Map} or {@code List}, or the node's scalar value
      */
-    private static JsonNode canonicalNode(JsonNode node) {
+    private static Object convert(JsonNode node) {
         if (node.isObject()) {
-            return canonicalObject(node);
+            Map<String, Object> converted = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonNode> member : node.properties()) {
+                if (!isSentinelDefault(member.getKey(), member.getValue())) {
+                    converted.put(member.getKey(), convert(member.getValue()));
+                }
+            }
+            return converted;
         }
         if (node.isArray()) {
-            ArrayNode rebuilt = JsonNodeFactory.instance.arrayNode(node.size());
+            List<Object> converted = new ArrayList<>(node.size());
             for (JsonNode element : node) {
-                rebuilt.add(canonicalNode(element));
+                converted.add(convert(element));
             }
-            return rebuilt;
+            return converted;
         }
-        return node;
+        if (node.isNumber()) {
+            return number(node);
+        }
+        if (node.isTextual()) {
+            return node.textValue();
+        }
+        if (node.isBoolean()) {
+            return node.booleanValue();
+        }
+        return null;
     }
 
     /**
-     * Rebuilds an object node with its keys in {@link String#compareTo(String)} order, dropping the
-     * Swagger sentinel default.
+     * Returns a number node's value in the node's own class, so its text is never re-derived.
      *
-     * @param node the object node to rebuild
-     * @return the fresh canonical object node
+     * @param node a number node
+     * @return a {@link BigDecimal}, {@link BigInteger}, {@link Long}, {@link Integer}, {@link Double} or
+     *         {@link Float}; a narrower integral node is widened to {@link Integer}
      */
-    private static JsonNode canonicalObject(JsonNode node) {
-        List<String> keys = new ArrayList<>(node.size());
-        for (Map.Entry<String, JsonNode> member : node.properties()) {
-            if (isSentinelDefault(member.getKey(), member.getValue())) {
-                continue;
-            }
-            keys.add(member.getKey());
+    private static Number number(JsonNode node) {
+        Number value = node.numberValue();
+        if (value instanceof Short || value instanceof Byte) {
+            return value.intValue();
         }
-        Collections.sort(keys);
-
-        ObjectNode rebuilt = JsonNodeFactory.instance.objectNode();
-        for (String key : keys) {
-            rebuilt.set(key, canonicalNode(node.get(key)));
-        }
-        return rebuilt;
+        return value;
     }
 
     /**

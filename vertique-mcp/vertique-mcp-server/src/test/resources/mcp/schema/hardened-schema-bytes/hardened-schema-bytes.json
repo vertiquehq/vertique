@@ -1,0 +1,151 @@
+[ {
+  "subject" : "fixture/NESTED_OBJECT_TOOL_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/RECORD_TOOL_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"city\":{\"description\":\"The city name.\",\"type\":\"string\"},\"zip\":{\"description\":\"The zip code.\",\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/MAP_VALUED_TOOL_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"counts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/POLYMORPHIC_TOOL_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"pet\":{\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"indoor\":{\"type\":\"boolean\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"breed\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}]}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/DECLARED_EXTRAS_SCHEMA_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"profile\":{\"additionalProperties\":{\"type\":\"string\"},\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/DECLARED_EXTRAS_TRUE_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"profile\":{\"additionalProperties\":true,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/DECLARED_EXTRAS_FALSE_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"profile\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/DTO_VALUED_EXTRAS_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"profile\":{\"additionalProperties\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"},\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "fixture/PROPERTY_NAMES_AND_BRANCHES_DOCUMENT",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"profile\":{\"additionalProperties\":false,\"allOf\":[{\"oneOf\":[{\"required\":[\"quantity\"]},{\"required\":[\"qty\"]},{\"not\":{\"anyOf\":[{\"required\":[\"quantity\"]},{\"required\":[\"qty\"]}]}}]}],\"properties\":{\"qty\":{\"type\":\"integer\"},\"quantity\":{\"type\":\"integer\"}},\"propertyNames\":{\"not\":{\"enum\":[\"role\"]}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "differential/record-tool",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"zip\":{\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "differential/nested-object-tool",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "differential/map-valued-tool",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"counts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "differential/polymorphic-tool",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"indoor\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"cat\"},\"name\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"breed\":{\"type\":\"string\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "shape/class-level-additional-properties-true",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-additional-properties-true-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-additional-properties-false",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-additional-properties-false-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/member-level-additional-properties-true",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/member-level-additional-properties-true-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/member-level-additional-properties-false",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/member-level-additional-properties-false-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/getter-level-additional-properties-true",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/getter-level-additional-properties-true-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/getter-level-additional-properties-false",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/getter-level-additional-properties-false-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"attributes\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-additional-properties-schema",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-additional-properties-schema-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/json-type-info-base",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"shape\":{\"additionalProperties\":false,\"properties\":{\"kind\":{\"const\":\"circle\"},\"radius\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/json-type-info-base-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"shape\":{\"additionalProperties\":false,\"properties\":{\"kind\":{\"const\":\"circle\"},\"radius\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/json-unwrapped",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/json-unwrapped-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/record",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"zip\":{\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/record-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"zip\":{\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/optional-of-dto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"detail\":{\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":[\"object\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/optional-of-dto-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"detail\":{\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":[\"object\",\"null\"]}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/generic-box-of-dto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"box\":{\"additionalProperties\":false,\"properties\":{\"value\":{\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/generic-box-of-dto-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":false,\"properties\":{\"box\":{\"additionalProperties\":false,\"properties\":{\"value\":{\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/any-setter-typed-extras",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/any-setter-typed-extras-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":{\"type\":\"string\"},\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/any-setter-object-extras",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/any-setter-object-extras-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":{},\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-true-with-any-setter",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "shape/class-level-true-with-any-setter-nested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"label\":{\"type\":\"string\"},\"nested\":{\"additionalProperties\":{\"type\":\"string\"},\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "determinism/seed-1",
+  "expected" : "{\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"description\":\"The label.\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "determinism/seed-7",
+  "expected" : "{\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"description\":\"The label.\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "determinism/seed-42",
+  "expected" : "{\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"description\":\"The label.\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "determinism/seed-1000",
+  "expected" : "{\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"description\":\"The label.\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "determinism/seed-2026",
+  "expected" : "{\"additionalProperties\":false,\"properties\":{\"address\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"label\":{\"description\":\"The label.\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "consumption/input",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"addr\":{\"additionalProperties\":false,\"description\":\"The address.\",\"properties\":{\"city\":{\"type\":\"string\"},\"street\":{\"type\":\"string\"}},\"type\":\"object\"},\"counts\":{\"additionalProperties\":{\"type\":\"integer\"},\"description\":\"Item counts by key.\",\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "consumption/output",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"status\":{\"type\":\"string\"}},\"type\":\"object\"}"
+} ]

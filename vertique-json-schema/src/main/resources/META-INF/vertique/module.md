@@ -763,7 +763,7 @@ wherever the fold applies. See `AllOfFold`'s class Javadoc for the full argument
 `generateCanonical(Type)` returns a fresh, compact JSON document with every object member whose
 key is `default` and whose value is exactly the string `##default` removed, and every object's
 keys recursively ordered by `String.compareTo` UTF-16 code-unit order; arrays are never reordered.
-The document is emitted through a generator-owned neutral writer, never through the profile
+The document is written by `vertique-core`'s canonical JSON writer (`CanonicalJson`), never through the profile
 mapper, so the valid-document guarantee does not depend on the mapper's own serialization
 configuration. Equal resolved types, annotations, construction mode, mapper configuration,
 selected profile direction, and canonical override fragments produce byte-identical documents
