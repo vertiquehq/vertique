@@ -9,7 +9,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Package:** `dev.vertique.openapi`
 > **Artifact:** `vertique-rest-openapi-plugin`
 
-A thin build-time module that provides Swagger `ModelConverter`s and two `OpenAPIExtension`s for the swagger-maven-plugin. `FutureModelConverter` unwraps `Future<T>` return types to `T`, `SseModelConverter` resolves SSE `ReadStream` return types to a string schema, `BigDecimalModelConverter` resolves `BigDecimal` types to the `vertique-strict` string wire-form schema, `ScalarOptionalModelConverter` resolves `OptionalInt`/`OptionalLong`/`OptionalDouble` to scalar schemas, `VertxJsonModelConverter` resolves Vert.x `JsonObject` and `JsonArray` to a plain object and array, and `RequestParamsExtension` expands `@RequestParams`-annotated parameter objects into individual OpenAPI parameters — so the generated spec reflects the actual JAX-RS contract rather than the framework's internal wrapper/aggregation types. `SecurityRequirementsExtension` makes the `security` of each generated operation the one the runtime enforces (see below). Each model converter also initializes swagger-core's shared registry under the `ModelConverters` monitor before the Maven plugin registers application-specific converters, keeping parallel Maven reactor builds deterministic.
+A thin build-time module that provides Swagger `ModelConverter`s and two `OpenAPIExtension`s for the swagger-maven-plugin. `FutureModelConverter` unwraps `Future<T>` return types to `T`, `SseModelConverter` resolves SSE `ReadStream` return types to a string schema, `BigDecimalModelConverter` resolves a `BigDecimal` held by a `@DecimalString` schema property to the decimal string schema (every other `BigDecimal` stays a number), `ScalarOptionalModelConverter` resolves `OptionalInt`/`OptionalLong`/`OptionalDouble` to scalar schemas, `VertxJsonModelConverter` resolves Vert.x `JsonObject` and `JsonArray` to a plain object and array, and `RequestParamsExtension` expands `@RequestParams`-annotated parameter objects into individual OpenAPI parameters — so the generated spec reflects the actual JAX-RS contract rather than the framework's internal wrapper/aggregation types. `SecurityRequirementsExtension` makes the `security` of each generated operation the one the runtime enforces (see below). Each model converter also initializes swagger-core's shared registry under the `ModelConverters` monitor before the Maven plugin registers application-specific converters, keeping parallel Maven reactor builds deterministic.
 
 ---
 
@@ -94,7 +94,8 @@ public final class BigDecimalModelConverter implements ModelConverter {
     @Override
     public Schema<?> resolve(AnnotatedType type, ModelConverterContext context,
                           Iterator<ModelConverter> chain) {
-        // If the type is java.math.BigDecimal, resolve to a string schema with
+        // If the call is for java.math.BigDecimal, the property carries dev.vertique.json.DecimalString
+        // (matched by name) and is a schema property, resolve to a string schema with
         // format "decimal", pattern "^-?[0-9]+(\.[0-9]+)?$", and maxLength 100
         // Otherwise, delegate to the next converter in the chain
         // Returns null (not a chain.next() call) when this is the last converter
@@ -103,14 +104,14 @@ public final class BigDecimalModelConverter implements ModelConverter {
 ```
 
 **What it does:**
-- Detects `java.math.BigDecimal` return/field types
-- Resolves them to a `string` schema (`format: decimal`) instead of Swagger's default `number` schema
+- Detects the resolve call whose raw class is exactly `java.math.BigDecimal` for a schema property annotated with `dev.vertique.json.DecimalString` (matched by fully qualified name, so this module has no `vertique-json` dependency)
+- Resolves it to a `string` schema (`format: decimal`) instead of Swagger's default `number` schema; an unannotated `BigDecimal`, a body parameter, a return value and a `Future<BigDecimal>` payload stay numbers
+- Publishes strings for one container level: `BigDecimal`, `Optional<BigDecimal>`, `BigDecimal[]`, and a `List`/`Set`/`Collection` or `Map` (values) whose own last type argument is `BigDecimal`. Nested containers and a list subclass with a fixed element type are left to the next converter, which publishes the stock schema. Swagger hands the converter a type with wildcards resolved and `Optional` unwrapped, so an annotated `List<? extends BigDecimal>` and `Optional<List<BigDecimal>>` look like a `List<BigDecimal>` and are published as strings here, while the runtime refuses them
 - Sets `pattern: ^-?[0-9]+(\.[0-9]+)?$` and `maxLength: 100` so the generated spec's validation bounds describe the same plain-decimal grammar `dev.vertique.json.BigDecimalStrictStringDeserializer` (`vertique-json` module) enforces at runtime — the anchors (`^`/`$`) are explicit on the spec side because JSON Schema `pattern` matching has ECMA-262 *search* (unanchored) semantics, unlike the deserializer's `Matcher.matches()` call, which is implicitly anchored
 
 **`vertique-strict` pairing contract:**
-- This converter is **spec-global** — it applies to every `BigDecimal` **schema** occurrence Swagger resolves (return types, properties, collection elements), producing one decimal wire-form policy per generated spec. It does **not** apply to `Map<BigDecimal, ?>` **keys** — see the map-key caveat below
-- It is **required** when the application selects the `vertique-strict` JSON profile, so the spec's schema type (a decimal string) matches the actual runtime wire form
-- Mixing string and number decimal wire forms within a single application's spec is **unsupported** by this converter — an application with a mixed-profile posture should not register it and instead annotate the string-form properties individually with `@Schema(type = "string", format = "decimal")`, which is the escape hatch for mixed-profile apps
+- The string form is **per property**: only a `@DecimalString` property is published as a string, so one spec mixes number and string decimals. It does **not** apply to `Map<BigDecimal, ?>` **keys** — see the map-key caveat below
+- Register it when any DTO property carries `@DecimalString`, so the spec's schema type (a decimal string) matches the runtime wire form of that property
 - The `pattern` and `maxLength` values describe the same decimal grammar as `BigDecimalStrictStringDeserializer` (plain decimal literal, no exponent notation, ≤100 characters), but the spec-side pattern is anchored (`^...$`) while the deserializer's pattern is not — `Matcher.matches()` needs no anchors, an unanchored JSON Schema `pattern` would accept any string merely containing a digit run. Keep the *grammar* in lockstep if either changes; the anchor difference is deliberate and permanent. This is not a perfect substitute for the runtime check, and the residual is **engine-dependent**: a *Java*-based validator may still accept a value carrying one trailing line terminator that the deserializer rejects with a 400, because Java's `$` matches before a final terminator by default — and Java's terminator set is wider than `\n` alone, covering `\n`, `\r\n`, `\r`, `U+0085` (NEL), `U+2028` (LS) and `U+2029` (PS). An *ECMA-262* validator has no such gap: without the `m` flag its `$` matches only at the end of input, so a generated JavaScript client is **stricter** here than a JVM one. Only a single final terminator slips through *on the Java side* (`"1.50\n\n"` and `"1.50\nX"` are rejected everywhere), and the direction is always safe — the runtime still rejects at the boundary, so the residual costs a client-side rejection that never happens, never a server-side acceptance that should not
 - **Map keys are not bounded in the published spec.** Swagger resolves a `Map<BigDecimal, ?>` to `additionalProperties` describing only the **value** type; this converter is never asked to resolve the key type. OAS 3.0.1 has no `propertyNames` keyword, so the generated spec bounds neither the grammar nor the length of the map's property names. `BigDecimalKeyDeserializer` (`vertique-json`) still rejects an exponent-form or over-100-character key at runtime with a 400 — the runtime is the stricter side — but a client generated from the spec will not pre-validate keys, and the spec does not advertise the constraint. When a published contract must bound decimal keys, model the map as an array of key/value objects instead (e.g. `[{"key": "1.50", "value": ...}]`), each with its own `@Schema`-annotated `key` property, rather than relying on `additionalProperties`
 
@@ -194,7 +195,7 @@ How an optional property surfaces in the generated spec depends on which optiona
 |---|---|---|
 | `Optional<String>` | `string` | none — unwrapped natively |
 | `Optional<List<String>>` | `array` of `string` | none — unwrapped natively |
-| `Optional<BigDecimal>` | the `BigDecimal` schema for the app's profile | `BigDecimalModelConverter` only for the `vertique-strict` string form |
+| `Optional<BigDecimal>` | `number`, or the decimal string schema when the property carries `@DecimalString` | `BigDecimalModelConverter` only for an annotated property |
 | `OptionalInt` | `integer` / `int32` | `ScalarOptionalModelConverter` |
 | `OptionalLong` | `integer` / `int64` | `ScalarOptionalModelConverter` |
 | `OptionalDouble` | `number` / `double` | `ScalarOptionalModelConverter` |
@@ -292,7 +293,7 @@ The plugin is configured in the application module's `pom.xml`:
 
 **Key configuration points:**
 - `resourcePackages`: The Java package(s) to scan for JAX-RS annotated classes
-- `modelConverterClasses`: Must include `dev.vertique.openapi.FutureModelConverter` (and `SseModelConverter` when SSE endpoints are present; `BigDecimalModelConverter` when the application uses the `vertique-strict` JSON profile, and `ScalarOptionalModelConverter` when any DTO exposes an `OptionalInt`/`OptionalLong`/`OptionalDouble` property). Declaration order is not load-bearing — `FutureModelConverter` restarts resolution after unwrap, and the plugin's configuration deep-copy does not preserve list order. With more than one entry, prefer the nested `<modelConverterClass>` element form
+- `modelConverterClasses`: Must include `dev.vertique.openapi.FutureModelConverter` (and `SseModelConverter` when SSE endpoints are present; `BigDecimalModelConverter` when any DTO property carries `@DecimalString`, and `ScalarOptionalModelConverter` when any DTO exposes an `OptionalInt`/`OptionalLong`/`OptionalDouble` property). Declaration order is not load-bearing — `FutureModelConverter` restarts resolution after unwrap, and the plugin's configuration deep-copy does not preserve list order. With more than one entry, prefer the nested `<modelConverterClass>` element form
 - `outputPath`: Set to `${project.build.directory}/classes` so the generated spec is on the runtime classpath
 - `outputFormat`: `JSONANDYAML` generates both `openapi.json` and `openapi.yaml`
 - `RequestParamsExtension` needs no entry here — it is picked up automatically via `ServiceLoader` once the `<dependency>` above is present

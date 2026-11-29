@@ -38,8 +38,9 @@ import lombok.extern.slf4j.Slf4j;
  * property binds to {@link Optional#empty()}.
  *
  * <p>The {@code vertique-strict} profile ({@code /json-demo/price}) writes and reads decimals as exact
- * plain JSON numbers; this demo marks its decimals {@link DecimalString}, so they are written as quoted
- * plain-decimal JSON strings (never JSON numbers), and only that string form is accepted on the way in.
+ * plain JSON numbers ({@code amount}); a decimal marked {@link DecimalString} ({@code discount}) is
+ * written as a quoted plain-decimal JSON string instead, and only that string form is accepted on
+ * the way in.
  */
 @Slf4j
 @Path("/json-demo")
@@ -118,7 +119,8 @@ public class JsonProfilesDemoResource {
 
     /**
      * Returns a {@link PriceQuote} under the {@code vertique-strict} profile, demonstrating that a
-     * {@link DecimalString} {@link BigDecimal} property serializes as a quoted plain-decimal JSON string.
+     * plain {@link BigDecimal} property serializes as an exact JSON number and a {@link DecimalString} one
+     * as a quoted plain-decimal JSON string.
      *
      * @param nodiscount when {@code true}, {@code discount} is returned empty; otherwise present
      * @return the demo price quote
@@ -130,7 +132,7 @@ public class JsonProfilesDemoResource {
     @Operation(
             operationId = "getPriceQuote",
             summary = "Get a price quote (vertique-strict profile)",
-            description = "Demonstrates BigDecimal serialized as a plain-decimal JSON string")
+            description = "Demonstrates BigDecimal as an exact JSON number and as a plain-decimal JSON string")
     @ApiResponse(
             responseCode = "200",
             description = "The demo price quote",
@@ -147,11 +149,12 @@ public class JsonProfilesDemoResource {
 
     /**
      * Accepts a {@link PriceQuote} under the {@code vertique-strict} profile and echoes the bound
-     * {@code amount}'s scale and plain string form, proving the inbound decimal string was bound to a
+     * {@code amount}'s scale and plain string form, proving the inbound decimal number was bound to a
      * full-precision {@link BigDecimal} rather than a lossy {@code double}.
      *
      * @param quote the request body, first-parsed and materialized by the {@code vertique-strict}
-     *     profile; {@code amount} must be a JSON string matching the plain decimal grammar
+     *     profile; {@code amount} is a JSON number, and {@code discount}, when present, a JSON string
+     *     matching the plain decimal grammar
      * @return the echo of {@code amount}'s scale and plain string form
      */
     @POST
@@ -162,7 +165,8 @@ public class JsonProfilesDemoResource {
     @Operation(
             operationId = "postPriceQuote",
             summary = "Echo BigDecimal binding (vertique-strict profile)",
-            description = "Demonstrates that only the plain-decimal JSON string form binds to BigDecimal")
+            description =
+                    "Demonstrates that a plain BigDecimal binds from a JSON number and a DecimalString one only from a string")
     @ApiResponse(
             responseCode = "200",
             description = "Echo of the bound amount's scale and plain string form",
@@ -201,12 +205,12 @@ public class JsonProfilesDemoResource {
     public record EchoResult(String nickname, boolean nicknamePresent) {}
 
     /**
-     * Demo DTO with a {@link BigDecimal} {@code amount} and an optional {@link BigDecimal}
-     * {@code discount}, both marked {@link DecimalString}, used to demonstrate the decimal string wire
-     * form under the {@code vertique-strict} profile.
+     * Demo DTO with a plain {@link BigDecimal} {@code amount} and an optional {@link BigDecimal}
+     * {@code discount} marked {@link DecimalString}, used to demonstrate the exact-number and the
+     * decimal-string wire forms under the {@code vertique-strict} profile.
      *
      * @param sku the product SKU
-     * @param amount the price amount, serialized as a plain-decimal JSON string
+     * @param amount the price amount, serialized as an exact plain JSON number
      * @param discount an optional discount amount, serialized as a plain-decimal JSON string; omitted
      *     from the response body when empty
      */
@@ -214,7 +218,7 @@ public class JsonProfilesDemoResource {
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED)
             String sku,
 
-            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) @DecimalString
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED)
             BigDecimal amount,
             // Deliberately left without requiredMode: discount is the demo's optional property.
             @DecimalString Optional<BigDecimal> discount) {}

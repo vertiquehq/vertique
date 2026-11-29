@@ -40,7 +40,7 @@ SPDX-License-Identifier: EUPL-1.2
         </dependency>
         <!--
           Opt-in openapi-contract strategy: this example validates requests against the generated
-          openapi.json so the vertique-strict decimal-string wire form is accepted on the way in
+          openapi.json so the @DecimalString discount's decimal-string wire form is accepted on the way in
           (the web-validation strategy synthesizes schemas from the Java types and is profile-agnostic).
         -->
         <dependency>
