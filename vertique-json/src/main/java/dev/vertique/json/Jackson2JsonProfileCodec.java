@@ -59,8 +59,15 @@ public abstract class Jackson2JsonProfileCodec implements JsonProfileCodec {
 
     @Override
     public final Buffer encode(@Nullable Object value) {
+        Buffer out = Buffer.buffer();
+        encodeTo(value, new BufferOutputStream(out));
+        return out;
+    }
+
+    @Override
+    public final byte[] encodeToBytes(@Nullable Object value) {
         try {
-            return Buffer.buffer(captured().writeValueAsBytes(value));
+            return captured().writeValueAsBytes(value);
         } catch (IOException | IllegalArgumentException e) {
             throw new JsonCodecException(ENCODING_FAILED, e);
         }
@@ -94,7 +101,7 @@ public abstract class Jackson2JsonProfileCodec implements JsonProfileCodec {
         Objects.requireNonNull(json, "json must not be null");
         ObjectMapper mapper = captured();
         try {
-            return adaptTopLevel(reader(mapper, type).readValue(json.getBytes()), type);
+            return adaptTopLevel(reader(mapper, type).readValue(new BufferInputStream(json)), type);
         } catch (IOException | IllegalArgumentException e) {
             throw new JsonCodecException(DECODING_FAILED, e);
         }
@@ -102,6 +109,17 @@ public abstract class Jackson2JsonProfileCodec implements JsonProfileCodec {
 
     @Override
     public final <T> T decode(String json, Type type) {
+        Objects.requireNonNull(json, "json must not be null");
+        ObjectMapper mapper = captured();
+        try {
+            return adaptTopLevel(reader(mapper, type).readValue(json), type);
+        } catch (IOException | IllegalArgumentException e) {
+            throw new JsonCodecException(DECODING_FAILED, e);
+        }
+    }
+
+    @Override
+    public final <T> T decode(byte[] json, Type type) {
         Objects.requireNonNull(json, "json must not be null");
         ObjectMapper mapper = captured();
         try {

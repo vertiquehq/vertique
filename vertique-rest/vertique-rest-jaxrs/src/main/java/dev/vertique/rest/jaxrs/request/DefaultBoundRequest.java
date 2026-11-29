@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs.request;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.rest.core.convert.ParamConversionResolver;
 import dev.vertique.rest.core.request.RequestValue;
 import dev.vertique.rest.jaxrs.ProfileBodyMaterialization;
@@ -109,11 +109,11 @@ public final class DefaultBoundRequest implements BoundRequest {
         this.cookies = bindCookies(raw.cookies(), params);
 
         // A JSON profile other than the process codec's resolved for this method is stashed
-        // on the routing context under KEY_RESOLVED_BODY_MAPPER. When present, that profile mapper
+        // on the routing context under KEY_RESOLVED_BODY_PROFILE. When present, that profile
         // owns the FIRST PARSE of a JSON body (applying its strict parser features); when absent
         // (the process codec), the body path below is byte-for-byte identical to today.
-        ObjectMapper profileMapper = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
-        this.body = bindBody(ctx.body(), raw.getHeader("Content-Type"), profileMapper);
+        JsonProfileCodec profile = ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE);
+        this.body = bindBody(ctx.body(), raw.getHeader("Content-Type"), profile);
     }
 
     // --- Binding helpers ---
@@ -234,19 +234,19 @@ public final class DefaultBoundRequest implements BoundRequest {
      * job; this method only produces the correct wire shape.
      *
      * <p>When a non-{@code vertx} JSON profile applies to the dispatched method,
-     * {@code profileMapper} is non-{@code null} and performs the first parse of a JSON-content-type
+     * {@code profile} is non-{@code null} and performs the first parse of a JSON-content-type
      * body (see {@link #bindJsonBody}); a body it rejects surfaces as an HTTP 400. When
-     * {@code profileMapper} is {@code null} (the {@code vertx} default) every branch below is
+     * {@code profile} is {@code null} (the {@code vertx} default) every branch below is
      * byte-for-byte identical to the pre-profile behavior.
      *
      * @param requestBody the routing-context request body, possibly {@code null}
      * @param contentType the request {@code Content-Type} header value, possibly {@code null}
-     * @param profileMapper the resolved non-{@code vertx} profile mapper for a JSON first parse, or
+     * @param profile the resolved non-{@code vertx} profile for a JSON first parse, or
      *     {@code null} to use today's default Vert.x JSON path
      * @return the bound body value, never {@code null}
      */
     private static RequestValue bindBody(
-            RequestBody requestBody, String contentType, @Nullable ObjectMapper profileMapper) {
+            RequestBody requestBody, String contentType, @Nullable JsonProfileCodec profile) {
         if (requestBody == null) {
             return RequestValue.of(null);
         }
@@ -257,7 +257,7 @@ public final class DefaultBoundRequest implements BoundRequest {
 
         String mediaType = baseMediaType(contentType);
         if (isJsonMediaType(mediaType)) {
-            return bindJsonBody(requestBody, buffer, profileMapper);
+            return bindJsonBody(requestBody, buffer, profile);
         }
         if (mediaType != null && mediaType.startsWith("text/")) {
             return RequestValue.of(buffer.toString(StandardCharsets.UTF_8));
@@ -274,14 +274,23 @@ public final class DefaultBoundRequest implements BoundRequest {
 
         // No usable content type (null/blank). When a profile other than the process codec's applies, a
         // JSON-shaped body ('{'/'[' as the first non-whitespace, BOM-skipped, byte) must still be
-        // FIRST-PARSED by the profile mapper — JsonRequestBodyDecoder.canDecode returns true for a null
+        // FIRST-PARSED by the profile — JsonRequestBodyDecoder.canDecode returns true for a null
         // content type, so this body would otherwise dispatch but with the strict first parse skipped.
         // Other leading bytes (a scalar / non-JSON body) fall through to the unchanged Vert.x shape
         // probe below.
-        if (profileMapper != null) {
-            char shape = firstNonWhitespace(buffer.getBytes());
+        if (profile != null) {
+            char shape = firstNonWhitespace(buffer);
             if (shape == '{' || shape == '[') {
-                return bindProfiledJsonBody(buffer, profileMapper);
+                return bindProfiledJsonBody(buffer, profile);
+            }
+            if (shape == '/') {
+                // A body can start with a comment only under a comment-accepting profile. Try the
+                // profiled parse; a profile that refuses it leaves the body to the shape probe below.
+                try {
+                    return bindProfiledJsonBody(buffer, profile);
+                } catch (dev.vertique.core.exception.ValidationException refused) {
+                    // fall through to the Vert.x shape probe, exactly as for any other leading byte
+                }
             }
         }
 
@@ -301,33 +310,33 @@ public final class DefaultBoundRequest implements BoundRequest {
     /**
      * Binds a JSON-content-type body to its parsed wire shape.
      *
-     * <p>When {@code profileMapper} is {@code null} (the {@code vertx} default) this is the
+     * <p>When {@code profile} is {@code null} (the {@code vertx} default) this is the
      * unchanged Vert.x path: prefer a {@link JsonObject} then a {@link JsonArray}, then any scalar
      * JSON value via {@link Json#decodeValue(Buffer)}; malformed JSON falls back to the raw
      * {@link Buffer} so the failure is surfaced downstream, not in the binder.
      *
-     * <p>When {@code profileMapper} is non-{@code null} (a non-{@code vertx} profile)
-     * the profile mapper performs the FIRST PARSE of the raw {@code buffer} for ALL body shapes,
+     * <p>When {@code profile} is non-{@code null} (a non-{@code vertx} profile)
+     * the profile performs the FIRST PARSE of the raw {@code buffer} for ALL body shapes,
      * applying the profile's strict parser features (e.g. {@code STRICT_DUPLICATE_DETECTION},
      * {@code FAIL_ON_TRAILING_TOKENS}) uniformly: the body shape is detected from the first
      * non-whitespace byte — {@code '{'} parses to a {@link JsonObject}, {@code '['} to a
-     * {@link JsonArray}; any other leading byte is a scalar parsed by the profile mapper as
-     * {@link Object} (not by the {@code vertx} scalar path). A parse the profile mapper rejects is
+     * {@link JsonArray}; any other leading byte is a scalar parsed by the profile as
+     * {@link Object} (not by the {@code vertx} scalar path). A parse the profile rejects is
      * translated to a {@link dev.vertique.core.exception.ValidationException} (HTTP 400) rather than
      * binding the raw buffer.
      *
      * @param requestBody   the routing-context request body
      * @param buffer        the already-buffered request body bytes (non-empty)
-     * @param profileMapper the resolved non-{@code vertx} profile mapper for the first parse, or
+     * @param profile the resolved non-{@code vertx} profile for the first parse, or
      *     {@code null} to use today's default Vert.x JSON path
      * @return the bound body value, never {@code null}
-     * @throws dev.vertique.core.exception.ValidationException when {@code profileMapper} rejects the
+     * @throws dev.vertique.core.exception.ValidationException when {@code profile} rejects the
      *     body (HTTP 400)
      */
     private static RequestValue bindJsonBody(
-            RequestBody requestBody, Buffer buffer, @Nullable ObjectMapper profileMapper) {
-        if (profileMapper != null) {
-            return bindProfiledJsonBody(buffer, profileMapper);
+            RequestBody requestBody, Buffer buffer, @Nullable JsonProfileCodec profile) {
+        if (profile != null) {
+            return bindProfiledJsonBody(buffer, profile);
         }
         JsonObject json = asJsonObjectOrNull(requestBody);
         if (json != null) {
@@ -348,40 +357,38 @@ public final class DefaultBoundRequest implements BoundRequest {
 
     /**
      * Performs the profile-aware first parse of a JSON-content-type body: the
-     * resolved profile mapper deserializes the raw {@code buffer} to a {@link JsonObject},
-     * {@link JsonArray}, or scalar {@link Object} (the profile mapper carries Vert.x JSON support
-     * via the startup probe), so the profile's strict parser features run on the first parse for
+     * resolved profile deserializes the raw {@code buffer} to a {@link JsonObject},
+     * {@link JsonArray}, or scalar {@link Object} (the profile carries Vert.x JSON support), so the profile's strict parser features run on the first parse for
      * ALL body shapes — object, array, and scalar. The body shape is detected from the first
      * non-whitespace byte ({@code '{'} &rarr; object, {@code '['} &rarr; array); any other leading
-     * byte is a scalar parsed by the profile mapper as {@link Object}, so the profile's strict
+     * byte is a scalar parsed by the profile as {@link Object}, so the profile's strict
      * features (e.g. {@link com.fasterxml.jackson.databind.DeserializationFeature#FAIL_ON_TRAILING_TOKENS})
      * apply uniformly across all body shapes. A parse failure is translated to a
      * {@link dev.vertique.core.exception.ValidationException} (HTTP 400) with a secret-free message.
      *
      * @param buffer        the already-buffered request body bytes (non-empty)
-     * @param profileMapper the resolved non-{@code vertx} profile mapper, never {@code null}
+     * @param profile the resolved non-{@code vertx} profile, never {@code null}
      * @return the bound body value, never {@code null}
-     * @throws dev.vertique.core.exception.ValidationException when the profile mapper rejects the
+     * @throws dev.vertique.core.exception.ValidationException when the profile rejects the
      *     body (HTTP 400)
      */
-    private static RequestValue bindProfiledJsonBody(Buffer buffer, ObjectMapper profileMapper) {
-        byte[] bytes = buffer.getBytes();
-        char shape = firstNonWhitespace(bytes);
+    private static RequestValue bindProfiledJsonBody(Buffer buffer, JsonProfileCodec profile) {
+        char shape = firstNonWhitespace(buffer);
         try {
             if (shape == '{') {
-                return RequestValue.of(profileMapper.readValue(bytes, JsonObject.class));
+                return RequestValue.of(profile.decode(buffer, JsonObject.class));
             }
             if (shape == '[') {
-                return RequestValue.of(profileMapper.readValue(bytes, JsonArray.class));
+                return RequestValue.of(profile.decode(buffer, JsonArray.class));
             }
             // Scalar JSON body (rare under a profile, which targets object/array DTOs): parse through
-            // the profile mapper so its strict parser features (e.g. FAIL_ON_TRAILING_TOKENS) apply
+            // the profile so its strict parser features (e.g. FAIL_ON_TRAILING_TOKENS) apply
             // uniformly to scalars as well as objects and arrays. The vertx-default scalar path
             // (Json.decodeValue) is NOT used here — that path lives in the non-profiled bindJsonBody
             // and is byte-for-byte unchanged.
-            return RequestValue.of(profileMapper.readValue(bytes, Object.class));
-        } catch (RuntimeException | java.io.IOException rejected) {
-            // The profile mapper rejected the body (duplicate key, trailing token, malformed). Surface
+            return RequestValue.of(profile.decode(buffer, Object.class));
+        } catch (RuntimeException rejected) {
+            // The profile rejected the body (duplicate key, trailing token, malformed). Surface
             // a 400 via the standard error pipeline (ValidationException -> DefaultExceptionMapper).
             throw ProfileBodyMaterialization.rejection(rejected);
         }
@@ -391,24 +398,28 @@ public final class DefaultBoundRequest implements BoundRequest {
      * Returns the first significant byte of {@code bytes} as a {@code char}, or {@code '\0'} when the
      * buffer is empty or contains only a leading UTF-8 BOM and whitespace. Used (only on profile body
      * paths) to detect the JSON body shape (object vs array vs scalar) before invoking the profile
-     * mapper.
+     * profile.
      *
      * <p>A leading UTF-8 byte-order mark ({@code EF BB BF}) is skipped first, then the JSON
      * insignificant-whitespace set (space, tab, CR, LF) per RFC 8259, so a BOM-prefixed object/array
      * body is correctly classified as {@code '{'}/{@code '['} rather than misread as a scalar. The
-     * profile mapper carries Vert.x JSON support and tolerates a leading BOM, so routing such a body to
+     * profile carries Vert.x JSON support and tolerates a leading BOM, so routing such a body to
      * the profile parse is safe; the byte skip here only affects the shape decision.
      *
-     * @param bytes the raw request body bytes (non-empty)
+     * @param bytes the raw request body (non-empty)
      * @return the first significant byte as a {@code char}, or {@code '\0'} when none
      */
-    private static char firstNonWhitespace(byte[] bytes) {
+    private static char firstNonWhitespace(Buffer bytes) {
+        int length = bytes.length();
         int start = 0;
-        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+        if (length >= 3
+                && (bytes.getByte(0) & 0xFF) == 0xEF
+                && (bytes.getByte(1) & 0xFF) == 0xBB
+                && (bytes.getByte(2) & 0xFF) == 0xBF) {
             start = 3;
         }
-        for (int i = start; i < bytes.length; i++) {
-            byte b = bytes[i];
+        for (int i = start; i < length; i++) {
+            byte b = bytes.getByte(i);
             if (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
                 return (char) b;
             }

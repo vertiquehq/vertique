@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.context.RestContextMessages;
 import jakarta.annotation.Nullable;
 import jakarta.ws.rs.Path;

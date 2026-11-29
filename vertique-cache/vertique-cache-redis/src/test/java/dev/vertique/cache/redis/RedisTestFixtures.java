@@ -18,7 +18,9 @@ import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.redis.client.Response;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -108,6 +110,7 @@ final class RedisTestFixtures {
         }
         Response response = mock(Response.class);
         when(response.toString()).thenReturn(value);
+        when(response.toBuffer()).thenReturn(Buffer.buffer(value, "UTF-8"));
         return response;
     }
 
@@ -115,10 +118,35 @@ final class RedisTestFixtures {
         return future.toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
 
+    record ByteSet(String key, byte[] value, long ttlMillis) {}
+
     static class InMemoryRedisCommandClient implements RedisCommandClient {
         final Map<String, String> values = new HashMap<>();
         final List<List<String>> setCommands = new ArrayList<>();
         final List<List<String>> delCommands = new ArrayList<>();
+        /** Every byte-valued write the store sent through the byte-array seam, in order. */
+        final List<ByteSet> byteSets = new ArrayList<>();
+
+        private Future<Response> failNextSet;
+
+        /** Makes the next byte-valued write fail with {@code failure}. */
+        void failNextByteSet(Throwable failure) {
+            failNextSet = Future.failedFuture(failure);
+        }
+
+        @Override
+        public Future<Response> set(String key, byte[] value, long ttlMillis) {
+            byteSets.add(new ByteSet(key, value.clone(), ttlMillis));
+            if (failNextSet != null) {
+                Future<Response> failed = failNextSet;
+                failNextSet = null;
+                return failed;
+            }
+            List<String> command = ttlMillis == 0
+                    ? List.of(key, new String(value, StandardCharsets.UTF_8))
+                    : List.of(key, new String(value, StandardCharsets.UTF_8), "PX", Long.toString(ttlMillis));
+            return set(command);
+        }
 
         @Override
         public Future<Response> get(String key) {

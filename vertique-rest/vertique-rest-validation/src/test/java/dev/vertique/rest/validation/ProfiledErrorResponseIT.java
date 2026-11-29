@@ -402,7 +402,7 @@ public class ProfiledErrorResponseIT {
      * a POST to {@code /overlap/fixed} also matches this route ({@code id="fixed"}). Because the static
      * route registers first, this route's per-route failure handler runs SECOND in the failure dispatch.
      * Without the first-decision-wins idempotency guard it would observe
-     * {@code KEY_RESOLVED_BODY_MAPPER == null} (the process-codec route stashes nothing) and stash ITS
+     * {@code KEY_RESOLVED_BODY_PROFILE == null} (the process-codec route stashes nothing) and stash ITS
      * opinionated profile mapper, leaking the wrong route's profile onto the static route's 415 error
      * body. The guard makes it pass through untouched.
      */
@@ -476,7 +476,7 @@ public class ProfiledErrorResponseIT {
             "An error in a @JsonProfile method serializes its ProblemDetail body via the profile (omits null), status+media-type preserved")
     void errorInProfiledMethod_usesProfile(Vertx vertx, VertxTestContext ctx) {
         // The class-level @JsonProfile resolves the opinionated mapper, stashed under
-        // KEY_RESOLVED_BODY_MAPPER ahead of dispatch. The method throws MappedFailure -> mapped to a 422
+        // KEY_RESOLVED_BODY_PROFILE ahead of dispatch. The method throws MappedFailure -> mapped to a 422
         // ErrorEntity body (application/problem+json). The error body reads the stash and OMITS the null
         // "missing" field. Status (422) and media type must be unchanged.
         deploy(vertx, ctx, Set.of(new ProfiledErrorResource()), Set.of(), (port, c) -> c.get(
@@ -689,7 +689,7 @@ public class ProfiledErrorResponseIT {
         // handler too (the ctx.next() chaining proven by FailureHandlerChainProbeIT). With the
         // FIRST-DECISION-WINS idempotency guard, the param route's handler short-circuits, so the 415
         // error body is byte-for-byte the process codec's rendering (null "missing" PRESENT). WITHOUT the
-        // guard, the param route's handler observes KEY_RESOLVED_BODY_MAPPER == null and stashes its
+        // guard, the param route's handler observes KEY_RESOLVED_BODY_PROFILE == null and stashes its
         // opinionated profile mapper, so the null field is OMITTED — the leak this test pins.
         deployWithSystemAsProcessCodec(
                 vertx,

@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import jakarta.ws.rs.ext.ExceptionMapper;
 import java.util.LinkedHashMap;
 import java.util.Map;

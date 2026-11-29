@@ -5,6 +5,7 @@ package dev.vertique.kafka.json;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.json.Jackson2JsonProfileCodec;
@@ -19,15 +20,15 @@ import io.vertx.core.json.JsonObject;
  * {@link KafkaSerdeProvider} implementation for the {@code "json"} format.
  *
  * <p>Delegates serialization to {@link JacksonKafkaSerializer} and deserialization to
- * {@link JacksonKafkaDeserializer}. The backing Jackson {@code ObjectMapper} is resolved per endpoint
- * with a two-tier precedence (see {@link #resolveMapper}): a <strong>non-blank</strong>
+ * {@link JacksonKafkaDeserializer}. The backing profile is resolved per endpoint
+ * with a two-tier precedence (see {@link #resolveProfile}): a <strong>non-blank</strong>
  * {@code jsonProfile} bag key wins outright and stops resolution — every bag id, including
  * {@code "system"}, is looked up in the injected {@link JsonProfileRegistry};
  * when the bag carries no explicit id, the pre-resolved global default —
- * {@code objectMapper(registry.profile(jsonConfig.effectiveProfile()))}, the {@code vertique} floor unless the
+ * {@code registry.profile(jsonConfig.effectiveProfile())}, the {@code vertique} floor unless the
  * application configures {@code json.jsonProfile} otherwise — applies. Profiles resolved through
- * the registry are the only mapper source in this class; the shared Vert.x codec mapper is never
- * read directly. An unknown id fails fast with a {@code JsonProfileConfigurationException} (a bag
+ * the registry are the only source in this class; the shared Vert.x codec mapper is never read
+ * directly. An unknown id fails fast with a {@code JsonProfileConfigurationException} (a bag
  * id at deserializer-build time; the global {@code json.jsonProfile} at construction/startup).
  *
  * <p>For property-based routing, the {@link #routingDeserializer} parses the wire bytes into a
@@ -46,26 +47,26 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
     private final JsonConfig jsonConfig;
 
     /**
-     * The pre-resolved global-default {@link ObjectMapper}: {@code objectMapper(registry.profile(jsonConfig.effectiveProfile()))}.
+     * The pre-resolved global-default profile: {@code registry.profile(jsonConfig.effectiveProfile())}.
      * Computed once at construction time so the per-message global-default path avoids a repeated
      * {@link JsonConfig#effectiveProfile()} call and registry lookup. Never {@code null} — an
      * unconfigured {@code json.jsonProfile} floors to the reserved {@code vertique} id, which the
      * registry always resolves.
      */
-    private final ObjectMapper globalDefaultMapper;
+    private final JsonProfileCodec globalDefaultProfile;
 
     /**
      * Creates a provider that resolves named JSON mapper profiles from the given registry, applying
      * the global {@code json.jsonProfile} default when the per-endpoint serde bag carries no
      * (blank) {@code jsonProfile} key.
      *
-     * <p>Precedence inside {@link #resolveMapper}: bag {@code jsonProfile} (non-blank, resolved
+     * <p>Precedence inside {@link #resolveProfile}: bag {@code jsonProfile} (non-blank, resolved
      * through the registry for every id including {@code "system"}) &gt; the pre-resolved global
-     * default ({@code objectMapper(registry.profile(jsonConfig.effectiveProfile()))}).
+     * default ({@code registry.profile(jsonConfig.effectiveProfile())}).
      *
-     * <p>The global-default mapper is resolved once at construction time — the result of
+     * <p>The global-default profile is resolved once at construction time — the result of
      * {@link JsonConfig#effectiveProfile()} is looked up via
-     * {@link JsonProfileRegistry#profile(JsonProfileId)} unwrapped by {@code objectMapper(..)} and cached in a private final field.
+     * {@link JsonProfileRegistry#profile(JsonProfileId)} and cached in a private final field.
      * The per-message path then avoids a repeated registry lookup.
      *
      * @param registry   the JSON mapper profile registry used to resolve every profile id, including
@@ -76,8 +77,7 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
     public JsonSerdeProvider(JsonProfileRegistry registry, JsonConfig jsonConfig) {
         this.registry = registry;
         this.jsonConfig = jsonConfig;
-        this.globalDefaultMapper =
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(jsonConfig.effectiveProfile()));
+        this.globalDefaultProfile = registry.profile(jsonConfig.effectiveProfile());
     }
 
     /**
@@ -113,31 +113,31 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
     }
 
     /**
-     * Builds a Jackson JSON serializer for the given value type, backed by the {@code ObjectMapper}
+     * Builds a Jackson JSON serializer for the given value type, backed by the profile
      * resolved from the bag's {@code jsonProfile} key.
      *
      * @param type the value type to serialize
      * @param endpointConfig the merged serde configuration view (read for {@code jsonProfile})
      * @param <V> the value type
-     * @return a new {@link JacksonKafkaSerializer} using the resolved profile mapper
+     * @return a new {@link JacksonKafkaSerializer} using the resolved profile
      */
     @Override
     public <V> KafkaSerializer<V> serializer(Class<V> type, JsonObject endpointConfig) {
-        return new JacksonKafkaSerializer<>(resolveMapper(endpointConfig));
+        return new JacksonKafkaSerializer<>(resolveProfile(endpointConfig));
     }
 
     /**
-     * Builds a Jackson JSON deserializer for the given value type, backed by the {@code ObjectMapper}
+     * Builds a Jackson JSON deserializer for the given value type, backed by the profile
      * resolved from the bag's {@code jsonProfile} key.
      *
      * @param type the value type to deserialize
      * @param endpointConfig the merged serde configuration view (read for {@code jsonProfile})
      * @param <V> the value type
-     * @return a new {@link JacksonKafkaDeserializer} for {@code type} using the resolved profile mapper
+     * @return a new {@link JacksonKafkaDeserializer} for {@code type} using the resolved profile
      */
     @Override
     public <V> KafkaDeserializer<V> deserializer(Class<V> type, JsonObject endpointConfig) {
-        return new JacksonKafkaDeserializer<>(type, resolveMapper(endpointConfig));
+        return new JacksonKafkaDeserializer<>(type, resolveProfile(endpointConfig));
     }
 
     /**
@@ -223,37 +223,44 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
     // --- Internals ---
 
     /**
-     * Resolves the backing {@code ObjectMapper} for an endpoint from its serde-config bag, applying a
-     * two-tier precedence:
-     * <ol>
-     *   <li>Bag {@code jsonProfile} (non-blank) — an explicit per-endpoint / kafka-boundary
-     *       selection wins outright and stops resolution. Every id, including {@code "system"},
-     *       resolves through the injected {@link JsonProfileRegistry} — profiles are the only
-     *       mapper source, so an explicit {@code "system"} selection resolves the registry's
-     *       {@code system} mapper, not a raw Vert.x singleton.</li>
-     *   <li>The pre-resolved global default — {@code objectMapper(registry.profile(jsonConfig.effectiveProfile()))},
-     *       applied only when the bag carries no explicit selection.</li>
-     * </ol>
-     *
-     * <p>An unknown <strong>bag</strong> id throws {@code JsonProfileConfigurationException} here —
-     * fail-fast at deserializer-build time. The global default never fails in this method: it is
-     * pre-resolved (and validated) once in the constructor, so an unknown global {@code json.jsonProfile}
-     * id fails fast at provider construction (startup) instead.
+     * Resolves the {@code ObjectMapper} the routing tree uses: the mapper behind
+     * {@link #resolveProfile} for the endpoint.
      *
      * @param endpointConfig the merged serde configuration view
      * @return the resolved {@code ObjectMapper}, always sourced from the profile registry
      */
     private ObjectMapper resolveMapper(JsonObject endpointConfig) {
+        return Jackson2JsonProfileCodec.objectMapper(resolveProfile(endpointConfig));
+    }
+
+    /**
+     * Resolves the backing profile for an endpoint from its serde-config bag, applying a two-tier
+     * precedence:
+     * <ol>
+     *   <li>Bag {@code jsonProfile} (non-blank) — an explicit per-endpoint / kafka-boundary
+     *       selection wins outright and stops resolution. Every id, including {@code "system"},
+     *       resolves through the injected {@link JsonProfileRegistry}.</li>
+     *   <li>The pre-resolved global default — {@code registry.profile(jsonConfig.effectiveProfile())},
+     *       applied only when the bag carries no explicit selection.</li>
+     * </ol>
+     *
+     * <p>An unknown <strong>bag</strong> id throws {@code JsonProfileConfigurationException} here;
+     * an unknown global {@code json.jsonProfile} id fails at provider construction instead.
+     *
+     * @param endpointConfig the merged serde configuration view
+     * @return the resolved profile, always sourced from the profile registry
+     */
+    private JsonProfileCodec resolveProfile(JsonObject endpointConfig) {
         String bagId = endpointConfig != null ? endpointConfig.getString("jsonProfile") : null;
         if (bagId != null && !bagId.isBlank()) {
             // An explicit per-endpoint / kafka-boundary selection wins outright and STOPS resolution —
             // every id, including "system", resolves through the registry and must NOT fall through to
             // the json.jsonProfile global default (precedence correctness).
-            return Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of(bagId)));
+            return registry.profile(JsonProfileId.of(bagId));
         }
         // No explicit selection: apply the pre-resolved json.jsonProfile global default (the vertique
         // floor unless the application configures json.jsonProfile otherwise).
-        return globalDefaultMapper;
+        return globalDefaultProfile;
     }
 
     /**

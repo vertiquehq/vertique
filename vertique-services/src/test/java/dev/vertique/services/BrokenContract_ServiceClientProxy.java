@@ -10,7 +10,7 @@ import io.vertx.core.Future;
  * Hand-written broken stand-in for the generated companion of {@link BrokenContract}.
  *
  * <p>Present on the test classpath with the <em>correct</em> constructor signature so that
- * {@link dev.vertique.core.util.GeneratedCompanions#instantiate} attempts reflective construction,
+ * {@link dev.vertique.core.codegen.GeneratedCompanions#instantiate} attempts reflective construction,
  * but the constructor body unconditionally throws an unrelated {@link RuntimeException} — the
  * present-but-broken case that must fail {@code create()} loudly
  * (the wide-fallback branch) rather than silently degrading to the JDK dynamic proxy.

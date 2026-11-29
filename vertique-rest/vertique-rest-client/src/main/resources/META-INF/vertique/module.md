@@ -101,7 +101,7 @@ by annotations, or by external configuration, in that precedence order.
 
 ### Everything resolves at `build()`, nothing at first call
 
-`RestClientBuilder.build(Class)` scans the interface, resolves the effective `ObjectMapper`, resolves
+`RestClientBuilder.build(Class)` scans the interface, resolves the effective JSON profile, resolves
 the parameter converters, creates a fresh governed client (`vertique-http-client`) over its own
 `WebClient`, and returns the proxy. Any misconfiguration —
 an unknown JSON profile id, a parameter type with no converter, a missing base URL — throws there
@@ -128,7 +128,7 @@ callbacks described under [Extension Points](#extension-points).
  9. [sync]  onResponse observers
 10. [async] afterResponse handlers — a failed future turns success into error
 11. Future<Optional<T>>: a 404 short-circuits to Optional.empty()
-12. Deserialize the body with the resolved per-client ObjectMapper
+12. Decode the response body with the resolved per-client JSON profile
 13. Validate the deserialized object with BeanValidator when one is bound
 
 On failure in 7–10:
@@ -178,8 +178,8 @@ and the optional `BeanValidator`.
 | `create(Vertx, Resilience)` | Static factory backed by a supplied, non-owned application resilience runtime |
 | `baseUrl(String)` | Base URL for all requests; overrides `@RestClient#value()`, overridden by external config |
 | `readTimeout(long, TimeUnit)` | Default request timeout (default 30 s); overridden per method by `@Timeout` |
-| `objectMapper(ObjectMapper)` | Explicit Jackson mapper; wins over every JSON-profile source |
-| `jsonProfile(JsonProfileId)` | Selects a named mapper profile, resolved at `build()` from the seeded `JsonProfileRegistry` |
+| `jsonProfileOverride(JsonProfileCodec)` | Explicit profile; wins over every JSON-profile source, including the `restClient.{name}.jsonProfile` setting, and the registry is never consulted |
+| `jsonProfile(JsonProfileId)` | Selects a named profile, resolved at `build()` from the seeded `JsonProfileRegistry`; yields to the `restClient.{name}.jsonProfile` setting |
 | `beanValidator(BeanValidator)` | Validates deserialized response objects; skipped when absent |
 | `webClientOptions(WebClientOptions)` | TLS, connect timeout, keep-alive, and other transport settings |
 | `poolOptions(PoolOptions)` | HTTP/1 and HTTP/2 connection-pool sizing |
@@ -411,7 +411,7 @@ Raw response wrapper for methods declared as `Future<HttpClientResponse>` — us
 headers, or unparsed body matter more than automatic deserialization.
 
 **Methods:** `statusCode()`, `statusMessage()`, `headers()`, `body()`, `bodyAsString()`,
-`bodyAs(Class<T>, ObjectMapper)`, `bodyAs(TypeReference<T>, ObjectMapper)`.
+`bodyAs(Class<T>, JsonProfileCodec)`, `bodyAs(TypeRef<T>, JsonProfileCodec)`.
 
 ```java
 @GET
@@ -421,10 +421,14 @@ Future<HttpClientResponse> getRaw(@PathParam("id") String id);
 client.getRaw("123").onSuccess(response -> {
     int status = response.statusCode();
     String body = response.bodyAsString();
-    MyPojo pojo = response.bodyAs(MyPojo.class, objectMapper);
-    List<Item> items = response.bodyAs(new TypeReference<List<Item>>() {}, objectMapper);
+    MyPojo pojo = response.bodyAs(MyPojo.class, profile);
+    List<Item> items = response.bodyAs(new TypeRef<List<Item>>() {}, profile);
 });
 ```
+
+`bodyAs(Object.class, profile)` returns the profile's `JsonObject` or `JsonArray`, and so does an `Object`
+return type on a client method; neither is a `Map` or `List`. A decode failure is a `RestClientException`
+whose cause is a `JsonCodecException`.
 
 ### Parameter support
 
@@ -1017,12 +1021,14 @@ hyphenated name or an IP address for such a target.
 | 5 | Builder settings | all |
 | 6 (lowest) | Defaults — 30 s timeout, no breaker, `DefaultRestClientRetryPolicy`, exponential backoff | all |
 
-### JSON mapper profile
+### JSON profile
 
-The `ObjectMapper` used for request serialization and response deserialization is resolved **once at
-`build()`**, highest first:
+The `JsonProfileCodec` used to encode requests and decode responses is resolved **once at
+`build()`**, highest first, and both proxy flavors use that one instance. Requests encode through
+`encode(Object)` into the request `Buffer`, and responses decode from the response `Buffer`:
 
-1. explicit `objectMapper(ObjectMapper)` on the builder — the profile registry is never consulted;
+1. explicit `jsonProfileOverride(JsonProfileCodec)` on the builder, for example
+   `Jackson2JsonProfiles.of(id, mapper)` — the profile registry is never consulted;
 2. external config `restClient.{name}.jsonProfile` when non-blank;
 3. builder `jsonProfile(JsonProfileId)`;
 4. `@JsonProfile("...")` on the `@RestClient` interface **type**;
@@ -1030,7 +1036,7 @@ The `ObjectMapper` used for request serialization and response deserialization i
 6. global `json.jsonProfile` from the `json` config section, or the reserved `vertique` id when
    neither this tier nor any higher tier selects a profile — the zero-config floor.
 
-Every id resolved above — `vertique` included — is then resolved to an `ObjectMapper` through a
+Every id resolved above — `vertique` included — is then resolved to a profile through a
 `JsonProfileRegistry`: the Dagger-injected registry when one is present, or, only for a
 hand-built (standalone) builder with no injected registry, a builder-private registry the builder
 creates lazily, at most once per builder instance, seeded with no application profiles (so it
@@ -1054,7 +1060,7 @@ profile's mapper instead: `null` properties are omitted, `Optional` and `java.ti
 comments are rejected, and JSON floats decode as `BigDecimal` rather than `Double`.
 
 **Response binding has no validation gate.** Unlike REST-server body binding, rest-client response
-deserialization is never checked against an OpenAPI schema — the resolved `ObjectMapper` is
+deserialization is never checked against an OpenAPI schema — the resolved profile is
 authoritative for every response body. Under the `vertique` profile (the default for managed edges)
 this means Jackson's enum-default leniency (`@JsonEnumDefaultValue`) is fully exposed on response
 bodies: an unrecognized enum value binds to the declared default instead of failing, with no gate to
@@ -1077,7 +1083,7 @@ InventoryClient client = factory.builder()
         .build(InventoryClient.class);
 ```
 
-Generated static proxies inherit the resolved mapper; no extra wiring is required.
+Generated static proxies inherit the resolved profile; no extra wiring is required.
 
 ---
 
@@ -1132,8 +1138,8 @@ failure on the decoded response, and an exception an interceptor throws, reach t
 | `responseBody()` | Raw body buffer |
 | `headers()` | Response headers |
 | `isClientError()` / `isServerError()` | `true` for 400–499 / 500–599 |
-| `bodyAs(Class<T>, ObjectMapper)` | Deserialize the body as the given type |
-| `problemDetail(Class<T>, ObjectMapper)` | `Optional<T>` — present only when `Content-Type` is `application/problem+json` |
+| `bodyAs(Class<T>, JsonProfileCodec)` | Decode the body as the given type; a failure is a `RestClientException` with a `JsonCodecException` cause |
+| `problemDetail(Class<T>, JsonProfileCodec)` | `Optional<T>` — present only when `Content-Type` is `application/problem+json` |
 | `requestContext()` / `responseContext()` | The `RestClientRequestContext` / `RestClientResponseContext` |
 
 ```java
@@ -1180,8 +1186,8 @@ configured or every client overrides it.
   retry decision was made.
 - **Returning a failed future from `transformError`.** It must return a succeeded future carrying the
   throwable to propagate.
-- **Setting `objectMapper(...)` and expecting a `jsonProfile` to still apply.** An explicit mapper
-  outranks every profile source.
+- **Setting `jsonProfileOverride(...)` and expecting a `jsonProfile` to still apply.** An explicit profile
+  outranks every profile source, the `restClient.{name}.jsonProfile` setting included.
 - **Using raw Vert.x duration names in `webClient`.** `connectTimeout`, `idleTimeout`, and their five
   siblings are rejected at startup; use the explicit-unit keys.
 - **Passing a `null` path value.** A `null` PATH parameter (or `@BeanParam` path field) without
@@ -1234,8 +1240,8 @@ interface AppComponent {
 | `dev.vertique:vertique-core` | `OrderedExtension`/`ExtensionPhase` ordering, the exception hierarchy, `FailureMapper` behind the default exception mapper, `ConfigParser`, `core.codegen` metadata SPI, the `JsonProfileRegistry` and `@JsonProfile` types, optional `BeanValidator` |
 | `dev.vertique:vertique-resilience` | Canonical timeout, retry, circuit-breaker, and bulkhead annotations plus backoff and retry contracts |
 | `dev.vertique:vertique-rest-core` | `ParamConversionResolver`, `ParamConverterRegistry`, `ConversionContext`, `ParamSource`, and `RestCoreModule` — the outbound half of the conversion stack `rest-jaxrs` uses inbound |
-| `dev.vertique:vertique-json` | `DefaultJsonProfileRegistry`, `JsonConfig`, and `JsonRuntimeModule` for named mapper profiles |
-| `com.fasterxml.jackson.core:jackson-databind` | `ObjectMapper`, the type of the profile mappers that encode and decode bodies |
+| `dev.vertique:vertique-json` | `DefaultJsonProfileRegistry`, `JsonConfig`, and `JsonRuntimeModule` for named JSON profiles |
+| `com.fasterxml.jackson.core:jackson-annotations` | `@JsonCreator`, `@JsonIgnore` and `@JsonProperty` on the typed config records |
 | `dev.vertique:vertique-http-client` | The governed transport: `HttpClient` sends every physical attempt through the method's resilience pipeline, and its normalizer translates the `webClient` option keys |
 | `io.vertx:vertx-web-client` | `WebClient`, `WebClientOptions`, `PoolOptions` |
 | `jakarta.ws.rs:jakarta.ws.rs-api` | The JAX-RS annotations that describe each interface |

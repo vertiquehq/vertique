@@ -72,8 +72,10 @@ class JsonProfileCodecContractTest {
                 "encode[" + Object.class.getName() + "]",
                 "encodeToString[" + Object.class.getName() + "]",
                 "encodeTo[" + Object.class.getName() + ", " + OutputStream.class.getName() + "]",
+                "encodeToBytes[" + Object.class.getName() + "]",
                 "decode[" + Buffer.class.getName() + ", " + Type.class.getName() + "]",
                 "decode[" + String.class.getName() + ", " + Type.class.getName() + "]",
+                "decode[" + byte[].class.getName() + ", " + Type.class.getName() + "]",
                 "convert[" + Object.class.getName() + ", " + Type.class.getName() + "]",
                 "unwrap[" + Class.class.getName() + "]",
                 "jsonSchemaTypeOverrides[]"));

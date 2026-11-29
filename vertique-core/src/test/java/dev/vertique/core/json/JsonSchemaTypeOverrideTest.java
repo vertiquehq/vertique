@@ -89,6 +89,16 @@ class JsonSchemaTypeOverrideTest {
             }
 
             @Override
+            public byte[] encodeToBytes(Object value) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public <T> T decode(byte[] json, Type type) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
             public <T> T convert(Object value, Type type) {
                 throw new UnsupportedOperationException();
             }

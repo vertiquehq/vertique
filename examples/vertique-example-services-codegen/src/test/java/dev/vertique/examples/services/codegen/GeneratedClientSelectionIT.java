@@ -7,7 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import dev.vertique.application.test.VertiqueAppExtension;
-import dev.vertique.core.util.GeneratedNames;
+import dev.vertique.core.codegen.GeneratedNames;
 import dev.vertique.examples.services.codegen.service.BillingService;
 import dev.vertique.examples.services.codegen.service.ShippingService;
 import io.vertx.core.json.JsonObject;

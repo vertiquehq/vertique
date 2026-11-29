@@ -67,7 +67,7 @@ class PayloadShapeRuleTest {
                 Arguments.of(
                         "record serialized as a value", Payloads.JsonValueRecord.class, valueRecordName(), "string"),
                 Arguments.of("polymorphic base", Payloads.SealedShape.class, sealedShapeName(), "none"),
-                Arguments.of("JsonArray", JsonArray.class, JsonArray.class.getName(), "none"),
+                Arguments.of("JsonArray", JsonArray.class, JsonArray.class.getName(), "array"),
                 Arguments.of("Object", Object.class, "java.lang.Object", "none"));
     }
 

@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.client;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.http.client.CallOptions;
 import dev.vertique.http.client.HttpClient;
@@ -77,7 +77,7 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>Capture response context; fire sync {@code onResponse} observers.</li>
  *   <li>Run async {@code afterResponse} interceptors.</li>
  *   <li>Handle {@code Optional<T>}: 404 → {@code Optional.empty()}.</li>
- *   <li>Deserialize body using per-client ObjectMapper + {@link ClientMethodMeta#responseType()}.</li>
+ *   <li>Deserialize body using per-client JSON profile + {@link ClientMethodMeta#responseType()}.</li>
  *   <li>Validate with bean validator if configured.</li>
  * </ol>
  */
@@ -93,7 +93,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
     private final String baseUrl;
     private final io.vertx.core.MultiMap cachedDefaultHeaders;
     private final RestClientExceptionMapper exceptionMapper;
-    private final ObjectMapper objectMapper;
+    private final JsonProfileCodec profile;
 
     @Nullable
     private final Expectation<HttpResponseHead> defaultExpectation;
@@ -125,7 +125,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
      *     copied into each request's header map at dispatch time
      * @param interceptorChain encapsulates all interceptor pipeline execution
      * @param exceptionMapper translates transport and HTTP exceptions
-     * @param objectMapper Jackson mapper for serialization and deserialization
+     * @param profile JSON profile for encoding request bodies and decoding responses
      * @param resilienceFactory provides the prebuilt common-runtime pipeline for each method
      * @param beanValidator optional response validator; {@code null} to skip validation
      * @param clientName the logical name of the REST client (used in interceptor context)
@@ -142,7 +142,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
             io.vertx.core.MultiMap cachedDefaultHeaders,
             RestClientInterceptorChain interceptorChain,
             RestClientExceptionMapper exceptionMapper,
-            ObjectMapper objectMapper,
+            JsonProfileCodec profile,
             @Nullable Expectation<HttpResponseHead> defaultExpectation,
             RestClientResiliencePipelineFactory resilienceFactory,
             @Nullable BeanValidator beanValidator,
@@ -155,7 +155,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
         this.cachedDefaultHeaders = cachedDefaultHeaders;
         this.interceptorChain = interceptorChain;
         this.exceptionMapper = exceptionMapper;
-        this.objectMapper = objectMapper;
+        this.profile = profile;
         // The builder default adds to the 2xx rule; only a method-level @ExpectedStatus replaces it.
         this.defaultExpectation =
                 defaultExpectation == null ? null : HttpResponseExpectation.SC_SUCCESS.and(defaultExpectation);
@@ -514,7 +514,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
             return req;
         }
         try {
-            Buffer buffer = RestClientRequestFactory.serializeBody(objectMapper, meta.consumesMediaType(), value);
+            Buffer buffer = RestClientRequestFactory.serializeBody(profile, meta.consumesMediaType(), value);
             return req.body(buffer);
         } catch (Exception e) {
             throw new RestClientException(
@@ -598,7 +598,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
             Buffer bodyBuffer = request.body();
             if (bodyBuffer == null && request.bodyObject() != null) {
                 try {
-                    bodyBuffer = Buffer.buffer(objectMapper.writeValueAsBytes(request.bodyObject()));
+                    bodyBuffer = profile.encode(request.bodyObject());
                 } catch (Exception e) {
                     throw new RestClientException(
                             "Failed to serialize request body for "
@@ -1061,8 +1061,7 @@ final class DefaultRestClientDispatcher implements RestClientDispatcher {
             return meta.returnsOptional() ? Optional.empty() : null;
         }
         try {
-            Object value = objectMapper.readValue(
-                    body.getBytes(), objectMapper.getTypeFactory().constructType(meta.responseType()));
+            Object value = profile.decode(body, meta.responseType());
             return meta.returnsOptional() ? Optional.ofNullable(value) : value;
         } catch (Exception e) {
             throw new RestClientResponseDecodingException(

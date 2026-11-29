@@ -346,18 +346,23 @@ static RestConfig restConfig(@VertxConfig JsonObject config, ConfigParser parser
 ### @ConfigMapper
 
 `@ConfigMapper` (also declared in `dev.vertique.core.config`) is the optional `@Qualifier` for an
-application-supplied `ObjectMapper` that customizes config parsing. Bind one anywhere in the
+application-supplied `JsonProfileCodec` that customizes config parsing. Bind one anywhere in the
 component; `ConfigParsingModule` picks it up through `@BindsOptionalOf` and re-layers the framework's
-mandatory modules and lenient policy over it.
+mandatory modules and lenient policy over the profile's mapper.
 
 ```java
 @Provides @ConfigMapper
-static ObjectMapper appConfigMapper() {
-    return JsonMapper.builder().addModule(new MyConfigModule()).build();
+static JsonProfileCodec appConfigProfile() {
+    return Jackson2JsonProfiles.of(
+            JsonProfileId.of("app-config"),
+            JsonMapper.builder().addModule(new MyConfigModule()).build());
 }
 ```
 
-Absent any `@ConfigMapper` binding, the framework uses its own lenient default mapper.
+Absent any `@ConfigMapper` binding, the framework uses its own lenient default mapper. A leftover
+`@ConfigMapper ObjectMapper` binding fails the parser's provision with an `IllegalStateException`
+that names `Jackson2JsonProfiles.of(id, mapper)` as the replacement, because Dagger would otherwise
+ignore it and silently drop the application's config modules.
 
 ### Invariants & Gotchas
 
@@ -405,9 +410,10 @@ Absent any `@ConfigMapper` binding, the framework uses its own lenient default m
   The same literal under a non-secret key is an ordinary value, and a masked URL (`//***@host`,
   `password=***`) is not recognised by the parser: fed back, the owning record's validation or the
   connection decides when it fails.
-- **An `@ConfigMapper` override is finalized in place**, not copied — the framework layers its
-  mandatory modules and lenient policy onto the very instance supplied and then owns it. Do not share
-  that instance concurrently for another purpose.
+- **An `@ConfigMapper` profile is finalized in place**, not copied — the framework layers its
+  mandatory modules and lenient policy onto the profile's own mapper and then owns it. The config
+  profile is dedicated to configuration: do not also register it as an application profile or share
+  it for another purpose.
 - **A validation error from a config record's own compact constructor propagates as-is**, keeping its
   value-free `ConfigurationException` message. A raw Jackson type-mismatch is wrapped in a new
   `ConfigurationException` with a generic, value-free message so config values never leak.
@@ -530,11 +536,13 @@ ConfigRetrieverOptions opts = ConfigBootstrap.defaultOptions(List.of(
 // Use opts with a ConfigRetriever created on a live Vertx instance
 ```
 
-### @ConfigMapper ObjectMapper
+### @ConfigMapper JsonProfileCodec
 
-Bind an `@ConfigMapper ObjectMapper` in the application component to customize the mapper backing
-`ConfigParser`. The framework re-layers its mandatory modules and lenient policy over the supplied
-instance before first use — see [Config Parsing](#config-parsing) above.
+Bind an `@ConfigMapper JsonProfileCodec` in the application component to customize the mapper
+backing `ConfigParser`. The framework re-layers its mandatory modules and lenient policy over the
+profile's mapper before first use — see [Config Parsing](#config-parsing) above. Migrate a former
+`@ConfigMapper ObjectMapper` binding with `Jackson2JsonProfiles.of(id, mapper)`; a leftover
+`ObjectMapper` binding fails at startup.
 
 ---
 

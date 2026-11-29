@@ -5,7 +5,7 @@ package dev.vertique.validation.constraints;
 
 import dev.vertique.core.input.InputLocation;
 import dev.vertique.core.input.InputValueContext;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import jakarta.annotation.Nullable;
 import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;

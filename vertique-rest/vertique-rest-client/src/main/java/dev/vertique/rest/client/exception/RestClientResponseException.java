@@ -3,13 +3,13 @@
 
 package dev.vertique.rest.client.exception;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.rest.client.interceptor.RestClientRequestContext;
 import dev.vertique.rest.client.interceptor.RestClientResponseContext;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import jakarta.annotation.Nullable;
-import java.io.IOException;
 import java.util.Optional;
 
 /**
@@ -188,18 +188,18 @@ public class RestClientResponseException extends RestClientException {
     // --- Body deserialization ---
 
     /**
-     * Deserializes the response body as the given type using the provided {@link ObjectMapper}.
+     * Deserializes the response body as the given type through the given {@link JsonProfileCodec}.
      *
      * @param <T> the target type
      * @param type the target class
-     * @param mapper the Jackson ObjectMapper to use for deserialization
+     * @param profile the JSON profile to decode with
      * @return the deserialized body
-     * @throws RestClientException if deserialization fails
+     * @throws RestClientException if deserialization fails; the cause is a {@link JsonCodecException}
      */
-    public <T> T bodyAs(Class<T> type, ObjectMapper mapper) {
+    public <T> T bodyAs(Class<T> type, JsonProfileCodec profile) {
         try {
-            return mapper.readValue(responseContext.body().getBytes(), type);
-        } catch (IOException e) {
+            return profile.decode(responseContext.body(), type);
+        } catch (JsonCodecException e) {
             throw new RestClientException("Failed to deserialize error response body as " + type.getSimpleName(), e);
         }
     }
@@ -211,22 +211,22 @@ public class RestClientResponseException extends RestClientException {
      *
      * <p>This is particularly useful for consuming RFC 9457 Problem Details error responses:
      * <pre>{@code
-     * ex.problemDetail(ProblemDetail.class, objectMapper)
+     * ex.problemDetail(ProblemDetail.class, profile)
      *     .ifPresent(pd -> log.warn("Remote error: {} — {}", pd.title(), pd.detail()));
      * }</pre>
      *
      * @param <T> the target problem detail type
      * @param type the target class (e.g. {@code ProblemDetail.class} or a custom subclass)
-     * @param mapper the Jackson ObjectMapper to use for deserialization
+     * @param profile the JSON profile to decode with
      * @return an {@link Optional} containing the deserialized body, or empty if not applicable
      */
-    public <T> Optional<T> problemDetail(Class<T> type, ObjectMapper mapper) {
+    public <T> Optional<T> problemDetail(Class<T> type, JsonProfileCodec profile) {
         String contentType = responseContext.headers().get("Content-Type");
         if (contentType == null || !contentType.contains("application/problem+json")) {
             return Optional.empty();
         }
         try {
-            return Optional.of(mapper.readValue(responseContext.body().getBytes(), type));
+            return Optional.of(profile.decode(responseContext.body(), type));
         } catch (Exception e) {
             return Optional.empty();
         }

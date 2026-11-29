@@ -9,6 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.Mockito.mock;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.rest.core.events.RequestCompletionRecorder;
 import dev.vertique.rest.core.routing.RestOperationDescriptor;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
@@ -45,8 +48,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
 public class ErrorBodyDecisionHandlerOrderIT {
 
-    private static final ObjectMapper MAPPER_EARLIER = new ObjectMapper();
-    private static final ObjectMapper MAPPER_LATER = new ObjectMapper();
+    private static final JsonProfileCodec MAPPER_EARLIER =
+            Jackson2JsonProfiles.of(JsonProfileId.of("earlier"), new ObjectMapper());
+    private static final JsonProfileCodec MAPPER_LATER =
+            Jackson2JsonProfiles.of(JsonProfileId.of("later"), new ObjectMapper());
 
     private final RestOperationDescriptor earlier = mock(RestOperationDescriptor.class);
     private final RestOperationDescriptor later = mock(RestOperationDescriptor.class);
@@ -80,7 +85,7 @@ public class ErrorBodyDecisionHandlerOrderIT {
             Vertx vertx,
             boolean mountCompletionState,
             boolean laterFails,
-            ObjectMapper laterMapper,
+            JsonProfileCodec laterMapper,
             AtomicReference<Observed> observed) {
         Router router = Router.router(vertx);
         if (mountCompletionState) {
@@ -107,7 +112,8 @@ public class ErrorBodyDecisionHandlerOrderIT {
 
         router.route().failureHandler(rc -> {
             observed.set(new Observed(
-                    rc.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER), rc.get(BoundRequest.KEY_ERROR_BODY_MAPPER_DECIDED)));
+                    rc.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE),
+                    rc.get(BoundRequest.KEY_ERROR_BODY_PROFILE_DECIDED)));
             rc.response().setStatusCode(500).end("done");
         });
         return router;

@@ -4,9 +4,9 @@
 package dev.vertique.rest.jaxrs;
 
 import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.type.TypeFactory;
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.rest.core.request.RequestBodyDecoder;
@@ -36,16 +36,15 @@ import java.util.concurrent.ConcurrentMap;
  *   <li>{@link JsonObject} — returns the raw JSON object from the body value</li>
  *   <li>{@link JsonArray} — returns the raw JSON array from the body value</li>
  *   <li>{@link String} — returns the raw JSON string representation</li>
- *   <li>{@code List<T>} — maps each JSON array element to {@code T} via the resolved mapper</li>
- *   <li>Any other type — maps the JSON object to the target type via the resolved mapper</li>
+ *   <li>{@code List<T>} — maps each JSON array element to {@code T} via the resolved profile</li>
+ *   <li>Any other type — maps the JSON object to the target type via the resolved profile</li>
  * </ul>
  *
  * <p><b>Profile-aware materialization:</b> POJO and collection binding use the
- * JSON profile mapper resolved for the method (stashed on the {@link RoutingContext}
- * under {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER}) when present, applying the profile's strict
+ * JSON profile resolved for the method (stashed on the {@link RoutingContext}
+ * under {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE}) when present, applying the profile's strict
  * materialization features; when absent — the route's profile resolved to the process codec's own
- * mapper — binding runs that mapper through the Vert.x path
- * ({@code JsonObject.mapTo()} / {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).convertValue()}). A profiled
+ * profile — binding runs the process profile ({@link VertiqueJson#codec()}). A profiled
  * materialization rejection surfaces as an HTTP {@code 400} via a {@code ValidationException}.
  *
  * <p>Priority: {@code 1100} (fallback, runs last among framework defaults).
@@ -53,22 +52,22 @@ import java.util.concurrent.ConcurrentMap;
 class JsonRequestBodyDecoder implements RequestBodyDecoder {
 
     /**
-     * Resolved {@link JavaType}s for declared parameterized collection body types, keyed by the
-     * declared {@link Type} itself.
+     * Whether each declared collection body type is a convertible collection, keyed by the declared
+     * {@link Type} itself.
      *
      * <p>{@link TypeFactory#constructType(Type)} walks the declared type's generic hierarchy to bind
      * {@code Collection<E>}, and Jackson's own type cache does not amortize a
-     * {@link ParameterizedType} input, so the walk would otherwise run per request. The
-     * {@link TypeFactory} it resolves against is always the process codec's ({@code
-     * Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}) — a {@link JavaType} is assumed mapper-independent, so the cached value
-     * is valid whatever profile mapper binds the elements.
+     * {@link ParameterizedType} input, so the classification walk would otherwise run per request. The
+     * {@link TypeFactory} it resolves against is always Jackson's default one — the classification
+     * only decides whether the declared type is a convertible collection, so the cached verdict is
+     * valid whatever profile binds the elements.
      *
      * <p>Retention is bounded by the set of distinct declared body parameter types, which is fixed
      * at route registration; the reflective {@link ParameterizedType} implementations define
      * {@code equals}/{@code hashCode}, so routes declaring the same type share one entry. This
      * decoder is a singleton, so the map dies with its Dagger component.
      */
-    private final ConcurrentMap<Type, JavaType> declaredCollectionTypes = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Type, Boolean> declaredCollectionTypes = new ConcurrentHashMap<>();
 
     @Override
     public int priority() {
@@ -93,7 +92,7 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
      * <p>Handles both JSON objects and JSON arrays. For collection target types the full declared
      * generic type drives element binding (see {@link #decodeArray}).
      *
-     * @param ctx         the current routing context (source of the resolved profile mapper; the
+     * @param ctx         the current routing context (source of the resolved profile; the
      *                    binding of an object or array body is recorded on it)
      * @param body        the request body value
      * @param targetType  the raw Java class for the result
@@ -114,16 +113,16 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
 
         // A JSON profile whose mapper differs from the process codec's, resolved
         // for this method, is stashed on the routing context under
-        // KEY_RESOLVED_BODY_MAPPER. When present, that profile mapper owns MATERIALIZATION (POJO +
-        // collection binding); when absent, the calls below run the process codec (JsonObject.mapTo /
-        // Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())), which is the mapper that route resolved to.
-        ObjectMapper profileMapper = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
+        // KEY_RESOLVED_BODY_PROFILE. When present, that profile owns MATERIALIZATION (POJO +
+        // collection binding); when absent, the calls below run the process profile, which is the
+        // profile that route resolved to.
+        JsonProfileCodec profile = RequestBodyProfileResolver.effectiveProfile(ctx);
 
         // JSON array → List<T>, Set<T>, or T[]
         if (Collection.class.isAssignableFrom(targetType) || targetType.isArray()) {
             JsonArray jsonArray = body.getJsonArray();
             if (jsonArray != null) {
-                return decodeArray(ctx, jsonArray, targetType, genericType, profileMapper);
+                return decodeArray(ctx, jsonArray, targetType, genericType, profile);
             }
         }
 
@@ -132,31 +131,27 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
         if (jsonBody == null) {
             return null;
         }
-        // Both paths run through the same rejection translation: the resolved profile mapper when one
-        // was stashed, the process codec otherwise (the mapper JsonObject.mapTo would have used), so a
-        // body the binder rejects is the frozen value-free 400 on the fast path as well.
-        ObjectMapper mapper =
-                profileMapper != null ? profileMapper : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
-        Object bound = ProfileBodyMaterialization.convertValue(mapper, jsonBody.getMap(), targetType);
-        BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, mapper);
+        // A body the binder rejects becomes the frozen value-free 400.
+        Object bound = ProfileBodyMaterialization.convertValue(profile, jsonBody.getMap(), targetType);
+        BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, Jackson2JsonProfileCodec.objectMapper(profile));
         return bound;
     }
 
     /**
-     * Decodes a JSON array to a typed collection or array using Jackson's
-     * {@link ObjectMapper#convertValue} for proper type coercion.
+     * Decodes a JSON array to a typed collection or array through the profile's
+     * {@code convert} for proper type coercion.
      *
      * <p>Handles {@code List<T>}, {@code Set<T>}, and {@code T[]} targets.
-     * Uses {@link TypeFactory} to construct the correct {@link JavaType} so that
+     * The declared type goes to the profile, so that
      * scalar elements (e.g. Integer → Long) are coerced to the declared element type.
      *
-     * <p>For a collection target carrying declared type info the whole declared type is handed to
-     * {@link TypeFactory#constructType(Type)}, so the element comes from the type's
+     * <p>For a collection target carrying declared type info the whole declared type is classified
+     * through {@link TypeFactory#constructType(Type)}, so the element comes from the type's
      * {@code Collection<E>} supertype binding rather than from a type-argument position: a declared
      * argument is not the element type ({@code class Weird<A, B> extends ArrayList<B>} declared
-     * {@code Weird<Other, Dto>} binds {@code Dto}). That resolution is memoized in
-     * {@link #declaredCollectionTypes}, so the generic-hierarchy walk runs once per declared type
-     * rather than once per request.
+     * {@code Weird<Other, Dto>} binds {@code Dto}). That classification is memoized in
+     * {@link #declaredCollectionTypes}, so the generic-hierarchy walk for it runs once per declared
+     * type rather than once per request.
      *
      * <p>The gate for entering that resolution is {@code genericType != null} — <em>not</em> whether
      * {@code genericType} is itself a {@link ParameterizedType}. A concrete, non-generic collection
@@ -187,37 +182,25 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
      * falls through to the untyped branch only when content type is {@code Object} <em>and</em>
      * bindings are empty together on a constructible target.
      *
-     * <p>The {@link JavaType} is built the same way regardless of profile; the element binding then
-     * routes through {@code profileMapper} when the route's profile differs from the process codec's
-     * or through {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} when {@code profileMapper} is
-     * {@code null} (the process-codec path). A profile-mapper rejection is translated to a
-     * {@link dev.vertique.core.exception.ValidationException} (HTTP 400).
+     * <p>The classification is the same regardless of profile; the element binding then routes
+     * through {@code profile}, which is the route's profile or the process profile. A profile
+     * rejection is translated to a {@link dev.vertique.core.exception.ValidationException}
+     * (HTTP 400).
      *
      * @param ctx           the current routing context; the binding is recorded on it once an element
-     *     type has been materialized by a mapper
+     *     type has been materialized by a profile
      * @param jsonArray     the JSON array to decode
      * @param targetType    the raw target class (e.g. {@code List.class}, {@code Set.class}, or array)
      * @param genericType   the full generic type for element type resolution
-     * @param profileMapper the resolved profile mapper for element binding, or {@code null} to use the
-     *     process codec's own mapper ({@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())})
+     * @param profile       the profile for element binding: the route's resolved profile, or the
+     *     process profile
      * @return the decoded collection or array
      */
     private Object decodeArray(
-            RoutingContext ctx,
-            JsonArray jsonArray,
-            Class<?> targetType,
-            Type genericType,
-            ObjectMapper profileMapper) {
-        // The JavaType is constructed from the process codec's TypeFactory in both branches (a JavaType
-        // is assumed mapper-independent); only the binding call differs (profile vs process codec).
-        TypeFactory tf =
-                Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).getTypeFactory();
-
+            RoutingContext ctx, JsonArray jsonArray, Class<?> targetType, Type genericType, JsonProfileCodec profile) {
         // T[] — array target
         if (targetType.isArray()) {
-            Class<?> componentType = targetType.getComponentType();
-            JavaType arrayType = tf.constructArrayType(componentType);
-            return convertList(ctx, jsonArray.getList(), arrayType, profileMapper);
+            return convertList(ctx, jsonArray.getList(), targetType, profile);
         }
 
         // List<T>, Set<T>, or other Collection<T> with declared type info. The full declared type
@@ -236,9 +219,12 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
         // {@link #rejectOwnerBoundInnerCollection}).
         if (genericType != null) {
             rejectOwnerBoundInnerCollection(genericType);
-            JavaType declaredType = declaredCollectionTypes.computeIfAbsent(genericType, tf::constructType);
-            if (isConvertibleCollectionType(declaredType)) {
-                return convertList(ctx, jsonArray.getList(), declaredType, profileMapper);
+            boolean convertible = declaredCollectionTypes.computeIfAbsent(
+                    genericType,
+                    declared -> isConvertibleCollectionType(
+                            TypeFactory.defaultInstance().constructType(declared)));
+            if (convertible) {
+                return convertList(ctx, jsonArray.getList(), genericType, profile);
             }
         }
 
@@ -291,26 +277,21 @@ class JsonRequestBodyDecoder implements RequestBodyDecoder {
     }
 
     /**
-     * Binds a JSON list to the resolved {@link JavaType} via the resolved mapper: the profile mapper
-     * when non-{@code null} (translating a rejection to a 400
-     * {@link dev.vertique.core.exception.ValidationException}), else the process codec's own mapper
-     * ({@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}).
+     * Binds a JSON list to the declared {@link Type} via {@code profile}, translating a rejection to a
+     * 400 {@link dev.vertique.core.exception.ValidationException}.
      *
      * @param ctx           the current routing context; the binding is recorded on it after the
      *     materialization succeeds
      * @param list          the raw element list from the JSON array
-     * @param javaType      the target collection/array {@link JavaType}
-     * @param profileMapper the resolved profile mapper, or {@code null} for the process codec
+     * @param type          the declared target collection/array {@link Type}
+     * @param profile       the profile that materializes the elements
      * @return the materialized collection or array
-     * @throws ValidationException when {@code profileMapper} rejects the body (HTTP 400)
+     * @throws ValidationException when {@code profile} rejects the body (HTTP 400)
      */
-    private static Object convertList(
-            RoutingContext ctx, java.util.List<?> list, JavaType javaType, ObjectMapper profileMapper) {
-        // Same rejection translation on both paths: a value-free 400 whether or not a profile was stashed.
-        ObjectMapper mapper =
-                profileMapper != null ? profileMapper : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
-        Object bound = ProfileBodyMaterialization.convertValue(mapper, list, javaType);
-        BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, mapper);
+    private static Object convertList(RoutingContext ctx, java.util.List<?> list, Type type, JsonProfileCodec profile) {
+        // A body the binder rejects becomes the frozen value-free 400.
+        Object bound = ProfileBodyMaterialization.convertValue(profile, list, type);
+        BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, Jackson2JsonProfileCodec.objectMapper(profile));
         return bound;
     }
 }

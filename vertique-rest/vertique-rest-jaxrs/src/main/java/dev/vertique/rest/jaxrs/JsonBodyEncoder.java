@@ -3,28 +3,28 @@
 
 package dev.vertique.rest.jaxrs;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.rest.core.response.BufferedBody;
 import dev.vertique.rest.core.response.ResponseBodyEncoder;
 import dev.vertique.rest.core.response.SerializedBody;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.EncodeException;
-import io.vertx.core.json.Json;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.ws.rs.core.Response;
 
 /**
  * Fallback {@link ResponseBodyEncoder} that serializes entities to JSON.
  *
- * <p>The JSON string is produced through the per-method <em>resolved profile mapper</em> when one is
- * present: if the request path stashed an {@link ObjectMapper} on the routing context under
- * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} (a non-{@code vertx} {@code @JsonProfile} resolved for
- * the method, or the configured default), the success entity is serialized via that mapper so the
+ * <p>The JSON string is produced through the per-method <em>resolved profile</em> when one is
+ * present: if the request path stashed a {@link JsonProfileCodec} on the routing context under
+ * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} (a non-{@code vertx} {@code @JsonProfile} resolved for
+ * the method, or the configured default), the success entity is serialized via that profile so the
  * response is symmetric with the request binding. When the stash is absent
- * (the {@code vertx} default — no profile and no configured default), serialization stays byte-for-byte
- * on {@link Json#encode}. Either way the Content-Type defaults to
+ * (the {@code vertx} default — no profile and no configured default), serialization runs through the
+ * process profile, {@link VertiqueJson#codec()}. Either way the Content-Type defaults to
  * {@code application/json}.
  *
  * <p>This encoder accepts entities when the effective Content-Type is either unset ({@code null}) or
@@ -62,41 +62,26 @@ class JsonBodyEncoder implements ResponseBodyEncoder {
      * Serializes the entity to a JSON string and wraps it in a {@link BufferedBody} with
      * {@code application/json} as the default content type.
      *
-     * <p>The JSON string is produced by the per-method resolved profile mapper when one is stashed on
-     * {@code ctx} under {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} (present ⇒ resolved profile
-     * mapper); otherwise it falls back to {@link Json#encode} (absent ⇒ the byte-for-byte {@code vertx}
-     * path). A serialization failure of the success entity propagates as an unchecked
-     * {@link EncodeException} (matching how {@link Json#encode} surfaces an encode failure), so it
-     * becomes a 500 — it is never swallowed.
+     * <p>The JSON string is produced by the per-method resolved profile when one is stashed on
+     * {@code ctx} under {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE}; otherwise it falls back to the
+     * process profile, {@link VertiqueJson#codec()} (absent ⇒ the {@code vertx} path). A serialization
+     * failure of the success entity propagates as an unchecked {@link EncodeException} carrying the
+     * constant message {@code Failed to encode as JSON} and the {@link JsonCodecException} as its
+     * cause, so it becomes a 500 — it is never swallowed.
      *
      * @param ctx      the current routing context
      * @param response the full JAX-RS response
      * @param entity   the non-null entity to encode
      * @return a {@link BufferedBody} containing the JSON-encoded entity
-     * @throws EncodeException if the resolved profile mapper fails to serialize {@code entity}
+     * @throws EncodeException if the resolved profile fails to serialize {@code entity}
      */
     @Override
     public SerializedBody encode(RoutingContext ctx, Response response, Object entity) {
-        ObjectMapper m = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
-        String json = m != null ? writeViaProfile(m, entity) : Json.encode(entity);
-        return new BufferedBody(Buffer.buffer(json), "application/json", null);
-    }
-
-    /**
-     * Serializes {@code entity} via the resolved profile {@code mapper}, wrapping the checked
-     * {@link JsonProcessingException} as an unchecked {@link EncodeException} so a success-entity
-     * serialization failure surfaces exactly like a {@link Json#encode} failure (and becomes a 500).
-     *
-     * @param mapper the resolved per-method profile mapper
-     * @param entity the non-null entity to serialize
-     * @return the JSON string produced by {@code mapper}
-     * @throws EncodeException if {@code mapper} cannot serialize {@code entity}
-     */
-    private static String writeViaProfile(ObjectMapper mapper, Object entity) {
+        JsonProfileCodec profile = RequestBodyProfileResolver.effectiveProfile(ctx);
         try {
-            return mapper.writeValueAsString(entity);
-        } catch (JsonProcessingException e) {
-            throw new EncodeException("Failed to encode as JSON: " + e.getMessage(), e);
+            return new BufferedBody(Buffer.buffer(profile.encodeToString(entity)), "application/json", null);
+        } catch (JsonCodecException e) {
+            throw new EncodeException("Failed to encode as JSON", e);
         }
     }
 }

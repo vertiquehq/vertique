@@ -315,9 +315,13 @@ switches it. With no `@OnMessage` method the endpoint receives nothing. An `@OnM
 no message parameter is still invoked once per **text** message, without a payload; binary messages
 do not reach it.
 
-JSON encoding and decoding — inbound typed messages and `session.send(Object)` — use the process
-JSON codec's mapper (`Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())`), the same mapper every other unmanaged framework path
-runs on: whatever profile `json.systemProfile` selects applies to WebSocket payloads too.
+JSON encoding and decoding — inbound typed messages and `session.send(Object)` — go through the process
+JSON profile (`VertiqueJson.codec()`), read at each call, the same profile every other unmanaged framework path
+runs on: whatever profile `json.systemProfile` selects applies to WebSocket payloads too. A message that cannot
+be decoded reaches `@OnError`, and a `send(Object)` that cannot be encoded fails its future with
+`JsonCodecException` before any frame is written. An `@OnMessage` parameter declared `Object` receives the
+profile's `JsonObject` or `JsonArray`; a sanitizing engine, when present, still sees the underlying
+`Map` or `List`.
 
 WebSocket message binding has no request-validation gate in front of it, so it is
 **binder-authoritative**: under an enum-lenient system profile (the reserved `vertique` profile or
@@ -584,8 +588,8 @@ void onMessage(WebSocketSession session, String text) { }
 
 **Renamed message fields are covered.** A field-level policy is declared on a Java property, while an
 incoming message is keyed by whatever Jackson publishes — `@JsonProperty("user_name")`, a naming
-strategy, or a `@JsonAlias`. Messages are bound through the process JSON codec's `Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())`, and
-that mapper's own property introspection is what maps each wire key back onto the Java property whose
+strategy, or a `@JsonAlias`. Messages are bound through the process JSON profile, and
+the profile's mapper's own property introspection is what maps each wire key back onto the Java property whose
 policies apply (`JacksonFieldNameResolver`, from `dev.vertique:vertique-json`, implementing the
 `dev.vertique.core.input.InputFieldNameResolver` contract). A `@Sanitize` on a
 renamed field therefore runs exactly as it would on an unrenamed one, with no extra declaration.
@@ -819,6 +823,6 @@ exactly one `HttpRequestCompletedEvent`.
 | `io.vertx:vertx-web` | Router, routing context, `ServerWebSocket` |
 | `io.vertx:vertx-auth-common` | Vert.x authorization provider types on the security seam |
 | `jakarta.ws.rs:jakarta.ws.rs-api` | `@PathParam` and the JAX-RS security annotations |
-| `com.fasterxml.jackson.core:jackson-databind` | Typed message serialization |
+| `com.fasterxml.jackson.core:jackson-databind` | Lombok's `@Jacksonized` and the Jackson annotations on `WebSocketConfig`; message encoding and decoding goes through the process JSON profile |
 | `com.google.dagger:dagger` | Module and multibinding declarations |
 | `org.projectlombok:lombok` | Compile-time only |

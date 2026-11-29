@@ -11,7 +11,7 @@ import jakarta.ws.rs.GET;
  * Fixture client carrying a {@code @JsonProfile("profile-a")} annotation whose generated
  * proxy stand-in ({@link GeneratedProfileClient_RestClientProxy}) is present on the test classpath.
  *
- * <p>Used by {@code RestClientMapperPrecedenceTest#generatedProxy_inheritsResolvedMapper} to prove
+ * <p>Used by {@code RestClientProfilePrecedenceTest#generatedProxy_inheritsResolvedMapper} to prove
  * codegen parity: the same builder both resolves the annotation's profile mapper and selects the
  * generated static proxy over the JDK dynamic fallback.
  */

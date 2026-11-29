@@ -6,9 +6,9 @@ package dev.vertique.rest.jaxrs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.input.InputFieldNameResolver;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileRegistry;
-import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.JacksonFieldNameResolver;
@@ -126,7 +126,7 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>A {@code @Consumes} 415-check handler — installed only when the operation declares a
  *       non-empty {@code @Consumes} list; rejects requests whose {@code Content-Type} does not
  *       match any declared consume via wildcard-aware {@link MediaType#isCompatible} matching.</li>
- *   <li>A small handler that stashes the resolved request-body JSON profile mapper on the routing
+ *   <li>A small handler that stashes the resolved request-body JSON profile on the routing
  *       context — installed only when the profile's mapper differs from the process codec's.</li>
  *   <li>The validation gate produced by the selected {@link RequestValidationStrategy} (when present).</li>
  *   <li>The remaining sorted {@link OperationHandlerContributor}s (authorization, security context,
@@ -216,7 +216,7 @@ public class JaxRsRouteRegistrar {
      *                                {@code jaxrs.jsonProfile}) used when a resource method selects no
      *                                profile of its own
      * @param jsonProfileRegistry registry of named JSON mapper profiles; used to resolve the
-     *                                effective request-body {@code ObjectMapper} per resource method
+     *                                effective request-body profile per resource method
      *                                ({@code @JsonProfile} method/class &rarr; config &rarr; {@code vertx}).
      *                                Resolving an unknown profile id fails startup (fail-fast)
      * @param jsonConfig             global JSON configuration; supplies the {@code json.jsonProfile} default
@@ -357,7 +357,7 @@ public class JaxRsRouteRegistrar {
      *                                {@code jaxrs.jsonProfile}) used when a resource method selects no
      *                                profile of its own
      * @param jsonProfileRegistry registry of named JSON mapper profiles; used to resolve the
-     *                                effective request-body {@code ObjectMapper} per resource method
+     *                                effective request-body profile per resource method
      *                                ({@code @JsonProfile} method/class &rarr; config &rarr; {@code vertx}).
      *                                Resolving an unknown profile id fails startup (fail-fast)
      * @param jsonConfig             global JSON configuration; supplies the {@code json.jsonProfile} default
@@ -662,26 +662,26 @@ public class JaxRsRouteRegistrar {
             // startup here (fail-fast). The resolution carries two things: the profile
             // itself, which the schema source at (b) needs so a synthesized body schema describes the
             // wire shape the profile's mapper actually parses, and the process-codec identity verdict,
-            // from which the nullable STASH MAPPER is derived once here and threaded unchanged to every
+            // from which the nullable STASH PROFILE is derived once here and threaded unchanged to every
             // request-path consumer below — (a-2)'s stash, (c-1)'s cache key, (d)'s invoker, and (e)'s
             // error-body decision. A profile whose mapper IS the process codec's yields a null stash
-            // mapper, leaving the Vert.x body path in charge (it runs that same mapper).
-            // When a different mapper applies, install a tiny per-route handler
+            // profile, leaving the Vert.x body path in charge (it runs that same mapper).
+            // When a different profile applies, install a tiny per-route handler
             // that stashes it on the RoutingContext BEFORE the validation gate (b) and the invoker (d):
             // under the default web-validation strategy the gate's validateBody binds (and FIRST-PARSES)
-            // the body BEFORE the invoker runs, so stashing the mapper only at the invoker would let the
+            // the body BEFORE the invoker runs, so stashing the profile only at the invoker would let the
             // gate first-parse through the process codec and silently bypass the profile's strict
-            // parse. Placing the stash ahead of the gate guarantees the profile mapper owns
+            // parse. Placing the stash ahead of the gate guarantees the profile owns
             // the first parse on every body path (gated or not).
             // JsonConfig is threaded as a method parameter to keep the resolver stateless/static; it is the
             // real injected global JsonConfig wired through the Factory, so the json.jsonProfile tier applies.
             RequestBodyProfileResolver.ResolvedRequestBodyProfile resolvedProfile =
                     RequestBodyProfileResolver.resolveRequestBodyProfile(
                             meta, jaxRsConfig, jsonConfig, jsonProfileRegistry);
-            ObjectMapper resolvedBodyMapper = resolvedProfile.stashMapper();
-            if (resolvedBodyMapper != null) {
+            JsonProfileCodec resolvedBodyProfile = resolvedProfile.stashProfile();
+            if (resolvedBodyProfile != null) {
                 route.handler(ctx -> {
-                    ctx.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, resolvedBodyMapper);
+                    ctx.put(BoundRequest.KEY_RESOLVED_BODY_PROFILE, resolvedBodyProfile);
                     ctx.next();
                 });
             }
@@ -761,24 +761,20 @@ public class JaxRsRouteRegistrar {
             // consulted, and any declared policy already failed the composition gate below.
             //
             // The cache key is the mapper that actually materializes this route's bodies: the resolved
-            // profile mapper, or — when (a-2) returned the "no override" null — the process codec's own
-            // mapper, which is what the Vert.x body path then binds with. Reading
-            // Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())
-            // here is an EDGE-phase capture, after CONFIGURE installed the process mapper, and the
-            // built-in registry hands out one stable instance per profile, so routes sharing a profile
-            // share one entry.
-            ObjectMapper projectionMapper = resolvedBodyMapper != null
-                    ? resolvedBodyMapper
-                    : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
+            // profile's mapper, which is the process codec's own mapper exactly when (a-2) found no
+            // override. Reading it here is an EDGE-phase capture, after CONFIGURE installed the process
+            // mapper, and the built-in registry hands out one stable instance per profile, so routes
+            // sharing a profile share one entry.
+            ObjectMapper projectionMapper = Jackson2JsonProfileCodec.objectMapper(resolvedProfile.profile());
             JacksonFieldNameResolver bodyNameResolver =
                     bodyNameResolvers.computeIfAbsent(projectionMapper, JacksonFieldNameResolver::forMapper);
             if (objectProcessor != null) {
                 warmBodyNameProjection(meta, objectProcessor, bodyNameResolver);
             }
 
-            // (d) Terminal operation invoker. The effective request-body profile mapper resolved at
+            // (d) Terminal operation invoker. The effective request-body profile resolved at
             // step (a-2) is also handed to the invoker, which reads it for any dispatch path that needs
-            // the resolved mapper directly; the per-route handler at (a-2) is what places it on the
+            // the resolved profile directly; the per-route handler at (a-2) is what places it on the
             // RoutingContext ahead of the gate.
             route.handler(new ResourceMethodInvoker(
                     meta,
@@ -789,7 +785,7 @@ public class JaxRsRouteRegistrar {
                     decoders,
                     beanValidator,
                     objectProcessor,
-                    resolvedBodyMapper,
+                    resolvedBodyProfile,
                     paramConversionResolver,
                     bodyNameResolver,
                     descriptor,
@@ -799,15 +795,15 @@ public class JaxRsRouteRegistrar {
             // profiling asymmetry: a failure that fires BEFORE the request-path stash at (a-2) runs
             // (auth rejection, @Consumes 415) — or a route whose effective profile is the reserved
             // vertx floor under a NON-vertx global default — would otherwise reach the router-level
-            // failure handler with no KEY_RESOLVED_BODY_MAPPER stashed, so the boundary+global default
+            // failure handler with no KEY_RESOLVED_BODY_PROFILE stashed, so the boundary+global default
             // would be applied to the error body instead of the matched route's own decision.
             //
             // A PER-ROUTE failure handler is the only mechanism that reliably reaches the matched
             // route's decision: a router-level catch-all failure handler observes the catch-all route,
             // which is non-null but carries no operation metadata, as ctx.currentRoute(). The decision
-            // is exactly resolvedBodyMapper resolved at (a-2); see errorBodyDecisionHandler for how the
+            // is exactly resolvedBodyProfile resolved at (a-2); see errorBodyDecisionHandler for how the
             // matched route is told apart from the other routes whose failure handlers also run.
-            route.failureHandler(errorBodyDecisionHandler(descriptor, resolvedBodyMapper));
+            route.failureHandler(errorBodyDecisionHandler(descriptor, resolvedBodyProfile));
         }
 
         // Auth-absent check: security annotations (or a scoped @SecurityRequirement) without auth
@@ -1258,33 +1254,33 @@ public class JaxRsRouteRegistrar {
      * decides and later ones pass through. That is correct only while the matched route's handler runs
      * first, which holds for routes registered most-specific-first.
      *
-     * <p>The decision is {@code mapper}: a non-null profile mapper is stashed so the encoder writes
+     * <p>The decision is {@code profile}: a non-null profile is stashed so the encoder writes
      * through the profile; a {@code null} process-codec decision stashes nothing, so the encoder falls
-     * back to {@code Json.encode}, which runs that same mapper. Either way the decided marker tells
+     * back to the process profile, which runs that same mapper. Either way the decided marker tells
      * {@code JaxRsRouterMount}'s router-level failure handler that a matched route already decided, so
      * it must not overlay the boundary+global default.
      *
      * @param operation the operation the handler is installed for; compared by identity with the
      *                  recorded one
-     * @param mapper    the route's resolved profile mapper, or {@code null} for the process codec's
+     * @param profile   the route's resolved profile, or {@code null} for the process codec's
      * @return the failure handler
      */
     static Handler<RoutingContext> errorBodyDecisionHandler(
-            RestOperationDescriptor operation, @Nullable ObjectMapper mapper) {
+            RestOperationDescriptor operation, @Nullable JsonProfileCodec profile) {
         return ctx -> {
             RestOperationDescriptor matched = RequestCompletionRecorder.recordedOperation(ctx);
             if (matched != null && matched != operation) {
                 ctx.next();
                 return;
             }
-            if (Boolean.TRUE.equals(ctx.get(BoundRequest.KEY_ERROR_BODY_MAPPER_DECIDED))) {
+            if (Boolean.TRUE.equals(ctx.get(BoundRequest.KEY_ERROR_BODY_PROFILE_DECIDED))) {
                 ctx.next();
                 return;
             }
-            if (mapper != null && ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER) == null) {
-                ctx.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, mapper);
+            if (profile != null && ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE) == null) {
+                ctx.put(BoundRequest.KEY_RESOLVED_BODY_PROFILE, profile);
             }
-            ctx.put(BoundRequest.KEY_ERROR_BODY_MAPPER_DECIDED, Boolean.TRUE);
+            ctx.put(BoundRequest.KEY_ERROR_BODY_PROFILE_DECIDED, Boolean.TRUE);
             ctx.next();
         };
     }

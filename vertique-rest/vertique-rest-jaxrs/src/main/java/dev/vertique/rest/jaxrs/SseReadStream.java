@@ -3,9 +3,8 @@
 
 package dev.vertique.rest.jaxrs;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import dev.vertique.core.json.JsonCodecException;
 import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.rest.core.config.SseConfig;
 import dev.vertique.rest.core.sse.SseEvent;
 import io.vertx.core.AsyncResult;
@@ -29,7 +28,7 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>{@code retry: <ms>} — if {@link SseEvent#retryMs()} is present</li>
  *   <li>{@code : <comment>} — if {@link SseEvent#comment()} is present</li>
  *   <li>{@code data: <line>} — one line per newline in the serialized data; structured objects
- *       are JSON-serialized via the process JSON codec's mapper ({@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())})</li>
+ *       are JSON-serialized via the process profile ({@code VertiqueJson.codec()})</li>
  *   <li>A trailing blank line ({@code \n}) to terminate the event block</li>
  * </ul>
  *
@@ -389,8 +388,8 @@ class SseReadStream implements ReadStream<Buffer> {
 
     /**
      * Serializes the event data to a string. {@link String} values are returned as-is;
-     * structured objects are JSON-serialized via the process JSON codec's mapper
-     * ({@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())}), read at use time — SSE has no per-route profile of its own.
+     * structured objects are JSON-serialized via the process profile
+     * ({@code VertiqueJson.codec()}), read at use time — SSE has no per-route profile of its own.
      *
      * @param data the data value to serialize; must not be {@code null}
      * @return the string representation of the data
@@ -400,9 +399,11 @@ class SseReadStream implements ReadStream<Buffer> {
             return s;
         }
         try {
-            return Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).writeValueAsString(data);
-        } catch (JsonProcessingException e) {
-            log.warn("Failed to serialize SSE event data to JSON", e);
+            return VertiqueJson.codec().encodeToString(data);
+        } catch (JsonCodecException e) {
+            log.warn(
+                    "Failed to serialize SSE event data to JSON: {}",
+                    e.getClass().getName());
             return data.toString();
         }
     }

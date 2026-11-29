@@ -15,7 +15,7 @@ import java.util.Map;
 /**
  * Hand-written stand-in for the generated companion of the nested {@link NestedHolder.Inner}
  * contract. Its name uses the flattened {@code Outer_Inner} form (matching
- * {@link dev.vertique.core.util.GeneratedNames#companionFqn}), so
+ * {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}), so
  * {@link ServiceClientFactory#create(Class)} only selects it when it derives the lookup name via
  * {@code GeneratedNames.companionFqn} rather than {@code Class.getName() + suffix} — the latter
  * would yield {@code NestedHolder$Inner_ServiceClientProxy} and miss this class.

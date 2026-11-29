@@ -605,6 +605,42 @@ class JaxRsDescriptorEmitterTest {
             ResourceMethodMeta.ParamMeta paramMeta = metas.get(0).params().get(0);
             assertEquals("", paramMeta.name(), "Empty string param name must be preserved");
         }
+
+        @Test
+        @DisplayName("parameterized body type — written as a TypeRef literal that evaluates to the declared type")
+        void parameterizedTypeIsATypeRefWithTheSameGenericType() throws Exception {
+            // Given a resource method whose body parameter is List<Item>
+            var result = ProcessorTestHarness.run(
+                    new JaxRsPipelineProcessor(), SourceFiles.inline("dev.vertique.test.ItemsResource", """
+                            package dev.vertique.test;
+
+                            import jakarta.ws.rs.POST;
+                            import jakarta.ws.rs.Path;
+                            import java.util.List;
+
+                            @Path("/items")
+                            public class ItemsResource {
+                                public record Item(String name) {}
+
+                                public ItemsResource() {}
+
+                                @POST
+                                public String post(List<Item> items) { return "ok"; }
+                            }
+                            """));
+            result.assertSuccess();
+
+            // When the generated descriptor source is read and its body genericType is evaluated
+            String descriptorFqn = "dev.vertique.test.ItemsResource_JaxRsDescriptor";
+            result.assertGeneratedSourceContains(descriptorFqn, "new dev.vertique.core.reflect.TypeRef<");
+            List<ResourceMethodMeta> metas = callDescribe(result, "dev.vertique.test.ItemsResource", descriptorFqn);
+            ResourceMethodMeta.ParamMeta body = metas.get(0).params().get(0);
+
+            // Then it equals the reflective generic type of the same parameter
+            Method reflective =
+                    result.loadGeneratedClass("dev.vertique.test.ItemsResource").getMethod("post", List.class);
+            assertEquals(reflective.getGenericParameterTypes()[0], body.genericType());
+        }
     }
 
     // --- Literal-backed parameter annotations ---

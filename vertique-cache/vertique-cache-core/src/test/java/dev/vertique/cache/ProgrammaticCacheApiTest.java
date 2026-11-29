@@ -6,6 +6,7 @@ package dev.vertique.cache;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import dev.vertique.core.reflect.TypeRef;
 import io.vertx.core.Future;
 import java.time.Duration;
 import java.util.List;
@@ -52,15 +53,17 @@ class ProgrammaticCacheApiTest {
     }
 
     @Test
-    void parameterizedTypeRefIsAccepted() {
+    void coreTypeRefIsAccepted() {
         ProgrammaticCacheTestFixtures.RecordingStore store = new ProgrammaticCacheTestFixtures.RecordingStore();
         CacheBuilder builder = CacheBuilder.forTesting(
                 store, CacheTestFixturesConfig.defaults(), java.util.Set.of(), java.util.Set.of());
-        Cache<String, List<String>> cache = builder.cache("values", new CacheBuilder.TypeRef<List<String>>() {})
+        Cache<String, List<String>> cache = builder.cache("values", new TypeRef<List<String>>() {})
                 .identity(CacheIdentity.NONE)
                 .build();
 
         assertEquals(List.of("value"), await(cache.get("key", ignored -> Future.succeededFuture(List.of("value")))));
+        assertEquals(List.of("value"), await(cache.get("key", ignored -> Future.succeededFuture(List.of("other")))));
+        assertEquals(new TypeRef<List<String>>() {}.type(), store.lastDescriptor.type());
     }
 
     private static <T> T await(Future<T> future) {

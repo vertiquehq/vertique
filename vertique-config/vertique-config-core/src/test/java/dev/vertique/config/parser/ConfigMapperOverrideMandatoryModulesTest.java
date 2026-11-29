@@ -11,9 +11,18 @@ import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import dagger.Component;
+import dagger.Module;
+import dagger.Provides;
+import dev.vertique.core.config.ConfigMapper;
 import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import io.vertx.core.json.JsonObject;
+import jakarta.inject.Singleton;
 import java.io.IOException;
+import java.time.Instant;
 import java.time.LocalDate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -60,6 +69,63 @@ class ConfigMapperOverrideMandatoryModulesTest {
         appModule.addDeserializer(Tag.class, new TagDeserializer());
         // No JavaTimeModule, no Jdk8Module, no VertxModule, no KeyedCollectionModule.
         return JsonMapper.builder().addModule(appModule).build();
+    }
+
+    /** A value type with no Jackson annotations, read by a deserializer on the profile's mapper. */
+    record Money(int amount, String currency) {}
+
+    /** Reads {@code "10 EUR"} into a {@link Money}. */
+    static final class MoneyDeserializer extends JsonDeserializer<Money> {
+        @Override
+        public Money deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+            String[] parts = p.getValueAsString().split(" ");
+            return new Money(Integer.parseInt(parts[0]), parts[1]);
+        }
+    }
+
+    /** Config record with an application-module type and a JavaTime type the profile's mapper never registered. */
+    record Cfg(Money price, Instant at) {}
+
+    /** Binds the config profile, built over a mapper that carries only the application's Money module. */
+    @Module
+    static final class ProfileModule {
+        @Provides
+        @ConfigMapper
+        static JsonProfileCodec configProfile() {
+            SimpleModule appModule = new SimpleModule("money-module");
+            appModule.addDeserializer(Money.class, new MoneyDeserializer());
+            return Jackson2JsonProfiles.of(
+                    JsonProfileId.of("config-mandatory-modules-test"),
+                    JsonMapper.builder().addModule(appModule).build());
+        }
+    }
+
+    @Singleton
+    @Component(modules = {ConfigParsingModule.class, ProfileModule.class})
+    interface ProfileComponent {
+        ConfigParser configParser();
+    }
+
+    @Nested
+    @DisplayName("wired through a @ConfigMapper JsonProfileCodec")
+    class ViaProfile {
+
+        @Test
+        @DisplayName("profile modules apply to configuration and the mandatory modules are added")
+        void profileModulesApplyToConfiguration() {
+            ConfigParser parser = DaggerConfigMapperOverrideMandatoryModulesTest_ProfileComponent.create()
+                    .configParser();
+
+            JsonObject section = new JsonObject().put("price", "10 EUR").put("at", "2026-11-28T00:00:00Z");
+
+            Cfg parsed = parser.parse(section, Cfg.class);
+
+            assertEquals(new Money(10, "EUR"), parsed.price(), "the profile mapper's own Money module must apply");
+            assertEquals(
+                    Instant.parse("2026-11-28T00:00:00Z"),
+                    parsed.at(),
+                    "the mandatory JavaTime module must be layered over the profile's mapper");
+        }
     }
 
     @Nested

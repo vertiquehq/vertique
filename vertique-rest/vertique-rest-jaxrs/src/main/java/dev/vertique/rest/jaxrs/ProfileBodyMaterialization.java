@@ -3,15 +3,16 @@
 
 package dev.vertique.rest.jaxrs;
 
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.json.JsonProfileCodec;
+import java.lang.reflect.Type;
 
 /**
- * Shared profile-mapper materialization helpers for the request-body binding/decoding layers.
+ * Shared profile materialization helpers for the request-body binding/decoding layers.
  *
  * <p>Centralizes the one rule every profile-aware materialization site obeys: bind the request body
- * via the resolved non-{@code vertx} profile {@link ObjectMapper} so its strict materialization
+ * via the resolved profile
+ * ({@link JsonProfileCodec}) so its strict materialization
  * features apply, and translate any rejection to a single, frozen, value-free HTTP {@code 400}
  * surfaced through the standard error pipeline (a {@link ValidationException} carrying the static
  * message {@code "Request body rejected by JSON profile"}). Routing every site through here keeps
@@ -23,56 +24,34 @@ import dev.vertique.core.exception.ValidationException;
  * serialized to the client: the REST error mapper surfaces only the static, value-free
  * {@code getMessage()}, so the sanitized client message and the full diagnostic cause coexist.
  *
- * <p>This helper covers only the profile branch — the {@code vertx}/null-mapper path stays at each
- * call site, byte-for-byte unchanged.
- *
  * <p>This is a stateless helper; it is not instantiated. It is {@code public} only so the
  * {@code request} sub-package binder ({@code DefaultBoundRequest}) can share the {@link #rejection}
- * factory; the {@code convertValue} overloads stay package-private to the decoder/extractor sites.
+ * factory; the {@code convertValue} seam stays package-private to the decoder/extractor sites.
  */
 public final class ProfileBodyMaterialization {
 
     private ProfileBodyMaterialization() {}
 
     /**
-     * Materializes {@code value} to {@code targetType} via {@code profileMapper}, translating a
-     * profile-mapper rejection to a 400 {@link ValidationException}.
+     * Materializes {@code value} to {@code targetType} via {@code profile}, translating a
+     * profile rejection to a 400 {@link ValidationException}.
      *
-     * @param profileMapper the resolved non-{@code vertx} profile mapper; never {@code null}
-     * @param value         the JSON value to materialize (an intermediate map, list, or raw map)
-     * @param targetType    the DTO class to materialize
-     * @return the materialized DTO
-     * @throws ValidationException when {@code profileMapper} rejects the body (HTTP 400)
+     * @param profile    the resolved profile; never {@code null}
+     * @param value      the JSON value to materialize (an intermediate map or list)
+     * @param targetType the declared type to materialize, a class or a generic type
+     * @return the materialized value
+     * @throws ValidationException when {@code profile} rejects the body (HTTP 400)
      */
-    static Object convertValue(ObjectMapper profileMapper, Object value, Class<?> targetType) {
+    static Object convertValue(JsonProfileCodec profile, Object value, Type targetType) {
         try {
-            return profileMapper.convertValue(value, targetType);
+            return profile.convert(value, targetType);
         } catch (RuntimeException rejected) {
             throw rejection(rejected);
         }
     }
 
     /**
-     * Materializes {@code value} to {@code javaType} via {@code profileMapper}, translating a
-     * profile-mapper rejection to a 400 {@link ValidationException}. Used for collection/array
-     * targets whose element binding is driven by a precomputed {@link JavaType}.
-     *
-     * @param profileMapper the resolved non-{@code vertx} profile mapper; never {@code null}
-     * @param value         the JSON element list to materialize
-     * @param javaType      the target collection/array {@link JavaType}
-     * @return the materialized collection or array
-     * @throws ValidationException when {@code profileMapper} rejects the body (HTTP 400)
-     */
-    static Object convertValue(ObjectMapper profileMapper, Object value, JavaType javaType) {
-        try {
-            return profileMapper.convertValue(value, javaType);
-        } catch (RuntimeException rejected) {
-            throw rejection(rejected);
-        }
-    }
-
-    /**
-     * Builds the frozen 400 {@link ValidationException} for a profile-mapper rejection, so every
+     * Builds the frozen 400 {@link ValidationException} for a profile rejection, so every
      * materialization and first-parse site surfaces an identical, static, value-free client message.
      *
      * <p>The underlying {@code rejected} throwable — which may embed request-body scalar values via
@@ -80,7 +59,7 @@ public final class ProfileBodyMaterialization {
      * server-side diagnosis; it is NOT interpolated into the client-facing message and is never
      * serialized to the client (the REST mapper surfaces only {@code getMessage()}).
      *
-     * @param rejected the underlying profile-mapper rejection; retained as the exception cause
+     * @param rejected the underlying profile rejection; retained as the exception cause
      * @return the {@link ValidationException} to throw, carrying a static value-free message and the
      *     original rejection as its cause
      */

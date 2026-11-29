@@ -19,7 +19,7 @@ import java.util.List;
  *
  * <p>Each reflective overload ({@code Method}/{@code Class}) has a corresponding
  * pre-resolved-list variant that accepts {@code List<Annotation>} from
- * {@link dev.vertique.core.util.AnnotationResolver}. Callers that have already resolved the
+ * {@link dev.vertique.core.reflect.AnnotationResolver}. Callers that have already resolved the
  * merged lists should prefer the list variants to avoid redundant hierarchy traversal.
  */
 class SecurityPolicyBuilder {

@@ -134,7 +134,8 @@ public final class ContributorEmitter {
             ClassName.get("dev.vertique.services.dispatch.ServiceMethodMeta", "ParamSource");
     private static final ClassName RESILIENCE_ANNOTATIONS =
             ClassName.get("dev.vertique.resilience.annotation", "ResilienceAnnotations");
-    private static final ClassName ANNOTATION_RESOLVER = ClassName.get("dev.vertique.core.util", "AnnotationResolver");
+    private static final ClassName ANNOTATION_RESOLVER =
+            ClassName.get("dev.vertique.core.reflect", "AnnotationResolver");
     private static final ClassName ACCESS_POLICY_RESOLVER =
             ClassName.get("dev.vertique.security.authz", "AccessPolicyResolver");
     private static final ClassName INJECT = ClassName.get("jakarta.inject", "Inject");

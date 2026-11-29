@@ -3,8 +3,8 @@
 
 package dev.vertique.sanitization.processing;
 
-import dev.vertique.core.util.AnnotationResolver;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.sanitization.Canonicalize;
 import dev.vertique.sanitization.Canonicalizer;
 import dev.vertique.sanitization.Sanitize;

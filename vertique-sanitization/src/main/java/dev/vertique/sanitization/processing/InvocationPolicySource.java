@@ -8,7 +8,7 @@ import java.util.Optional;
 
 /**
  * One annotated element's view of one {@link PolicyAxis}, hierarchy-merged exactly as
- * {@code dev.vertique.core.util.AnnotationResolver} builds it: annotations on the declaring element
+ * {@code dev.vertique.core.reflect.AnnotationResolver} builds it: annotations on the declaring element
  * first, then the same declaration in each superclass bottom-up, then in each transitively
  * reachable interface, with meta-annotations (composed annotations) resolved recursively. The
  * additive annotation and the skip annotation are each resolved first-occurrence across that merged

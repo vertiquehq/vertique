@@ -9,17 +9,19 @@ import jakarta.inject.Qualifier;
 import java.lang.annotation.Retention;
 
 /**
- * Dagger {@link Qualifier} marking an {@code com.fasterxml.jackson.databind.ObjectMapper} an
- * application supplies to customize config parsing.
+ * Dagger {@link Qualifier} marking the {@code JsonProfileCodec} an application supplies to customize
+ * config parsing.
  *
  * <p>When present, the framework re-layers its mandatory modules and lenient policy over the
- * supplied mapper (it never replaces them) and uses the result as the config mapper backing the
- * injected {@link ConfigParser}. The qualified mapper is therefore <strong>dedicated to and owned
- * by config parsing</strong> — the framework finalizes it in place before first use, so an
- * application must not share the same instance concurrently for other purposes.
+ * profile's mapper (it never replaces them) and uses the result as the config mapper backing the
+ * injected {@link ConfigParser}. The qualified profile is therefore <strong>dedicated to and owned
+ * by config parsing</strong>: the framework finalizes its mapper in place before first use, so the
+ * profile must not also be registered as an application profile or shared for other purposes.
  *
  * <p>The override is bound through {@code @BindsOptionalOf}; absent any application-supplied
- * {@code @ConfigMapper} mapper, the framework uses its lenient default.
+ * {@code @ConfigMapper} profile, the framework uses its lenient default. A leftover
+ * {@code @ConfigMapper ObjectMapper} binding from before the qualified type changed fails the
+ * parser's provision with a migration message.
  */
 @Qualifier
 @Retention(RUNTIME)

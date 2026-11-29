@@ -25,7 +25,7 @@ import javax.lang.model.type.WildcardType;
  *
  * <ul>
  *   <li>a type without type arguments reuses the parameter's {@code Class} expression;
- *   <li>a parameterized type or an array of one is written out as an anonymous {@code TypeReference}
+ *   <li>a parameterized type or an array of one is written out as an anonymous {@code TypeRef}
  *       literal, which captures it without reflection;
  *   <li>a type that mentions a type variable, or names a type the generated class cannot reference,
  *       cannot be written out, so the supplied expression resolves it by reflection at startup, with the
@@ -63,7 +63,7 @@ final class GenericTypeExpressions {
                 || ctx.types().isSameType(type, ctx.types().erasure(type))) {
             return plainClass;
         }
-        return CodeBlock.of("new com.fasterxml.jackson.core.type.TypeReference<$L>() {}.getType()", render(type));
+        return CodeBlock.of("new dev.vertique.core.reflect.TypeRef<$L>() {}.type()", render(type));
     }
 
     private boolean mentionsTypeVariable(TypeMirror type) {

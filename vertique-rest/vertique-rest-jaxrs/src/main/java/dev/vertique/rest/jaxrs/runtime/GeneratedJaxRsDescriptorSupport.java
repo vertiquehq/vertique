@@ -3,8 +3,8 @@
 
 package dev.vertique.rest.jaxrs.runtime;
 
-import dev.vertique.core.util.AnnotationResolver;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.security.SecurityPolicyViolation;
 import dev.vertique.rest.core.security.SecurityPolicyViolationException;
 import dev.vertique.sanitization.Canonicalizer;

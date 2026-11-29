@@ -17,10 +17,10 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dagger.Component;
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.input.InputValueContext;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.rest.core.context.RestContextResolution;
 import dev.vertique.rest.core.request.RequestBodyDecoder;
@@ -153,7 +153,7 @@ class RestSanitizationComponentTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
 
         Map<String, Object> bodyMap = new LinkedHashMap<>();
         bodyMap.put("user_name", "ada");
@@ -261,7 +261,7 @@ class RestSanitizationComponentTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
 
         Map<String, Object> bodyMap = new LinkedHashMap<>();
         bodyMap.put("name", "ada");
@@ -345,7 +345,7 @@ class RestSanitizationComponentTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
 
         Object result = extractor.deserializeBody(
                 RequestValue.of(new JsonObject(new LinkedHashMap<>(body))),
@@ -627,7 +627,7 @@ class RestSanitizationComponentTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
 
         // Decoded from text, exactly as a request body arrives: the backing map's nested values are
         // plain Maps and Lists, which is what the engine walks.
@@ -697,7 +697,7 @@ class RestSanitizationComponentTest {
         HttpServerRequest request = mock(HttpServerRequest.class);
         when(ctx.request()).thenReturn(request);
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(null);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE)).thenReturn(null);
 
         // The payload is an object where the declared body type is an array: a shape mismatch the
         // decoder chain owns. Routing it through the engine instead would target the Vert.x wrapper

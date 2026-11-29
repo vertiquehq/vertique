@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.core.security;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.security.authz.AccessPolicyResolver;
 import dev.vertique.security.authz.ActionRef;
 import dev.vertique.security.authz.RequiresAction;

@@ -3,7 +3,7 @@
 
 package dev.vertique.services;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;

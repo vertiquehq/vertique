@@ -5,7 +5,6 @@ package dev.vertique.rest.jaxrs;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.input.InputFieldNameResolver;
-import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.core.validation.ParameterViolation;
 import dev.vertique.core.validation.PropertyPath;
 import dev.vertique.core.validation.ViolationDetail;
@@ -308,9 +307,8 @@ final class ConstraintViolationMapper {
         /** The mapper in force for this request: the route's resolved one, else the live process mapper. */
         private ObjectMapper effectiveMapper() {
             if (effectiveMapper == null) {
-                effectiveMapper = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER) instanceof ObjectMapper stashed
-                        ? stashed
-                        : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
+                effectiveMapper =
+                        Jackson2JsonProfileCodec.objectMapper(RequestBodyProfileResolver.effectiveProfile(ctx));
             }
             return effectiveMapper;
         }

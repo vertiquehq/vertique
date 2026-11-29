@@ -6,6 +6,7 @@ package dev.vertique.rest.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
+import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.http.client.HttpClient;
 import dev.vertique.http.client.HttpClientBuilder;
 import dev.vertique.resilience.Resilience;
@@ -17,7 +18,6 @@ import dev.vertique.rest.core.convert.ParamConverterBinding;
 import dev.vertique.rest.core.convert.ParamConverterRegistry;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.core.json.jackson.DatabindCodec;
 import io.vertx.ext.web.client.WebClientOptions;
 import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.GET;
@@ -155,7 +155,7 @@ class RestClientRequestFactoryDefaultValueTest {
                 io.vertx.core.MultiMap.caseInsensitiveMultiMap(),
                 new RestClientInterceptorChain("test-client", List.of()),
                 new DefaultRestClientExceptionMapper(),
-                DatabindCodec.mapper(),
+                VertiqueJson.codec(),
                 null,
                 new RestClientResiliencePipelineFactory(
                         Resilience.create(vertx),
@@ -179,7 +179,7 @@ class RestClientRequestFactoryDefaultValueTest {
     @Test
     @DisplayName("null @PathParam with @DefaultValue applies the raw default string, no re-conversion")
     void pathDefaultValueAppliedRaw() {
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), fooResolver());
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), fooResolver());
         ClientMethodMeta meta = metaFor(PathDefaultClient.class);
 
         assertThatCode(() -> factory.buildRequestBuilder(meta, new Object[] {null}))
@@ -193,7 +193,7 @@ class RestClientRequestFactoryDefaultValueTest {
     @Test
     @DisplayName("null @QueryParam with @DefaultValue applies the raw default string, no re-conversion")
     void queryDefaultValueAppliedRaw() {
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), fooResolver());
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), fooResolver());
         ClientMethodMeta meta = metaFor(QueryDefaultClient.class);
 
         assertThatCode(() -> factory.buildRequestBuilder(meta, new Object[] {null}))
@@ -207,7 +207,7 @@ class RestClientRequestFactoryDefaultValueTest {
     @Test
     @DisplayName("null @HeaderParam with @DefaultValue applies the raw default string, no re-conversion")
     void headerDefaultValueAppliedRaw() {
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), fooResolver());
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), fooResolver());
         ClientMethodMeta meta = metaFor(HeaderDefaultClient.class);
 
         assertThatCode(() -> factory.buildRequestBuilder(meta, new Object[] {null}))
@@ -224,7 +224,7 @@ class RestClientRequestFactoryDefaultValueTest {
         ClientMethodMeta meta = metaFor(PathDefaultClient.class);
 
         // Reflective path (RestClientRequestFactory)
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), fooResolver());
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), fooResolver());
         RestRequestBuilder reflective = factory.buildRequestBuilder(meta, new Object[] {null});
         String reflectiveValue = reflective.pathParams().stream()
                 .filter(e -> e.getKey().equals("id"))

@@ -5,6 +5,7 @@ package dev.vertique.rest.jaxrs;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,6 +18,16 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.core.json.VertiqueJson;
+import dev.vertique.json.Jackson2JsonProfiles;
+import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.core.config.SseConfig;
 import dev.vertique.rest.core.sse.SseEvent;
 import io.vertx.core.AsyncResult;
@@ -37,6 +48,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.slf4j.LoggerFactory;
 
 /**
  * Unit tests for {@link SseReadStream}.
@@ -196,6 +208,91 @@ class SseReadStreamTest {
                     .comment("note")
                     .data("payload")
                     .build());
+        }
+    }
+
+    // --- Process profile ---
+
+    /** Body type whose JSON member names depend on the installed naming strategy. */
+    record Rec(String itemName, int itemCount) {}
+
+    /** An event payload whose getter throws, so serializing it fails with text that must not be logged. */
+    public static class Unserializable {
+        public String getBoom() {
+            throw new IllegalStateException("secret-serializer-text");
+        }
+    }
+
+    @Test
+    @DisplayName("Object data is encoded by the profile installed after the stream was built")
+    void objectDataIsEncodedByTheProfileInstalledAfterConstruction(Vertx vertx, VertxTestContext testContext) {
+        // Given a stream built before a SNAKE_CASE profile is installed as the process profile
+        SimpleEventStream source = new SimpleEventStream();
+        StubContext stub = stubContext();
+        SseReadStream stream = new SseReadStream(source, vertx, noKeepAlive(), stub.ctx());
+        VertiqueJson.resetForTests();
+        try {
+            VertiqueJson.install(Jackson2JsonProfiles.of(
+                    JsonProfileId.SYSTEM,
+                    JsonMapper.builder()
+                            .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
+                            .addModule(VertxJsonSupport.module())
+                            .build()));
+            List<String> emitted = new ArrayList<>();
+            stream.handler(buf -> emitted.add(buf.toString()));
+
+            // When event data new Rec("a", 1) and event data "plain" are sent
+            source.emit(SseEvent.of(new Rec("a", 1)));
+            source.emit(SseEvent.of("plain"));
+
+            // Then the data lines are the snake_case JSON and plain
+            testContext.verify(() -> assertEquals(
+                    List.of("data: {\"item_name\":\"a\",\"item_count\":1}\n\n", "data: plain\n\n"), emitted));
+            testContext.completeNow();
+        } finally {
+            VertiqueJson.resetForTests();
+        }
+    }
+
+    @Test
+    @DisplayName("A serialization warning logs the exception class only, no throwable and no message text")
+    void serializationWarningLogsNoThrowableOrMessage(Vertx vertx, VertxTestContext testContext) {
+        // Given a captured log for the stream and an event whose data cannot be serialized
+        Logger streamLogger = (Logger) LoggerFactory.getLogger(SseReadStream.class);
+        Level previousLevel = streamLogger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        streamLogger.setLevel(Level.WARN);
+        streamLogger.addAppender(appender);
+        try {
+            SimpleEventStream source = new SimpleEventStream();
+            StubContext stub = stubContext();
+            SseReadStream stream = new SseReadStream(source, vertx, noKeepAlive(), stub.ctx());
+            stream.handler(buf -> {});
+
+            // When the event is sent
+            source.emit(SseEvent.of(new Unserializable()));
+
+            // Then one warning names the exception class and carries no throwable or message text
+            testContext.verify(() -> {
+                List<ILoggingEvent> warnings = appender.list.stream()
+                        .filter(event -> event.getLevel() == Level.WARN)
+                        .toList();
+                assertEquals(1, warnings.size(), warnings.toString());
+                ILoggingEvent warning = warnings.get(0);
+                assertNull(warning.getThrowableProxy(), "the warning must not carry the throwable");
+                assertFalse(
+                        warning.getFormattedMessage().contains("secret-serializer-text"),
+                        "the warning must not carry the exception message: " + warning.getFormattedMessage());
+                assertTrue(
+                        warning.getFormattedMessage().contains("JsonCodecException"),
+                        "the warning must name the exception class: " + warning.getFormattedMessage());
+            });
+            testContext.completeNow();
+        } finally {
+            streamLogger.detachAppender(appender);
+            appender.stop();
+            streamLogger.setLevel(previousLevel);
         }
     }
 

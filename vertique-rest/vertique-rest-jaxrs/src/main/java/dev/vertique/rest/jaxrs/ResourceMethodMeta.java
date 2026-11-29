@@ -42,10 +42,10 @@ import java.util.function.Supplier;
  *                                 populated from {@link dev.vertique.core.validation.ValidateWith}
  * @param methodAnnotations        all annotations resolved from the method and its overrides in the
  *                                 superclass chain and interfaces; resolved at startup by
- *                                 {@link dev.vertique.core.util.AnnotationResolver}
+ *                                 {@link dev.vertique.core.reflect.AnnotationResolver}
  * @param classAnnotations         all annotations resolved from the declaring class and its superclass
  *                                 chain and interfaces; resolved at startup by
- *                                 {@link dev.vertique.core.util.AnnotationResolver}
+ *                                 {@link dev.vertique.core.reflect.AnnotationResolver}
  * @param routeCanonicalizerChain  route-level canonicalizer chain resolved from
  *                                 {@code @Canonicalize} on the resource class or method;
  *                                 method-level overrides class-level; empty if none declared

@@ -15,6 +15,9 @@ import dagger.Module;
 import dagger.Provides;
 import dev.vertique.core.config.ConfigMapper;
 import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
 import org.junit.jupiter.api.DisplayName;
@@ -105,8 +108,8 @@ class ConfigMapperOverrideLenientPolicyTest {
         static final class HostileOverrideModule {
             @Provides
             @ConfigMapper
-            static ObjectMapper configMapper() {
-                return hostileStrictOverride();
+            static JsonProfileCodec configMapper() {
+                return Jackson2JsonProfiles.of(JsonProfileId.of("hostile-config"), hostileStrictOverride());
             }
         }
 

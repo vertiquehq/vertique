@@ -28,7 +28,7 @@ import org.junit.jupiter.api.Test;
  *   <li>A contract whose companion ({@code {Contract}_WorkflowClientProxy}) is present on the
  *       classpath is instantiated via that companion (not via the JDK dynamic proxy).</li>
  *   <li>A nested contract uses the flattened companion name ({@code Outer_Inner_...}) resolved by
- *       {@link dev.vertique.core.util.GeneratedNames#companionFqn}; a regression to
+ *       {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}; a regression to
  *       {@code Class.getName() + suffix} would yield {@code Outer$Inner_...} and miss it.</li>
  *   <li>A contract with no companion on the classpath falls back to a JDK dynamic proxy.</li>
  *   <li>A contract whose companion is present but throws on construction fails loudly with

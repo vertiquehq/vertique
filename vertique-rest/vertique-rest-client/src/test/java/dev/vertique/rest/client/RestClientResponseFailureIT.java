@@ -3,11 +3,20 @@
 
 package dev.vertique.rest.client;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
+import dev.vertique.json.VertxJsonSupport;
+import dev.vertique.rest.client.exception.RestClientException;
 import dev.vertique.rest.client.exception.RestClientResponseException;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -17,6 +26,7 @@ import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -58,8 +68,6 @@ class RestClientResponseFailureIT {
     static WireMockExtension wireMock = WireMockExtension.newInstance()
             .options(wireMockConfig().dynamicPort().bindAddress("127.0.0.1"))
             .build();
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /**
      * Resets all WireMock stubs and serve-events before each test. The server stays up for the
@@ -118,7 +126,7 @@ class RestClientResponseFailureIT {
 
                     // Verify problem detail is parseable as a Map (avoids dependency on ProblemDetail class)
                     @SuppressWarnings("unchecked")
-                    Map<String, Object> pd = ex.bodyAs(Map.class, MAPPER);
+                    Map<String, Object> pd = ex.bodyAs(Map.class, PROFILE);
                     assertThat(pd).containsKey("title");
                     assertThat(pd.get("title")).isEqualTo("Bad Request");
                     assertThat(pd.get("status")).isEqualTo(400);
@@ -190,5 +198,77 @@ class RestClientResponseFailureIT {
                     assertThat(ex.isServerError()).isTrue();
                     ctx.completeNow();
                 })));
+    }
+
+    // --- Decoding through a JSON profile ---
+
+    /** Error body shape for profile decoding. */
+    record Err(String code) {}
+
+    /** Problem detail shape for profile decoding. */
+    record Problem(String title) {}
+
+    private static final JsonProfileCodec PROFILE = Jackson2JsonProfiles.of(
+            JsonProfileId.of("test"), new ObjectMapper().registerModule(VertxJsonSupport.module()));
+
+    /** Calls the client against the current stub and returns the failure it produced. */
+    private RestClientResponseException failureOf(Vertx vertx) throws Exception {
+        Throwable failure = null;
+        try {
+            buildClient(vertx).get().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            failure = e.getCause();
+        }
+        assertThat(failure).isInstanceOf(RestClientResponseException.class);
+        return (RestClientResponseException) failure;
+    }
+
+    private void stubFailure(String contentType, String body) {
+        wireMock.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(urlEqualTo("/test"))
+                .willReturn(aResponse()
+                        .withStatus(400)
+                        .withHeader("Content-Type", contentType)
+                        .withBody(body)));
+    }
+
+    @Test
+    @DisplayName("errorBodyDecodesThroughAProfile — bodyAs(Class, profile) decodes a valid error body and fails"
+            + " with a JsonCodecException cause on a truncated one")
+    void errorBodyDecodesThroughAProfile(Vertx vertx) throws Exception {
+        // GIVEN a response whose body is a valid error object
+        stubFailure("application/json", "{\"code\":\"E1\"}");
+        RestClientResponseException valid = failureOf(vertx);
+
+        // WHEN it is decoded through a profile THEN the error is returned
+        assertThat(valid.bodyAs(Err.class, PROFILE)).isEqualTo(new Err("E1"));
+
+        // GIVEN a response whose body is truncated
+        stubFailure("application/json", "{\"code\":");
+        RestClientResponseException truncated = failureOf(vertx);
+
+        // WHEN it is decoded through a profile THEN RestClientException carries the neutral cause
+        assertThatThrownBy(() -> truncated.bodyAs(Err.class, PROFILE))
+                .isInstanceOf(RestClientException.class)
+                .hasCauseInstanceOf(JsonCodecException.class);
+    }
+
+    @Test
+    @DisplayName("problemDetailDecodesThroughAProfile — problemDetail decodes problem+json and is empty on a"
+            + " truncated body or another content type")
+    void problemDetailDecodesThroughAProfile(Vertx vertx) throws Exception {
+        // GIVEN a problem+json response with a valid body
+        stubFailure("application/problem+json", "{\"title\":\"t\"}");
+        // WHEN the problem detail is decoded through a profile THEN it is returned
+        assertThat(failureOf(vertx).problemDetail(Problem.class, PROFILE)).contains(new Problem("t"));
+
+        // GIVEN a problem+json response with a truncated body
+        stubFailure("application/problem+json", "{\"title\":");
+        // WHEN decoded THEN the result is empty
+        assertThat(failureOf(vertx).problemDetail(Problem.class, PROFILE)).isEmpty();
+
+        // GIVEN a valid body with another content type
+        stubFailure("application/json", "{\"title\":\"t\"}");
+        // WHEN decoded THEN the result is empty
+        assertThat(failureOf(vertx).problemDetail(Problem.class, PROFILE)).isEmpty();
     }
 }

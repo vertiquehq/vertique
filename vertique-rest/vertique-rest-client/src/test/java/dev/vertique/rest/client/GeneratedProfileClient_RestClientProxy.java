@@ -11,7 +11,7 @@ import java.util.Map;
  *
  * <p>Placed on the test classpath so {@link RestClientBuilder} selects it over the JDK dynamic
  * proxy. The constructor signature matches what {@link RestClientBuilder} expects via
- * {@link dev.vertique.core.util.GeneratedCompanions}: {@code (RestClientDispatcher,
+ * {@link dev.vertique.core.codegen.GeneratedCompanions}: {@code (RestClientDispatcher,
  * BeanParamAccessorRegistry, Map)}.
  */
 public final class GeneratedProfileClient_RestClientProxy implements GeneratedProfileClient {

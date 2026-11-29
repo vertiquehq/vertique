@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 /**
  * End-to-end test of {@link TypeResolver#resolveTypeArgument} against the real APT model. Verifies
  * that array type arguments (e.g., {@code Handler<byte[]>}) are returned, mirroring the behavior
- * of the runtime sibling {@link dev.vertique.core.util.TypeResolver#resolveTypeArgument}.
+ * of the runtime sibling {@link dev.vertique.core.reflect.TypeResolver#resolveTypeArgument}.
  */
 class TypeResolverAptTest {
 

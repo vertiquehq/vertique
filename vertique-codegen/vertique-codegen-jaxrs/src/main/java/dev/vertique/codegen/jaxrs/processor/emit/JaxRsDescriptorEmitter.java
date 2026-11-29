@@ -587,7 +587,7 @@ public final class JaxRsDescriptorEmitter {
      * with all fields populated.
      *
      * <p>The {@code genericType} slot is built by {@link GenericTypeExpressions}: the parameter's
-     * {@code Class} for a type without type arguments, an anonymous Jackson {@code TypeReference}
+     * {@code Class} for a type without type arguments, an anonymous {@code TypeRef}
      * literal for a parameterized type, and a startup reflection lookup for a type that mentions a type
      * variable. It is {@code null} for a source whose contract carries no generic type.
      *
@@ -643,8 +643,8 @@ public final class JaxRsDescriptorEmitter {
             cb.add("null, ");
         }
 
-        // genericType — the declared type, as GenericTypeExpressions builds it (a Class, a Jackson
-        // TypeReference literal, or a startup lookup); null for a source whose contract carries none.
+        // genericType — the declared type, as GenericTypeExpressions builds it (a Class, a
+        // TypeRef literal, or a startup lookup); null for a source whose contract carries none.
         CodeBlock genericTypeExpr = genericTypes.of(
                 pc,
                 descriptorClass.packageName(),

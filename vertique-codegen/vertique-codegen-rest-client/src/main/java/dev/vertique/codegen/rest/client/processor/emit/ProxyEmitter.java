@@ -58,7 +58,7 @@ import javax.lang.model.type.TypeMirror;
  * (e.g. {@code Outer.Inner} → {@code Outer_Inner_RestClientProxy}).
  *
  * <p>This policy is mandatory for runtime discovery: {@link dev.vertique.rest.client.RestClientBuilder}
- * locates the proxy via {@link dev.vertique.core.util.GeneratedNames#companionFqn}, which also uses
+ * locates the proxy via {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}, which also uses
  * the origin package and {@code $}-to-{@code _} flattening. Emitting into an override package or
  * using {@code getSimpleName()} for nested interfaces would cause a {@code ClassNotFoundException}
  * at runtime and a silent fallback to the JDK reflective proxy.

@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.openapi.docs.metadata;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.response.ResponseProducerBinding;
 import dev.vertique.rest.jaxrs.publication.ResponseShape;
 import io.vertx.core.Future;

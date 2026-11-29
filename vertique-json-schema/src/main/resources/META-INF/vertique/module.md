@@ -364,10 +364,20 @@ swapped out — **or** when the mapper's own reflective introspection still repo
 other way: a profile module's `SimpleModule.addDeserializer(...)`, or a `BeanDeserializerModifier`
 wrapper, carries no class-level annotation to detect, so an application DTO shaped this way is still
 bean-like and still has a field walk this refusal protects. A type with no settable property at all —
-a scalar, container, node, or Vert.x-style opaque wrapper such as `JsonObject`, `JsonArray`, or
-`Buffer`, none of which ever had bean properties to begin with — is instead described as accepting any
-JSON value, exactly like `Object.class`/`JsonNode.class`, both at the root and nested as a member;
-there is no field walk such a refusal could be protecting there. The `io.vertx.*` package is excluded
+a scalar, container, node, or Vert.x-style opaque wrapper such as `Buffer`, none of which ever had bean
+properties to begin with — is instead described as accepting any JSON value, exactly like
+`Object.class`/`JsonNode.class`, both at the root and nested as a member;
+there is no field walk such a refusal could be protecting there.
+
+**Vert.x `JsonObject` and `JsonArray` are described as the plain JSON they serialize as, in both
+directions.** `io.vertx.core.json.JsonObject` has the schema of `Map<String, Object>` and
+`io.vertx.core.json.JsonArray` the schema of `List<Object>`, at the root and as a member. The generator
+matches them by fully qualified class name (this module has no Vert.x dependency) and delegates to its own
+definition of the plain container, so the shapes are equal by construction. In the output direction this
+replaces the bean description with a `map` or `list` property. In the input direction it replaces "any JSON
+value": the member is an object or an array, and an explicit `null` is refused unless the member is marked
+nullable, as for a `Map` or `List` member. A profile's schema-type override for a wrapper still wins in its
+direction, and every other opaque type, `Buffer` included, still accepts any JSON value. The `io.vertx.*` package is excluded
 from the settable-property check outright: a no-argument getter such as `Buffer#getBytes()` or a
 mutable-collection getter such as `JsonArray#getList()` makes plain reflective introspection report a
 property for these well-known wrapper types even though neither is ever bound as a bean.

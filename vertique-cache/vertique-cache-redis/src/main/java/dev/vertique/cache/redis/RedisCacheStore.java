@@ -3,22 +3,21 @@
 
 package dev.vertique.cache.redis;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.cache.config.CacheConfig;
 import dev.vertique.cache.spi.CacheRegion;
 import dev.vertique.cache.spi.CacheStore;
 import dev.vertique.cache.spi.CacheValueDescriptor;
 import dev.vertique.cache.spi.ResolvedCacheKey;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.json.DefaultJsonProfileRegistry;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.redis.RedisClientRegistry;
 import io.vertx.core.Future;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.redis.client.Response;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -85,22 +84,19 @@ public final class RedisCacheStore implements CacheStore {
         if (!cacheConfig.enabled() || value == null || ttl.isNegative()) {
             return Future.succeededFuture();
         }
-        final String json;
+        final byte[] bytes;
         try {
-            json = mapper(descriptor.jsonProfile()).writeValueAsString(value);
+            bytes = profile(descriptor.jsonProfile()).encodeToBytes(value);
         } catch (Exception failure) {
             return Future.failedFuture(failure);
         }
-        if (json.getBytes(StandardCharsets.UTF_8).length > cacheConfig.maxValueBytes()) {
+        if (bytes.length > cacheConfig.maxValueBytes()) {
             return Future.failedFuture("Redis cache value exceeds maxValueBytes");
         }
         try {
             return (generation(key).compose(token -> {
-                String storageKey = entryKey(key, token);
-                List<String> command = ttl.isZero()
-                        ? List.of(storageKey, json)
-                        : List.of(storageKey, json, "PX", Long.toString(ttlMillis(ttl)));
-                return redis.set(command).mapEmpty();
+                return redis.set(entryKey(key, token), bytes, ttl.isZero() ? 0 : ttlMillis(ttl))
+                        .mapEmpty();
             }));
         } catch (RuntimeException failure) {
             return Future.failedFuture(failure);
@@ -175,13 +171,12 @@ public final class RedisCacheStore implements CacheStore {
     }
 
     private Future<Optional<Object>> decode(Response response, CacheRegion region, CacheValueDescriptor value) {
-        String json = response == null ? null : response.toString();
-        if (json == null || "null".equalsIgnoreCase(json)) {
+        Buffer json = response == null ? null : response.toBuffer();
+        if (json == null || isNullLiteral(json)) {
             return Future.succeededFuture(Optional.empty());
         }
         try {
-            ObjectMapper mapper = mapper(value.jsonProfile());
-            Object decoded = mapper.readValue(json, mapper.constructType(value.type()));
+            Object decoded = profile(value.jsonProfile()).decode(json, value.type());
             return decoded == null
                     ? Future.succeededFuture(Optional.empty())
                     : Future.succeededFuture(Optional.of(decoded));
@@ -190,7 +185,15 @@ public final class RedisCacheStore implements CacheStore {
         }
     }
 
-    private ObjectMapper mapper(String profile) {
-        return Jackson2JsonProfileCodec.objectMapper(profiles.profile(JsonProfileId.of(profile)));
+    private static boolean isNullLiteral(Buffer json) {
+        return json.length() == 4
+                && (json.getByte(0) | 0x20) == 'n'
+                && (json.getByte(1) | 0x20) == 'u'
+                && (json.getByte(2) | 0x20) == 'l'
+                && (json.getByte(3) | 0x20) == 'l';
+    }
+
+    private JsonProfileCodec profile(String profile) {
+        return profiles.profile(JsonProfileId.of(profile));
     }
 }

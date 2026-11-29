@@ -444,6 +444,10 @@ The class-file marker every Vertique annotation processor stamps on what it writ
 top-level and nested type, and each method of an anonymous class it emits inline (annotation
 literals and reflection-free `java.lang.reflect.Type` graphs). Application code does not use it.
 
+The same package holds `GeneratedNames` and `GeneratedCompanions`. Framework modules use them to
+derive the name of the companion class a processor emits for an origin type and to load it.
+Application code does not use them either.
+
 #### Invariants & Gotchas
 
 - It has `CLASS` retention: it is in the class file but not visible through reflection. Bytecode
@@ -453,7 +457,7 @@ literals and reflection-free `java.lang.reflect.Type` graphs). Application code 
 - JaCoCo applies a class-level marker to that class file only, never to its nested or anonymous
   classes. That is why generators mark nested types and anonymous-class methods individually. The
   constructor of an anonymous class cannot be annotated, so one line per anonymous class (an annotation literal, or an empty
-  `new TypeReference<…>() {}`) can still show in a report.
+  `new TypeRef<…>() {}`) can still show in a report.
 - Generators keep emitting `javax.annotation.processing.Generated` as well. It has `SOURCE`
   retention, never reaches the class file, and serves source-level tools only.
 - Generated sources reference the marker, so code that runs a Vertique processor needs
@@ -534,7 +538,7 @@ public surface and application code may use them like any other core type.
   caller's lambda's decision.
 - **`dev.vertique.core.util.Strings`** — pure string helpers shared across modules: `firstNonBlank`
   and the `errorTypeToken` validator.
-- **`dev.vertique.core.util.TypeResolver`** — resolves the concrete type argument bound to a target
+- **`dev.vertique.core.reflect.TypeResolver`** — resolves the concrete type argument bound to a target
   interface (`resolveTypeArgument`) and collects all transitively reachable interfaces
   (`getAllInterfaces`). Type variables forwarded through a parameterized intermediate interface are
   not resolved by `resolveTypeArgument`. `resolveMemberType(context, type)` substitutes the type
@@ -543,7 +547,13 @@ public surface and application code may use them like any other core type.
   forwarded through intermediate supertypes and nested in parameterized, array and wildcard types.
   A variable that no class in the hierarchy binds, or a method's own type variable, stays
   unresolved; the result's `equals`/`hashCode` follow the JDK reflective type contracts.
-- **`dev.vertique.core.util.AnnotationResolver`** — resolves method, class, and parameter
+- **`dev.vertique.core.reflect.TypeRef`** — a literal for a generic type:
+  `new TypeRef<List<Item>>() {}.type()` returns the `java.lang.reflect.Type`, equal to the declared
+  type, and `toString()` returns its type name. The constructor throws `IllegalArgumentException`
+  for a raw subclass or an intermediate class that transforms its type variable (`class
+  ListRef<X> extends TypeRef<List<X>>`); an intermediate such as `abstract class Sub<V> extends
+  TypeRef<V>` passes the argument through. It has no `equals` or `hashCode`.
+- **`dev.vertique.core.reflect.AnnotationResolver`** — resolves method, class, and parameter
   annotations across the superclass chain and interface hierarchy (`resolveMethodAnnotations`,
   `resolveClassAnnotations`, `resolveParameterAnnotations`) and finds composed annotations through
   meta-annotations (`findMetaAnnotation`). Deduplication is by annotation equality, so same-type
@@ -1139,8 +1149,10 @@ public interface JsonProfileCodec {
     Buffer encode(@Nullable Object value);
     String encodeToString(@Nullable Object value);
     void encodeTo(@Nullable Object value, OutputStream out);
+    byte[] encodeToBytes(@Nullable Object value);
     <T> T decode(Buffer json, Type type);
     <T> T decode(String json, Type type);
+    <T> T decode(byte[] json, Type type);
     <T> T convert(@Nullable Object value, Type type);
     <T> Optional<T> unwrap(Class<T> type);
     default List<JsonSchemaTypeOverride> jsonSchemaTypeOverrides();
@@ -1159,6 +1171,10 @@ The contract names no Jackson type. The Jackson 2 implementation is `Jackson2Jso
 `dev.vertique:vertique-json`; build one with `Jackson2JsonProfiles.of(id, mapper)` or extend it. The
 registry refuses any other implementation, naming its id. `decode` rejects content after the value
 whatever the mapper's own setting, and for an `Object` target returns `JsonObject` or `JsonArray`.
+Pick the form by what the caller holds: a caller that already holds or needs a `byte[]` (a Kafka serde,
+a byte-array cache entry) uses `encodeToBytes` and `decode(byte[], Type)`, which produce or read the array in
+place; a caller that holds a `Buffer` uses `encode` and `decode(Buffer, Type)`. `encode` returns a new
+`Buffer` the caller owns, which may hold capacity above its length.
 Failures throw `JsonCodecException` with a fixed message (`JSON encoding failed`, `JSON decoding
 failed`, `JSON conversion failed`) and the Jackson exception as the cause; the cause may quote the
 input, so never return it to a client.
@@ -1298,14 +1314,16 @@ a non-object intermediate segment. `PRESENT` covers any leaf, including a `JsonO
 
 ### `@ConfigMapper`
 
-Dagger `@Qualifier` for overriding the `ObjectMapper` that backs config parsing. Bind an
-`@ConfigMapper ObjectMapper` anywhere in the application component; the config module reads it
-optionally and re-layers the framework's mandatory modules and lenient policy over it before first
-use.
+Dagger `@Qualifier` for overriding the `JsonProfileCodec` whose mapper backs config parsing. Bind a
+`@ConfigMapper JsonProfileCodec` anywhere in the application component; the config module reads it
+optionally and re-layers the framework's mandatory modules and lenient policy over the profile's
+mapper before first use.
 
 The seam is entirely optional — an application that binds nothing gets the framework's lenient
-default. Because the framework finalizes the supplied mapper in place, do not share that instance
-concurrently for any other purpose.
+default. Because the framework finalizes the profile's mapper in place, the config profile is
+dedicated to configuration: do not also register it as an application profile or share it for any
+other purpose. A leftover `@ConfigMapper ObjectMapper` binding fails the parser's provision with a
+message naming `Jackson2JsonProfiles.of(id, mapper)`.
 
 ### `ConfigSecret`
 

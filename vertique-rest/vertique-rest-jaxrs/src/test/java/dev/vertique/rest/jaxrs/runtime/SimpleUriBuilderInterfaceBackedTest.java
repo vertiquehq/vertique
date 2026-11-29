@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
  * {@code path(Method)} all called {@code resource.getAnnotation(Path.class)} directly, which
  * returns {@code null} for a concrete implementation that carries no direct {@code @Path} but
  * implements an interface that does. After the fix they use
- * {@link dev.vertique.core.util.AnnotationResolver} so the interface-declared path is found.
+ * {@link dev.vertique.core.reflect.AnnotationResolver} so the interface-declared path is found.
  */
 class SimpleUriBuilderInterfaceBackedTest {
 

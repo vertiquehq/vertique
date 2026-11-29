@@ -23,11 +23,13 @@ final class ProgrammaticCacheTestFixtures {
         int putCalls;
         Duration lastTtl;
         ResolvedCacheKey lastKey;
+        CacheValueDescriptor lastDescriptor;
 
         @Override
         public Future<Optional<Object>> get(ResolvedCacheKey key, CacheValueDescriptor value) {
             getCalls++;
             lastKey = key;
+            lastDescriptor = value;
             return Future.succeededFuture(Optional.ofNullable(values.get(key.canonical())));
         }
 
@@ -35,6 +37,7 @@ final class ProgrammaticCacheTestFixtures {
         public Future<Void> put(ResolvedCacheKey key, CacheValueDescriptor descriptor, Object value, Duration ttl) {
             putCalls++;
             lastKey = key;
+            lastDescriptor = descriptor;
             lastTtl = ttl;
             values.put(key.canonical(), value);
             return Future.succeededFuture();

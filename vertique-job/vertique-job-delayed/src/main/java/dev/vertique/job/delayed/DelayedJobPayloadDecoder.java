@@ -4,7 +4,6 @@
 package dev.vertique.job.delayed;
 
 import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import java.lang.reflect.Type;
 import java.util.Map;
 
@@ -39,7 +38,7 @@ final class DelayedJobPayloadDecoder {
      * @param stored the stored payload, or {@code null}
      * @return the converted payload, or {@code null}
      * @throws IllegalArgumentException if the payload cannot be converted. The message names only the
-     *                                  type: Jackson's own message quotes the value, and this one
+     *                                  type: the codec's own message can quote the value, and this one
      *                                  reaches error columns and logs
      */
     Object decode(String address, Object stored) {
@@ -48,8 +47,7 @@ final class DelayedJobPayloadDecoder {
             return stored;
         }
         try {
-            var mapper = Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
-            return mapper.convertValue(stored, mapper.constructType(type));
+            return VertiqueJson.codec().convert(stored, type);
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("Job payload cannot be decoded to " + type.getTypeName());
         }

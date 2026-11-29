@@ -17,6 +17,9 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.jaxrs.routing.JaxRsOperationDescriptor;
 import dev.vertique.rest.jaxrs.routing.ParamDescriptor;
@@ -482,7 +485,7 @@ class BoundRequestTest {
     /**
      * Builds a {@link RoutingContext} mock carrying {@code rawBody} as an
      * {@code application/json} body <em>and</em> stashing {@code profileMapper} under
-     * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER}, so {@link DefaultBoundRequest} routes the
+     * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE}, so {@link DefaultBoundRequest} routes the
      * first parse through the supplied profile mapper rather than the default Vert.x path.
      *
      * @param rawBody       the raw request body bytes
@@ -498,7 +501,8 @@ class BoundRequestTest {
         when(request.headers()).thenReturn(MultiMap.caseInsensitiveMultiMap());
         when(request.cookies()).thenReturn(Set.of());
         when(request.getHeader("Content-Type")).thenReturn("application/json");
-        when(ctx.<ObjectMapper>get(BoundRequest.KEY_RESOLVED_BODY_MAPPER)).thenReturn(profileMapper);
+        when(ctx.<JsonProfileCodec>get(BoundRequest.KEY_RESOLVED_BODY_PROFILE))
+                .thenReturn(Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
         RequestBody body = realRequestBody(rawBody);
         when(ctx.body()).thenReturn(body);
         return ctx;

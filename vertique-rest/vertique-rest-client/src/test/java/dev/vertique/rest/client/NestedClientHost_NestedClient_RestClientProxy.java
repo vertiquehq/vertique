@@ -11,7 +11,7 @@ import java.util.Map;
  * {@link NestedClientHost.NestedClient} interface.
  *
  * <p>Its name uses the flattened {@code Outer_Inner} form matching
- * {@link dev.vertique.core.util.GeneratedNames#companionFqn} for
+ * {@link dev.vertique.core.codegen.GeneratedNames#companionFqn} for
  * {@code NestedClientHost$NestedClient}. {@link RestClientBuilder} selects this class only if it
  * derives the lookup name via {@code GeneratedNames.companionFqn} (replacing {@code $} with
  * {@code _}); a regression to {@code clientInterface.getName() + suffix} would yield

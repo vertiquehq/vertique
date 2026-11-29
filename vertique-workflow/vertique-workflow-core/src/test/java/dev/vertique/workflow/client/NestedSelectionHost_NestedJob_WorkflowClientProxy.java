@@ -11,7 +11,7 @@ import io.vertx.core.Future;
 /**
  * Hand-written stand-in for the generated companion of the nested
  * {@link NestedSelectionHost.NestedJob} contract. Its name uses the flattened {@code Outer_Inner}
- * form (matching {@link dev.vertique.core.util.GeneratedNames#companionFqn}), so the factory only
+ * form (matching {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}), so the factory only
  * selects it if it derives the lookup name via {@code GeneratedNames.companionFqn} rather than
  * {@code Class.getName() + suffix} (which would yield {@code Outer$Inner...} and miss this class).
  */

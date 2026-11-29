@@ -12,6 +12,8 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.core.RestValidationException;
 import dev.vertique.rest.core.config.JaxRsConfig;
@@ -41,7 +43,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 /**
  * Proves the {@code openapi-contract} validation gate honors the JSON-profile request-body FIRST PARSE
  * contract: when a resolved JSON profile mapper is
- * stashed on the {@link RoutingContext} under {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} (as the
+ * stashed on the {@link RoutingContext} under {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} (as the
  * production {@code JaxRsRouteRegistrar} does for ALL strategies ahead of the gate), the
  * {@code openapi-contract} gate must trigger the profile mapper's strict first parse <em>before</em>
  * running OpenAPI schema validation, so a body the strict profile rejects fails with a {@code 400}
@@ -58,7 +60,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
  *
  * <p><strong>given / when / then.</strong> <em>given</em> an {@code openapi-contract} gate whose
  * routing context carries a strict profile mapper (with {@code STRICT_DUPLICATE_DETECTION}) under
- * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER}, and a body {@code {"name":"a","name":"b"}} that the
+ * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE}, and a body {@code {"name":"a","name":"b"}} that the
  * strict profile mapper REJECTS (duplicate key) but Vert.x — and the OpenAPI schema, which sees the
  * last-wins {@code name:"b"} — would ACCEPT; <em>when</em> the body is POSTed under the
  * {@code openapi-contract} strategy; <em>then</em> the response is {@code 400} (the profile
@@ -66,7 +68,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * carries the static, value-free profile rejection message — never the duplicate-key request value.
  *
  * <p>The gate is installed after {@code BodyHandler} exactly as the production router places it
- * (body-read-once). The {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} stash handler is installed ahead
+ * (body-read-once). The {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} stash handler is installed ahead
  * of the gate, mirroring {@code JaxRsRouteRegistrar}, which installs that stash unconditionally for
  * every validation strategy.
  *
@@ -131,7 +133,9 @@ public class ProfiledBodyParseUnderOpenApiContractGateIT {
                 // BEFORE the validation gate, unconditionally for every strategy. The openapi-contract gate
                 // must honor it by first-parsing the body through the profile mapper.
                 .handler(rc -> {
-                    rc.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, profileMapper);
+                    rc.put(
+                            BoundRequest.KEY_RESOLVED_BODY_PROFILE,
+                            Jackson2JsonProfiles.of(JsonProfileId.of("route"), profileMapper));
                     rc.next();
                 })
                 .handler(gate)

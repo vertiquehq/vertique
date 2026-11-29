@@ -5,6 +5,7 @@ package dev.vertique.rest.jaxrs;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.input.InputFieldNameResolver;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.core.validation.ParameterViolation;
@@ -71,13 +72,13 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
     private final ParamConversionResolver paramConversionResolver;
 
     /**
-     * Effective request-body {@link ObjectMapper} resolved once at router-build time for this method
+     * Effective request-body {@link JsonProfileCodec} resolved once at router-build time for this method
      * or {@code null} when the effective JSON profile is {@code vertx} (the default).
      * When non-null it is stashed on the {@link RoutingContext} under
-     * {@link BoundRequest#KEY_RESOLVED_BODY_MAPPER} so the binding/materialization layers can use the
-     * selected profile mapper; when {@code null} the existing default body path runs unchanged.
+     * {@link BoundRequest#KEY_RESOLVED_BODY_PROFILE} so the binding/materialization layers can use the
+     * selected profile; when {@code null} the existing default body path runs unchanged.
      */
-    private final @Nullable ObjectMapper resolvedBodyMapper;
+    private final @Nullable JsonProfileCodec resolvedBodyProfile;
 
     /**
      * The route's wire &rarr; Java property-name projection for its bodies, handed to
@@ -115,7 +116,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * @param objectProcessor       optional input object processor for canonicalization and sanitization;
      *                              {@code null} when {@code SanitizationModule} is not included —
      *                              input processing is skipped
-     * @param resolvedBodyMapper    effective request-body {@link ObjectMapper} resolved once at
+     * @param resolvedBodyProfile   effective request-body {@link JsonProfileCodec} resolved once at
      *                              router-build time for this method; {@code null} when
      *                              the effective JSON profile is {@code vertx} (the default), in which
      *                              case the existing default body path runs unchanged
@@ -132,7 +133,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             List<RequestBodyDecoder> decoders,
             @Nullable BeanValidator beanValidator,
             @Nullable InputObjectProcessor objectProcessor,
-            @Nullable ObjectMapper resolvedBodyMapper,
+            @Nullable JsonProfileCodec resolvedBodyProfile,
             ParamConversionResolver paramConversionResolver) {
         this(
                 meta,
@@ -143,9 +144,9 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
                 decoders,
                 beanValidator,
                 objectProcessor,
-                resolvedBodyMapper,
+                resolvedBodyProfile,
                 paramConversionResolver,
-                JacksonFieldNameResolver.forRoute(resolvedBodyMapper));
+                JacksonFieldNameResolver.forRoute(bodyMapper(resolvedBodyProfile)));
     }
 
     /**
@@ -161,12 +162,12 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * @param decoders              priority-sorted list of request body decoders
      * @param beanValidator         optional Bean Validation implementation; {@code null} skips validation
      * @param objectProcessor       optional input object processor; {@code null} skips input processing
-     * @param resolvedBodyMapper    effective request-body mapper, or {@code null} when the
-     *                              route's profile resolved to the process codec's own mapper
+     * @param resolvedBodyProfile   effective request-body profile, or {@code null} when the
+     *                              route's profile resolved to the process codec's own profile
      * @param paramConversionResolver the framework parameter-conversion resolver; must not be {@code null}
      * @param bodyNameResolver      the wire &rarr; Java property-name projection for this route's OBJECT
-     *                              bodies; must be built from {@code resolvedBodyMapper} (or
-     *                              the process codec's mapper when it is {@code null}), because that
+     *                              bodies; must be built from {@code resolvedBodyProfile} (or
+     *                              the process profile when it is {@code null}), because that
      *                              is the mapper whose naming decides which declared policies apply
      */
     public ResourceMethodInvoker(
@@ -178,7 +179,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             List<RequestBodyDecoder> decoders,
             @Nullable BeanValidator beanValidator,
             @Nullable InputObjectProcessor objectProcessor,
-            @Nullable ObjectMapper resolvedBodyMapper,
+            @Nullable JsonProfileCodec resolvedBodyProfile,
             ParamConversionResolver paramConversionResolver,
             InputFieldNameResolver bodyNameResolver) {
         this(
@@ -190,7 +191,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
                 decoders,
                 beanValidator,
                 objectProcessor,
-                resolvedBodyMapper,
+                resolvedBodyProfile,
                 paramConversionResolver,
                 bodyNameResolver,
                 ResourceMethodMetaToDescriptorAdapter.adapt(meta, null));
@@ -203,7 +204,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * instance.
      *
      * <p><strong>The body-name resolver must have been built from the mapper this constructor uses for
-     * the projection</strong>: {@code resolvedBodyMapper}, or the process codec's mapper when that is
+     * the projection</strong>: the mapper of {@code resolvedBodyProfile}, or of the process profile when that is
      * {@code null}. A resolver built from another mapper cannot be detected here. The projection only decides
      * whether a segment can be confirmed against the document, so a resolver that does not match the
      * mapper makes pointers shorter than the violated location, up to {@code ""}; it never rewrites a
@@ -217,8 +218,8 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * @param decoders              priority-sorted list of request body decoders
      * @param beanValidator         optional Bean Validation implementation; {@code null} skips validation
      * @param objectProcessor       optional input object processor; {@code null} skips input processing
-     * @param resolvedBodyMapper    effective request-body mapper, or {@code null} when the route's
-     *                              profile resolved to the process codec's own mapper
+     * @param resolvedBodyProfile   effective request-body profile, or {@code null} when the route's
+     *                              profile resolved to the process codec's own profile
      * @param paramConversionResolver the framework parameter-conversion resolver; must not be {@code null}
      * @param bodyNameResolver      the wire &rarr; Java property-name projection for this route's OBJECT
      *                              bodies
@@ -235,7 +236,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             List<RequestBodyDecoder> decoders,
             @Nullable BeanValidator beanValidator,
             @Nullable InputObjectProcessor objectProcessor,
-            @Nullable ObjectMapper resolvedBodyMapper,
+            @Nullable JsonProfileCodec resolvedBodyProfile,
             ParamConversionResolver paramConversionResolver,
             InputFieldNameResolver bodyNameResolver,
             JaxRsOperationDescriptor descriptor) {
@@ -248,13 +249,11 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
                 decoders,
                 beanValidator,
                 objectProcessor,
-                resolvedBodyMapper,
+                resolvedBodyProfile,
                 paramConversionResolver,
                 bodyNameResolver,
                 descriptor,
-                resolvedBodyMapper != null
-                        ? resolvedBodyMapper
-                        : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()));
+                bodyMapper(resolvedBodyProfile));
     }
 
     /**
@@ -268,8 +267,8 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * @param decoders              priority-sorted list of request body decoders
      * @param beanValidator         optional Bean Validation implementation; {@code null} skips validation
      * @param objectProcessor       optional input object processor; {@code null} skips input processing
-     * @param resolvedBodyMapper    effective request-body mapper, or {@code null} when the route's
-     *                              profile resolved to the process codec's own mapper
+     * @param resolvedBodyProfile   effective request-body profile, or {@code null} when the route's
+     *                              profile resolved to the process codec's own profile
      * @param paramConversionResolver the framework parameter-conversion resolver; must not be {@code null}
      * @param bodyNameResolver      the wire &rarr; Java property-name projection for this route's OBJECT
      *                              bodies
@@ -288,7 +287,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             List<RequestBodyDecoder> decoders,
             @Nullable BeanValidator beanValidator,
             @Nullable InputObjectProcessor objectProcessor,
-            @Nullable ObjectMapper resolvedBodyMapper,
+            @Nullable JsonProfileCodec resolvedBodyProfile,
             ParamConversionResolver paramConversionResolver,
             InputFieldNameResolver bodyNameResolver,
             JaxRsOperationDescriptor descriptor,
@@ -297,7 +296,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
         this.errorPipeline = errorPipeline;
         this.responsePipeline = responsePipeline;
         this.beanValidator = beanValidator;
-        this.resolvedBodyMapper = resolvedBodyMapper;
+        this.resolvedBodyProfile = resolvedBodyProfile;
         this.bodyNameResolver = bodyNameResolver;
         this.projectionMapper = projectionMapper;
         this.paramConversionResolver = paramConversionResolver;
@@ -325,7 +324,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
     }
 
     /**
-     * Backward-compatible constructor that omits the resolved request-body mapper (defaults to
+     * Backward-compatible constructor that omits the resolved request-body profile (defaults to
      * {@code null}, i.e. the {@code vertx} default body path). Existing call sites that have not yet
      * been migrated to pass it continue to compile.
      *
@@ -376,7 +375,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
      * @param decoders              priority-sorted list of request body decoders
      * @param beanValidator         optional Bean Validation implementation; {@code null} skips validation
      * @param objectProcessor       optional input object processor; {@code null} skips input processing
-     * @param resolvedBodyMapper    effective request-body mapper, or {@code null} for the
+     * @param resolvedBodyProfile   effective request-body profile, or {@code null} for the
      *                              {@code vertx} default
      */
     public ResourceMethodInvoker(
@@ -388,7 +387,7 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             List<RequestBodyDecoder> decoders,
             @Nullable BeanValidator beanValidator,
             @Nullable InputObjectProcessor objectProcessor,
-            @Nullable ObjectMapper resolvedBodyMapper) {
+            @Nullable JsonProfileCodec resolvedBodyProfile) {
         this(
                 meta,
                 interceptors,
@@ -398,8 +397,16 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
                 decoders,
                 beanValidator,
                 objectProcessor,
-                resolvedBodyMapper,
+                resolvedBodyProfile,
                 dev.vertique.rest.jaxrs.convert.ConversionContexts.defaultResolver());
+    }
+
+    /**
+     * The mapper the route's bodies are introspected through: the resolved profile's, or the process
+     * profile's when the route resolved to it.
+     */
+    private static ObjectMapper bodyMapper(@Nullable JsonProfileCodec profile) {
+        return Jackson2JsonProfileCodec.objectMapper(profile != null ? profile : VertiqueJson.codec());
     }
 
     /**
@@ -456,17 +463,17 @@ public class ResourceMethodInvoker implements Handler<RoutingContext> {
             final ResourceExecutionPlan plan = meta.executionPlan();
             final GeneratedJaxRsSupport support = generatedSupport;
 
-            // The resolved request-body profile mapper (when a profile other than the process codec's
+            // The resolved request-body profile (when a profile other than the process codec's
             // applies
             // to this method) is stashed on the RoutingContext by a per-route handler installed AHEAD of
             // the validation gate in JaxRsRouteRegistrar — not here — so the gate's own body bind (which
             // runs before this invoker under the default web-validation strategy) reads it too and the
-            // profile mapper owns the FIRST PARSE on every body path. As a defensive backstop for any
+            // profile owns the FIRST PARSE on every body path. As a defensive backstop for any
             // dispatch path that reaches the invoker without that pre-gate handler having run, ensure the
-            // mapper is present before the bound request is built or read below. Absent key == vertx
+            // profile is present before the bound request is built or read below. Absent key == vertx
             // default.
-            if (resolvedBodyMapper != null && ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER) == null) {
-                ctx.put(BoundRequest.KEY_RESOLVED_BODY_MAPPER, resolvedBodyMapper);
+            if (resolvedBodyProfile != null && ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE) == null) {
+                ctx.put(BoundRequest.KEY_RESOLVED_BODY_PROFILE, resolvedBodyProfile);
             }
 
             // Bind the request once and stash it so the generated path's deserializeBody can

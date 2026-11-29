@@ -215,10 +215,10 @@ class RequestBodyProfileResolverTest {
                 methodAnnotations(ClassAnnotatedResource.class, "methodOverride"),
                 classAnnotations(ClassAnnotatedResource.class));
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("method-profile"))),
+                registry.profile(JsonProfileId.of("method-profile")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 methodWins, configWith("config-profile"), noGlobal, registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "method @JsonProfile must win");
 
         // 2. With no method annotation, the class annotation wins over config.
@@ -228,10 +228,10 @@ class RequestBodyProfileResolverTest {
                 methodAnnotations(ClassAnnotatedResource.class, "inheritsClass"),
                 classAnnotations(ClassAnnotatedResource.class));
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("class-profile"))),
+                registry.profile(JsonProfileId.of("class-profile")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 classWins, configWith("config-profile"), noGlobal, registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "class @JsonProfile must win when method has none");
 
         // 3. With no method or class annotation, config wins over the floor.
@@ -241,17 +241,17 @@ class RequestBodyProfileResolverTest {
                 methodAnnotations(UnannotatedResource.class, "plain"),
                 classAnnotations(UnannotatedResource.class));
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("config-profile"))),
+                registry.profile(JsonProfileId.of("config-profile")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 configWins, configWith("config-profile"), noGlobal, registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "jaxrs.jsonProfile must win when no annotation present");
 
         // 4. With nothing set anywhere, the effective id is the vertique floor -> that profile's mapper.
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
+                registry.profile(JsonProfileId.of("vertique")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(configWins, configWith(null), noGlobal, registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "the vertique floor must resolve to the vertique profile's mapper");
     }
 
@@ -269,7 +269,7 @@ class RequestBodyProfileResolverTest {
                 JsonProfileConfigurationException.class,
                 () -> RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 meta, configWith("not-registered"), JsonConfig.defaults(), registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "an unknown configured profile must fail fast at resolution");
     }
 
@@ -287,7 +287,7 @@ class RequestBodyProfileResolverTest {
                 JsonProfileConfigurationException.class,
                 () -> RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 meta, configWith(null), JsonConfig.defaults(), registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "an unknown annotated profile must fail fast at resolution");
     }
 
@@ -306,17 +306,17 @@ class RequestBodyProfileResolverTest {
         // "system" resolves the registry's system mapper, which in this unbooted harness (nothing
         // installed as the process codec) is NOT the process mapper and so is returned, not nulled.
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
+                registry.profile(JsonProfileId.of("vertique")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(meta, configWith(null), noGlobal, registry)
-                        .stashMapper());
+                        .stashProfile());
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
+                registry.profile(JsonProfileId.of("vertique")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(meta, configWith("  "), noGlobal, registry)
-                        .stashMapper());
+                        .stashProfile());
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.SYSTEM)),
+                registry.profile(JsonProfileId.SYSTEM),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(meta, configWith("system"), noGlobal, registry)
-                        .stashMapper());
+                        .stashProfile());
     }
 
     // --- Tests: new tiers (jaxrs.jsonProfile + json.jsonProfile) ---
@@ -334,15 +334,12 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(ClassAnnotatedResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith("config-profile"), globalWith("global-profile"), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the method annotation id "method-profile" wins
-        assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("method-profile"))),
-                resolved,
-                "method annotation must win");
+        assertSame(registry.profile(JsonProfileId.of("method-profile")), resolved, "method annotation must win");
     }
 
     @Test
@@ -357,15 +354,12 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(ClassAnnotatedResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith("config-profile"), globalWith("global-profile"), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the class annotation id "class-profile" wins
-        assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("class-profile"))),
-                resolved,
-                "class annotation must win");
+        assertSame(registry.profile(JsonProfileId.of("class-profile")), resolved, "class annotation must win");
     }
 
     @Test
@@ -380,15 +374,12 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(UnannotatedResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith("config-profile"), globalWith("global-profile"), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the jaxrs.jsonProfile id "config-profile" wins
-        assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("config-profile"))),
-                resolved,
-                "jaxrs.jsonProfile must win");
+        assertSame(registry.profile(JsonProfileId.of("config-profile")), resolved, "jaxrs.jsonProfile must win");
     }
 
     @Test
@@ -403,15 +394,12 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(UnannotatedResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith(null), globalWith("global-profile"), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the json.jsonProfile id "global-profile" applies (the resolver must not ignore the global tier)
-        assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("global-profile"))),
-                resolved,
-                "json.jsonProfile must apply");
+        assertSame(registry.profile(JsonProfileId.of("global-profile")), resolved, "json.jsonProfile must apply");
     }
 
     @Test
@@ -427,10 +415,10 @@ class RequestBodyProfileResolverTest {
 
         // when resolved, then the vertique floor resolves that profile's mapper
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
+                registry.profile(JsonProfileId.of("vertique")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 meta, configWith(null), JsonConfig.defaults(), registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "the vertique floor must resolve the vertique profile's mapper");
     }
 
@@ -472,10 +460,10 @@ class RequestBodyProfileResolverTest {
                 // (a) nothing configured anywhere, the process codec still on its raw delegate: the
                 // tail is the vertique floor's mapper, not a null "no override".
                 () -> assertSame(
-                        Jackson2JsonProfileCodec.objectMapper(registry.profile(vertique)),
+                        registry.profile(vertique),
                         RequestBodyProfileResolver.resolveRequestBodyProfile(
                                         meta, configWith(null), JsonConfig.defaults(), registry)
-                                .stashMapper(),
+                                .stashProfile(),
                         "(a) with nothing configured the tail must be the vertique floor's mapper"),
                 // (b) explicit json.jsonProfile=system while the registry's system mapper IS the
                 // process codec's mapper: the resolved instance is the process mapper, so the sentinel
@@ -487,7 +475,7 @@ class RequestBodyProfileResolverTest {
                     assertNull(
                             RequestBodyProfileResolver.resolveRequestBodyProfile(
                                             meta, configWith(null), new JsonConfig("system", null), registry)
-                                    .stashMapper(),
+                                    .stashProfile(),
                             "(b) an explicit system selection whose mapper is the installed process mapper"
                                     + " must be null");
                 },
@@ -499,10 +487,10 @@ class RequestBodyProfileResolverTest {
                     VertiqueJson.install(Jackson2JsonProfiles.of(
                             vertique, Jackson2JsonProfileCodec.objectMapper(registry.profile(vertique))));
                     assertSame(
-                            Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.SYSTEM)),
+                            registry.profile(JsonProfileId.SYSTEM),
                             RequestBodyProfileResolver.resolveRequestBodyProfile(
                                             meta, configWith(null), new JsonConfig("system", "vertique"), registry)
-                                    .stashMapper(),
+                                    .stashProfile(),
                             "(c) an explicit system selection must resolve the registry's system mapper when"
                                     + " the process codec runs another profile");
                 });
@@ -618,13 +606,13 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(BlankMethodOverClassResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith(null), JsonConfig.defaults(), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the blank method annotation is treated as absent and the class profile applies
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("class-profile"))),
+                registry.profile(JsonProfileId.of("class-profile")),
                 resolved,
                 "blank method @JsonProfile must fall through to the class profile, not mask it");
     }
@@ -642,10 +630,10 @@ class RequestBodyProfileResolverTest {
 
         // when resolved, then the vertique floor's mapper comes back with no exception thrown
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
+                registry.profile(JsonProfileId.of("vertique")),
                 RequestBodyProfileResolver.resolveRequestBodyProfile(
                                 meta, configWith(null), JsonConfig.defaults(), registry)
-                        .stashMapper(),
+                        .stashProfile(),
                 "blank @JsonProfile must fall through to the vertique floor, not crash on JsonProfileId.of(\"\")");
     }
 
@@ -661,13 +649,13 @@ class RequestBodyProfileResolverTest {
                 classAnnotations(BlankMethodOnlyResource.class));
 
         // when resolved
-        ObjectMapper resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
+        JsonProfileCodec resolved = RequestBodyProfileResolver.resolveRequestBodyProfile(
                         meta, configWith("config-profile"), JsonConfig.defaults(), registry)
-                .stashMapper();
+                .stashProfile();
 
         // then the blank method annotation is absent and the jaxrs default applies
         assertSame(
-                Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("config-profile"))),
+                registry.profile(JsonProfileId.of("config-profile")),
                 resolved,
                 "blank method @JsonProfile must fall through to the jaxrs.jsonProfile default");
     }

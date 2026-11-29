@@ -17,7 +17,7 @@ import io.vertx.core.Future;
  *
  * <p>The nested {@link NestedJob} contract's generated companion is named
  * {@code NestedSelectionHost_NestedJob_WorkflowClientProxy} (using {@code _} as the separator),
- * which matches what {@link dev.vertique.core.util.GeneratedNames#companionFqn} produces. A
+ * which matches what {@link dev.vertique.core.codegen.GeneratedNames#companionFqn} produces. A
  * regression to {@code Class.getName() + suffix} would yield
  * {@code NestedSelectionHost$NestedJob_WorkflowClientProxy} and would miss the stand-in, silently
  * falling back to a JDK proxy instead.

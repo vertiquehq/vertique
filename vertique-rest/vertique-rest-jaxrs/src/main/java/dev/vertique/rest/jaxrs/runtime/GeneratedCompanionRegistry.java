@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs.runtime;
 
-import dev.vertique.core.util.GeneratedNames;
+import dev.vertique.core.codegen.GeneratedNames;
 import java.util.Optional;
 
 /**

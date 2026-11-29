@@ -12,7 +12,7 @@ import jakarta.ws.rs.GET;
  *
  * <p>The nested interface {@link NestedClient} has a hand-written stand-in proxy named
  * {@code NestedClientHost_NestedClient_RestClientProxy} (matching what
- * {@link dev.vertique.core.util.GeneratedNames#companionFqn} produces for
+ * {@link dev.vertique.core.codegen.GeneratedNames#companionFqn} produces for
  * {@code NestedClientHost$NestedClient}). The builder must select it over the JDK dynamic
  * proxy, proving the name derivation uses {@code $}-to-{@code _} flattening.
  */

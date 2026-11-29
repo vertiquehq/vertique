@@ -4,11 +4,14 @@
 package dev.vertique.config.parser;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
@@ -18,9 +21,14 @@ import dagger.Module;
 import dagger.Provides;
 import dev.vertique.core.config.ConfigMapper;
 import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfileCodec;
+import dev.vertique.json.Jackson2JsonProfiles;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
 import java.io.IOException;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -33,7 +41,7 @@ import org.junit.jupiter.api.Test;
  *       {@link DefaultConfigParser} over the lenient default — and parses a fixture exactly as the
  *       direct lenient parser does;
  *   <li><strong>override</strong> — a second {@code @Component} that also installs an
- *       {@link OverrideModule} binding {@code @Provides @ConfigMapper ObjectMapper} resolves exactly
+ *       {@link OverrideModule} binding {@code @Provides @ConfigMapper JsonProfileCodec} resolves exactly
  *       one {@link ConfigParser} binding (no duplicate-binding error) and the app-specific override
  *       module is in effect.
  * </ul>
@@ -101,10 +109,12 @@ class ConfigParsingModuleSeamTest {
     static final class OverrideModule {
         @Provides
         @ConfigMapper
-        static ObjectMapper configMapper() {
+        static JsonProfileCodec configMapper() {
             SimpleModule appModule = new SimpleModule("seam-marker-module");
             appModule.addDeserializer(Marker.class, new MarkerDeserializer());
-            return JsonMapper.builder().addModule(appModule).build();
+            return Jackson2JsonProfiles.of(
+                    JsonProfileId.of("seam-marker"),
+                    JsonMapper.builder().addModule(appModule).build());
         }
     }
 
@@ -133,5 +143,52 @@ class ConfigParsingModuleSeamTest {
                 new Marker("RELEASE"),
                 parsed.marker(),
                 "the @ConfigMapper override's custom Marker deserializer must be in effect");
+    }
+
+    // --- @ConfigMapper profile ---
+
+    /** The profile the component binds, kept so the test can inspect the mapper the parser finalized. */
+    static final JsonProfileCodec PROFILE = Jackson2JsonProfiles.of(
+            JsonProfileId.of("config-seam-test"),
+            JsonMapper.builder()
+                    .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .build());
+
+    /** Binds the config profile. */
+    @Module
+    static final class ProfileModule {
+        @Provides
+        @ConfigMapper
+        static JsonProfileCodec configProfile() {
+            return PROFILE;
+        }
+    }
+
+    @Singleton
+    @Component(modules = {ConfigParsingModule.class, ProfileModule.class})
+    interface ProfileComponent {
+        ConfigParser configParser();
+    }
+
+    @Test
+    @DisplayName("the profile's own mapper is finalized in place when the parser is provided")
+    void profileMapperIsFinalizedInPlace() {
+        ObjectMapper unwrapped = Jackson2JsonProfileCodec.objectMapper(PROFILE);
+        Set<Object> mandatoryIds = DefaultConfigMapper.lenient().getRegisteredModuleIds();
+        assertFalse(
+                unwrapped.getRegisteredModuleIds().containsAll(mandatoryIds),
+                "precondition: the profile's mapper starts without the mandatory modules");
+
+        ConfigParser parser =
+                DaggerConfigParsingModuleSeamTest_ProfileComponent.create().configParser();
+
+        assertNotNull(parser);
+        Set<Object> ids = unwrapped.getRegisteredModuleIds();
+        assertTrue(
+                ids.containsAll(mandatoryIds),
+                "the mandatory modules' ids must be registered on the unwrapped mapper: " + ids);
+        assertFalse(
+                unwrapped.isEnabled(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES),
+                "the lenient policy must be applied on the instance the profile unwraps to");
     }
 }

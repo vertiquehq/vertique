@@ -9,7 +9,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Package:** `dev.vertique.openapi`
 > **Artifact:** `vertique-rest-openapi-plugin`
 
-A thin build-time module that provides Swagger `ModelConverter`s and two `OpenAPIExtension`s for the swagger-maven-plugin. `FutureModelConverter` unwraps `Future<T>` return types to `T`, `SseModelConverter` resolves SSE `ReadStream` return types to a string schema, `BigDecimalModelConverter` resolves `BigDecimal` types to the `vertique-strict` string wire-form schema, `ScalarOptionalModelConverter` resolves `OptionalInt`/`OptionalLong`/`OptionalDouble` to scalar schemas, and `RequestParamsExtension` expands `@RequestParams`-annotated parameter objects into individual OpenAPI parameters — so the generated spec reflects the actual JAX-RS contract rather than the framework's internal wrapper/aggregation types. `SecurityRequirementsExtension` makes the `security` of each generated operation the one the runtime enforces (see below). Each model converter also initializes swagger-core's shared registry under the `ModelConverters` monitor before the Maven plugin registers application-specific converters, keeping parallel Maven reactor builds deterministic.
+A thin build-time module that provides Swagger `ModelConverter`s and two `OpenAPIExtension`s for the swagger-maven-plugin. `FutureModelConverter` unwraps `Future<T>` return types to `T`, `SseModelConverter` resolves SSE `ReadStream` return types to a string schema, `BigDecimalModelConverter` resolves `BigDecimal` types to the `vertique-strict` string wire-form schema, `ScalarOptionalModelConverter` resolves `OptionalInt`/`OptionalLong`/`OptionalDouble` to scalar schemas, `VertxJsonModelConverter` resolves Vert.x `JsonObject` and `JsonArray` to a plain object and array, and `RequestParamsExtension` expands `@RequestParams`-annotated parameter objects into individual OpenAPI parameters — so the generated spec reflects the actual JAX-RS contract rather than the framework's internal wrapper/aggregation types. `SecurityRequirementsExtension` makes the `security` of each generated operation the one the runtime enforces (see below). Each model converter also initializes swagger-core's shared registry under the `ModelConverters` monitor before the Maven plugin registers application-specific converters, keeping parallel Maven reactor builds deterministic.
 
 ---
 
@@ -120,6 +120,33 @@ public final class BigDecimalModelConverter implements ModelConverter {
 <modelConverterClasses>
     <modelConverterClass>dev.vertique.openapi.FutureModelConverter</modelConverterClass>
     <modelConverterClass>dev.vertique.openapi.BigDecimalModelConverter</modelConverterClass>
+</modelConverterClasses>
+```
+
+### VertxJsonModelConverter
+
+```java
+public final class VertxJsonModelConverter implements ModelConverter {
+    @Override
+    public Schema<?> resolve(AnnotatedType type, ModelConverterContext context,
+                          Iterator<ModelConverter> chain) {
+        // JsonObject -> object schema with no properties
+        // JsonArray -> array schema whose items accept any value
+        // Otherwise, delegate to the next converter in the chain
+        // Returns null (not a chain.next() call) when this is the last converter
+    }
+}
+```
+
+**What it does:**
+- Resolves `io.vertx.core.json.JsonObject` to an `object` schema with no properties and `io.vertx.core.json.JsonArray` to an `array` schema whose items accept any value, instead of swagger-core's bean description (`map` and `empty`, or `list`, `null` and `empty`, properties)
+- Matches the shapes the runtime schema generators publish for the two wrappers
+
+**Configuration** — opt-in like the other converters: it is not auto-discovered, so list it under `<modelConverterClasses>` when the application's contract uses either wrapper:
+
+```xml
+<modelConverterClasses>
+    <modelConverterClass>dev.vertique.openapi.VertxJsonModelConverter</modelConverterClass>
 </modelConverterClasses>
 ```
 

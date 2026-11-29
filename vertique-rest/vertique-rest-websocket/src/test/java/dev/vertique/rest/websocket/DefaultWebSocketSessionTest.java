@@ -5,15 +5,20 @@ package dev.vertique.rest.websocket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.context.ContextSnapshot;
 import dev.vertique.core.context.ContextHolder;
+import dev.vertique.core.json.JsonCodecException;
+import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
 import io.vertx.core.http.ServerWebSocket;
 import java.util.HashMap;
@@ -30,6 +35,13 @@ import org.junit.jupiter.api.Test;
  */
 @DisplayName("DefaultWebSocketSession")
 class DefaultWebSocketSessionTest {
+
+    /** Fixture: a value whose serialization always fails. */
+    public static class Unserializable {
+        public String getBoom() {
+            throw new IllegalStateException("boom");
+        }
+    }
 
     private ServerWebSocket ws;
     private MultiMap queryParams;
@@ -245,6 +257,31 @@ class DefaultWebSocketSessionTest {
         void rawReturnsUnderlyingWs() {
             DefaultWebSocketSession s = session(Map.of());
             assertSame(ws, s.raw());
+        }
+    }
+
+    // --- send() failure ---
+
+    @Nested
+    @DisplayName("send()")
+    class Send {
+
+        @Test
+        @DisplayName("sendThatCannotBeEncodedFailsWithJsonCodecException: the future fails with the codec exception"
+                + " and no frame is written")
+        void sendThatCannotBeEncodedFailsWithJsonCodecException() {
+            // Given an open session
+            DefaultWebSocketSession s = session(Map.of());
+
+            // When send is called with a value whose serializer throws
+            Future<Void> result = s.send(new Unserializable());
+
+            // Then the future fails with JsonCodecException carrying the fixed message
+            assertTrue(result.failed(), "the future must fail");
+            JsonCodecException failure = assertInstanceOf(JsonCodecException.class, result.cause());
+            assertEquals("JSON encoding failed", failure.getMessage());
+            // And no frame is written
+            verify(ws, never()).writeTextMessage(org.mockito.ArgumentMatchers.anyString());
         }
     }
 }

@@ -6,8 +6,9 @@ package dev.vertique.rest.jaxrs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.input.InputFieldNameResolver;
 import dev.vertique.core.input.InputLocation;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.rest.core.context.RestContextResolution;
 import dev.vertique.rest.core.convert.ConversionContext;
@@ -1166,15 +1167,15 @@ final class ParameterExtractor {
             String lowerContentType = contentType != null ? contentType.toLowerCase(Locale.ROOT) : "";
             // A JSON profile whose mapper differs from the process codec's,
             // resolved for this method, is stashed on the routing context under
-            // KEY_RESOLVED_BODY_MAPPER. When present it owns the two-phase MATERIALIZATION of the
-            // processed body; when absent the calls below run the process codec (JsonObject.mapTo /
-            // Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())), which is exactly the mapper that route
-            // resolved to.
+            // KEY_RESOLVED_BODY_PROFILE. When present it owns the two-phase MATERIALIZATION of the
+            // processed body; when absent the calls below run the process profile, which is exactly
+            // the profile that route resolved to.
             // Resolved ABOVE the content-type branch: the form-urlencoded body is bound by the same
-            // mapper the JSON body is, and its bodyNameResolver projection was built from that mapper —
-            // binding it through the process codec instead would make the projection and the binder
-            // disagree about property names on any route with its own profile.
-            ObjectMapper profileMapper = ctx.get(BoundRequest.KEY_RESOLVED_BODY_MAPPER);
+            // profile the JSON body is, and its bodyNameResolver projection was built from that profile's
+            // mapper — binding it through the process profile instead would make the projection and the
+            // binder disagree about property names on any route with its own profile.
+            JsonProfileCodec stashedProfile = ctx.get(BoundRequest.KEY_RESOLVED_BODY_PROFILE);
+            JsonProfileCodec profile = stashedProfile != null ? stashedProfile : VertiqueJson.codec();
 
             // JSON body — intercept intermediate map before materialization
             if (lowerContentType.isEmpty() || lowerContentType.contains("json")) {
@@ -1232,13 +1233,10 @@ final class ParameterExtractor {
                     if (processed instanceof Map<?, ?> processedMap) {
                         @SuppressWarnings("unchecked")
                         Map<String, Object> typedMap = (Map<String, Object>) processedMap;
-                        // Both paths run through the same rejection translation, so a body the binder
-                        // rejects is the frozen value-free 400 whether or not a profile was stashed.
-                        ObjectMapper mapper = profileMapper != null
-                                ? profileMapper
-                                : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
-                        Object bound = ProfileBodyMaterialization.convertValue(mapper, typedMap, targetType);
-                        BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, mapper);
+                        // A body the binder rejects becomes the frozen value-free 400.
+                        Object bound = ProfileBodyMaterialization.convertValue(profile, typedMap, targetType);
+                        BodyBindingMark.record(
+                                ctx, BodyBindingMark.Kind.JSON, Jackson2JsonProfileCodec.objectMapper(profile));
                         return bound;
                     }
                 }
@@ -1250,15 +1248,18 @@ final class ParameterExtractor {
                         Object processed = objectProcessor.processInput(
                                 jsonArray.getList(), resolvedType, policies, InputLocation.BODY, bodyNameResolver);
                         if (processed instanceof List<?> processedList) {
+                            if (stashedProfile != null) {
+                                Object bound = ProfileBodyMaterialization.convertValue(
+                                        stashedProfile, processedList, resolvedType);
+                                BodyBindingMark.record(
+                                        ctx,
+                                        BodyBindingMark.Kind.JSON,
+                                        Jackson2JsonProfileCodec.objectMapper(stashedProfile));
+                                return bound;
+                            }
                             ObjectMapper processMapper = Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
                             com.fasterxml.jackson.databind.JavaType javaType =
                                     processMapper.getTypeFactory().constructType(resolvedType);
-                            if (profileMapper != null) {
-                                Object bound =
-                                        ProfileBodyMaterialization.convertValue(profileMapper, processedList, javaType);
-                                BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, profileMapper);
-                                return bound;
-                            }
                             Object bound = processMapper.convertValue(processedList, javaType);
                             BodyBindingMark.record(ctx, BodyBindingMark.Kind.JSON, processMapper);
                             return bound;
@@ -1288,19 +1289,17 @@ final class ParameterExtractor {
                 if (!json.isEmpty()) {
                     // A form-urlencoded body materialized as a POJO is bound by Jackson exactly like a
                     // JSON object body, so its keys are wire names and carry the same projection — and
-                    // therefore the same materialization pair: the route's profile mapper when one was
-                    // resolved, the process codec otherwise.
+                    // therefore the same materialization pair: the route's profile when one was
+                    // resolved, the process profile otherwise.
                     Object processed = objectProcessor.processInput(
                             json.getMap(), targetType, policies, InputLocation.BODY, bodyNameResolver);
                     if (processed instanceof Map<?, ?> processedMap) {
                         @SuppressWarnings("unchecked")
                         Map<String, Object> typedMap = (Map<String, Object>) processedMap;
-                        // Same rejection translation as the JSON path: a value-free 400 on both mappers.
-                        ObjectMapper mapper = profileMapper != null
-                                ? profileMapper
-                                : Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec());
-                        Object bound = ProfileBodyMaterialization.convertValue(mapper, typedMap, targetType);
-                        BodyBindingMark.record(ctx, BodyBindingMark.Kind.FORM, mapper);
+                        // Same rejection translation as the JSON path: a value-free 400 on both profiles.
+                        Object bound = ProfileBodyMaterialization.convertValue(profile, typedMap, targetType);
+                        BodyBindingMark.record(
+                                ctx, BodyBindingMark.Kind.FORM, Jackson2JsonProfileCodec.objectMapper(profile));
                         return bound;
                     }
                 }

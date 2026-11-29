@@ -117,6 +117,12 @@ SPDX-License-Identifier: EUPL-1.2
             <artifactId>mockito-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Captures the registrar's decode-failure warning in WebSocketDecodeWarningTest. -->
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

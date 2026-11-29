@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 /**
- * Neutral, runtime metadata SPI that codegen-generated code implements and consumes.
+ * Neutral, runtime metadata SPI that codegen-generated code implements and consumes, plus the lookup
+ * that finds and loads a generated companion class for its origin type.
  *
  * <p>This package owns a <em>provider-neutral</em> runtime home for method and parameter metadata.
  * Generated code (e.g. AOP proxies, event publishers) emits implementations of these interfaces and
@@ -31,6 +32,10 @@
  *       parameter.
  *   <li>{@link dev.vertique.core.codegen.Generated} — the class-file marker generators stamp on the
  *       code they write.
+ *   <li>{@link dev.vertique.core.codegen.GeneratedNames} — derives the name of the companion class a
+ *       generator emits for an origin type.
+ *   <li>{@link dev.vertique.core.codegen.GeneratedCompanions} — loads and instantiates that companion
+ *       class.
  * </ul>
  */
 package dev.vertique.core.codegen;

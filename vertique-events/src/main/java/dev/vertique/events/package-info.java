@@ -27,6 +27,6 @@
  * <p>Observer methods are synchronous and return {@code void}; a throw from one observer is isolated
  * and does not prevent the remaining observers from running or fail {@code fire()}. The dispatch
  * reuses {@link dev.vertique.core.async.Combinators#foldSequential} and the routing walk relies on
- * {@link dev.vertique.core.util.TypeResolver#getAllInterfaces} plus a superclass walk.
+ * {@link dev.vertique.core.reflect.TypeResolver#getAllInterfaces} plus a superclass walk.
  */
 package dev.vertique.events;

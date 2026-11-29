@@ -18,7 +18,7 @@ public final class BrokenSelectionClient_RestClientProxy implements BrokenSelect
 
     /**
      * Intentionally wrong constructor — omits all required parameters so that
-     * {@link dev.vertique.core.util.GeneratedCompanions#instantiate} triggers the loud-fail path.
+     * {@link dev.vertique.core.codegen.GeneratedCompanions#instantiate} triggers the loud-fail path.
      */
     public BrokenSelectionClient_RestClientProxy() {
         // Intentionally broken — wrong constructor signature.

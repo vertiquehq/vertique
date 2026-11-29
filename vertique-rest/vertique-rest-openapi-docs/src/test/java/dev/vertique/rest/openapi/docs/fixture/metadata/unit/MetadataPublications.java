@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.openapi.docs.fixture.metadata.unit;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.rest.jaxrs.publication.InputBinding;
 import dev.vertique.rest.jaxrs.publication.InputBinding.Origin;
 import dev.vertique.rest.jaxrs.publication.InputBinding.Requiredness;
