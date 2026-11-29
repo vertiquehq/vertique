@@ -196,7 +196,9 @@ body):
 | REST client response bodies | the client's resolved profile |
 | Kafka JSON serde (`JacksonKafkaDeserializer`) | the Kafka profile |
 | Cache values (Caffeine and Redis stores) | the cache store's profile |
-| WebSocket messages, delayed-job payloads | `VertiqueJson.codec()`, the process codec's installed profile |
+| WebSocket messages | `VertiqueJson.codec()`, the process codec's installed profile |
+
+Delayed-job payloads are converted from a value already parsed from the job row, so they have no text tail to reject.
 
 MCP is unaffected: its envelope codec already enabled the feature, and tool arguments bind from a parsed
 tree. A payload that was accepted only because its tail was ignored is now rejected with the surface's
