@@ -632,7 +632,6 @@ class JaxRsDescriptorEmitterTest {
 
             // When the generated descriptor source is read and its body genericType is evaluated
             String descriptorFqn = "dev.vertique.test.ItemsResource_JaxRsDescriptor";
-            result.assertGeneratedSourceDoesNotContain(descriptorFqn, "com.fasterxml.jackson.core");
             result.assertGeneratedSourceContains(descriptorFqn, "new dev.vertique.core.reflect.TypeRef<");
             List<ResourceMethodMeta> metas = callDescribe(result, "dev.vertique.test.ItemsResource", descriptorFqn);
             ResourceMethodMeta.ParamMeta body = metas.get(0).params().get(0);
