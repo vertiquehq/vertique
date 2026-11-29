@@ -209,7 +209,7 @@ class RateLimitEdgeMiddlewareApplicationExceptionMapperIT {
     }
 
     // Named classes, not lambdas: ExceptionMapperResolver resolves a mapper's exception type by
-    // reflecting on its generic interfaces (dev.vertique.core.util.TypeResolver), which a lambda's
+    // reflecting on its generic interfaces (dev.vertique.core.reflect.TypeResolver), which a lambda's
     // synthetic class does not reliably expose — exactly the same convention the framework's own
     // RateLimitExceptionMapper.Exceeded/.Unavailable and the customresponse example's
     // CategorizedExceptionMapper already follow.

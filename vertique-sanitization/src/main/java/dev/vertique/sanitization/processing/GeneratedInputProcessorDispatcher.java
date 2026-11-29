@@ -3,8 +3,8 @@
 
 package dev.vertique.sanitization.processing;
 
+import dev.vertique.core.codegen.GeneratedNames;
 import dev.vertique.core.input.InputLocation;
-import dev.vertique.core.util.GeneratedNames;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;

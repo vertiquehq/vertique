@@ -63,7 +63,7 @@ final class GenericTypeExpressions {
                 || ctx.types().isSameType(type, ctx.types().erasure(type))) {
             return plainClass;
         }
-        return CodeBlock.of("new dev.vertique.core.util.TypeRef<$L>() {}.type()", render(type));
+        return CodeBlock.of("new dev.vertique.core.reflect.TypeRef<$L>() {}.type()", render(type));
     }
 
     private boolean mentionsTypeVariable(TypeMirror type) {

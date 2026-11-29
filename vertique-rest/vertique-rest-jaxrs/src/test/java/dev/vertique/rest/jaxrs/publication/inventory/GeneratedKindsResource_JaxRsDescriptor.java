@@ -29,7 +29,7 @@ public final class GeneratedKindsResource_JaxRsDescriptor
         implements GeneratedJaxRsResourceDescriptor<GeneratedKindsResource> {
 
     private static final java.lang.reflect.Type LIST_OF_STRING =
-            new dev.vertique.core.util.TypeRef<List<String>>() {}.type();
+            new dev.vertique.core.reflect.TypeRef<List<String>>() {}.type();
 
     private static final String RESOURCE_FQN = "dev.vertique.rest.jaxrs.publication.inventory.GeneratedKindsResource";
 

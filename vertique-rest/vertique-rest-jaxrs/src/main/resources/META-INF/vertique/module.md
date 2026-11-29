@@ -575,7 +575,7 @@ public record ResourceMethodMeta(
 A 16-component convenience constructor omits `executionPlan`. The compact constructor clones
 `validationGroups` and copies the four lists, so every component is immutable regardless of what the
 caller passes. `methodAnnotations` and `classAnnotations` are resolved through
-`dev.vertique.core.util.AnnotationResolver`, which walks the superclass chain and interfaces — an
+`dev.vertique.core.reflect.AnnotationResolver`, which walks the superclass chain and interfaces — an
 annotation on an interface method is visible here. For a class-declared method (including one
 inherited from a superclass) the interface walk uses the resource class, so interfaces the resource
 implements contribute annotations even when the declaring superclass does not. For a route backed by

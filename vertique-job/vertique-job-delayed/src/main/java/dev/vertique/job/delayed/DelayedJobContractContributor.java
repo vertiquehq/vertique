@@ -3,7 +3,7 @@
 
 package dev.vertique.job.delayed;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.job.JobContext;
 import dev.vertique.job.delayed.exception.DelayedJobRegistrationException;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;

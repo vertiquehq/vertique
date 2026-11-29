@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 // SPDX-License-Identifier: EUPL-1.2
 
-package dev.vertique.core.util;
+package dev.vertique.core.codegen;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -18,7 +18,7 @@ class GeneratedNamesTest {
     @DisplayName("top-level origin: package + simple name + suffix")
     void topLevelOrigin() {
         assertEquals(
-                "dev.vertique.core.util.GeneratedNamesTest_DelayedJobProxy",
+                "dev.vertique.core.codegen.GeneratedNamesTest_DelayedJobProxy",
                 GeneratedNames.companionFqn(GeneratedNamesTest.class, "_DelayedJobProxy"));
     }
 
@@ -26,7 +26,7 @@ class GeneratedNamesTest {
     @DisplayName("nested origin: $ separator becomes _ to match the flattened generated name")
     void nestedOrigin() {
         assertEquals(
-                "dev.vertique.core.util.GeneratedNamesTest_Inner_DelayedJobProxy",
+                "dev.vertique.core.codegen.GeneratedNamesTest_Inner_DelayedJobProxy",
                 GeneratedNames.companionFqn(Inner.class, "_DelayedJobProxy"));
     }
 
@@ -34,7 +34,7 @@ class GeneratedNamesTest {
     @DisplayName("doubly-nested origin flattens every enclosing level")
     void doublyNestedOrigin() {
         assertEquals(
-                "dev.vertique.core.util.GeneratedNamesTest_Inner_Leaf_BindingMeta",
+                "dev.vertique.core.codegen.GeneratedNamesTest_Inner_Leaf_BindingMeta",
                 GeneratedNames.companionFqn(Inner.Leaf.class, "_BindingMeta"));
     }
 

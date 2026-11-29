@@ -12,7 +12,7 @@ import io.vertx.core.Future;
  *
  * <p>The nested {@link Inner} contract's generated companion is named
  * {@code NestedHolder_Inner_ServiceClientProxy} (using {@code _} as the separator), which matches
- * what {@link dev.vertique.core.util.GeneratedNames#companionFqn} produces. A regression to
+ * what {@link dev.vertique.core.codegen.GeneratedNames#companionFqn} produces. A regression to
  * {@code Class.getName() + suffix} would yield {@code NestedHolder$Inner_ServiceClientProxy} and
  * would miss the stand-in, silently falling back to a JDK dynamic proxy instead.
  */

@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.client;
 
-import dev.vertique.core.util.GeneratedNames;
+import dev.vertique.core.codegen.GeneratedNames;
 import dev.vertique.rest.client.exception.RestClientConfigurationException;
 
 /**

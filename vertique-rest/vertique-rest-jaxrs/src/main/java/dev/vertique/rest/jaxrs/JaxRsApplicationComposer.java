@@ -3,8 +3,8 @@
 
 package dev.vertique.rest.jaxrs;
 
-import dev.vertique.core.util.AnnotationResolver;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.RestConfigurationException;
 import dev.vertique.rest.core.config.JaxRsConfig;
 import dev.vertique.rest.core.router.RouterMount;

@@ -27,7 +27,7 @@ import org.junit.jupiter.api.Test;
  *       dynamic fallback.</li>
  *   <li>A nested client interface ({@code NestedClientHost$NestedClient}) is found via its
  *       flattened companion name ({@code NestedClientHost_NestedClient_RestClientProxy}) — i.e.
- *       the builder uses {@link dev.vertique.core.util.GeneratedNames#companionFqn}, not
+ *       the builder uses {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}, not
  *       {@code clientInterface.getName() + suffix}.</li>
  *   <li>When no generated proxy is on the classpath, the builder falls back silently to the JDK
  *       dynamic proxy.</li>
@@ -37,7 +37,7 @@ import org.junit.jupiter.api.Test;
  *
  * <p>Fixture interfaces and hand-written stand-in proxies are top-level (or deliberately nested
  * inside {@link NestedClientHost}) test classes in the same package so that
- * {@link dev.vertique.core.util.GeneratedNames#companionFqn} resolves them correctly.
+ * {@link dev.vertique.core.codegen.GeneratedNames#companionFqn} resolves them correctly.
  */
 @DisplayName("RestClientBuilder generated-proxy selection")
 class RestClientBuilderProxySelectionTest {

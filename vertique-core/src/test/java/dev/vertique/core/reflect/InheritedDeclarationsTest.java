@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 // SPDX-License-Identifier: EUPL-1.2
 
-package dev.vertique.core.util;
+package dev.vertique.core.reflect;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.vertique.core.util.foreign.ChainMiddle;
-import dev.vertique.core.util.foreign.RelayLeaf;
+import dev.vertique.core.reflect.foreign.ChainMiddle;
+import dev.vertique.core.reflect.foreign.RelayLeaf;
 import java.lang.reflect.GenericDeclaration;
 import java.lang.reflect.Method;
 import java.lang.reflect.TypeVariable;
@@ -261,7 +261,7 @@ class InheritedDeclarationsTest {
         void pkg(String value) {}
     }
 
-    static class ForeignDerived extends dev.vertique.core.util.foreign.ForeignBase<String> {
+    static class ForeignDerived extends dev.vertique.core.reflect.foreign.ForeignBase<String> {
         void hidden(String value) {}
 
         @Override

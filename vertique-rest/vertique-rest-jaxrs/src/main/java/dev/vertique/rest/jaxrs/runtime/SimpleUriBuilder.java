@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs.runtime;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.core.UriBuilder;
 import jakarta.ws.rs.core.UriBuilderException;

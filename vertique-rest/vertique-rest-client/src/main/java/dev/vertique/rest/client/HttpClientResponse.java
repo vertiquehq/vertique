@@ -5,7 +5,7 @@ package dev.vertique.rest.client;
 
 import dev.vertique.core.json.JsonCodecException;
 import dev.vertique.core.json.JsonProfileCodec;
-import dev.vertique.core.util.TypeRef;
+import dev.vertique.core.reflect.TypeRef;
 import dev.vertique.rest.client.exception.RestClientException;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;

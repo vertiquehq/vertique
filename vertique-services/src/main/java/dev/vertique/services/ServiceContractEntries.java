@@ -4,7 +4,7 @@
 package dev.vertique.services;
 
 import dev.vertique.core.config.JsonConfigPaths;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
 import dev.vertique.security.authz.AccessPolicyResolver;
 import dev.vertique.services.dispatch.ServiceMethodDescriptor;

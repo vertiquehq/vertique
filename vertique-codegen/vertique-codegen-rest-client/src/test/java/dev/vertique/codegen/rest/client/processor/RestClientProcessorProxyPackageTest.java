@@ -17,7 +17,7 @@ import org.junit.jupiter.api.Test;
  *
  * <p>The proxy FQN is constructed at runtime by
  * {@link dev.vertique.rest.client.RestClientBuilder} using
- * {@link dev.vertique.core.util.GeneratedNames#companionFqn}, which always uses the
+ * {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}, which always uses the
  * origin package with {@code $}-to-{@code _} flattening. The emitter must therefore also
  * pin to the origin package (via {@link dev.vertique.codegen.CodegenContext#packageNameOf})
  * so the runtime lookup finds the class. Aggregate Dagger-module generation (a separate

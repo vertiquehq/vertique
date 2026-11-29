@@ -3,8 +3,8 @@
 
 package dev.vertique.rest.jaxrs;
 
-import dev.vertique.core.util.AnnotationResolver;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.core.validation.ValidateWith;
 import dev.vertique.rest.core.context.RestContextTypes;
 import dev.vertique.rest.core.request.RequestParams;

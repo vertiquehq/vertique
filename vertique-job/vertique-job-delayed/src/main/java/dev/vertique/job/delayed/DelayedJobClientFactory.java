@@ -3,8 +3,8 @@
 
 package dev.vertique.job.delayed;
 
+import dev.vertique.core.codegen.GeneratedCompanions;
 import dev.vertique.core.scope.ScopeKey;
-import dev.vertique.core.util.GeneratedCompanions;
 import dev.vertique.job.delayed.config.DelayedJobContractConfig;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;

@@ -4,7 +4,7 @@
 package dev.vertique.rest.jaxrs;
 
 import dev.vertique.core.async.Combinators;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.ProblemDetail;
 import dev.vertique.rest.core.events.RequestCompletionRecorder;
 import dev.vertique.rest.core.interceptor.RequestInterceptor;

@@ -166,8 +166,8 @@ final class ServiceContractTestFixtures {
                     """);
 
     static final JavaFileObject ANNOTATION_RESOLVER_SOURCE =
-            SourceFiles.inline("dev.vertique.core.util.AnnotationResolver", """
-                    package dev.vertique.core.util;
+            SourceFiles.inline("dev.vertique.core.reflect.AnnotationResolver", """
+                    package dev.vertique.core.reflect;
                     import java.lang.annotation.Annotation;
                     import java.lang.reflect.Method;
                     import java.util.List;

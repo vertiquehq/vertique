@@ -25,7 +25,7 @@ import javax.lang.model.util.Types;
  * <p>APT-layer type resolution helper providing BFS-based supertype walking and generic type-argument
  * resolution over {@link javax.lang.model.type.TypeMirror} and {@link javax.lang.model.util.Types}.
  *
- * <p>This class mirrors the algorithm used by the runtime {@link dev.vertique.core.util.TypeResolver}
+ * <p>This class mirrors the algorithm used by the runtime {@link dev.vertique.core.reflect.TypeResolver}
  * but operates entirely in the annotation-processing world ({@link Types} / {@link TypeMirror})
  * rather than on reflective {@link java.lang.reflect.Type} objects. The two implementations are
  * intentionally parallel but separate: do not conflate them.
@@ -79,7 +79,7 @@ public final class TypeResolver {
      * Returns a stream of all supertypes reachable from the given type mirror via BFS, deduplicating
      * by erasure name.
      *
-     * <p>The BFS mirrors the algorithm in {@link dev.vertique.core.util.TypeResolver#getAllInterfaces}
+     * <p>The BFS mirrors the algorithm in {@link dev.vertique.core.reflect.TypeResolver#getAllInterfaces}
      * but works over the APT type hierarchy. The starting type itself is included in the results.
      *
      * @param type the type mirror to inspect; must not be {@code null}

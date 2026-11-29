@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.core.eventbus.Result;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
 import dev.vertique.resilience.annotation.Retry;
 import dev.vertique.security.authz.AccessPolicyResolver;

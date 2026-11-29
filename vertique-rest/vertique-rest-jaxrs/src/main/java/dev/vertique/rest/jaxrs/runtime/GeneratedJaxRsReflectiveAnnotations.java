@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs.runtime;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
 

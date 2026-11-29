@@ -290,7 +290,7 @@ class JaxRsDescriptorArrayParamTest {
         // Null componentType slot + TypeRef generic argument (dotted source form).
         result.assertGeneratedSourceContains(
                 descriptorFqn,
-                "null, new dev.vertique.core.util.TypeRef<"
+                "null, new dev.vertique.core.reflect.TypeRef<"
                         + "java.util.List<dev.vertique.test.NestedArrayBodyOuter.Inner[]>>");
         result.assertGeneratedSourceDoesNotContain(descriptorFqn, "\"dev.vertique.test.NestedArrayBodyOuter$Inner[]\"");
     }

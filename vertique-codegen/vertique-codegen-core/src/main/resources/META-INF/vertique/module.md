@@ -102,7 +102,7 @@ public class MyProcessor extends AbstractProcessor {
 
 ### TypeResolver
 
-Stateless supertype-walking helper bound to a `Types`/`Elements` pair. Mirrors the runtime `core.util.TypeResolver` BFS algorithm, but operates on `javax.lang.model.type.TypeMirror` instead of runtime reflection.
+Stateless supertype-walking helper bound to a `Types`/`Elements` pair. Mirrors the runtime `core.reflect.TypeResolver` BFS algorithm, but operates on `javax.lang.model.type.TypeMirror` instead of runtime reflection.
 
 Obtain via `CodegenContext.typeResolver()`.
 

@@ -7,7 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.rest.core.routing.SecurityRequirement;
 import dev.vertique.rest.core.routing.SecurityRequirementSet;
 import dev.vertique.rest.jaxrs.SecuritySchemeAnnotationScanner.DocumentSecurity;

@@ -8,7 +8,7 @@ import dev.vertique.cache.config.CacheEntryConfig;
 import dev.vertique.cache.spi.CacheIdentityResolver;
 import dev.vertique.cache.spi.CacheObserver;
 import dev.vertique.cache.spi.CacheRegion;
-import dev.vertique.core.util.TypeRef;
+import dev.vertique.core.reflect.TypeRef;
 import io.vertx.core.Future;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;

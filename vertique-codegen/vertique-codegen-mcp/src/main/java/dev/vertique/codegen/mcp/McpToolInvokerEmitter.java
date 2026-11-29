@@ -183,7 +183,7 @@ final class McpToolInvokerEmitter {
      * {@code BODY} parameter. It lives in {@code vertique-core}, which every generated source already
      * depends on.
      */
-    private static final String TYPE_REF_FQN = "dev.vertique.core.util.TypeRef";
+    private static final String TYPE_REF_FQN = "dev.vertique.core.reflect.TypeRef";
 
     private static final TypeName TOOL_RESULT_WILDCARD =
             ParameterizedTypeName.get(MCP_TOOL_RESULT, WildcardTypeName.subtypeOf(ClassName.OBJECT));

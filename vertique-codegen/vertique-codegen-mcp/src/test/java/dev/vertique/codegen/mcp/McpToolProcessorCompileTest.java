@@ -2769,7 +2769,7 @@ class McpToolProcessorCompileTest {
         // When the generated invoker source is read and the invoker is constructed
         String invokerFqn = TOOLS_PACKAGE + ".ItemTools_list_McpToolInvoker";
         result.assertGeneratedSourceDoesNotContain(invokerFqn, "com.fasterxml.jackson.core");
-        result.assertGeneratedSourceContains(invokerFqn, "new dev.vertique.core.util.TypeRef<");
+        result.assertGeneratedSourceContains(invokerFqn, "new dev.vertique.core.reflect.TypeRef<");
         Class<?> invokerType = result.loadGeneratedClass(invokerFqn);
         Constructor<?> constructor = invokerType.getDeclaredConstructors()[0];
         constructor.setAccessible(true);

@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.jaxrs;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.rest.core.application.RestApplication;
 import dev.vertique.rest.jaxrs.application.ApiDocsModuleInstalled;
 import io.swagger.v3.oas.annotations.OpenAPIDefinition;

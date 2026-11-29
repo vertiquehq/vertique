@@ -3,7 +3,7 @@
 
 package dev.vertique.workflow.client;
 
-import dev.vertique.core.util.GeneratedCompanions;
+import dev.vertique.core.codegen.GeneratedCompanions;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
 import dev.vertique.workflow.exception.WorkflowClientProxyLinkageException;
 import dev.vertique.workflow.exception.WorkflowProxyContractException;

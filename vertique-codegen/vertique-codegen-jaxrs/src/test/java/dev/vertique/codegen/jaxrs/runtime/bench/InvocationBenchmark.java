@@ -5,7 +5,7 @@ package dev.vertique.codegen.jaxrs.runtime.bench;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.rest.jaxrs.ResourceMethodMeta;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
 import dev.vertique.rest.jaxrs.runtime.GeneratedJaxRsSupport;

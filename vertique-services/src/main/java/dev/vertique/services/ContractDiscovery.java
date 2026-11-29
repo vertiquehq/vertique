@@ -3,7 +3,7 @@
 
 package dev.vertique.services;
 
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import java.util.ArrayList;
 import java.util.List;
 

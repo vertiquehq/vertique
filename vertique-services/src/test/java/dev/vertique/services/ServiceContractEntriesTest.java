@@ -24,7 +24,7 @@ import dev.vertique.config.parser.DefaultConfigParser;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.eventbus.DispatchEnvelope;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
 import dev.vertique.resilience.annotation.Retry;
 import dev.vertique.resilience.annotation.Timeout;

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 // SPDX-License-Identifier: EUPL-1.2
 
-package dev.vertique.core.util.foreign;
+package dev.vertique.core.reflect.foreign;
 
-import dev.vertique.core.util.foreign.other.Relay;
+import dev.vertique.core.reflect.foreign.other.Relay;
 
 /**
  * Lives in the package of {@link RelayBase} but extends it through {@link Relay} of another

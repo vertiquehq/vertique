@@ -56,9 +56,9 @@ re-declaring a name with a different type, mode, TTL, identity, anonymous policy
 fails with `IllegalStateException`. Value types must be concrete: primitives, raw generics, type
 variables, wildcards, `Object`, `Future`, and `CompletionStage` are rejected with
 `IllegalArgumentException`; use `TypeRef` for parameterized types. `TypeRef` is
-`dev.vertique.core.util.TypeRef`; the nested `CacheBuilder.TypeRef` and its `cache(String, CacheBuilder.TypeRef)`
+`dev.vertique.core.reflect.TypeRef`; the nested `CacheBuilder.TypeRef` and its `cache(String, CacheBuilder.TypeRef)`
 overload were removed in `0.4.0`, with no deprecation. Replace `new CacheBuilder.TypeRef<..>() {}` with
-`new dev.vertique.core.util.TypeRef<..>() {}`.
+`new dev.vertique.core.reflect.TypeRef<..>() {}`.
 
 ### Cache\<K,V\>
 

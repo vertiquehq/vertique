@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 // SPDX-License-Identifier: EUPL-1.2
 
-package dev.vertique.core.util;
+package dev.vertique.core.codegen;
 
 /**
  * Generated-proxy stand-in whose constructor always throws, used to verify that

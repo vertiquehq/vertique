@@ -3,12 +3,12 @@
 
 package dev.vertique.rest.client;
 
+import dev.vertique.core.codegen.GeneratedCompanions;
 import dev.vertique.core.failure.FailureTranslator;
 import dev.vertique.core.json.JsonProfile;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
-import dev.vertique.core.util.GeneratedCompanions;
 import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.http.client.HttpClient;
 import dev.vertique.http.client.HttpClientBuilder;
@@ -725,7 +725,7 @@ public final class RestClientBuilder {
      *   <li>Resolve circuit breaker: builder-level → annotation override → external config
      *       override</li>
      *   <li>Return the generated {@code {Client}_RestClientProxy} static proxy when one is present on
-     *       the classpath (resolved via {@link dev.vertique.core.util.GeneratedCompanions}); otherwise
+     *       the classpath (resolved via {@link dev.vertique.core.codegen.GeneratedCompanions}); otherwise
      *       fall back to a JDK dynamic proxy backed by {@link RestClientProxy}</li>
      * </ol>
      *

@@ -4,7 +4,7 @@
 package dev.vertique.rest.websocket;
 
 import dev.vertique.core.exception.ConfigurationException;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.rest.core.security.AnnotationSecurityPolicyResolver;
 import dev.vertique.rest.core.security.RequiresActionResolver;
 import dev.vertique.rest.core.security.SecurityPolicy;

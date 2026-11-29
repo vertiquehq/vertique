@@ -8,7 +8,7 @@ import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.input.InputFieldNameResolver;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileRegistry;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.JacksonFieldNameResolver;

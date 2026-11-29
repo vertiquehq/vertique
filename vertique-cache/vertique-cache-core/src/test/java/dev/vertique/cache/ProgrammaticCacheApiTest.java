@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.vertique.core.util.TypeRef;
+import dev.vertique.core.reflect.TypeRef;
 import io.vertx.core.Future;
 import java.lang.reflect.Method;
 import java.time.Duration;

@@ -4,7 +4,7 @@
 package dev.vertique.kafka;
 
 import dev.vertique.core.json.JsonProfile;
-import dev.vertique.core.util.TypeResolver;
+import dev.vertique.core.reflect.TypeResolver;
 import dev.vertique.kafka.config.KafkaConfig;
 import dev.vertique.kafka.config.KafkaConsumerConfig;
 import dev.vertique.kafka.serialization.KafkaDeserializer;

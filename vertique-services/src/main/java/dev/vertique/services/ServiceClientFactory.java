@@ -9,9 +9,9 @@ import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.context.ServiceDispatchContextCapturer;
 import dev.vertique.context.ServiceDispatchContextRegistry;
 import dev.vertique.core.async.Futures;
+import dev.vertique.core.codegen.GeneratedCompanions;
 import dev.vertique.core.context.DispatchBoundary;
 import dev.vertique.core.eventbus.DispatchEnvelope;
-import dev.vertique.core.util.GeneratedCompanions;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.services.dispatch.ServiceMethodMeta;
 import dev.vertique.services.dispatch.ServiceMethodMeta.ParamMeta;
@@ -34,7 +34,7 @@ import lombok.extern.slf4j.Slf4j;
  * {@code {Contract}_ServiceClientProxy} companion for every source-root {@code @ServiceContract}
  * interface. {@link #create(Class)} looks that companion up via
  * {@link GeneratedCompanions#instantiate(Class, String, Class[], Object[], java.util.function.BiFunction)}
- * — which derives the companion FQN with {@link dev.vertique.core.util.GeneratedNames#companionFqn}
+ * — which derives the companion FQN with {@link dev.vertique.core.codegen.GeneratedNames#companionFqn}
  * (origin package, {@code $} → {@code _} so {@code Outer.Inner} resolves to
  * {@code Outer_Inner_ServiceClientProxy}) and invokes its frozen public constructor
  * {@code (ServiceRequestSender, DispatchEnvelopeBuilder, ServiceContractRegistry.ContractEntry)}.

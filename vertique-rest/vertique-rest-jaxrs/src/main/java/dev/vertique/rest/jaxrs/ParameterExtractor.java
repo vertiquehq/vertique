@@ -8,7 +8,7 @@ import dev.vertique.core.input.InputFieldNameResolver;
 import dev.vertique.core.input.InputLocation;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.VertiqueJson;
-import dev.vertique.core.util.AnnotationResolver;
+import dev.vertique.core.reflect.AnnotationResolver;
 import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.rest.core.context.RestContextResolution;
 import dev.vertique.rest.core.convert.ConversionContext;

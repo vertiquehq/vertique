@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 // SPDX-License-Identifier: EUPL-1.2
 
-package dev.vertique.core.util;
+package dev.vertique.core.codegen;
 
 /**
  * Hand-written stand-in for a generated companion of {@link GeneratedCompanionFixture}, used to

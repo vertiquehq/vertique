@@ -3,7 +3,7 @@
 
 package dev.vertique.kafka;
 
-import dev.vertique.core.util.GeneratedNames;
+import dev.vertique.core.codegen.GeneratedNames;
 import dev.vertique.kafka.config.KafkaConfig;
 import dev.vertique.kafka.config.KafkaConsumerConfig;
 import dev.vertique.kafka.serialization.KafkaSerdeRegistry;
