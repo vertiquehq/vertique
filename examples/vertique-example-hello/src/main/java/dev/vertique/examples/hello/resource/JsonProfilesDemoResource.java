@@ -4,6 +4,7 @@
 package dev.vertique.examples.hello.resource;
 
 import dev.vertique.core.json.JsonProfile;
+import dev.vertique.json.DecimalString;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -36,9 +37,9 @@ import lombok.extern.slf4j.Slf4j;
  * empty value is omitted from the response body entirely, and a missing or {@code null} inbound
  * property binds to {@link Optional#empty()}.
  *
- * <p>The {@code vertique-strict} profile ({@code /json-demo/price}) shows the strict decimal wire
- * form: a {@link BigDecimal} property is written as a quoted plain-decimal JSON string (never a
- * JSON number), and only that string form is accepted on the way in.
+ * <p>The {@code vertique-strict} profile ({@code /json-demo/price}) writes and reads decimals as exact
+ * plain JSON numbers; this demo marks its decimals {@link DecimalString}, so they are written as quoted
+ * plain-decimal JSON strings (never JSON numbers), and only that string form is accepted on the way in.
  */
 @Slf4j
 @Path("/json-demo")
@@ -113,11 +114,11 @@ public class JsonProfilesDemoResource {
                 greeting.nickname().orElse(null), greeting.nickname().isPresent()));
     }
 
-    // --- vertique-strict profile: BigDecimal string wire form ---
+    // --- vertique-strict profile: @DecimalString wire form ---
 
     /**
      * Returns a {@link PriceQuote} under the {@code vertique-strict} profile, demonstrating that a
-     * {@link BigDecimal} property serializes as a quoted plain-decimal JSON string.
+     * {@link DecimalString} {@link BigDecimal} property serializes as a quoted plain-decimal JSON string.
      *
      * @param nodiscount when {@code true}, {@code discount} is returned empty; otherwise present
      * @return the demo price quote
@@ -201,20 +202,22 @@ public class JsonProfilesDemoResource {
 
     /**
      * Demo DTO with a {@link BigDecimal} {@code amount} and an optional {@link BigDecimal}
-     * {@code discount}, used to demonstrate the {@code vertique-strict} decimal string wire form.
+     * {@code discount}, both marked {@link DecimalString}, used to demonstrate the decimal string wire
+     * form under the {@code vertique-strict} profile.
      *
      * @param sku the product SKU
      * @param amount the price amount, serialized as a plain-decimal JSON string
-     * @param discount an optional discount amount; omitted from the response body when empty
+     * @param discount an optional discount amount, serialized as a plain-decimal JSON string; omitted
+     *     from the response body when empty
      */
     public record PriceQuote(
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED)
             String sku,
 
-            @Schema(requiredMode = Schema.RequiredMode.REQUIRED)
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) @DecimalString
             BigDecimal amount,
-            // Deliberately left unmarked: discount is the demo's optional property.
-            Optional<BigDecimal> discount) {}
+            // Deliberately left without requiredMode: discount is the demo's optional property.
+            @DecimalString Optional<BigDecimal> discount) {}
 
     /**
      * Echo DTO reporting the scale and plain string form of a bound {@link BigDecimal} amount.

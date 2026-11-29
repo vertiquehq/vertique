@@ -46,10 +46,9 @@ import org.junit.jupiter.api.function.Executable;
  *
  * <p>The {@code vertique-strict} profile layers a strict-decimal, strict-string configuration on top
  * of the {@code vertique} opinionated defaults: {@link BigDecimal} serializes/deserializes as a
- * scale-preserving JSON <em>string</em> (via {@link BigDecimalAsStringSerializer} /
- * {@link BigDecimalStrictStringDeserializer}), {@code USE_BIG_DECIMAL_FOR_FLOATS} is disabled so
- * <em>untyped</em> decimals stay JSON numbers, and {@link String} properties reject scalar coercion
- * (via {@link StrictStringDeserializer}). Verifies the profile is seeded and resolvable with an empty
+ * scale-preserving plain JSON <em>number</em>, {@code USE_BIG_DECIMAL_FOR_FLOATS} stays on so
+ * <em>untyped</em> decimals bind as exact {@link BigDecimal}, and {@link String} properties reject
+ * scalar coercion (via {@link StrictStringDeserializer}). Verifies the profile is seeded and resolvable with an empty
  * application set, that its mapper is an independent instance, and the strict-decimal/strict-string
  * behaviors, alongside the inherited {@code vertique} defaults (ISO-8601 dates, unknown-enum
  * fallback, {@code NON_NULL} inclusion).
@@ -86,19 +85,17 @@ class VertiqueStrictProfileTest {
     }
 
     @Test
-    @DisplayName("BigDecimal round-trips as a scale-preserving JSON string")
-    void bigDecimal_roundTripsAsScalePreservingString() throws Exception {
+    @DisplayName("BigDecimal round-trips as a scale-preserving plain JSON number")
+    void bigDecimal_roundTripsAsScalePreservingNumber() throws Exception {
         // Given: the vertique-strict mapper and a record carrying a BigDecimal.
         ObjectMapper mapper = strictMapper();
         Price price = new Price(new BigDecimal("1.50"));
 
         // When: the record is serialized.
         String json = mapper.writeValueAsString(price);
-        JsonNode tree = mapper.readTree(json);
 
-        // Then: the amount property is a JSON string, not a number.
-        assertTrue(tree.get("amount").isTextual(), "amount must be serialized as a JSON string: " + json);
-        assertEquals("1.50", tree.get("amount").asText());
+        // Then: the amount property is a JSON number with its scale, not a string.
+        assertEquals("{\"amount\":1.50}", json);
 
         // When: the JSON is deserialized back.
         Price roundTripped = mapper.readValue(json, Price.class);
@@ -109,16 +106,16 @@ class VertiqueStrictProfileTest {
     }
 
     @Test
-    @DisplayName("BigDecimal as a JSON number is rejected (string-only)")
-    void bigDecimalJsonNumber_rejected() {
-        // Given: the vertique-strict mapper and a JSON document carrying amount as a bare number.
+    @DisplayName("BigDecimal as a JSON string is rejected (number-only)")
+    void bigDecimalJsonString_rejected() {
+        // Given: the vertique-strict mapper and a JSON document carrying amount as a quoted number.
         ObjectMapper mapper = strictMapper();
 
-        // When/Then: deserialization is rejected — only a JSON string is accepted for BigDecimal.
+        // When/Then: deserialization is rejected — a JSON string is not a number.
         assertThrows(
                 MismatchedInputException.class,
-                () -> mapper.readValue("{\"amount\":1.5}", Price.class),
-                "a bare JSON number must be rejected for a BigDecimal property under vertique-strict");
+                () -> mapper.readValue("{\"amount\":\"1.5\"}", Price.class),
+                "a JSON string must be rejected for a BigDecimal property under vertique-strict");
     }
 
     @Test
@@ -135,26 +132,23 @@ class VertiqueStrictProfileTest {
     }
 
     @Test
-    @DisplayName("untyped decimal re-serializes as a JSON number (USE_BIG_DECIMAL_FOR_FLOATS disabled)")
-    void untypedDecimal_reserializesAsNumber() throws Exception {
+    @DisplayName("untyped decimal binds as an exact BigDecimal and re-serializes as a JSON number")
+    void untypedDecimal_bindsExactAndReserializesAsNumber() throws Exception {
         // Given: the vertique-strict mapper and an untyped JSON document with a decimal value.
         ObjectMapper mapper = strictMapper();
 
         // When: the document is read into an untyped Map (no declared BigDecimal target type).
-        Map<String, Object> decoded = mapper.readValue("{\"x\":1.5}", new TypeReference<Map<String, Object>>() {});
+        Map<String, Object> decoded = mapper.readValue("{\"x\":1.50}", new TypeReference<Map<String, Object>>() {});
         String reserialized = mapper.writeValueAsString(decoded);
-        JsonNode tree = mapper.readTree(reserialized);
 
-        // Then: the value re-serializes as a JSON number, not a string — proving
-        // USE_BIG_DECIMAL_FOR_FLOATS is disabled for untyped binding under this profile.
-        assertTrue(tree.get("x").isNumber(), "untyped decimal must re-serialize as a JSON number: " + reserialized);
-        assertFalse(
-                tree.get("x").isTextual(), "untyped decimal must NOT re-serialize as a JSON string: " + reserialized);
+        // Then: the value is an exact BigDecimal with its scale and re-serializes as the same number.
+        assertEquals(new BigDecimal("1.50"), decoded.get("x"));
+        assertEquals("{\"x\":1.50}", reserialized);
     }
 
     @Test
-    @DisplayName("present Optional<BigDecimal> serializes as a JSON string")
-    void optionalBigDecimal_present_serializesAsString() throws Exception {
+    @DisplayName("present Optional<BigDecimal> serializes as a JSON number")
+    void optionalBigDecimal_present_serializesAsNumber() throws Exception {
         // Given: the vertique-strict mapper and a record with a present Optional<BigDecimal>.
         ObjectMapper mapper = strictMapper();
         MaybePrice value = new MaybePrice(Optional.of(new BigDecimal("2.00")), "label");
@@ -162,9 +156,9 @@ class VertiqueStrictProfileTest {
         // When: the record is serialized.
         JsonNode tree = mapper.readTree(mapper.writeValueAsString(value));
 
-        // Then: the present amount is a JSON string.
-        assertTrue(tree.get("amount").isTextual(), "a present Optional<BigDecimal> must serialize as a string");
-        assertEquals("2.00", tree.get("amount").asText());
+        // Then: the present amount is a JSON number with its scale.
+        assertTrue(tree.get("amount").isNumber(), "a present Optional<BigDecimal> must serialize as a number");
+        assertEquals(new BigDecimal("2.00"), tree.get("amount").decimalValue());
     }
 
     @Test

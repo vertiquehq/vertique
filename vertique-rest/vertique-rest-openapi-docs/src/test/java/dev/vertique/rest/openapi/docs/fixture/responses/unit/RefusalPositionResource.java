@@ -21,7 +21,7 @@ import jakarta.ws.rs.core.Response;
  * an {@code @ArraySchema} element, plus an inferred type whose creator parameter carries a hiding
  * marker. One method per case, assembled one at a time.
  *
- * <p>{@link #badHeader()} declares {@link BadView}, which the {@code vertique-strict} profile's output
+ * <p>{@link #badHeader()} declares {@link BadView}, which the decimal-override test profile's output
  * generator refuses, as a header schema; {@link #hiddenArrayElement()} declares {@link ReceiptZx},
  * whose field {@code internalZx} carries {@code @Hidden} only, as an array element; {@link
  * #renamedHeader()} declares {@link Note}, whose member {@code note} is described as {@code remark},

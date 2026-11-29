@@ -45,7 +45,7 @@ class ModuleStructureTest {
      * The exact, frozen compile-scope dependency allowlist for {@code vertique-json-schema}. Test-scope entries
      * (JUnit, {@code vertique-json},
      * {@code vertx-json-schema}) are deliberately excluded — they exist only to exercise the real
-     * built-in {@code vertique-strict} profile and to pin validator wire-honesty, and are not part
+     * built-in profiles and to pin validator wire-honesty, and are not part
      * of the artifact's production dependency contract.
      */
     private static final Set<String> ALLOWED_COMPILE_DEPENDENCIES = Set.of(

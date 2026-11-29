@@ -5,71 +5,67 @@ package dev.vertique.json;
 
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.StreamWriteFeature;
 import com.fasterxml.jackson.databind.DeserializationContext;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonSerializer;
 import com.fasterxml.jackson.databind.KeyDeserializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
 import com.fasterxml.jackson.databind.module.SimpleModule;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.vertique.core.json.JsonProfileId;
-import dev.vertique.core.json.JsonSchemaFragment;
-import dev.vertique.core.json.JsonSchemaTypeOverride;
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.util.List;
 
 /**
- * Built-in {@code vertique-strict} profile: the {@code vertique} opinionated defaults plus the
- * strict-decimal / strict-string wire posture.
+ * Built-in {@code vertique-strict} profile: the {@code vertique} opinionated defaults plus strict input rules and
+ * exact, bounded decimal numbers.
  *
  * <p>This is the third reserved built-in profile: it is always registered by the framework alongside
- * the {@code vertx} and {@code vertique} profiles, under the reserved id {@code vertique-strict}.
+ * the {@code system} and {@code vertique} profiles, under the reserved id {@code vertique-strict}.
  * Like the {@code vertique} profile it owns its own {@link ObjectMapper} — built once from
  * {@link JacksonDefaults#apply(ObjectMapper)} — so it never mutates Vert.x's shared
  * {@code DatabindCodec.mapper()}.
  *
- * <p><strong>Strict posture.</strong> On top of the {@code vertique} defaults this profile registers
- * the three opt-in serdes as a single {@code vertique-strict} Jackson module:
+ * <p><strong>Exact decimals as plain JSON numbers.</strong> {@code USE_BIG_DECIMAL_FOR_FLOATS} stays enabled (the
+ * {@code vertique} defaults enable it) and {@link JsonNodeFeature#STRIP_TRAILING_BIGDECIMAL_ZEROES} is disabled, so
+ * a decimal binds as an exact {@link BigDecimal} with the scale of its text in typed, untyped ({@code Object},
+ * {@code Map<String, Object>}, {@code JsonObject}) and tree targets alike, and is written back as a plain JSON
+ * number, never scientific notation:
  *
  * <ul>
- *   <li>{@link BigDecimalAsStringSerializer} — a typed {@link BigDecimal} property is written as a
- *       quoted JSON <em>string</em> via {@link BigDecimal#toPlainString()}: never scientific
- *       notation, and numerically exact — the scale is preserved exactly for a non-negative scale,
- *       while a negative-scale value is written in expanded plain form and re-reads with scale 0.
- *   <li>{@link BigDecimalStrictStringDeserializer} — a typed {@link BigDecimal} property is read
- *       <em>only</em> from a JSON string matching the bounded plain-decimal grammar
- *       {@code -?[0-9]+(\.[0-9]+)?} of at most 100 characters. JSON numbers, exponent forms,
- *       whitespace-padded and over-length literals are all rejected with a
- *       {@link com.fasterxml.jackson.databind.exc.MismatchedInputException}. The two form a matched
- *       pair, so every decimal this profile writes re-parses through it unchanged.
- *   <li>{@link StrictStringDeserializer} — a {@link String} property rejects scalar coercion: a JSON
- *       number or boolean targeting a {@code String} fails instead of silently becoming
- *       {@code "42"} / {@code "true"}.
+ *   <li>{@link BigDecimalPlainNumberSerializer} writes a typed {@link BigDecimal} as a plain number;
+ *   <li>{@link BoundedBigDecimalDeserializer} reads a typed {@link BigDecimal} from a JSON number only — a JSON
+ *       string raises a {@link com.fasterxml.jackson.databind.exc.MismatchedInputException};
+ *   <li>{@link StrictDecimalDeserializers} chooses a bounded deserializer for every target that can hold a decimal,
+ *       by what the target can hold: {@code BigDecimal}, {@code BigInteger}, {@code Number}, {@code Object},
+ *       {@code Serializable}, {@code Comparable}, the JSON tree types, {@code JsonObject} and {@code JsonArray}, also
+ *       inside an {@code Optional}, an array, a collection or a map;
+ *   <li>the generator writes {@link BigDecimal} values in plain form, so tree nodes are plain too.
  * </ul>
  *
- * <p><strong>{@code BigDecimal} map keys are bounded too.</strong> A {@code Map<BigDecimal,
- * ?>} key is parsed by the nested {@link BigDecimalKeyDeserializer}, registered on the same
- * {@code vertique-strict} module via {@code SimpleModule.addKeyDeserializer}. It enforces the exact
- * same bounded plain-decimal grammar as {@link BigDecimalStrictStringDeserializer} — by delegating to
- * the shared {@link BigDecimalStrictStringDeserializer#parseBounded(String)} helper — so a JSON object
- * key cannot smuggle an exponent-notation literal (e.g. {@code "1e-2000000000"}) past the value-side
- * bound and amplify into a huge-scale {@code BigDecimal} on the way back out.
+ * <p>Both serdes are type-level: a property carrying {@link DecimalString} wins over them by Jackson's
+ * property-over-type precedence and keeps the bounded string form.
  *
- * <p><strong>{@code BigDecimal} map keys are written in bounded plain form too.</strong>
- * The nested {@link BigDecimalKeySerializer}, registered via {@code SimpleModule.addKeySerializer},
- * writes a {@code Map<BigDecimal, ?>} key through the same
- * {@link BigDecimalAsStringSerializer#boundedPlainString(BigDecimal)} bound that the value-side
- * serializer uses. Without this, Jackson's default key serializer writes {@link BigDecimal#toString()},
- * which uses scientific notation for a small-scale value (e.g. {@code "0.0000001"} → {@code "1E-7"}) —
- * a form {@link BigDecimalKeyDeserializer} would then reject, so the profile could not read back its
- * own output. The same 100-character bound applies to a key as to a value: switching keys to
- * {@code toPlainString()} without it would newly expose the egress amplification the value-side bound
- * already prevents, since {@code toString()} stays compact for a huge-scale value where
- * {@code toPlainString()} would not.
+ * <p><strong>One decimal bound: 1,000</strong> ({@link DecimalBound}). On read, the factory keeps the operator's
+ * {@code StreamReadConstraints} with {@code maxNumberLength} lowered to at most 1,000, and every decimal a strict
+ * deserializer produces must have a scale magnitude of at most 1,000; the untyped, tree and Vert.x deserializers walk
+ * their result iteratively. On write, a {@link BigDecimal} whose scale magnitude exceeds 1,000, or whose plain form
+ * would exceed 1,000 characters, is refused before its plain form is built. Rejection messages name only the bound.
+ *
+ * <p><strong>No coercion into {@code String}.</strong> {@link StrictStringDeserializer} makes a {@link String}
+ * property reject a JSON number or boolean instead of silently becoming {@code "42"} / {@code "true"}.
+ *
+ * <p><strong>{@code BigDecimal} map keys are bounded.</strong> A {@code Map<BigDecimal, ?>} key is parsed by the
+ * nested {@link BigDecimalKeyDeserializer}, which enforces the bounded plain-decimal grammar of
+ * {@link BigDecimalStrictStringDeserializer#parseBounded(String)}, so a JSON object key cannot smuggle an
+ * exponent-notation literal (e.g. {@code "1e-2000000000"}) into an amplification-prone {@code BigDecimal}. The nested
+ * {@link BigDecimalKeySerializer} writes a key through the same bounded plain form
+ * ({@link BigDecimalAsStringSerializer#boundedPlainString(BigDecimal)}) rather than Jackson's default
+ * {@link BigDecimal#toString()}, which uses scientific notation for a small-scale value ({@code "0.0000001"} →
+ * {@code "1E-7"}) — a form the key deserializer would reject, so the profile could not read back its own output.
  *
  * <p><strong>A repeated identical key is a parse error.</strong> This profile's mapper enables
  * {@link JsonParser.Feature#STRICT_DUPLICATE_DETECTION}; the {@code vertique} and {@code system}
@@ -88,25 +84,14 @@ import java.util.List;
  * exclusive, so a body carrying a property under two spellings is rejected at the gate, while the
  * binder itself accepts it under every profile. No separate flag or configuration key decides that.
  *
- * <p><strong>{@code USE_BIG_DECIMAL_FOR_FLOATS} is deliberately disabled</strong> (the
- * {@code vertique} defaults enable it; this profile turns it back off). That keeps <em>untyped</em>
- * decimal pass-through symmetric: a decimal read into an untyped target ({@code Object},
- * {@code Map<String, Object>}, {@code JsonObject}) stays a JSON number on the way back out —
- * number-in, number-out. Were it left enabled, an untyped decimal would bind to a {@link BigDecimal}
- * and then be re-serialized by {@link BigDecimalAsStringSerializer} as a <em>string</em>, silently
- * changing the wire shape of documents this profile merely relays.
- *
- * <p><strong>The precision boundary that buys.</strong> Typed {@link BigDecimal} fields keep full
- * precision and require the string wire form in both directions. <em>Untyped</em> decimals instead
- * bind as {@code double}, so a value beyond IEEE-754 double precision loses digits when relayed
- * through an untyped target. Applications that must preserve arbitrary precision declare the
- * property as {@link BigDecimal}; untyped relay is explicitly a lossy-but-shape-stable path.
+ * <p><strong>No schema override.</strong> The profile declares no JSON Schema type override: a {@code BigDecimal}
+ * is published as a number, as under the other built-in profiles.
  *
  * <p>This type is package-private, is seeded separately from application-contributed profiles, and
  * is run through the registry's structural round-trip probe like every other mapper; the probe
  * payload carries no null-valued field and no {@link BigDecimal}, so the inherited {@code NON_NULL}
- * inclusion and the string wire form do not affect it. Applications must not contribute a profile
- * with the reserved {@code vertique-strict} id.
+ * inclusion does not affect it. Applications must not contribute a profile with the reserved
+ * {@code vertique-strict} id.
  *
  * @see VertiqueJsonProfileCodec
  * @see JacksonDefaults
@@ -123,67 +108,61 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
     private final ObjectMapper mapper = buildMapper();
 
     /**
-     * The single JSON Schema type override this profile declares: a {@code BigDecimal}
-     * {@link JsonSchemaTypeOverride.Direction#BOTH} override describing the bounded, string-typed
-     * wire form {@link BigDecimalAsStringSerializer} and {@link BigDecimalStrictStringDeserializer}
-     * actually produce and accept. Built once, statically, and returned as the same stable,
-     * unmodifiable one-element list on every call to {@link #jsonSchemaTypeOverrides()}.
-     */
-    private static final List<JsonSchemaTypeOverride> SCHEMA_OVERRIDES =
-            List.of(JsonSchemaTypeOverride.both(BigDecimal.class, buildBigDecimalFragment()));
-
-    /**
-     * Builds the {@code BigDecimal} schema fragment {@link #SCHEMA_OVERRIDES} declares, from the
-     * shared {@link BigDecimalStrictStringDeserializer} grammar constants — never a second,
-     * independently maintained copy of the bound or the pattern, so the published schema and the
-     * serde's accepted grammar cannot drift apart.
-     *
-     * <p>The fragment describes the wire form both strict {@code BigDecimal} serdes agree on: a JSON
-     * string ({@code "type":"string"}), tagged {@code "format":"decimal"}, bounded to
-     * {@link BigDecimalStrictStringDeserializer#MAX_LENGTH} characters, matching
-     * {@link BigDecimalStrictStringDeserializer#ANCHORED_PLAIN_DECIMAL_PATTERN}.
-     *
-     * @return the immutable {@link JsonSchemaFragment} describing the strict {@code BigDecimal} wire
-     *     form
-     */
-    private static JsonSchemaFragment buildBigDecimalFragment() {
-        ObjectNode node = JsonNodeFactory.instance.objectNode();
-        node.put("type", "string");
-        node.put("format", "decimal");
-        node.put("maxLength", BigDecimalStrictStringDeserializer.MAX_LENGTH);
-        node.put("pattern", BigDecimalStrictStringDeserializer.ANCHORED_PLAIN_DECIMAL_PATTERN);
-        return JsonSchemaFragment.parse(node.toString());
-    }
-
-    /**
      * Builds this profile's mapper: the {@code vertique} defaults, then the strict overlay.
      *
      * <p>Order matters. {@link JacksonDefaults#apply(ObjectMapper)} runs first (it re-registers
      * Vert.x's Jackson module last so Vert.x's {@code Instant} serializer stays authoritative), then
-     * {@code USE_BIG_DECIMAL_FOR_FLOATS} is disabled so untyped decimals keep the number wire shape,
-     * and finally the strict serdes are registered as one {@code vertique-strict} module — a later
-     * {@link SimpleModule} wins over the serializers/deserializers registered before it.
+     * the strict features and read limit are set, and finally the strict serdes are registered as one
+     * {@code vertique-strict} module, last — a later module wins over the serializers and deserializers
+     * registered before it, including Vert.x's {@code JsonObject} and {@code JsonArray} deserializers.
      *
      * @return a freshly configured, profile-owned {@link ObjectMapper}
      */
     private static ObjectMapper buildMapper() {
         ObjectMapper m = JacksonDefaults.apply(new ObjectMapper());
-        // Untyped decimals must stay JSON numbers: binding them to BigDecimal would route them
-        // through BigDecimalAsStringSerializer on the way out and silently restring the wire shape.
-        m.disable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        // Trees keep a decimal's scale, as typed and untyped targets do.
+        m.configure(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES, false);
+        // Tree nodes write their BigDecimal through the generator directly; write it in plain form there too.
+        m.enable(StreamWriteFeature.WRITE_BIGDECIMAL_AS_PLAIN.mappedFeature());
         // A repeated identical key is a parse error under this profile, where every other built-in
         // mapper keeps the last value. It is also the signal the schema generator reads to decide that several
         // @JsonAlias spellings of one property are published as mutually exclusive, so the profile's
         // schema rule and its parser agree by construction rather than through a second flag.
         m.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
-        SimpleModule strict = new SimpleModule("vertique-strict");
-        strict.addSerializer(BigDecimal.class, new BigDecimalAsStringSerializer());
-        strict.addDeserializer(BigDecimal.class, new BigDecimalStrictStringDeserializer());
-        strict.addDeserializer(String.class, new StrictStringDeserializer());
-        strict.addKeySerializer(BigDecimal.class, new BigDecimalKeySerializer());
-        strict.addKeyDeserializer(BigDecimal.class, new BigDecimalKeyDeserializer());
-        m.registerModule(strict);
+        // Keep the operator's read limits, with the numeric token length lowered to the decimal bound.
+        StreamReadConstraints inherited = m.getFactory().streamReadConstraints();
+        m.getFactory()
+                .setStreamReadConstraints(inherited
+                        .rebuild()
+                        .maxNumberLength(DecimalBound.maxNumberLength(inherited.getMaxNumberLength()))
+                        .build());
+        m.registerModule(new StrictModule());
         return m;
+    }
+
+    /**
+     * The single {@code vertique-strict} Jackson module: the plain-number {@code BigDecimal} serializer, the strict
+     * {@code String} deserializer, the bounded {@code BigDecimal} key serdes and the {@link StrictDecimalDeserializers}
+     * hook.
+     */
+    private static final class StrictModule extends SimpleModule {
+
+        private static final long serialVersionUID = 1L;
+
+        StrictModule() {
+            super("vertique-strict");
+            addSerializer(BigDecimal.class, new BigDecimalPlainNumberSerializer());
+            addDeserializer(String.class, new StrictStringDeserializer());
+            addKeySerializer(BigDecimal.class, new BigDecimalKeySerializer());
+            addKeyDeserializer(BigDecimal.class, new BigDecimalKeyDeserializer());
+        }
+
+        @Override
+        public void setupModule(SetupContext context) {
+            super.setupModule(context);
+            // Added after the simple deserializers, so this hook is consulted first.
+            context.addDeserializers(new StrictDecimalDeserializers());
+        }
     }
 
     // --- BigDecimal map-key bound ---
@@ -300,19 +279,5 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
     @Override
     protected ObjectMapper mapper() {
         return mapper;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Returns the same stable, unmodifiable one-element list on every call: a single
-     * {@code BigDecimal} {@link JsonSchemaTypeOverride.Direction#BOTH} override built from the
-     * {@link BigDecimalStrictStringDeserializer} grammar constants.
-     *
-     * @return the single-element list containing the {@code BigDecimal} override
-     */
-    @Override
-    public List<JsonSchemaTypeOverride> jsonSchemaTypeOverrides() {
-        return SCHEMA_OVERRIDES;
     }
 }

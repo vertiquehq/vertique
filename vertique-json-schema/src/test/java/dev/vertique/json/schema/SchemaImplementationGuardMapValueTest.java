@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
  * (the inherited {@link Map} binding at index 1), so a redirect over an overridden map value
  * fails closed. This class characterizes that fail-closed behavior.
  *
- * <p>The fixture reuses the real {@code vertique-strict} profile ({@link HardeningFixtures#strictProfile()}),
+ * <p>The fixture reuses the decimal-override profile ({@link HardeningFixtures#decimalOverrideProfile()}),
  * whose only declared override is a {@code BOTH}-direction {@code BigDecimal} decimal-string fragment —
  * the same override every other {@code GeneratorCompositionTest} redirect proof exercises — applied here
  * to a <em>directly declared</em>, non-subclass {@code Map<String, BigDecimal>} member, distinct from
@@ -34,7 +34,7 @@ class SchemaImplementationGuardMapValueTest {
     @Test
     @DisplayName("A redirect over a directly declared Map<K,V> member with an overridden V fails generation")
     void redirectPlusOverriddenMapValueFailsGeneration() {
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
         AnnotationJsonSchemaGenerator generator = AnnotationJsonSchemaGenerator.forInputProfile(strict);
 
         JsonSchemaGenerationException failure = assertThrows(
@@ -57,7 +57,7 @@ class SchemaImplementationGuardMapValueTest {
     @Test
     @DisplayName("Sensitivity proof: a non-map-valued redirect still fails generation")
     void nonMapValuedRedirectStillFails() {
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
         AnnotationJsonSchemaGenerator generator = AnnotationJsonSchemaGenerator.forInputProfile(strict);
 
         // The directly overridden declared type — GeneratorCompositionTest's own shape — must

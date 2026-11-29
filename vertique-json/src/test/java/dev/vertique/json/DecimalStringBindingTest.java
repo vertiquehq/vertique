@@ -37,6 +37,7 @@ import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -179,6 +180,23 @@ class DecimalStringBindingTest {
         for (String fragment : EXPECTED_FRAGMENTS) {
             assertTrue(recordJson.contains(fragment), name + " record lacks " + fragment + " in " + recordJson);
             assertTrue(beanJson.contains(fragment), name + " bean lacks " + fragment + " in " + beanJson);
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "under vertique-strict an unannotated sibling BigDecimal is a JSON number while annotated ones are strings")
+    void strictWritesUnannotatedSiblingAsNumber() throws Exception {
+        // Given: the strict mapper and the sample invoice, whose fee carries no annotation.
+        ObjectMapper mapper = profile("vertique-strict");
+
+        // When: the invoice is encoded.
+        String json = mapper.writeValueAsString(sampleInvoice());
+
+        // Then: fee is a JSON number, and every annotated value stays a quoted string.
+        assertTrue(json.contains("\"fee\":6.60"), json);
+        for (String fragment : EXPECTED_FRAGMENTS) {
+            assertTrue(json.contains(fragment), "lacks " + fragment + " in " + json);
         }
     }
 

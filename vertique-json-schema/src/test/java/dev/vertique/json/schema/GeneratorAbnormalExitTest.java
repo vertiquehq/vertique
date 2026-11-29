@@ -41,7 +41,7 @@ class GeneratorAbnormalExitTest {
     void abortedGenerationResetsProviderState() {
         // Given: a fresh profile-aware generator publishes a ref-bearing root type's own schema —
         // the baseline the aborted-then-reused generator below must reproduce.
-        String baseline = AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile())
+        String baseline = AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile())
                 .generateCanonical(HardeningFixtures.ClassLevelRefDto.class);
         assertTrue(
                 baseline.contains(HardeningFixtures.CLASS_LEVEL_REF_MARKER),
@@ -53,7 +53,7 @@ class GeneratorAbnormalExitTest {
         // Given: a generator whose first generation aborts from inside Victools, through the
         // implementation guard — a documented, tested, reachable outcome.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
         assertThrows(
                 JsonSchemaGenerationException.class,
                 () -> generator.generateCanonical(HardeningFixtures.ImplementationOnOverriddenDto.class),

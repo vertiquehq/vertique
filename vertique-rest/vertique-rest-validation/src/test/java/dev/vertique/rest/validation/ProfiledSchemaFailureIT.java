@@ -107,6 +107,9 @@ public class ProfiledSchemaFailureIT {
     /** The bound the strategy truncates its assembled message to, in UTF-16 code units. */
     private static final int MESSAGE_BOUND_CODE_UNITS = 512;
 
+    /** A genuinely compilable anchored plain-decimal pattern. */
+    private static final String COMPILABLE_PATTERN = "^-?[0-9]+(\\.[0-9]+)?$";
+
     /** An unparseable pattern: an unclosed group. */
     private static final String UNPARSEABLE_PATTERN = "(";
 
@@ -151,16 +154,16 @@ public class ProfiledSchemaFailureIT {
      * {@link JsonSchemaGenerationException} preserved as a cause and neither fragment's JSON nor its
      * pattern text anywhere in the chain.
      *
-     * <p>One of the two duplicated fragments is the {@code vertique-strict} profile's own declared
-     * {@code BigDecimal} fragment, read through its public path, so the pattern text this assertion
-     * forbids is a real one that a careless diagnostic could genuinely disclose.
+     * <p>One of the two duplicated fragments is a decimal-string fragment with a real anchored pattern,
+     * so the pattern text this assertion forbids is one that a careless diagnostic could genuinely
+     * disclose.
      *
      * @throws Exception when the router build neither succeeds nor fails within the budget
      */
     @Test
     @DisplayName("A profile with two INPUT overrides for one type fails the mount with a bounded diagnostic")
     void duplicateOverrideProfileFailsTheMountWithABoundedDiagnostic() throws Exception {
-        String strictFragmentJson = strictBigDecimalFragmentJson();
+        String strictFragmentJson = decimalStringFragmentJson();
         String strictPatternText = new JsonObject(strictFragmentJson).getString("pattern");
         JsonSchemaFragment secondFragment =
                 fragment(node -> node.put("type", "string").put("maxLength", 8));
@@ -325,7 +328,7 @@ public class ProfiledSchemaFailureIT {
      * mounts: under {@code properties}, {@code pattern} is a subschema object, not a regular
      * expression, and it is never compiled.
      *
-     * <p>Mounted beside a {@code vertique-strict} route whose fragment carries a genuinely compilable
+     * <p>Mounted beside a route whose profile fragment carries a genuinely compilable
      * {@code pattern}, so this mount exercises both branches of the walk: the string-valued member
      * that must compile, and the same-named object that must be descended into rather than compiled.
      *
@@ -334,9 +337,11 @@ public class ProfiledSchemaFailureIT {
     @Test
     @DisplayName("A body property literally named pattern still mounts")
     void propertyNamedPatternStillMounts() throws Exception {
+        JsonProfileCodec compilable =
+                profile("compilable-pattern", JsonSchemaTypeOverride.input(BigDecimal.class, decimalStringFragment()));
         Router router = awaitRouter(
-                mount(new JsonObject(), RestTestContributions.none()),
-                Set.of(new PatternNamedResource(), new StrictAmountResource()));
+                mount(new JsonObject(), contributions(compilable)),
+                Set.of(new PatternNamedResource(), new CompilablePatternAmountResource()));
 
         assertNotNull(
                 router,
@@ -527,12 +532,12 @@ public class ProfiledSchemaFailureIT {
     }
 
     /**
-     * Strict-profiled resource mounted beside {@link PatternNamedResource}, so the same walk also sees
-     * a genuinely compilable {@code pattern} — the one the {@code vertique-strict} fragment declares.
+     * Resource mounted beside {@link PatternNamedResource}, so the same walk also sees a genuinely
+     * compilable {@code pattern} — the one the {@code compilable-pattern} profile's fragment declares.
      */
-    @Path("/strict-amount")
-    @JsonProfile("vertique-strict")
-    public static class StrictAmountResource {
+    @Path("/compilable-amount")
+    @JsonProfile("compilable-pattern")
+    public static class CompilablePatternAmountResource {
 
         /**
          * Echoes the bound amount.
@@ -623,16 +628,20 @@ public class ProfiledSchemaFailureIT {
     }
 
     /**
-     * Reads the {@code vertique-strict} profile's declared {@code BigDecimal} fragment through its
-     * public path, so this test never restates the fragment's bounds.
+     * Builds a decimal-string fragment carrying a genuinely compilable, anchored pattern, so a test
+     * never depends on any built-in profile declaring a schema override.
      *
-     * @return the strict {@code BigDecimal} fragment's canonical JSON
+     * @return the fragment's canonical JSON
      */
-    private String strictBigDecimalFragmentJson() {
-        JsonProfileCodec strict = MountFixtures.component(vertx, new JsonObject(), RestTestContributions.none())
-                .jsonProfileRegistry()
-                .profile(JsonProfileId.of("vertique-strict"));
-        return strict.jsonSchemaTypeOverrides().get(0).fragment().canonicalJson();
+    private static String decimalStringFragmentJson() {
+        return decimalStringFragment().canonicalJson();
+    }
+
+    private static JsonSchemaFragment decimalStringFragment() {
+        return fragment(node -> node.put("type", "string")
+                .put("format", "decimal")
+                .put("maxLength", 100)
+                .put("pattern", COMPILABLE_PATTERN));
     }
 
     // --- Mount helpers ---

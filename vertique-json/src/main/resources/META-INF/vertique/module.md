@@ -36,7 +36,7 @@ wire-name projection every Jackson-bound transport hands to input processing, an
 ## When To Use It
 
 Install `dev.vertique:vertique-json` when the application needs a JSON wire shape other than Vert.x's
-stock mapper — ISO-8601 `java.time`, JDK8 `Optional` support, or a strict decimal/string posture — or
+stock mapper — ISO-8601 `java.time`, JDK8 `Optional` support, or a strict input and exact-decimal posture — or
 when it needs to contribute its own named mapper profile.
 
 Most applications never add the dependency directly. The boundary modules
@@ -62,7 +62,7 @@ Three profiles are always registered:
 |---|---|---|
 | `system` | `JacksonDefaults.applySystem(DatabindCodec.mapper().copy())` | The baseline every other profile layers on. Byte-identical to the raw Vert.x mapper for every type that mapper already handled, **except `java.util.Date`/`Calendar`** (epoch millis → ISO-8601); `Optional` and `java.time` start working. Inherits Vert.x's `ALLOW_COMMENTS` and its `vertx.jackson.defaultRead*` stream-read limits. No inclusion, number, or enum opinion. The shared mapper itself is never exposed or mutated |
 | `vertique` | `JacksonDefaults.applySystem(new ObjectMapper())` then `JacksonDefaults.applyOpinionated(mapper)` — i.e. `JacksonDefaults.apply(new ObjectMapper())` | The baseline recipe plus the opinions (see below); `BigDecimal` and `String` stay stock. Seeded from a **fresh** mapper, so unlike `system` it does **not** accept JSON comments |
-| `vertique-strict` | `vertique` plus the strict overlay | `BigDecimal` on the wire as a bounded JSON string; no scalar→`String` coercion |
+| `vertique-strict` | `vertique` plus the strict overlay | Decimals as exact, bounded plain JSON numbers (typed and untyped); repeated keys rejected; no scalar→`String` coercion; no schema override |
 
 All three ids are **reserved**: an application profile that claims one fails startup. So does the
 retired `vertx` id.
@@ -290,30 +290,46 @@ Empty-optional **omission** is narrowed to bean and record *properties*:
 
 ## The `vertique-strict` Profile
 
-`vertique-strict` is the `vertique` defaults plus a strict decimal and string wire posture. Select it
-the same way — `@JsonProfile("vertique-strict")`, a per-binding value, or `json.jsonProfile`.
+`vertique-strict` is the `vertique` defaults plus strict input rules and exact, bounded decimal numbers.
+Select it the same way — `@JsonProfile("vertique-strict")`, a per-binding value, or `json.jsonProfile`.
 
 **Wire contract.**
 
 | Target | Written as | Read from |
 |---|---|---|
-| Typed `BigDecimal` property | Quoted JSON string via `toPlainString()`, never scientific notation | JSON string only — a bare JSON number raises `MismatchedInputException` |
-| `Map<BigDecimal, ?>` key | The same bounded plain form (`"0.0000001"`, not `"1E-7"`) | The same bounded grammar, so the profile always reads back its own output |
+| Typed `BigDecimal` property | Plain JSON number with its scale (`12.50`, `0.1000`; `1E+3` writes `1000`), never scientific notation | JSON number only — a JSON string raises `MismatchedInputException` |
+| Untyped decimal (`Object`, `Serializable`, `Comparable`, `Map<String, Object>`, `List<Object>`, `JsonObject`, `JsonArray`) | Plain JSON number | JSON number, bound as an exact `BigDecimal` with the scale of its text (`0.1000` keeps scale 4) |
+| JSON tree (`JsonNode`, `ObjectNode`, `ArrayNode`) | Plain JSON number | JSON number as a decimal node; trailing zeros are kept |
+| `Number`, `BigInteger` property | JSON number | JSON number only — a JSON string raises `MismatchedInputException` |
+| `Map<BigDecimal, ?>` key | The bounded plain form of at most 100 characters (`"0.0000001"`, not `"1E-7"`) | The same bounded grammar (`-?[0-9]+(\.[0-9]+)?`), so the profile always reads back its own keys |
 | `String` property | Unchanged | `VALUE_STRING` only — a JSON number or boolean fails instead of becoming `"42"` / `"true"` |
-| Untyped decimal (`Object`, `Map<String, Object>`, `JsonObject`) | JSON number | JSON number, bound as `double` |
 
-The accepted decimal grammar is bounded on **both** sides: plain decimals matching
-`-?[0-9]+(\.[0-9]+)?`, at most **100 characters**. Exponent forms (`"1e5"`), a leading `+`, `".5"`,
-and `"1."` are rejected on read; a value whose plain form would exceed the bound is rejected with a
-`JsonMappingException` before serialization, however that value was constructed. Because the paired
-serializer never emits exponent notation, the bound costs no round-trip fidelity.
+Decimals are exact in every target: `USE_BIG_DECIMAL_FOR_FLOATS` stays enabled and
+`JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES` is disabled, so a decimal relayed through an untyped
+target or a tree keeps its digits and its scale. Numerical equality always survives a round trip; a
+negative-scale value (`1E+3`) is written in expanded plain form and re-reads with scale 0.
 
-Numerical equality always survives a round trip. **Scale** is preserved exactly for a non-negative
-scale (`"1.50"` re-reads with scale 2). A **negative**-scale value — including a negative-scale zero
-— is written in expanded plain form (`new BigDecimal("1E+2")` writes `"100"`) and re-reads with scale
-0.
+**One decimal bound: 1,000.** On read, a numeric token longer than 1,000 characters is refused (the
+profile keeps the operator's `vertx.jackson.defaultRead*` limits and lowers `maxNumberLength` to at
+most 1,000), and a decimal whose scale magnitude exceeds 1,000 (`1e-1001`, `1e1001`) is refused on every
+target that can hold one, chosen by what the target can hold: `BigDecimal`, `BigInteger`, `Number`,
+`Object`, `Serializable`, `Comparable`, the JSON tree types, `JsonObject` and `JsonArray`, also inside an
+`Optional`, an array, a collection or a map, and at any depth. Values inside the bound are accepted:
+`1e-999` into a decimal target, and the integral `12e999` into any target including `BigInteger`. On
+write, a `BigDecimal` whose scale magnitude exceeds 1,000, or whose plain form would exceed 1,000
+characters, is refused with a `JsonMappingException` before its plain form is built, so the profile
+reads back every decimal it writes. The read side checks no plain-form length, so a value such as
+`1e-999` is accepted on read but refused on write. Read rejections are `StreamConstraintsException`, or
+`MismatchedInputException` for a wrong token.
 
-Clients of a `vertique-strict` endpoint must expect decimals as JSON **strings**, not numbers.
+Untyped targets are read through a JSON tree and converted with an explicit stack, so an untyped read
+does not recurse with nesting depth; the tree and Vert.x JSON targets are checked by an iterative walk.
+
+**Keeping decimals as strings.** Clients of a `vertique-strict` endpoint receive decimals as JSON
+numbers and must send numbers. A property that must keep the bounded string form carries
+[`@DecimalString`](#decimalstring): it wins over this profile's type-level `BigDecimal` serdes, so it is
+written and read as a plain-decimal string of at most 100 characters while its unannotated siblings are
+numbers.
 
 **A repeated identical key is a parse error.** This profile's mapper enables
 `JsonParser.Feature.STRICT_DUPLICATE_DETECTION`; `system` and `vertique` are unchanged and keep the
@@ -336,59 +352,33 @@ spellings is rejected by the gate, while under `system` and `vertique` it is acc
 flag or configuration key selects that; a mapper is strict or it is not. The binder itself accepts
 several spellings under every profile, because two different key names are not a repeated key.
 
-**Declared JSON Schema override.** `vertique-strict` declares exactly one entry from
-`JsonProfileCodec#jsonSchemaTypeOverrides()`: a `BigDecimal` override applying to both the input and
-output construction directions, whose fragment is
-
-```json
-{"format":"decimal","maxLength":100,"pattern":"^-?[0-9]+(\\.[0-9]+)?$","type":"string"}
-```
-
-The fragment is built from the same `BigDecimalStrictStringDeserializer` grammar constants the
-deserializer itself enforces — the bound and the pattern are never duplicated as a second literal —
-so a schema generator consuming this profile's overrides cannot drift from the wire grammar above.
-The `system` and `vertique` built-in profiles declare no overrides.
+**No schema override.** `vertique-strict` declares no entry from
+`JsonProfileCodec#jsonSchemaTypeOverrides()`, like the `system` and `vertique` built-in profiles, so a
+`BigDecimal` is described as a JSON number.
 
 ### Invariants & Gotchas
 
-**Untyped decimals deliberately stay JSON numbers.** `USE_BIG_DECIMAL_FOR_FLOATS` is disabled on this
-profile so documents the application merely relays keep their wire shape — number in, number out. Were
-it enabled, an untyped decimal would bind to `BigDecimal` and be re-serialized as a string, silently
-restringing pass-through payloads. The cost is a precision boundary: untyped decimals bind as
-`double`, so a value beyond IEEE-754 double precision loses digits when relayed. Declare the property
-as `BigDecimal` whenever arbitrary precision matters.
+**Untyped decimals are exact.** A decimal read into `Object`, `Map<String, Object>`, `JsonObject` or a
+tree binds as `BigDecimal` and is written back as the same plain number, so relayed documents keep both
+their wire shape and their precision. Code that casts an untyped decimal to `Double` must read it as
+`Number` or `BigDecimal` instead.
+
+**Tree nodes write through the generator.** The mapper enables plain `BigDecimal` output on its
+generator, so a decimal node is written in plain form like a typed value; a node is not held to the
+1,000-character write bound, only to the generator's own scale limit.
 
 **Rejection messages never echo the submitted value.** Every bound violation this profile raises —
-value or key, read or write — names only the bound and the offending length, scale, or precision. The
-one boundary outside the profile's control is Jackson's own `WRAP_EXCEPTIONS` reference-chain
-wrapping, which appends a rejected map key's `toString()` form to the mapping exception's message. In
-this framework that message reaches logs only; the REST response body is replaced with a fixed
-fallback.
+value or key, read or write — names only the bound (and, for a map key, the offending length, scale, or
+precision). The one boundary outside the profile's control is Jackson's own `WRAP_EXCEPTIONS`
+reference-chain wrapping, which appends a rejected map key's `toString()` form to the mapping
+exception's message. In this framework that message reaches logs only; the REST response body is
+replaced with a fixed fallback.
 
 **Request-body validation follows this profile's wire shape.** The default `web-validation`
-strategy synthesizes every route's request-body schema through that route's effective JSON profile,
-so this profile's input type overrides are in the schema the gate enforces. On a route whose
-effective profile is `vertique-strict`, a `BigDecimal` property is typed as a **string** carrying
-this profile's decimal grammar and length bound: the strict string form is accepted, while a JSON
-number, an exponent form, an over-length value, and a grammar-invalid value are all rejected with a
-400 by the gate, before the resource runs and before this profile's deserializer sees them. Routes
-on a profile that declares no `BigDecimal` override keep the JSON-number shape. Selecting the
-profile is the whole configuration — no annotation, schema registry, extra binding, or change of
-validation strategy is involved. This applies to **request bodies** only: response serialization is
-unaffected, and a `BigDecimal` bound as a query, path, header, or cookie **parameter** is typed as a
-string already.
-
-**Remove `@Schema(implementation = String.class)` when you adopt this profile.** That per-property
-redirect was the way to make the older, profile-agnostic gate accept a decimal string. It is now
-rejected: on a route whose effective profile declares an override for the property's declared type,
-a non-default `@Schema(implementation = ...)` fails router construction, naming the operation and
-the property, and the mount is never installed. The trigger is configuration-only —
-`json.jsonProfile: vertique-strict`, or a `@JsonProfile` selection of this profile, on an
-application whose DTOs still carry the redirect. Delete the annotation; the profile supplies the
-string form together with the grammar and length bound the annotation never carried. On a route
-whose effective profile declares no override for that type, the redirect applies exactly as before.
-Because the schema source runs for every operation whatever validation strategy is selected, this
-failure is not confined to `web-validation`.
+strategy synthesizes every route's request-body schema through that route's effective JSON profile.
+Because this profile declares no override, a `BigDecimal` property on a `vertique-strict` route is typed
+as a JSON number, exactly as under the other built-in profiles, and a `@Schema(implementation = ...)`
+redirect applies as on any route whose profile declares no override for the type.
 
 The build-time spec generator in `dev.vertique:vertique-rest-openapi-plugin` is a different
 generator with different annotation support; the runtime body-schema synthesizer described here is
@@ -482,9 +472,9 @@ through this helper or `JacksonDefaults.applySystem`, keeps Vert.x's deserialize
 ### Opt-in serdes
 
 Three public serdes are available for an application-owned profile mapper. **None** is registered by
-`JacksonDefaults` or the `vertique` profile. All three are already active on `vertique-strict` — use
-them standalone when only one is wanted, or when they must sit on a mapper carrying other
-customizations.
+`JacksonDefaults` or the `vertique` profile. `vertique-strict` registers only `StrictStringDeserializer`;
+it writes and reads `BigDecimal` as a plain number. Use `@DecimalString` to give one property the string
+form, or register the pair on an application-owned mapper to give every `BigDecimal` that form.
 
 | Class | Behavior |
 |---|---|
