@@ -543,6 +543,12 @@ public surface and application code may use them like any other core type.
   forwarded through intermediate supertypes and nested in parameterized, array and wildcard types.
   A variable that no class in the hierarchy binds, or a method's own type variable, stays
   unresolved; the result's `equals`/`hashCode` follow the JDK reflective type contracts.
+- **`dev.vertique.core.util.TypeRef`** — a literal for a generic type:
+  `new TypeRef<List<Item>>() {}.type()` returns the `java.lang.reflect.Type`, equal to the declared
+  type, and `toString()` returns its type name. The constructor throws `IllegalArgumentException`
+  for a raw subclass or an intermediate class that transforms its type variable (`class
+  ListRef<X> extends TypeRef<List<X>>`); an intermediate such as `abstract class Sub<V> extends
+  TypeRef<V>` passes the argument through. It has no `equals` or `hashCode`.
 - **`dev.vertique.core.util.AnnotationResolver`** — resolves method, class, and parameter
   annotations across the superclass chain and interface hierarchy (`resolveMethodAnnotations`,
   `resolveClassAnnotations`, `resolveParameterAnnotations`) and finds composed annotations through

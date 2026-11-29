@@ -8,6 +8,7 @@ import dev.vertique.cache.config.CacheEntryConfig;
 import dev.vertique.cache.spi.CacheIdentityResolver;
 import dev.vertique.cache.spi.CacheObserver;
 import dev.vertique.cache.spi.CacheRegion;
+import dev.vertique.core.util.TypeRef;
 import io.vertx.core.Future;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
@@ -56,7 +57,7 @@ public final class CacheBuilder {
 
     public <V> Definition<V> cache(String name, TypeRef<V> valueType) {
         Objects.requireNonNull(valueType, "valueType");
-        return new Definition<>(this, requireName(name), valueType.capturedType(), null, null, null, null);
+        return new Definition<>(this, requireName(name), valueType.type(), null, null, null, null);
     }
 
     /** Builds and registers a cache from a provider-neutral definition supplied by an API adapter. */
@@ -146,18 +147,6 @@ public final class CacheBuilder {
                 effectiveIdentity,
                 effectiveAnonymous,
                 selector);
-    }
-
-    public abstract static class TypeRef<V> {
-        protected TypeRef() {}
-
-        private Type capturedType() {
-            Type parent = getClass().getGenericSuperclass();
-            if (!(parent instanceof ParameterizedType parameterized)) {
-                throw new IllegalArgumentException("TypeRef must be created as an anonymous parameterized subclass");
-            }
-            return parameterized.getActualTypeArguments()[0];
-        }
     }
 
     public static final class Definition<V> {
