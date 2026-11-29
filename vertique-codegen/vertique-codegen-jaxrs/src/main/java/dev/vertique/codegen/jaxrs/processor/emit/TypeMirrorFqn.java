@@ -22,7 +22,7 @@ import javax.lang.model.type.TypeMirror;
  *       (descriptor {@code ParamMeta} types, reflective method lookup, bean-param field types).
  *       Nested base types use the binary {@code Outer$Inner} form.</li>
  *   <li>{@link #erasedSourceFqn(TypeMirror, CodegenContext)} — for strings <em>interpolated into
- *       generated Java source</em> (e.g. a Jackson {@code TypeReference<...>} literal), where the
+ *       generated Java source</em> (e.g. a {@code TypeRef<...>} literal), where the
  *       dotted {@code Outer.Inner} form is the only one that compiles.</li>
  * </ul>
  */

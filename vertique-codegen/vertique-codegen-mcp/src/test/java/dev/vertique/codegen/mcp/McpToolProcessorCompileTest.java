@@ -12,7 +12,9 @@ import dev.vertique.codegen.test.ProcessorTestHarness;
 import dev.vertique.codegen.test.fixtures.SourceFiles;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -2697,6 +2699,101 @@ class McpToolProcessorCompileTest {
                     .assertGeneratedSourceContains(GENERATED_MODULE_FQN, "WeatherTools_lookup_McpToolInvoker")
                     .assertGeneratedSourceContains(WEATHER_INVOKER_FQN, "weather.lookup");
         }
+    }
+
+    @Test
+    @DisplayName("a generic structured result is written as a TypeRef literal that evaluates to the declared type")
+    void genericStructuredOutputIsATypeRef() throws Exception {
+        // Given a tool method returning Future<List<Item>>, compiled with a factory that records the type
+        JavaFileObject itemTools = SourceFiles.inline(TOOLS_PACKAGE + ".ItemTools", """
+                package com.example.tools;
+
+                import dev.vertique.mcp.annotation.McpTool;
+                import dev.vertique.mcp.annotation.McpToolParam;
+                import io.vertx.core.Future;
+                import jakarta.inject.Inject;
+                import java.util.List;
+
+                public class ItemTools {
+
+                    public record Item(String name) {}
+
+                    @Inject
+                    public ItemTools() {}
+
+                    @McpTool(name = "items.list", description = "List the items.")
+                    public Future<List<Item>> list(
+                            @McpToolParam(name = "prefix", description = "The name prefix.") String prefix) {
+                        return Future.succeededFuture(List.of());
+                    }
+                }
+                """);
+        JavaFileObject recordingFactory =
+                SourceFiles.inline("dev.vertique.mcp.server.runtime.McpToolRuntimeFactory", """
+                package dev.vertique.mcp.server.runtime;
+
+                import dev.vertique.core.json.JsonProfileId;
+                import dev.vertique.mcp.tool.McpToolAccess;
+                import dev.vertique.mcp.tool.McpToolAnnotations;
+                import java.lang.reflect.Type;
+                import java.util.List;
+
+                public final class McpToolRuntimeFactory {
+                    public static Type recordedStructuredOutputType;
+
+                    public <I> McpToolRuntime<I> create(
+                            String name,
+                            String title,
+                            String description,
+                            McpToolAnnotations annotations,
+                            Class<I> inputCarrierType,
+                            Type structuredOutputType,
+                            List<McpToolParameterMetadata> parameters,
+                            JsonProfileId declaredJsonProfile,
+                            McpToolAccess access) {
+                        recordedStructuredOutputType = structuredOutputType;
+                        return new McpToolRuntime<>();
+                    }
+                }
+                """);
+        ProcessorTestHarness.Result result = ProcessorTestHarness.run(
+                new McpToolProcessor(),
+                itemTools,
+                recordingFactory,
+                McpToolCompilation.mcpToolParameterMetadataStub(),
+                McpToolCompilation.mcpToolRuntimeStub(),
+                McpToolCompilation.inputObjectProcessorStub(),
+                McpToolCompilation.effectiveInputPoliciesStub());
+        result.assertSuccess();
+
+        // When the generated invoker source is read and the invoker is constructed
+        String invokerFqn = TOOLS_PACKAGE + ".ItemTools_list_McpToolInvoker";
+        result.assertGeneratedSourceDoesNotContain(invokerFqn, "com.fasterxml.jackson.core");
+        result.assertGeneratedSourceContains(invokerFqn, "new dev.vertique.core.util.TypeRef<");
+        Class<?> invokerType = result.loadGeneratedClass(invokerFqn);
+        Constructor<?> constructor = invokerType.getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        Object[] arguments = new Object[constructor.getParameterCount()];
+        Class<?> factoryType = result.loadGeneratedClass("dev.vertique.mcp.server.runtime.McpToolRuntimeFactory");
+        for (int i = 0; i < arguments.length; i++) {
+            Class<?> parameterType = constructor.getParameterTypes()[i];
+            if (parameterType == Optional.class) {
+                arguments[i] = Optional.empty();
+            } else if (parameterType.isInterface()) {
+                arguments[i] = Proxy.newProxyInstance(
+                        result.generatedClassLoader(), new Class<?>[] {parameterType}, (p, m, a) -> null);
+            } else {
+                arguments[i] = parameterType.getDeclaredConstructor().newInstance();
+            }
+        }
+        constructor.newInstance(arguments);
+
+        // Then the recorded structured-output type equals the method's generic result type
+        Type recorded =
+                (Type) factoryType.getField("recordedStructuredOutputType").get(null);
+        Method tool = result.loadGeneratedClass(TOOLS_PACKAGE + ".ItemTools").getMethod("list", String.class);
+        Type declared = ((ParameterizedType) tool.getGenericReturnType()).getActualTypeArguments()[0];
+        assertEquals(declared, recorded);
     }
 
     private static void assertNoGeneratedSource(McpToolCompilation compilation, String fqn) {

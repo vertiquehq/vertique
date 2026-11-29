@@ -177,14 +177,13 @@ final class McpToolInvokerEmitter {
     private static final ClassName MCP_VALUE_TREES = ClassName.get("dev.vertique.mcp.lifecycle", "McpValueTrees");
 
     /**
-     * Jackson's super-type-token idiom, used only to capture a generic structured-output type's full
+     * The fully-qualified super-type-token class, used only to capture a generic structured-output type's full
      * {@link java.lang.reflect.Type} (element type included) at compile time — mirrors {@code
      * JaxRsDescriptorEmitter#buildGenericTypeExpr}'s identical convention for a parameterized
-     * {@code BODY} parameter. Jackson is already on every application's runtime classpath
-     * transitively through {@code vertique-core}, so this adds no new dependency.
+     * {@code BODY} parameter. It lives in {@code vertique-core}, which every generated source already
+     * depends on.
      */
-    private static final ClassName JACKSON_TYPE_REFERENCE =
-            ClassName.get("com.fasterxml.jackson.core.type", "TypeReference");
+    private static final String TYPE_REF_FQN = "dev.vertique.core.util.TypeRef";
 
     private static final TypeName TOOL_RESULT_WILDCARD =
             ParameterizedTypeName.get(MCP_TOOL_RESULT, WildcardTypeName.subtypeOf(ClassName.OBJECT));
@@ -620,8 +619,8 @@ final class McpToolInvokerEmitter {
      * Builds the {@code structuredOutputType} argument to {@code McpToolRuntimeFactory#create}: the
      * {@code null} literal for a text-only tool, and otherwise a full {@link java.lang.reflect.Type}
      * token for the structured result — {@code Foo.class} for a non-generic type, or, for a
-     * parameterized type (e.g. {@code List<Foo>}), an anonymous Jackson {@code TypeReference}
-     * super-type-token literal ({@code new TypeReference<List<Foo>>() {}.getType()}) that captures the
+     * parameterized type (e.g. {@code List<Foo>}), an anonymous {@code TypeRef}
+     * super-type-token literal ({@code new TypeRef<List<Foo>>() {}.type()}) that captures the
      * element type too. {@code McpToolRuntimeFactory#create} declares this parameter {@code
      * java.lang.reflect.Type}, not {@code Class<?>}, specifically so a generic structured result's
      * advertised output schema — and output-schema validation — can describe its element type instead
@@ -636,14 +635,14 @@ final class McpToolInvokerEmitter {
         TypeMirror resultType = model.returnModel().resultType();
         if (resultType instanceof DeclaredType declared
                 && !declared.getTypeArguments().isEmpty()) {
-            return CodeBlock.of("new $T<$L>() {}.getType()", JACKSON_TYPE_REFERENCE, genericSourceTypeName(resultType));
+            return CodeBlock.of("new $L<$L>() {}.type()", TYPE_REF_FQN, genericSourceTypeName(resultType));
         }
         return CodeBlock.of("$T.class", TypeName.get(ctx.types().erasure(resultType)));
     }
 
     /**
      * Returns the erased-generic <b>source</b>-form name of {@code type}, suitable for interpolation
-     * into a generated {@code TypeReference<...>} literal (a binary {@code Outer$Inner} form would not
+     * into a generated {@code TypeRef<...>} literal (a binary {@code Outer$Inner} form would not
      * compile there). A parameterized type recurses into its own type arguments so nested generics
      * (e.g. {@code Map<String, List<Foo>>}) render fully; any other type renders as {@link #erasedName(TypeMirror)}.
      *

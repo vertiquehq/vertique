@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Test;
  * inside {@code describe()}, not at annotation-processing time. Two emitter-level tests complement
  * that by pinning the emitted string itself: the binary base name in runtime-resolved positions,
  * and the dotted source form in the one position that is interpolated into generated source (a
- * BODY parameter's Jackson {@code TypeReference} literal).
+ * BODY parameter's {@code TypeRef} literal).
  */
 class JaxRsDescriptorArrayParamTest {
 
@@ -252,10 +252,10 @@ class JaxRsDescriptorArrayParamTest {
     // --- Guard: array type arguments in a BODY genericType stay in SOURCE form ---
 
     @Test
-    @DisplayName("List<Inner[]> body param — the emitted TypeReference literal keeps the dotted Outer.Inner form")
-    void nestedTypeArrayInBodyGenericType_emittedTypeReferenceUsesSourceForm() {
+    @DisplayName("List<Inner[]> body param — the emitted TypeRef literal keeps the dotted Outer.Inner form")
+    void nestedTypeArrayInBodyGenericType_emittedTypeRefUsesSourceForm() {
         // The binary base name is correct only for strings the generated code RESOLVES at runtime.
-        // A BODY param's genericType is interpolated into a Jackson TypeReference literal inside the
+        // A BODY param's genericType is interpolated into a TypeRef literal inside the
         // generated source, where "Outer$Inner[]" would not compile — so that position must keep the
         // dotted source form. assertSuccess() is the load-bearing assertion here: compile-testing
         // compiles the generated sources, so a binary base name in this position fails the build.
@@ -287,10 +287,10 @@ class JaxRsDescriptorArrayParamTest {
         result.assertSuccess();
 
         String descriptorFqn = "dev.vertique.test.NestedArrayBodyOuter_JaxRsDescriptor";
-        // Null componentType slot + TypeReference generic argument (dotted source form).
+        // Null componentType slot + TypeRef generic argument (dotted source form).
         result.assertGeneratedSourceContains(
                 descriptorFqn,
-                "null, new com.fasterxml.jackson.core.type.TypeReference<"
+                "null, new dev.vertique.core.util.TypeRef<"
                         + "java.util.List<dev.vertique.test.NestedArrayBodyOuter.Inner[]>>");
         result.assertGeneratedSourceDoesNotContain(descriptorFqn, "\"dev.vertique.test.NestedArrayBodyOuter$Inner[]\"");
     }
