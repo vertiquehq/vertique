@@ -10,6 +10,17 @@
   // Every change still goes through a reviewed PR against branch-protected main
   // (docs/standards/git-workflow.md) — Renovate never merges on its own here.
   automerge: false,
+  customManagers: [
+    {
+      description: 'The Maven version pom.xml pins for the Maven Invoker fixtures. It must equal the wrapper version, so it is read as the same dependency the maven-wrapper manager reports.',
+      customType: 'regex',
+      managerFilePatterns: ['/^pom\\.xml$/'],
+      matchStrings: ['<maven\\.required\\.version>(?<currentValue>[^<]+)</maven\\.required\\.version>'],
+      depNameTemplate: 'maven',
+      packageNameTemplate: 'org.apache.maven:apache-maven',
+      datasourceTemplate: 'maven',
+    },
+  ],
   // Major updates are left ungrouped (Renovate's default): each gets its own PR since migration
   // risk needs individual review, unlike the routine patch/minor batch below.
   packageRules: [
@@ -43,6 +54,11 @@
       matchPackageNames: ['com.github.victools:**'],
       matchUpdateTypes: ['major'],
       enabled: false,
+    },
+    {
+      description: 'Move the Maven wrapper and the pinned maven.required.version together; the Maven Invoker fixtures fail at validate when they differ.',
+      matchPackageNames: ['org.apache.maven:apache-maven'],
+      groupName: 'maven',
     },
     {
       description: 'GitHub Actions are pinned to commit SHAs with a version comment; let Renovate keep both in sync.',

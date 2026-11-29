@@ -93,8 +93,8 @@ SPDX-License-Identifier: EUPL-1.2
                         <configuration>
                             <rules>
                                 <requireMavenVersion>
-                                    <version>[3.10.1]</version>
-                                    <message>Starter Maven Invoker fixtures require Maven 3.10.1 exactly.</message>
+                                    <version>[${maven.required.version}]</version>
+                                    <message>Starter Maven Invoker fixtures require Maven ${maven.required.version} exactly; use ./mvnw.</message>
                                 </requireMavenVersion>
                             </rules>
                         </configuration>

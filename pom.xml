@@ -173,6 +173,12 @@ SPDX-License-Identifier: EUPL-1.2
         <javapoet.version>0.23.0</javapoet.version>
         <compile-testing.version>0.24.0</compile-testing.version>
 
+        <!-- The exact Maven version the build requires. The Maven Invoker fixtures (starter, codegen and
+             archetype integration tests) build with the outer build's own Maven, and their enforcer
+             rules pin it to this version so fixture behaviour is reproducible. It must equal the version
+             in .mvn/wrapper/maven-wrapper.properties; Renovate updates both in one pull request. -->
+        <maven.required.version>3.10.2</maven.required.version>
+
         <!-- Plugin versions -->
         <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
         <maven.dependency.plugin.version>3.11.0</maven.dependency.plugin.version>
