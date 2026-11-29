@@ -1310,14 +1310,16 @@ a non-object intermediate segment. `PRESENT` covers any leaf, including a `JsonO
 
 ### `@ConfigMapper`
 
-Dagger `@Qualifier` for overriding the `ObjectMapper` that backs config parsing. Bind an
-`@ConfigMapper ObjectMapper` anywhere in the application component; the config module reads it
-optionally and re-layers the framework's mandatory modules and lenient policy over it before first
-use.
+Dagger `@Qualifier` for overriding the `JsonProfileCodec` whose mapper backs config parsing. Bind a
+`@ConfigMapper JsonProfileCodec` anywhere in the application component; the config module reads it
+optionally and re-layers the framework's mandatory modules and lenient policy over the profile's
+mapper before first use.
 
 The seam is entirely optional — an application that binds nothing gets the framework's lenient
-default. Because the framework finalizes the supplied mapper in place, do not share that instance
-concurrently for any other purpose.
+default. Because the framework finalizes the profile's mapper in place, the config profile is
+dedicated to configuration: do not also register it as an application profile or share it for any
+other purpose. A leftover `@ConfigMapper ObjectMapper` binding fails the parser's provision with a
+message naming `Jackson2JsonProfiles.of(id, mapper)`.
 
 ### `ConfigSecret`
 
