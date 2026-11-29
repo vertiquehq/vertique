@@ -303,6 +303,12 @@ Select it the same way — `@JsonProfile("vertique-strict")`, a per-binding valu
 | `Number`, `BigInteger` property | JSON number | JSON number only — a JSON string raises `MismatchedInputException` |
 | `Map<BigDecimal, ?>` key | The bounded plain form of at most 100 characters (`"0.0000001"`, not `"1E-7"`) | The same bounded grammar (`-?[0-9]+(\.[0-9]+)?`), so the profile always reads back its own keys |
 | `String` property | Unchanged | `VALUE_STRING` only — a JSON number or boolean fails instead of becoming `"42"` / `"true"` |
+| Integer position (`int`, `long`, `short`, `byte`, their wrappers, `BigInteger`, `int[]`, `long[]`, `short[]`, `OptionalInt`, `OptionalLong`, `AtomicInteger`, `AtomicLong`) | JSON number | JSON number only; an integral float such as `1.0` binds, a non-zero fraction (`1.5`) or a value outside the target's range is refused |
+| `double`, `float`, their wrappers, `double[]`, `float[]`, `OptionalDouble` | Finite JSON number; NaN and infinities fail to write | Finite JSON number only; `"NaN"`, `"Infinity"`, `"-Infinity"` and a number not finite in the target (`1e400` into `double`, `1e39` into `float`) are refused |
+| `boolean`, `Boolean`, `boolean[]` | JSON boolean | `true` or `false` only |
+| `char`, `Character` | One-character JSON string | One-character JSON string only |
+| Enum | Name as a JSON string | JSON string only — a number (ordinal) is refused |
+| Date-time (`Instant`, `LocalDate`, `LocalDateTime`, `LocalTime`, `OffsetDateTime`, `OffsetTime`, `ZonedDateTime`, `java.util.Date`) | ISO-8601 JSON string | JSON string; a number or boolean is refused. `Duration` and `Period` keep their numeric form |
 
 Decimals are exact in every target: `USE_BIG_DECIMAL_FOR_FLOATS` stays enabled and
 `JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES` is disabled, so a decimal relayed through an untyped
@@ -324,6 +330,36 @@ reads back every decimal it writes. The read side checks no plain-form length, s
 
 Untyped targets are read through a JSON tree and converted with an explicit stack, so an untyped read
 does not recurse with nesting depth; the tree and Vert.x JSON targets are checked by an iterative walk.
+
+**A JSON value binds only to a target of its own JSON type.** Scalar coercion is off
+(`MapperFeature.ALLOW_COERCION_OF_SCALARS` disabled, `DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS`
+enabled). These forms are refused, in a property, an array or collection element, a map value, an
+optional and an atomic number:
+
+- a JSON string into a number or boolean target — `"5"`, `"true"`, `""`;
+- a JSON boolean into a number, string, character or date-time target;
+- a JSON number into a boolean, enum, string, character or date-time target — including an enum ordinal and
+  an epoch number into an `Instant` or `Date`;
+- a JSON number with a non-zero fraction, or outside the target's range, into an integer target — `1.5`,
+  `3000000000` into `int`, `40000` into `short`, `128` into `byte` (exact conversion, so `byte` takes
+  -128 to 127 only);
+- an explicit `null` into a primitive (`int`, `long`, `short`, `byte`, `double`, `float`, `boolean`, `char`)
+  or into a primitive array element.
+
+A document that omits a primitive property still binds it to its default (`0`, `false`), and a `null`
+into a wrapper, a `String`, an enum or a date-time target still binds `null`. A JSON string still binds
+into a string, enum (by name), character, date-time, UUID or other text-shaped target, and a property
+carrying [`@DecimalString`](#decimalstring) still reads its decimal from a JSON string. Every refusal is
+a `MismatchedInputException` whose message names the JSON token kind and the target type, never the
+value, and carries no cause; this applies as well to a string a date-time or enum target does not accept.
+
+**Finite numbers only, in both directions.** On read, the floating-point targets above take a finite JSON
+number only, and the tree, untyped and `JsonObject`/`JsonArray` reads refuse a non-finite node; bare
+`NaN` and `Infinity` tokens are parse errors. On write, every generator of this profile refuses a
+non-finite `double` or `float` from any position — a field, an array (including `double[]`), a
+collection, a map, an untyped value, a tree node, a `JsonObject` or `JsonArray` — with a
+`JsonProcessingException` whose message names the rule and not the value. Installed as the process
+codec, this makes `Json.encode` and `JsonObject#encode` of a NaN fail with an `EncodeException`.
 
 **Keeping decimals as strings.** Clients of a `vertique-strict` endpoint receive decimals as JSON
 numbers and must send numbers. A property that must keep the bounded string form carries
@@ -364,8 +400,15 @@ their wire shape and their precision. Code that casts an untyped decimal to `Dou
 `Number` or `BigDecimal` instead.
 
 **Tree nodes write through the generator.** The mapper enables plain `BigDecimal` output on its
-generator, so a decimal node is written in plain form like a typed value; a node is not held to the
-1,000-character write bound, only to the generator's own scale limit.
+generator, so a decimal node is written in plain form like a typed value, and the generator holds it
+to the same write bound: a scale magnitude of at most 1,000 and a plain form of at most 1,000
+characters.
+
+**Coercion-dependent clients break.** A client that sent quoted numbers, quoted booleans, enum ordinals,
+epoch numbers for date-times, fractional values for integers or `null` for primitives to a
+`vertique-strict` endpoint now receives a 400 (REST) or an invalid-params error (MCP). A service that
+holds a NaN or an infinity in a response body now fails to write it; replace it with `null` or a
+domain value before writing.
 
 **Rejection messages never echo the submitted value.** Every bound violation this profile raises —
 value or key, read or write — names only the bound (and, for a map key, the offending length, scale, or

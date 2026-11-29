@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.deser.std.DelegatingDeserializer;
 import com.fasterxml.jackson.databind.deser.std.JsonNodeDeserializer;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.jsontype.TypeDeserializer;
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -18,8 +19,8 @@ import java.util.Deque;
 /**
  * The {@code vertique-strict} deserializer for the JSON tree types ({@link JsonNode}, {@code ObjectNode},
  * {@code ArrayNode} and any other node type): delegates to Jackson's standard tree deserializer, which reads without
- * recursion, then walks the result with an explicit stack and checks every decimal node against
- * {@link DecimalBound}.
+ * recursion, then walks the result with an explicit stack, checks every decimal node against
+ * {@link DecimalBound} and refuses a non-finite floating-point node.
  */
 final class BoundedTreeDeserializer extends DelegatingDeserializer {
 
@@ -66,14 +67,15 @@ final class BoundedTreeDeserializer extends DelegatingDeserializer {
     }
 
     /**
-     * Checks every decimal node of a tree, iteratively.
+     * Checks every number node of a tree, iteratively.
      *
      * @param value  the read tree, or anything else, which is returned unchecked
      * @param parser the parser, used only for the error location
      * @return {@code value}, unchanged
      * @throws StreamConstraintsException when a decimal node exceeds the bound
+     * @throws MismatchedInputException   when a floating-point node is not finite; the message names the rule only
      */
-    static Object checked(Object value, JsonParser parser) throws StreamConstraintsException {
+    static Object checked(Object value, JsonParser parser) throws IOException {
         if (!(value instanceof JsonNode root)) {
             return value;
         }
@@ -83,6 +85,8 @@ final class BoundedTreeDeserializer extends DelegatingDeserializer {
             JsonNode node = pending.pop();
             if (node.isBigDecimal()) {
                 DecimalBound.checkRead(node.decimalValue(), parser);
+            } else if ((node.isDouble() || node.isFloat()) && !Double.isFinite(node.doubleValue())) {
+                throw MismatchedInputException.from(parser, JsonNode.class, FiniteFloatingPointSerdes.TREE_MESSAGE);
             } else if (node.isContainerNode()) {
                 for (JsonNode child : node) {
                     if (child != null) {

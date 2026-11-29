@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.deser.std.DelegatingDeserializer;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.jsontype.TypeDeserializer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -21,7 +22,8 @@ import java.util.Map;
  * The {@code vertique-strict} deserializer for {@link JsonObject} and {@link JsonArray}: delegates to the
  * replacement deserializers of {@link VertxJsonSupport#module()}, which bind a value as a member of an enclosing
  * document and read nested members as plain {@code Map} and {@code List}, then walks the result with an explicit
- * stack and checks every decimal against {@link DecimalBound}.
+ * stack, checks every decimal against {@link DecimalBound} and refuses a non-finite {@code Double} or
+ * {@code Float}.
  */
 final class BoundedVertxJsonDeserializer extends DelegatingDeserializer {
 
@@ -76,14 +78,15 @@ final class BoundedVertxJsonDeserializer extends DelegatingDeserializer {
     }
 
     /**
-     * Checks every decimal inside a Vert.x JSON value, iteratively.
+     * Checks every number inside a Vert.x JSON value, iteratively.
      *
      * @param value  the read value
      * @param parser the parser, used only for the error location
      * @return {@code value}, unchanged
      * @throws StreamConstraintsException when a decimal exceeds the bound
+     * @throws MismatchedInputException   when a floating-point member is not finite; the message names the rule only
      */
-    private static Object checked(Object value, JsonParser parser) throws StreamConstraintsException {
+    private static Object checked(Object value, JsonParser parser) throws IOException {
         Deque<Object> pending = new ArrayDeque<>();
         if (value != null) {
             pending.push(value);
@@ -94,6 +97,9 @@ final class BoundedVertxJsonDeserializer extends DelegatingDeserializer {
             if (current instanceof BigDecimal decimal) {
                 DecimalBound.checkRead(decimal, parser);
                 continue;
+            } else if ((current instanceof Double || current instanceof Float)
+                    && !Double.isFinite(((Number) current).doubleValue())) {
+                throw MismatchedInputException.from(parser, value.getClass(), FiniteFloatingPointSerdes.TREE_MESSAGE);
             } else if (current instanceof JsonObject object) {
                 children = object.getMap().values();
             } else if (current instanceof JsonArray array) {

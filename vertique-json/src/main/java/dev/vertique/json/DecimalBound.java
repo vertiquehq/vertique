@@ -71,11 +71,22 @@ final class DecimalBound {
      *     the plain form would exceed {@value #MAX} characters
      */
     static String plainForWrite(BigDecimal value) {
-        int scale = value.scale();
-        if (scale > MAX || scale < -MAX || plainLength(value) > MAX) {
+        if (!withinWriteBound(value)) {
             throw new IllegalArgumentException(WRITE_MESSAGE);
         }
         return value.toPlainString();
+    }
+
+    /**
+     * Tells whether a decimal about to be written is within the write bound, without building its plain form.
+     *
+     * @param value the decimal; never {@code null}
+     * @return {@code true} when its scale magnitude is at most {@value #MAX} and its plain form would be at most
+     *     {@value #MAX} characters
+     */
+    static boolean withinWriteBound(BigDecimal value) {
+        int scale = value.scale();
+        return scale <= MAX && scale >= -MAX && plainLength(value) <= MAX;
     }
 
     /**

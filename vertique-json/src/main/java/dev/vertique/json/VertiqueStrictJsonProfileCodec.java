@@ -3,14 +3,19 @@
 
 package dev.vertique.json;
 
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
+import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamWriteFeature;
 import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonSerializer;
 import com.fasterxml.jackson.databind.KeyDeserializer;
+import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
@@ -18,6 +23,7 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import dev.vertique.core.json.JsonProfileId;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.util.List;
 
 /**
  * Built-in {@code vertique-strict} profile: the {@code vertique} opinionated defaults plus strict input rules and
@@ -57,6 +63,21 @@ import java.math.BigDecimal;
  *
  * <p><strong>No coercion into {@code String}.</strong> {@link StrictStringDeserializer} makes a {@link String}
  * property reject a JSON number or boolean instead of silently becoming {@code "42"} / {@code "true"}.
+ *
+ * <p><strong>A JSON value binds only to a target of its own JSON type.</strong> Scalar coercion is disabled
+ * ({@link MapperFeature#ALLOW_COERCION_OF_SCALARS}) and a number no longer binds into an enum
+ * ({@link DeserializationFeature#FAIL_ON_NUMBERS_FOR_ENUMS}). {@link StrictScalarDeserializers} reads integer
+ * positions exactly ({@code 1.0} binds, {@code 1.5} and an out-of-range value are refused), booleans from
+ * {@code true}/{@code false} only, characters from a one-character string only, refuses an explicit {@code null}
+ * into a primitive while an omitted primitive keeps its default, and refuses a number or boolean into a date-time
+ * target. Every primitive array refuses a {@code null} element. A property carrying {@link DecimalString} keeps
+ * reading a JSON string. Every refusal names the token kind and the target type, never the value.
+ *
+ * <p><strong>Finite numbers only, both ways.</strong> {@link FiniteFloatingPointSerdes} reads floating-point targets
+ * from finite JSON numbers only (the strings {@code "NaN"} and {@code "Infinity"}, and {@code 1e400} into a
+ * {@code double}, are refused); the tree, untyped and Vert.x reads refuse a non-finite node. The factory's
+ * {@link FiniteGeneratorDecorator} refuses to write a non-finite {@code double} or {@code float} from any position,
+ * and a {@link BigDecimal} beyond the decimal write bound, such as a tree's decimal node.
  *
  * <p><strong>{@code BigDecimal} map keys are bounded.</strong> A {@code Map<BigDecimal, ?>} key is parsed by the
  * nested {@link BigDecimalKeyDeserializer}, which enforces the bounded plain-decimal grammar of
@@ -101,6 +122,17 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
     /** The reserved id this built-in profile registers under. */
     static final JsonProfileId ID = JsonProfileId.of("vertique-strict");
 
+    /** The primitive array classes whose {@code null} elements are refused. */
+    private static final List<Class<?>> PRIMITIVE_ARRAYS = List.of(
+            boolean[].class,
+            byte[].class,
+            char[].class,
+            short[].class,
+            int[].class,
+            long[].class,
+            float[].class,
+            double[].class);
+
     /**
      * The single independent {@link ObjectMapper} backing this profile, built once at construction.
      * It is never the shared Vert.x {@code DatabindCodec.mapper()}.
@@ -119,7 +151,11 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
      * @return a freshly configured, profile-owned {@link ObjectMapper}
      */
     private static ObjectMapper buildMapper() {
-        ObjectMapper m = JacksonDefaults.apply(new ObjectMapper());
+        // Every generator of this mapper refuses non-finite numbers and oversized decimals, from any position.
+        JsonFactory factory = JsonFactory.builder()
+                .addDecorator(new FiniteGeneratorDecorator())
+                .build();
+        ObjectMapper m = JacksonDefaults.apply(new ObjectMapper(factory));
         // Trees keep a decimal's scale, as typed and untyped targets do.
         m.configure(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES, false);
         // Tree nodes write their BigDecimal through the generator directly; write it in plain form there too.
@@ -136,14 +172,22 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
                         .rebuild()
                         .maxNumberLength(DecimalBound.maxNumberLength(inherited.getMaxNumberLength()))
                         .build());
+        // A JSON value binds only to a target of its own JSON type.
+        m.configure(MapperFeature.ALLOW_COERCION_OF_SCALARS, false);
+        m.enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
+        // A null element of a primitive array is refused, not read as zero.
+        for (Class<?> array : PRIMITIVE_ARRAYS) {
+            m.configOverride(array).setSetterInfo(JsonSetter.Value.forContentNulls(Nulls.FAIL));
+        }
         m.registerModule(new StrictModule());
         return m;
     }
 
     /**
      * The single {@code vertique-strict} Jackson module: the plain-number {@code BigDecimal} serializer, the strict
-     * {@code String} deserializer, the bounded {@code BigDecimal} key serdes and the {@link StrictDecimalDeserializers}
-     * hook.
+     * {@code String} deserializer, the bounded {@code BigDecimal} key serdes, the {@link StrictDecimalDeserializers},
+     * {@link StrictScalarDeserializers} and {@link FiniteFloatingPointSerdes} hooks, and the modifier wrapping the
+     * date-time and enum deserializers.
      */
     private static final class StrictModule extends SimpleModule {
 
@@ -160,8 +204,12 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
         @Override
         public void setupModule(SetupContext context) {
             super.setupModule(context);
-            // Added after the simple deserializers, so this hook is consulted first.
+            // Added after the simple deserializers, so these hooks are consulted first; their target types are
+            // disjoint.
+            context.addDeserializers(new FiniteFloatingPointSerdes());
+            context.addDeserializers(new StrictScalarDeserializers());
             context.addDeserializers(new StrictDecimalDeserializers());
+            context.addBeanDeserializerModifier(StrictScalarDeserializers.modifier());
         }
     }
 
