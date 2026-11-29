@@ -263,6 +263,18 @@ public class RedisCacheStoreContractIT extends dev.vertique.cache.CacheStoreCont
         }
 
         @Override
+        public Future<Response> set(String key, byte[] value, long ttlMillis) {
+            return delegate.set(
+                    ttlMillis == 0
+                            ? List.of(key, new String(value, java.nio.charset.StandardCharsets.UTF_8))
+                            : List.of(
+                                    key,
+                                    new String(value, java.nio.charset.StandardCharsets.UTF_8),
+                                    "PX",
+                                    Long.toString(ttlMillis)));
+        }
+
+        @Override
         public Future<Response> del(List<String> command) {
             return delegate.del(command);
         }

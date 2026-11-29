@@ -3,7 +3,6 @@
 
 package dev.vertique.cache.caffeine;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import dev.vertique.cache.config.CacheConfig;
@@ -11,10 +10,10 @@ import dev.vertique.cache.spi.CacheRegion;
 import dev.vertique.cache.spi.CacheStore;
 import dev.vertique.cache.spi.CacheValueDescriptor;
 import dev.vertique.cache.spi.ResolvedCacheKey;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.json.DefaultJsonProfileRegistry;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import io.vertx.core.Future;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -71,8 +70,7 @@ public final class CaffeineCacheStore implements CacheStore {
             return Future.succeededFuture(Optional.empty());
         }
         try {
-            ObjectMapper mapper = mapper(value.jsonProfile());
-            Object decoded = mapper.readValue(entry.bytes(), mapper.constructType(value.type()));
+            Object decoded = profile(value.jsonProfile()).decode(entry.bytes(), value.type());
             return decoded == null
                     ? Future.succeededFuture(Optional.empty())
                     : Future.succeededFuture(Optional.of(decoded));
@@ -93,8 +91,7 @@ public final class CaffeineCacheStore implements CacheStore {
             return Future.succeededFuture();
         }
         try {
-            ObjectMapper mapper = mapper(descriptor.jsonProfile());
-            byte[] bytes = mapper.writeValueAsBytes(value);
+            byte[] bytes = profile(descriptor.jsonProfile()).encodeToBytes(value);
             if (bytes.length > config.maxValueBytes()) {
                 return Future.failedFuture(
                         new IllegalArgumentException("serialized cache value exceeds maxValueBytes: " + bytes.length));
@@ -133,8 +130,8 @@ public final class CaffeineCacheStore implements CacheStore {
         return Caffeine.newBuilder().maximumSize(config.maximumEntries()).build();
     }
 
-    private ObjectMapper mapper(String profile) {
-        return Jackson2JsonProfileCodec.objectMapper(profiles.profile(JsonProfileId.of(profile)));
+    private JsonProfileCodec profile(String profile) {
+        return profiles.profile(JsonProfileId.of(profile));
     }
 
     private long deadline(Duration ttl) {

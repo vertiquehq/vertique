@@ -4,7 +4,6 @@ package dev.vertique.workflow.ops;
 
 import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.core.validation.ViolationDetail;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.workflow.exception.WorkflowInvalidPayloadException;
 import jakarta.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
@@ -23,9 +22,9 @@ public final class ReplyPayloadBounds {
     public static @Nullable String encode(@Nullable Object payload, int maxPayloadBytes) {
         BoundedSink sink = new BoundedSink(maxPayloadBytes);
         try {
-            Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).writeValue(sink, payload);
+            VertiqueJson.codec().encodeTo(payload, sink);
             return payload == null ? null : sink.encoded();
-        } catch (IOException | RuntimeException failure) {
+        } catch (RuntimeException failure) {
             if (sink.tooLarge) throw invalid("payload exceeds maxPayloadBytes " + maxPayloadBytes);
             if (sink.tooDeep) throw invalid("payload exceeds depth " + MAX_DEPTH);
             throw invalid("payload cannot be encoded as JSON");

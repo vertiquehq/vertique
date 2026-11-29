@@ -113,6 +113,11 @@ final class RedisCleanupTestFixtures {
         }
 
         @Override
+        public Future<Response> set(String key, byte[] value, long ttlMillis) {
+            return set(List.of(key, new String(value, java.nio.charset.StandardCharsets.UTF_8)));
+        }
+
+        @Override
         public Future<Response> del(List<String> command) {
             commands.add(List.copyOf(command));
             command.forEach(values::remove);
@@ -170,6 +175,7 @@ final class RedisCleanupTestFixtures {
         }
         Response response = mock(Response.class);
         when(response.toString()).thenReturn(value);
+        when(response.toBuffer()).thenReturn(io.vertx.core.buffer.Buffer.buffer(value, "UTF-8"));
         return response;
     }
 }
