@@ -5,6 +5,7 @@ package dev.vertique.json.schema;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -20,8 +21,8 @@ import java.util.Set;
  * {@code JakartaValidationModule} nor {@code Swagger2Module} has visibility into a profile's declared
  * {@link dev.vertique.core.json.JsonSchemaTypeOverride}; each contributes its keyword at member scope
  * purely from the annotated Java type, regardless of the member's effective wire type. A profile that
- * republishes {@code BigDecimal} as a bounded decimal <em>string</em> — the built-in {@code
- * vertique-strict} profile — would otherwise publish keywords that no JSON Schema validator applies
+ * republishes {@code BigDecimal} as a bounded decimal <em>string</em> through a schema-type override, or a
+ * {@code @DecimalString} property, would otherwise publish keywords that no JSON Schema validator applies
  * to a string instance: inert, misleading keywords. Bean Validation still enforces the constraint
  * against the materialized Java value; only the published, wire-facing keyword is suppressed.
  *
@@ -54,10 +55,12 @@ import java.util.Set;
  * rewriting the shared target from one referrer's effective type would strip a sibling's genuinely
  * declared bounds.
  *
- * <p>Applied only by the profile-aware construction modes ({@code forInputProfile}/{@code
- * forOutputProfile}) when at least one override is in effect for that direction; {@code
- * withVictoolsDefaults()} never substitutes a wire type for a Java type, so a numeric constraint
- * there always targets a genuinely numeric schema and this filter is never invoked in that mode.
+ * <p>The whole-document pass is applied only by the profile-aware construction modes ({@code
+ * forInputProfile}/{@code forOutputProfile}) when at least one override is in effect for that direction;
+ * {@code withVictoolsDefaults()} substitutes no override's wire type for a Java type, so it never runs
+ * there. A {@code @DecimalString} property is the one substitution every mode makes: {@link
+ * #suppressAtDecimalStrings(JsonNode)} runs in every mode and touches only the locations holding the
+ * generator's decimal-string fragment, so a document without one is left exactly as it was.
  *
  * <p>Runs after {@link DisjointTypeDetector#requireNoDisjointTypes(JsonNode)} has already accepted the
  * document, so an intersection this class computes is never empty when non-{@code null} — a
@@ -68,6 +71,13 @@ final class NumericDomainKeywordFilter {
     /** The numeric-domain keywords suppressed when they target a non-numeric wire type. */
     private static final Set<String> NUMERIC_DOMAIN_KEYWORDS =
             Set.of("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf");
+
+    /**
+     * The generator-private keyword the decimal-string fragment carries until {@link
+     * #suppressAtDecimalStrings(JsonNode)} removes it; it never survives into a published document, and a
+     * profile override fragment carrying it is refused when the profile is validated.
+     */
+    static final String DECIMAL_STRING_MARKER = "x-vertique-decimal-string";
 
     /** The explicit {@code type} values that keep a numeric-domain keyword applicable. */
     private static final Set<String> NUMERIC_TYPES = Set.of("number", "integer");
@@ -101,6 +111,42 @@ final class NumericDomainKeywordFilter {
         // The set survives this walk's own mutations, which remove keywords but never a schema node.
         Set<JsonNode> schemaHeads = SchemaPositions.collectSchemaHeads(document);
         SchemaPositions.visitSchemaHeads(document, (schema, path) -> applyAtLocation(document, schemaHeads, schema));
+    }
+
+    /**
+     * Removes the numeric-domain keywords from every location holding the generator's decimal-string
+     * fragment, and the fragment's private marker from the document.
+     *
+     * <p>A location is identified by the generator-private keyword {@link #DECIMAL_STRING_MARKER} on one of its {@link
+     * ConjunctiveLocations#localBranches(JsonNode) local branches}, never by the fragment's public members,
+     * which a member's own {@code @Schema(format = ...)} may overwrite. The fragment's type is {@code
+     * string}, so a numeric constraint the property's member carries ({@code @Min}, {@code @DecimalMax})
+     * applies to no instance there; Bean Validation still enforces it on the bound value. The locations are
+     * collected before any is changed, so the outcome does not depend on the order a head and its own
+     * {@code allOf} branch are visited in. Every mode runs this pass, after the disjoint-type check.
+     *
+     * @param document the freshly generated schema document; mutated in place
+     */
+    static void suppressAtDecimalStrings(JsonNode document) {
+        String marker = DECIMAL_STRING_MARKER;
+        List<ObjectNode> branches = new ArrayList<>();
+        SchemaPositions.visitSchemaHeads(document, (schema, path) -> {
+            List<JsonNode> local = ConjunctiveLocations.localBranches(schema);
+            for (JsonNode branch : local) {
+                if (branch.has(marker)) {
+                    for (JsonNode member : local) {
+                        branches.add((ObjectNode) member);
+                    }
+                    return;
+                }
+            }
+        });
+        for (ObjectNode branch : branches) {
+            for (String keyword : NUMERIC_DOMAIN_KEYWORDS) {
+                branch.remove(keyword);
+            }
+            branch.remove(marker);
+        }
     }
 
     /**

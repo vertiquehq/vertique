@@ -501,9 +501,9 @@ map subclass declares it correctly however its own type parameters are written �
 `LinkedHashMap<K, V>`, and a non-generic `IntMap extends LinkedHashMap<String, Integer>` all describe
 integer extras — and a generic value type such as `List<Integer>` keeps its arguments. The value type is published as the generator's own definition of that type, so a
 profile override, a format, and a shared definition apply to an extra value exactly as they do to a
-named property — a `Map<String, LocalDate>` any-setter's extras carry `format: date`, and under
-`vertique-strict` a `Map<String, BigDecimal>` any-setter's extras carry that profile's decimal
-fragment.
+named property — a `Map<String, LocalDate>` any-setter's extras carry `format: date`, and under a
+profile that declares a `BigDecimal` override a `Map<String, BigDecimal>` any-setter's extras carry
+that override's fragment.
 
 An any-setter extras value (and a map value — see "How a `Map` value is described")
 declared as `Optional<T>` is described as `T`'s own schema, constraints included, and admits an
@@ -805,7 +805,8 @@ A profile's `jsonSchemaTypeOverrides()` (declared in `dev.vertique.core.json.Jso
 inspection cannot infer — for example a `BigDecimal` field a matched custom serializer/deserializer
 pair represents as a bounded decimal string rather than a JSON number. The generator applies a
 profile's override fragment as the baseline wire contract for that exact class wherever it is
-reached — the mapped root type, a property, or a collection element — and never to a map key.
+reached — the mapped root type, a property, or a collection element — and never to a map key or to
+a position a `@DecimalString` property holds (see "Decimal-string properties" below).
 Property-level Swagger schema metadata and applicable Jakarta constraints then narrow that
 baseline through explicit conjunction; neither contributor overwrites the other's declared
 keyword.
@@ -844,6 +845,41 @@ numeric keyword *without* declaring a type, that keyword stays visible at a prop
 effective type is not numeric. It is inert there rather than wrong: JSON Schema applies a numeric
 keyword only to a number instance. Declare a `type` in an override fragment that carries numeric
 bounds if you want those bounds confined to numeric referrers.
+
+### Decimal-string properties
+
+A property carrying `dev.vertique.json.DecimalString` (from `vertique-json`) is published, in both
+directions, in every construction mode (`withVictoolsDefaults()` included) and under any profile,
+with the decimal-string fragment at every position where it holds a `BigDecimal`:
+
+```json
+{"type": "string", "format": "decimal", "maxLength": 100, "pattern": "^-?[0-9]+(\\.[0-9]+)?$"}
+```
+
+- **Positions.** The property itself; an `Optional<BigDecimal>`'s content (the property also admits
+  `null`, as any `Optional` property does); the `items` of a `BigDecimal[]` or of a declared type
+  assignable to `List`, `Set` or `Collection`; and the `additionalProperties` of a declared type
+  assignable to `Map` with `BigDecimal` values (`TreeMap`, `EnumMap` and other key types included).
+  A map key is described by neither the annotation nor any profile override.
+- **Where the annotation may sit.** On the property's field, getter, setter, creator parameter or
+  record component, wherever Jackson reads it for the property. On a method that is not a property
+  it has no effect.
+- **Precedence.** The annotation is decided ahead of a profile's `BigDecimal` override and of the
+  declared type, so it wins at the property's own positions; the override still applies to every
+  other `BigDecimal` position. The property's own description and constraints stay beside the
+  fragment, but the numeric keywords (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+  `multipleOf`) are never published on it; Bean Validation still enforces them on the bound value.
+- **Recognition.** By the annotation's fully qualified name. This module has `vertique-json` at test
+  scope only and adds no dependency for it.
+- **Misplaced annotation.** Generation fails with a `JsonSchemaGenerationException` naming the
+  property and holding no value when its declared type is none of the shapes above. That includes a
+  nested container (`List<List<BigDecimal>>`, `BigDecimal[][]`, `Optional<List<BigDecimal>>`,
+  `Map<String, List<BigDecimal>>`), a raw `List`, a wildcard (`List<? extends BigDecimal>`), an
+  unbound type variable, a subclass that binds the element in its `extends` clause
+  (`class Prices extends ArrayList<BigDecimal>`), a map whose values are not `BigDecimal`
+  (`Map<BigDecimal, String>`), and a type holding no `BigDecimal`. The rule is the one the
+  annotation's own Jackson serializer applies, so the generator and the mapper agree. In the input
+  direction, the diagnostic replaces the mapper's own failure to build the type's deserializer.
 
 ### Accepted type grammar
 
@@ -1235,7 +1271,9 @@ application text. Log the cause where that is acceptable; log `getMessage()` alo
 ## Extension Points
 
 None for applications. This module exposes a closed generation surface — no schema-generator SPI,
-custom Victools module registration, or configuration key. A framework consumer that needs a custom
+custom Victools module registration, or configuration key. The one framework-defined property
+annotation it reads for a wire shape is `@DecimalString` (see "Decimal-string properties"). A
+framework consumer that needs a custom
 wire shape for an exact Java class declares it once on its `JsonProfileCodec` through
 `dev.vertique.core.json.JsonSchemaTypeOverride`, which this module's profile-aware construction
 modes consume.
