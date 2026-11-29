@@ -162,6 +162,7 @@ final class McpToolInvokerEmitter {
     private static final ClassName JAKARTA_SINGLETON = ClassName.get("jakarta.inject", "Singleton");
     private static final ClassName JSON_PROFILE_ID = ClassName.get("dev.vertique.core.json", "JsonProfileId");
     private static final ClassName JSON_PROPERTY = ClassName.get("com.fasterxml.jackson.annotation", "JsonProperty");
+    private static final ClassName DECIMAL_STRING = ClassName.get("dev.vertique.json", "DecimalString");
     private static final ClassName CANONICALIZE = ClassName.get(Canonicalize.class);
     private static final ClassName SANITIZE = ClassName.get(Sanitize.class);
     private static final ClassName INPUT_LOCATION = ClassName.get(InputLocation.class);
@@ -705,6 +706,9 @@ final class McpToolInvokerEmitter {
             addPolicyAnnotation(component, CANONICALIZE, parameter.canonicalizers());
             addPolicyAnnotation(component, SANITIZE, parameter.sanitizers());
             addValidationAnnotations(component, parameter);
+            if (AnnotationMirrors.isPresent(parameter.element(), DecimalStringShapes.DECIMAL_STRING)) {
+                component.addAnnotation(DECIMAL_STRING);
+            }
             components.addParameter(component.build());
         });
 

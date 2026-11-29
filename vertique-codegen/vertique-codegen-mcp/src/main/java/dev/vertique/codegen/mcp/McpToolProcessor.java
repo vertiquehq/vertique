@@ -163,9 +163,23 @@ public final class McpToolProcessor extends AbstractProcessor {
                 continue;
             }
             for (ExecutableElement method : entry.getValue()) {
+                if (AnnotationMirrors.isPresent(method, DecimalStringShapes.DECIMAL_STRING)) {
+                    ctx.diagnostics()
+                            .error(
+                                    method,
+                                    "@DecimalString is not supported on tool method '%s'; annotate the record fields"
+                                            + " of the result instead",
+                                    method.getSimpleName());
+                    valid = false;
+                    continue;
+                }
                 Optional<McpToolModel> model = AnnotationMirrors.findByFqn(method, MCP_TOOL)
                         .flatMap(mirror -> validator.validate(entry.getKey(), method, mirror));
                 if (model.isEmpty()) {
+                    valid = false;
+                    continue;
+                }
+                if (!validateDecimalStringParameters(method, model.get())) {
                     valid = false;
                     continue;
                 }
@@ -183,6 +197,31 @@ public final class McpToolProcessor extends AbstractProcessor {
         models.forEach(invokerEmitter::emit);
         moduleEmitter.emit(models);
         return false;
+    }
+
+    /**
+     * Reports every {@code @DecimalString} parameter whose type is not a supported shape. Runs only for a tool whose
+     * parameters already passed the representability checks, so those keep their own diagnostics.
+     */
+    private boolean validateDecimalStringParameters(ExecutableElement method, McpToolModel model) {
+        DecimalStringShapes shapes = new DecimalStringShapes(ctx.types());
+        boolean valid = true;
+        for (McpToolParameterModel parameter : model.parameters()) {
+            if (parameter.schemaMember()
+                    && AnnotationMirrors.isPresent(parameter.element(), DecimalStringShapes.DECIMAL_STRING)
+                    && !shapes.isSupported(parameter.type())) {
+                ctx.diagnostics()
+                        .error(
+                                parameter.element(),
+                                "@DecimalString on parameter '%s' of tool method '%s': type %s is not BigDecimal or a"
+                                        + " single Optional, array, List, Set, Collection or Map of BigDecimal",
+                                parameter.element().getSimpleName(),
+                                method.getSimpleName(),
+                                parameter.type());
+                valid = false;
+            }
+        }
+        return valid;
     }
 
     /**
