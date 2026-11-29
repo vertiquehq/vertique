@@ -57,6 +57,9 @@ public interface JsonProfileCodec {
      * Writes {@code value} as UTF-8 JSON to {@code out}. Never closes {@code out} and never flushes it
      * through to an underlying stream.
      *
+     * <p>If {@code out} throws an unchecked exception, that same exception propagates and is not wrapped, at any
+     * output size; every other failure is a {@link JsonCodecException}.
+     *
      * @param value the value to encode; may be {@code null}
      * @param out the target stream; left open
      * @throws JsonCodecException if encoding fails

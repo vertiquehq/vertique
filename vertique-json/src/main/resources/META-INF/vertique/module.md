@@ -433,7 +433,9 @@ accept. Subclass it and implement `protected ObjectMapper mapper()`, or use `Jac
   a subclass whose `mapper()` builds a new mapper per call still behaves as one profile.
 - `encode`, `encodeToString`, `encodeTo`, `encodeToBytes`, `decode`, `convert` and `unwrap` are `final`.
   `decode` rejects content after the value whatever the mapper's own setting, and for an `Object` target
-  returns a top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream.
+  returns a top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream, and an unchecked exception that stream throws propagates
+  as the same instance, unwrapped, at any output size (so a byte cap reaches its caller); every other encoding
+  failure is a `JsonCodecException`.
 - The byte forms (`encodeToBytes`, `decode(byte[], Type)`) serve a caller that holds a `byte[]`: they
   produce or parse the array in place, and never modify the caller's array. The `Buffer` forms stream
   through the public `Buffer` API: `decode(Buffer, Type)` reads the buffer in chunks and `encode` writes
