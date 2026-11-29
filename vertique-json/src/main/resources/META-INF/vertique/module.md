@@ -185,9 +185,9 @@ The Vert.x module the recipe registers is `VertxJsonSupport.module()`, whose `Js
 **Behaviour change: trailing tokens are rejected.** Row 4 is read-side only. Vert.x's own
 `Json.decodeValue` and `JsonObject` parsing already rejected text after the value, so they are
 unchanged; the change reaches code that parses through the mapper itself. Because `vertique` and the
-sanctioned application seed (`applySystem(new ObjectMapper())`) build on the same recipe, and because every
-framework boundary decodes through a profile's neutral `decode`, which rejects content after the value whatever
-the mapper's setting, every surface below rejects a value followed by junk (`{"a":1} junk`, or two values in one
+sanctioned application seed (`applySystem(new ObjectMapper())`) build on the same recipe, and because each
+surface below decodes through a profile's neutral `decode`, which rejects content after the value whatever the
+mapper's setting, every surface below rejects a value followed by junk (`{"a":1} junk`, or two values in one
 body):
 
 | Surface | Profile it decodes with |
@@ -196,13 +196,16 @@ body):
 | REST client response bodies | the client's resolved profile |
 | Kafka JSON serde (`JacksonKafkaDeserializer`) | the Kafka profile |
 | Cache values (Caffeine and Redis stores) | the cache store's profile |
-| WebSocket messages, the correlation context decoded from durable message metadata, delayed-job payloads, workflow state read for history | `VertiqueJson.codec()`, the process codec's installed profile |
+| WebSocket messages, delayed-job payloads | `VertiqueJson.codec()`, the process codec's installed profile |
 
 MCP is unaffected: its envelope codec already enabled the feature, and tool arguments bind from a parsed
 tree. A payload that was accepted only because its tail was ignored is now rejected with the surface's
 usual malformed-body failure (HTTP 400 on REST). Turning `FAIL_ON_TRAILING_TOKENS` off on a profile no longer
-lets these surfaces accept a tail, because their neutral decode rejects it regardless; it affects only code
-that reads the profile's mapper directly. The install step still logs `FAIL_ON_TRAILING_TOKENS is off` at
+lets the surfaces in the table accept a tail, because their neutral decode rejects it regardless. It does
+affect code that reads a profile's mapper directly, which follows the mapper's own setting: the Kafka routing
+deserializer, which reads a routed listener's record as a tree; workflow state read for history; and the
+correlation context decoded from durable message metadata, which only re-reads JSON the framework itself
+encoded. The install step still logs `FAIL_ON_TRAILING_TOKENS is off` at
 `WARN` for the process codec's profile.
 
 **The one delta from the raw Vert.x mapper.** `java.util.Date` and `java.util.Calendar` move from
