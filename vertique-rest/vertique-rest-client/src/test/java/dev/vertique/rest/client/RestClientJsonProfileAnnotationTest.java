@@ -9,9 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.json.JsonProfile;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.json.DefaultJsonProfileRegistry;
+import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.client.exception.RestClientConfigurationException;
@@ -34,13 +36,13 @@ import org.junit.jupiter.api.Test;
  *   <li>Level 4 of {@code resolveEffectiveProfileId} reads interface-level {@link JsonProfile};</li>
  *   <li>the method-level reject — a {@code @JsonProfile} on a method of a
  *       {@code @RestClient} interface must fail the client build, including when the builder was
- *       supplied an explicit {@link RestClientBuilder#objectMapper(ObjectMapper)} (the guard must run
- *       before the explicit-mapper early-return at {@code resolveEffectiveMapper});</li>
+ *       supplied an explicit {@link RestClientBuilder#jsonProfileOverride(JsonProfileCodec)} (the guard must run
+ *       before the explicit-profile early-return at {@code resolveEffectiveProfile});</li>
  *   <li>the legacy {@code @RestClient.jsonProfile()} attribute method no longer exists on the
  *       annotation (proves the breaking removal, not merely an unreachable code path).</li>
  * </ul>
  *
- * <p>Resolution of a profile id is observed exactly as {@code RestClientMapperPrecedenceTest} does
+ * <p>Resolution of a profile id is observed exactly as {@code RestClientProfilePrecedenceTest} does
  * it: a registry maps each {@link JsonProfileId} to a distinct {@link ObjectMapper} instance, and the
  * test asserts the resolved mapper is reference-identical to the expected profile's mapper.
  * Build-fails cases drive the public {@link RestClientBuilder#build(Class)} path and assert the
@@ -124,7 +126,8 @@ class RestClientJsonProfileAnnotationTest {
         RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfileRegistry(registry());
 
         // WHEN the builder resolves the effective mapper (the observable proxy for the resolved id).
-        ObjectMapper resolved = builder.resolveEffectiveMapper(null, JsonProfileOnlyClient.class, "payments");
+        ObjectMapper resolved = Jackson2JsonProfileCodec.objectMapper(
+                builder.resolveEffectiveProfile(null, JsonProfileOnlyClient.class, "payments"));
 
         // THEN the payments-v2 profile mapper is selected.
         assertSame(
@@ -153,20 +156,20 @@ class RestClientJsonProfileAnnotationTest {
     }
 
     @Test
-    @DisplayName("methodLevelJsonProfileOnRestClientInterface_failsEvenWithExplicitMapper — guard not bypassed")
-    void methodLevelJsonProfileOnRestClientInterface_failsEvenWithExplicitMapper() {
-        // GIVEN a method-level @JsonProfile AND an explicit objectMapper on the builder. The explicit
-        // mapper short-circuits resolveEffectiveMapper at its early-return, so siting the method-level guard
+    @DisplayName("methodLevelJsonProfileOnRestClientInterface_failsEvenWithExplicitProfile — guard not bypassed")
+    void methodLevelJsonProfileOnRestClientInterface_failsEvenWithExplicitProfile() {
+        // GIVEN a method-level @JsonProfile AND an explicit jsonProfileOverride on the builder. The explicit
+        // profile short-circuits resolveEffectiveProfile at its early-return, so siting the method-level guard
         // only inside resolveEffectiveProfileId would let this build slip through. The guard must run
         // BEFORE the early-return.
-        ObjectMapper explicit = newVertxAwareMapper();
-        RestClientBuilder builder = RestClientBuilder.create(vertx).objectMapper(explicit);
+        JsonProfileCodec explicit = Jackson2JsonProfiles.of(JsonProfileId.of("explicit"), newVertxAwareMapper());
+        RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfileOverride(explicit);
 
-        // WHEN building, THEN a RestClientConfigurationException is STILL thrown despite the explicit mapper.
+        // WHEN building, THEN a RestClientConfigurationException is STILL thrown despite the explicit profile.
         assertThrows(
                 RestClientConfigurationException.class,
                 () -> builder.build(MethodLevelJsonProfileClient.class),
-                "the method-level guard must run before the explicit-mapper early-return");
+                "the method-level guard must run before the explicit-profile early-return");
     }
 
     // --- 4. removal-negative: the legacy attribute method is gone ---

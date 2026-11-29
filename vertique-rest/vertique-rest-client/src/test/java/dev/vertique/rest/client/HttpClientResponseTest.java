@@ -8,11 +8,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.core.util.TypeRef;
+import dev.vertique.json.Jackson2JsonProfiles;
+import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.rest.client.exception.RestClientException;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.HttpResponse;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,12 +29,10 @@ import org.junit.jupiter.api.Test;
  * Unit tests for {@link HttpClientResponse}.
  *
  * <p>Verifies status code/message accessors, header access, body deserialization via
- * {@code bodyAs(Class, ObjectMapper)}, {@code bodyAs(TypeReference, ObjectMapper)},
+ * {@code bodyAs(Class, JsonProfileCodec)}, {@code bodyAs(TypeRef, JsonProfileCodec)},
  * and {@code bodyAsString()}.
  */
 class HttpClientResponseTest {
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** Simple DTO used in deserialization tests. */
     record Item(String name) {}
@@ -126,44 +130,71 @@ class HttpClientResponseTest {
         assertThat(response.bodyAsString()).isEqualTo("");
     }
 
-    // --- bodyAs(Class) tests ---
+    // --- bodyAs with a JSON profile ---
+
+    private static final JsonProfileCodec PROFILE = Jackson2JsonProfiles.of(
+            JsonProfileId.of("test"), new ObjectMapper().registerModule(VertxJsonSupport.module()));
 
     @Test
-    @DisplayName("bodyAs(Class, ObjectMapper) deserializes JSON body into the target type")
-    void bodyAsClassDeserializesJson() {
-        Item item = subject.bodyAs(Item.class, MAPPER);
-        assertThat(item.name()).isEqualTo("test");
+    @DisplayName("bodyAs(Class, JsonProfileCodec) decodes the body buffer into the target type")
+    void bodyAsClassDecodesThroughAProfile() {
+        // GIVEN a response whose body is a JSON object
+        // WHEN the body is decoded through a profile
+        Item item = subject.bodyAs(Item.class, PROFILE);
+
+        // THEN the target type is returned
+        assertThat(item).isEqualTo(new Item("test"));
     }
 
     @Test
-    @DisplayName("bodyAs(Class, ObjectMapper) throws RestClientException on invalid JSON")
-    void bodyAsClassThrowsOnInvalidJson() {
+    @DisplayName("bodyAs(Class, JsonProfileCodec) fails with RestClientException caused by JsonCodecException")
+    void bodyAsClassWithProfileFailsWithANeutralCause() {
+        // GIVEN a response whose body is not JSON
         HttpClientResponse response = new HttpClientResponse(mockResponse(200, "OK", "not-json"));
-        assertThatThrownBy(() -> response.bodyAs(Item.class, MAPPER))
+
+        // WHEN the body is decoded through a profile, THEN the failure keeps its message and carries the
+        // neutral cause
+        assertThatThrownBy(() -> response.bodyAs(Item.class, PROFILE))
                 .isInstanceOf(RestClientException.class)
-                .hasMessageContaining("Failed to deserialize response body");
-    }
-
-    // --- bodyAs(TypeReference) tests ---
-
-    @Test
-    @DisplayName("bodyAs(TypeReference, ObjectMapper) deserializes JSON array into List<T>")
-    void bodyAsTypeRefDeserializesList() {
-        HttpClientResponse response =
-                new HttpClientResponse(mockResponse(200, "OK", "[{\"name\":\"a\"},{\"name\":\"b\"}]"));
-
-        List<Item> items = response.bodyAs(new TypeReference<List<Item>>() {}, MAPPER);
-        assertThat(items).hasSize(2);
-        assertThat(items.get(0).name()).isEqualTo("a");
-        assertThat(items.get(1).name()).isEqualTo("b");
+                .hasMessageContaining("Failed to deserialize response body")
+                .hasCauseInstanceOf(JsonCodecException.class);
     }
 
     @Test
-    @DisplayName("bodyAs(TypeReference, ObjectMapper) throws RestClientException on invalid JSON")
-    void bodyAsTypeRefThrowsOnInvalidJson() {
+    @DisplayName("bodyAs(TypeRef, JsonProfileCodec) decodes a JSON array into List<T>")
+    void bodyAsTypeRefDecodesThroughAProfile() {
+        // GIVEN a response whose body is a JSON array
+        HttpClientResponse response = new HttpClientResponse(mockResponse(200, "OK", "[{\"name\":\"a\"}]"));
+
+        // WHEN the body is decoded through a profile with a TypeRef
+        List<Item> items = response.bodyAs(new TypeRef<List<Item>>() {}, PROFILE);
+
+        // THEN a list of one item is returned
+        assertThat(items).containsExactly(new Item("a"));
+    }
+
+    @Test
+    @DisplayName("bodyAs(TypeRef, JsonProfileCodec) fails with RestClientException caused by JsonCodecException")
+    void bodyAsTypeRefWithProfileFailsWithANeutralCause() {
+        // GIVEN a response whose body is not a JSON array
         HttpClientResponse response = new HttpClientResponse(mockResponse(200, "OK", "not-json-array"));
-        assertThatThrownBy(() -> response.bodyAs(new TypeReference<List<Item>>() {}, MAPPER))
+
+        // WHEN the body is decoded through a profile, THEN the neutral cause is carried
+        assertThatThrownBy(() -> response.bodyAs(new TypeRef<List<Item>>() {}, PROFILE))
                 .isInstanceOf(RestClientException.class)
-                .hasMessageContaining("Failed to deserialize response body");
+                .hasMessageContaining("Failed to deserialize response body")
+                .hasCauseInstanceOf(JsonCodecException.class);
+    }
+
+    @Test
+    @DisplayName("bodyAs(Object.class, JsonProfileCodec) returns the profile's JsonObject")
+    void bodyAsObjectReturnsAJsonObject() {
+        // GIVEN a response whose body is a JSON object
+        // WHEN it is decoded as Object through a profile
+        Object decoded = subject.bodyAs(Object.class, PROFILE);
+
+        // THEN the profile's JsonObject is returned
+        assertThat(decoded).isInstanceOf(JsonObject.class);
+        assertThat(((JsonObject) decoded).getString("name")).isEqualTo("test");
     }
 }

@@ -6,11 +6,11 @@ package dev.vertique.rest.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.rest.client.exception.RestClientException;
 import dev.vertique.rest.client.meta.ClientInterfaceScanner;
 import dev.vertique.rest.client.meta.ClientMethodMeta;
 import io.vertx.core.Future;
-import io.vertx.core.json.jackson.DatabindCodec;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
@@ -59,7 +59,7 @@ class RestClientRequestFactoryTest {
 
     @BeforeEach
     void setUp() {
-        factory = new RestClientRequestFactory(DatabindCodec.mapper());
+        factory = new RestClientRequestFactory(VertiqueJson.codec());
 
         Map<Method, ClientMethodMeta> urlOnlyScanned = ClientInterfaceScanner.scan(UrlOnlyClient.class);
         urlOnlyMeta = urlOnlyScanned.values().iterator().next();

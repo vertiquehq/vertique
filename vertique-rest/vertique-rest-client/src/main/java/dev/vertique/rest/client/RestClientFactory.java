@@ -275,7 +275,7 @@ public class RestClientFactory {
      * @throws IllegalArgumentException if no base URL is resolved or the interface cannot be
      *     scanned
      * @deprecated Prefer {@link #builder()} which returns a fluent builder with full control over
-     *     timeouts, ObjectMapper, WebClientOptions, and more. This method delegates to
+     *     timeouts, JSON profile, WebClientOptions, and more. This method delegates to
      *     {@code builder().build(clientInterface)} and will be removed in a future release.
      */
     @Deprecated

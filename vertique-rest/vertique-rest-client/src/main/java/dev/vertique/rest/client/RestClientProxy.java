@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.client;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.rest.client.exception.RestClientException;
 import dev.vertique.rest.client.meta.ClientMethodMeta;
 import dev.vertique.rest.core.convert.ParamConversionResolver;
@@ -43,7 +43,7 @@ final class RestClientProxy implements InvocationHandler {
      *
      * @param dispatcher the pre-built dispatch pipeline
      * @param methodMetas the pre-scanned method metadata map
-     * @param objectMapper the Jackson ObjectMapper for request serialisation
+     * @param profile the JSON profile for request encoding
      * @param beanParamAccessorRegistry the registry for resolving bean-param field accessors
      * @param clientName the logical name of the REST client (for diagnostic messages)
      * @param resolver the effective parameter conversion resolver for outbound serialization
@@ -51,14 +51,14 @@ final class RestClientProxy implements InvocationHandler {
     RestClientProxy(
             RestClientDispatcher dispatcher,
             Map<Method, ClientMethodMeta> methodMetas,
-            ObjectMapper objectMapper,
+            JsonProfileCodec profile,
             BeanParamAccessorRegistry beanParamAccessorRegistry,
             String clientName,
             ParamConversionResolver resolver) {
         this.dispatcher = dispatcher;
         this.methodMetas = methodMetas;
         this.clientName = clientName;
-        this.requestFactory = new RestClientRequestFactory(objectMapper, beanParamAccessorRegistry, resolver);
+        this.requestFactory = new RestClientRequestFactory(profile, beanParamAccessorRegistry, resolver);
     }
 
     @Override

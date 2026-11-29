@@ -3,7 +3,7 @@
 
 package dev.vertique.rest.client;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.rest.client.convert.ClientConversionContexts;
 import dev.vertique.rest.client.exception.RestClientException;
 import dev.vertique.rest.client.meta.ClientMethodMeta;
@@ -43,7 +43,7 @@ final class RestClientRequestFactory {
     /** Built-ins-only resolver used as a fallback when no application resolver is provided. */
     private static final ParamConversionResolver BUILTIN_RESOLVER = ParamConversionResolver.builtins();
 
-    private final ObjectMapper objectMapper;
+    private final JsonProfileCodec profile;
     private final BeanParamAccessorRegistry beanParamAccessorRegistry;
     private final ParamConversionResolver resolver;
 
@@ -70,21 +70,21 @@ final class RestClientRequestFactory {
      * Creates a new request factory using the shared {@link BeanParamAccessorRegistry} and the
      * framework built-ins-only conversion resolver.
      *
-     * @param objectMapper the Jackson ObjectMapper used to serialize request bodies
+     * @param profile the JSON profile used to encode request bodies
      */
-    RestClientRequestFactory(ObjectMapper objectMapper) {
-        this(objectMapper, BeanParamAccessorRegistry.shared(), BUILTIN_RESOLVER);
+    RestClientRequestFactory(JsonProfileCodec profile) {
+        this(profile, BeanParamAccessorRegistry.shared(), BUILTIN_RESOLVER);
     }
 
     /**
      * Creates a new request factory with an explicit {@link BeanParamAccessorRegistry} and the
      * framework built-ins-only conversion resolver.
      *
-     * @param objectMapper the Jackson ObjectMapper used to serialize request bodies
+     * @param profile the JSON profile used to encode request bodies
      * @param beanParamAccessorRegistry the registry used to resolve bean-param field accessors
      */
-    RestClientRequestFactory(ObjectMapper objectMapper, BeanParamAccessorRegistry beanParamAccessorRegistry) {
-        this(objectMapper, beanParamAccessorRegistry, BUILTIN_RESOLVER);
+    RestClientRequestFactory(JsonProfileCodec profile, BeanParamAccessorRegistry beanParamAccessorRegistry) {
+        this(profile, beanParamAccessorRegistry, BUILTIN_RESOLVER);
     }
 
     /**
@@ -95,25 +95,25 @@ final class RestClientRequestFactory {
      * which threads the effective resolver (built from the builder's converter accumulator lists,
      * or the Dagger-provided app-wide resolver seeded by {@link RestClientFactory#builder()}).
      *
-     * @param objectMapper the Jackson ObjectMapper used to serialize request bodies
+     * @param profile the JSON profile used to encode request bodies
      * @param resolver the parameter conversion resolver for outbound serialization
      */
-    RestClientRequestFactory(ObjectMapper objectMapper, ParamConversionResolver resolver) {
-        this(objectMapper, BeanParamAccessorRegistry.shared(), resolver);
+    RestClientRequestFactory(JsonProfileCodec profile, ParamConversionResolver resolver) {
+        this(profile, BeanParamAccessorRegistry.shared(), resolver);
     }
 
     /**
      * Full constructor with explicit registry and resolver.
      *
-     * @param objectMapper the Jackson ObjectMapper used to serialize request bodies
+     * @param profile the JSON profile used to encode request bodies
      * @param beanParamAccessorRegistry the registry used to resolve bean-param field accessors
      * @param resolver the parameter conversion resolver for outbound serialization
      */
     RestClientRequestFactory(
-            ObjectMapper objectMapper,
+            JsonProfileCodec profile,
             BeanParamAccessorRegistry beanParamAccessorRegistry,
             ParamConversionResolver resolver) {
-        this.objectMapper = objectMapper;
+        this.profile = profile;
         this.beanParamAccessorRegistry = beanParamAccessorRegistry;
         this.resolver = resolver;
     }
@@ -221,7 +221,7 @@ final class RestClientRequestFactory {
                     return null;
                 }
                 try {
-                    return serializeBody(objectMapper, meta.consumesMediaType(), value);
+                    return serializeBody(profile, meta.consumesMediaType(), value);
                 } catch (RestClientException e) {
                     throw e;
                 } catch (Exception e) {
@@ -244,15 +244,15 @@ final class RestClientRequestFactory {
      * <p>{@code text/plain} serializes {@code value.toString()} as raw UTF-8 bytes;
      * {@code application/octet-stream} passes {@code byte[]} or {@link Buffer} values through
      * unchanged (falling back to JSON for any other value type); every other media type
-     * JSON-serializes via the given {@link ObjectMapper}.
+     * encodes with the given {@link JsonProfileCodec}.
      *
-     * @param objectMapper the Jackson mapper used for the JSON fallback branch
+     * @param profile the JSON profile used for the JSON fallback branch
      * @param consumesMediaType the {@code @Consumes} media type driving the branch selection
      * @param value the non-null body value to serialize
      * @return the serialized body buffer
-     * @throws Exception if JSON serialization fails
+     * @throws dev.vertique.core.json.JsonCodecException if JSON encoding fails
      */
-    static Buffer serializeBody(ObjectMapper objectMapper, String consumesMediaType, Object value) throws Exception {
+    static Buffer serializeBody(JsonProfileCodec profile, String consumesMediaType, Object value) {
         if (consumesMediaType.startsWith(MEDIA_TEXT_PLAIN)) {
             // text/plain: serialize as raw string
             return Buffer.buffer(value.toString().getBytes(StandardCharsets.UTF_8));
@@ -265,8 +265,7 @@ final class RestClientRequestFactory {
             }
             // Fall through to JSON for other types
         }
-        byte[] bytes = objectMapper.writeValueAsBytes(value);
-        return Buffer.buffer(bytes);
+        return profile.encode(value);
     }
 
     // --- Parameter Collection ---

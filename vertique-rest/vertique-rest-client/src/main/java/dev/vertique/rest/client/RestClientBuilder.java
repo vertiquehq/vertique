@@ -3,9 +3,9 @@
 
 package dev.vertique.rest.client;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.failure.FailureTranslator;
 import dev.vertique.core.json.JsonProfile;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
 import dev.vertique.core.util.GeneratedCompanions;
@@ -13,7 +13,6 @@ import dev.vertique.core.validation.BeanValidator;
 import dev.vertique.http.client.HttpClient;
 import dev.vertique.http.client.HttpClientBuilder;
 import dev.vertique.json.DefaultJsonProfileRegistry;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.JsonConfig;
 import dev.vertique.resilience.BackoffStrategy;
 import dev.vertique.resilience.Resilience;
@@ -73,7 +72,7 @@ import lombok.extern.slf4j.Slf4j;
  * UserClient client = RestClientBuilder.create(vertx)
  *     .baseUrl("http://user-service:8080")
  *     .readTimeout(5, TimeUnit.SECONDS)
- *     .objectMapper(customMapper)
+ *     .jsonProfileOverride(Jackson2JsonProfiles.of(JsonProfileId.of("custom"), customMapper))
  *     .register(new LoggingInterceptor())
  *     .build(UserClient.class);
  *
@@ -154,7 +153,7 @@ public final class RestClientBuilder {
     private long readTimeoutMs = 30_000L;
 
     @Nullable
-    private ObjectMapper objectMapper;
+    private JsonProfileCodec jsonProfileOverride;
 
     @Nullable
     private BeanValidator beanValidator;
@@ -327,15 +326,18 @@ public final class RestClientBuilder {
     }
 
     /**
-     * Sets a per-client {@link ObjectMapper} for JSON serialization and deserialization. When not
+     * Sets an explicit {@link JsonProfileCodec} that encodes requests and decodes responses for this
+     * client. It is the highest-precedence tier: it wins over the {@code restClient.<name>.jsonProfile}
+     * setting, {@link #jsonProfile(JsonProfileId)}, the interface-level {@link JsonProfile}
+     * annotation and the defaults, and the {@link JsonProfileRegistry} is never consulted. When not
      * set, the effective JSON profile is resolved through a {@link JsonProfileRegistry} instead
-     * (see {@link #resolveEffectiveMapper}).
+     * (see {@link #resolveEffectiveProfile}).
      *
-     * @param mapper the ObjectMapper to use
+     * @param profile the profile to use
      * @return this builder
      */
-    public RestClientBuilder objectMapper(ObjectMapper mapper) {
-        this.objectMapper = mapper;
+    public RestClientBuilder jsonProfileOverride(JsonProfileCodec profile) {
+        this.jsonProfileOverride = profile;
         return this;
     }
 
@@ -523,12 +525,12 @@ public final class RestClientBuilder {
      * Selects a named JSON mapper profile for this client by its {@link JsonProfileId}.
      *
      * <p>The profile is resolved at {@link #build(Class)} time from the injected
-     * {@link JsonProfileRegistry}. An explicit
-     * {@link #objectMapper(com.fasterxml.jackson.databind.ObjectMapper)} still wins over any profile
-     * selection.
+     * {@link JsonProfileRegistry}. This method sits below the {@code restClient.<name>.jsonProfile}
+     * setting, which overrides it; an explicit {@link #jsonProfileOverride(JsonProfileCodec)} wins over
+     * both.
      *
-     * <p>Precedence at build time (highest to lowest): explicit {@code objectMapper} &gt; config
-     * {@code restClient.&lt;name&gt;.jsonProfile} &gt; this builder-level profile &gt;
+     * <p>Precedence at build time (highest to lowest): {@link #jsonProfileOverride(JsonProfileCodec)}
+     * &gt; config {@code restClient.&lt;name&gt;.jsonProfile} &gt; this builder-level profile &gt;
      * interface-level {@link JsonProfile} annotation &gt; {@code restClient.defaults.jsonProfile}
      * boundary default &gt; global {@code json.jsonProfile} &gt; the reserved {@code vertique} floor.
      *
@@ -561,7 +563,7 @@ public final class RestClientBuilder {
 
     /**
      * Seeds the {@link JsonProfileRegistry} so {@link #build(Class)} can resolve a named
-     * profile id to an {@link com.fasterxml.jackson.databind.ObjectMapper}.
+     * profile id to a {@link JsonProfileCodec}.
      *
      * <p>Called by {@link RestClientFactory#builder()} alongside the other seed methods
      * ({@link #configIndex(Map)}, etc.). A standalone {@code new RestClientBuilder(vertx)} leaves
@@ -929,9 +931,9 @@ public final class RestClientBuilder {
                     + "'. Set it via builder.baseUrl(...), @RestClient(value = \"...\"), or external config.");
         }
 
-        // Effective ObjectMapper resolved by JSON-profile precedence:
-        // explicit objectMapper > config jsonProfile > builder jsonProfile > @JsonProfile > vertique.
-        ObjectMapper effectiveMapper = resolveEffectiveMapper(effectiveConfig, clientInterface, clientName);
+        // Effective profile resolved by JSON-profile precedence:
+        // jsonProfileOverride > config jsonProfile > builder jsonProfile > @JsonProfile > vertique.
+        JsonProfileCodec effectiveProfile = resolveEffectiveProfile(effectiveConfig, clientInterface, clientName);
 
         log.debug(
                 "Building REST client proxy for {} with baseUrl={}", clientInterface.getSimpleName(), resolvedBaseUrl);
@@ -972,7 +974,7 @@ public final class RestClientBuilder {
                     cachedDefaultHeaders,
                     interceptorChain,
                     exceptionMapper,
-                    effectiveMapper,
+                    effectiveProfile,
                     defaultExpectation,
                     resilienceFactory,
                     beanValidator,
@@ -1004,7 +1006,7 @@ public final class RestClientBuilder {
                         RestClientProxy handler = new RestClientProxy(
                                 dispatcher,
                                 methodMetas,
-                                effectiveMapper,
+                                effectiveProfile,
                                 beanParamAccessorRegistry,
                                 clientName,
                                 effectiveResolver);
@@ -1264,11 +1266,11 @@ public final class RestClientBuilder {
     }
 
     /**
-     * Resolves the effective {@link ObjectMapper} for this client by the frozen JSON-profile
+     * Resolves the effective {@link JsonProfileCodec} for this client by the frozen JSON-profile
      * precedence, highest to lowest:
      *
      * <ol>
-     *   <li>an explicit {@link #objectMapper(ObjectMapper)} — used outright, the registry is never
+     *   <li>an explicit {@link #jsonProfileOverride(JsonProfileCodec)} — used outright, the registry is never
      * consulted;</li>
      *   <li>the external per-client config {@code restClient.&lt;name&gt;.jsonProfile}
      *       ({@code effectiveConfig.jsonProfile()}, when non-blank);</li>
@@ -1280,7 +1282,7 @@ public final class RestClientBuilder {
      *       reserved {@code vertique} floor ({@link JsonConfig#defaults()}) when neither is set.</li>
      * </ol>
      *
-     * <p>Every id resolved above — {@code vertique} included — is then resolved to a mapper through a
+     * <p>Every id resolved above — {@code vertique} included — is then resolved to a profile through a
      * {@link JsonProfileRegistry}: the injected {@link #jsonProfileRegistry} when present,
      * else, for a reserved id ({@code system}, {@code vertique}, or {@code vertique-strict}), a
      * lazily-created builder-private registry seeded with no application profiles (see
@@ -1295,23 +1297,23 @@ public final class RestClientBuilder {
      *     or {@code null} when no external config applies
      * @param clientInterface the client interface, read for the interface-level {@link JsonProfile}
      * @param clientName the resolved client name, used in error messages
-     * @return the effective {@link ObjectMapper}; never {@code null}
+     * @return the effective {@link JsonProfileCodec}; never {@code null}
      * @throws RestClientConfigurationException if a non-reserved profile is selected but no
      *     {@link JsonProfileRegistry} was seeded (standalone builder)
      * @throws dev.vertique.core.json.JsonProfileConfigurationException if the selected profile id is
      *     not registered in the resolved registry
      * @throws RestClientConfigurationException if a method-level {@link JsonProfile} is present
      */
-    ObjectMapper resolveEffectiveMapper(
+    JsonProfileCodec resolveEffectiveProfile(
             @Nullable RestClientConfig effectiveConfig, Class<?> clientInterface, String clientName) {
         // Reject a method-level @JsonProfile before any early-return. This must run even
-        // when an explicit objectMapper short-circuits resolution below, otherwise an explicit-mapper
+        // when an explicit override short-circuits resolution below, otherwise an overridden
         // client could carry a silently-ignored method-level @JsonProfile.
         validateNoMethodLevelJsonProfile(clientInterface);
 
-        // --- Level 1: explicit objectMapper wins outright; registry is never consulted. ---
-        if (this.objectMapper != null) {
-            return this.objectMapper;
+        // --- Level 1: explicit override wins outright; registry is never consulted. ---
+        if (this.jsonProfileOverride != null) {
+            return this.jsonProfileOverride;
         }
 
         // --- Levels 2–6: resolve the effective profile id (first non-blank source wins; level 6
@@ -1320,20 +1322,20 @@ public final class RestClientBuilder {
 
         // An injected registry resolves every id, reserved or not.
         if (this.jsonProfileRegistry != null) {
-            return Jackson2JsonProfileCodec.objectMapper(this.jsonProfileRegistry.profile(effectiveId));
+            return this.jsonProfileRegistry.profile(effectiveId);
         }
 
         // No injected registry: a reserved id resolves through the builder-private seeded registry
         // (built lazily, at most once per builder instance); any other id fails fast.
         DefaultJsonProfileRegistry privateRegistry = builderPrivateRegistry();
         if (privateRegistry.profileIds().contains(effectiveId)) {
-            return Jackson2JsonProfileCodec.objectMapper(privateRegistry.profile(effectiveId));
+            return privateRegistry.profile(effectiveId);
         }
         throw new RestClientConfigurationException(
                 "REST client '" + clientName + "' selects JSON profile '" + effectiveId.value()
                         + "' but no JsonProfileRegistry is available. Build this client via the"
                         + " Dagger-provided RestClientFactory (which seeds the registry), or set an explicit"
-                        + " objectMapper(...) on the builder.");
+                        + " jsonProfileOverride(...) on the builder.");
     }
 
     /**
@@ -1433,9 +1435,9 @@ public final class RestClientBuilder {
      * Rejects a method-level {@link JsonProfile} on a {@link RestClient} interface.
      *
      * <p>{@code @JsonProfile} on a rest-client interface is honored only at TYPE level — the builder
-     * resolves a single {@link ObjectMapper} at client-build time, so a method-level annotation would
-     * be a silent no-op. This guard runs unconditionally at build time (before the explicit-mapper
-     * early-return in {@link #resolveEffectiveMapper}) so it cannot be bypassed.
+     * resolves a single {@link JsonProfileCodec} at client-build time, so a method-level annotation would
+     * be a silent no-op. This guard runs unconditionally at build time (before the explicit-override
+     * early-return in {@link #resolveEffectiveProfile}) so it cannot be bypassed.
      *
      * @param clientInterface the client interface to scan
      * @throws RestClientConfigurationException if any method of the interface carries a

@@ -36,7 +36,7 @@ public final class RestRequestBuilder {
     /**
      * Raw (un-serialized) body object set by generated static proxies. Mutually exclusive with
      * {@link #body} — when this field is non-null the dispatcher serializes it with its
-     * configured {@link com.fasterxml.jackson.databind.ObjectMapper} and uses the result as the
+     * effective {@link dev.vertique.core.json.JsonProfileCodec} and uses the result as the
      * request body. When {@link #body} is set directly (JDK proxy path), this field remains
      * {@code null}.
      */
@@ -135,8 +135,8 @@ public final class RestRequestBuilder {
 
     /**
      * Sets a raw (un-serialized) body object. Used by generated static proxies to hand off
-     * the body to the dispatcher for serialization with the client's configured
-     * {@link com.fasterxml.jackson.databind.ObjectMapper}.
+     * the body to the dispatcher for serialization with the client's effective
+     * {@link dev.vertique.core.json.JsonProfileCodec}.
      *
      * <p>Application code and the JDK proxy path should prefer {@link #body(Buffer)} with a
      * pre-serialized buffer; this method exists specifically for the generated-proxy path where
@@ -229,7 +229,7 @@ public final class RestRequestBuilder {
      * Returns the raw (un-serialized) body object set via {@link #bodyObject(Object)}, or
      * {@code null} if the body was set directly as a {@link Buffer} or not set at all.
      *
-     * <p>The dispatcher serializes this object with its configured ObjectMapper when non-null.
+     * <p>The dispatcher serializes this object with its effective JSON profile when non-null.
      *
      * @return the raw body object, or {@code null}
      */

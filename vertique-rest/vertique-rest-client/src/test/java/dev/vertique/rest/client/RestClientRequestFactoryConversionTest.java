@@ -5,13 +5,13 @@ package dev.vertique.rest.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.rest.client.meta.ClientInterfaceScanner;
 import dev.vertique.rest.client.meta.ClientMethodMeta;
 import dev.vertique.rest.core.convert.ConversionContext;
 import dev.vertique.rest.core.convert.ParamConversionResolver;
 import dev.vertique.rest.core.convert.ParamConverterRegistry;
 import io.vertx.core.Future;
-import io.vertx.core.json.jackson.DatabindCodec;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.Path;
@@ -97,7 +97,7 @@ class RestClientRequestFactoryConversionTest {
     void uuidQueryParamSerializedViaResolver() {
         AtomicInteger calls = new AtomicInteger();
         ParamConversionResolver resolver = countingResolver(calls);
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), resolver);
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), resolver);
 
         UUID id = UUID.randomUUID();
         RestRequestBuilder builder =
@@ -112,7 +112,7 @@ class RestClientRequestFactoryConversionTest {
     void enumHeaderParamSerializedViaResolver() {
         AtomicInteger calls = new AtomicInteger();
         ParamConversionResolver resolver = countingResolver(calls);
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), resolver);
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), resolver);
 
         RestRequestBuilder builder =
                 factory.buildRequestBuilder(metaFor(ConvertingClient.class, "byColor"), new Object[] {Color.RED});
@@ -129,7 +129,7 @@ class RestClientRequestFactoryConversionTest {
     void listUuidQueryParamSerializedElementByElement() {
         AtomicInteger calls = new AtomicInteger();
         ParamConversionResolver resolver = countingResolver(calls);
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), resolver);
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), resolver);
 
         UUID a = UUID.randomUUID();
         UUID b = UUID.randomUUID();
@@ -151,7 +151,7 @@ class RestClientRequestFactoryConversionTest {
     void uuidArrayQueryParamSerializedElementByElement() {
         AtomicInteger calls = new AtomicInteger();
         ParamConversionResolver resolver = countingResolver(calls);
-        RestClientRequestFactory factory = new RestClientRequestFactory(DatabindCodec.mapper(), resolver);
+        RestClientRequestFactory factory = new RestClientRequestFactory(VertiqueJson.codec(), resolver);
 
         UUID a = UUID.randomUUID();
         UUID b = UUID.randomUUID();

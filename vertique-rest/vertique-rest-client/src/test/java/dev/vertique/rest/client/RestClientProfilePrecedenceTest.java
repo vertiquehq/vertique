@@ -11,8 +11,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import dev.vertique.config.parser.DefaultConfigMapper;
 import dev.vertique.config.parser.DefaultConfigParser;
 import dev.vertique.core.config.ConfigParser;
@@ -30,32 +30,41 @@ import dev.vertique.rest.client.config.RestClientConfig;
 import dev.vertique.rest.client.config.RestClientDefaults;
 import dev.vertique.rest.client.exception.RestClientConfigurationException;
 import io.vertx.core.Vertx;
+import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.json.jackson.DatabindCodec;
+import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Produces;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
 
 /**
- * Unit tests for the JSON profile mapper precedence resolution on {@link RestClientBuilder}.
+ * Unit tests for the JSON profile precedence resolution on {@link RestClientBuilder}.
  *
- * <p>Drives {@link RestClientBuilder#resolveEffectiveMapper(RestClientConfig, Class, String)} with
+ * <p>Drives {@link RestClientBuilder#resolveEffectiveProfile(RestClientConfig, Class, String)} with
  * layered inputs and verifies the frozen precedence order resolves to the correct
- * {@link ObjectMapper}:
+ * {@link JsonProfileCodec}:
  *
  * <ol>
- *   <li>explicit {@link RestClientBuilder#objectMapper(ObjectMapper)} — wins outright, registry
+ *   <li>explicit {@link RestClientBuilder#jsonProfileOverride(JsonProfileCodec)} — wins outright, registry
  *       never consulted;</li>
  *   <li>external per-client config {@code jsonProfile} ({@code restClient.{name}.jsonProfile});</li>
  *   <li>builder-level {@code jsonProfile};</li>
@@ -67,10 +76,10 @@ import org.junit.jupiter.api.Test;
  *
  * <p>Also covers the standalone-no-registry error path ({@link RestClientConfigurationException}),
  * the unknown-profile fail-fast at build time ({@link JsonProfileConfigurationException}), and
- * codegen parity (a generated static proxy inherits the resolved mapper).
+ * codegen parity (a generated static proxy inherits the resolved profile).
  */
-@DisplayName("RestClient JSON profile mapper precedence")
-class RestClientMapperPrecedenceTest {
+@DisplayName("RestClient JSON profile precedence")
+class RestClientProfilePrecedenceTest {
 
     // --- Shared Vert.x instance ---
 
@@ -199,28 +208,27 @@ class RestClientMapperPrecedenceTest {
         io.vertx.core.Future<String> get();
     }
 
-    // --- Precedence (drives resolveEffectiveMapper directly) ---
+    // --- Precedence (drives resolveEffectiveProfile directly) ---
 
     @Nested
     @DisplayName("precedence order")
     class Precedence {
 
         @Test
-        @DisplayName(
-                "explicitObjectMapper_wins — explicit objectMapper beats config/builder/annotation, registry untouched")
-        void explicitObjectMapper_wins() {
-            ObjectMapper custom = newVertxAwareMapper();
-            // Registry that throws if consulted, proving the explicit mapper short-circuits it.
+        @DisplayName("explicitProfile_wins — the explicit profile beats config/builder/annotation, registry untouched")
+        void explicitProfile_wins() {
+            JsonProfileCodec custom = Jackson2JsonProfiles.of(ID_A, newVertxAwareMapper());
+            // Registry that throws if consulted, proving the explicit profile short-circuits it.
             JsonProfileRegistry throwingRegistry = new ThrowingRegistry();
             RestClientBuilder builder = RestClientBuilder.create(vertx)
-                    .objectMapper(custom)
+                    .jsonProfileOverride(custom)
                     .jsonProfile(ID_B)
                     .jsonProfileRegistry(throwingRegistry);
 
             RestClientConfig config = configWithProfile("profile-a");
-            ObjectMapper resolved = builder.resolveEffectiveMapper(config, AnnotatedClient.class, "svc");
+            JsonProfileCodec resolved = builder.resolveEffectiveProfile(config, AnnotatedClient.class, "svc");
 
-            assertSame(custom, resolved, "explicit objectMapper must win outright");
+            assertSame(custom, resolved, "explicit profile must win outright");
         }
 
         @Test
@@ -230,7 +238,7 @@ class RestClientMapperPrecedenceTest {
                     RestClientBuilder.create(vertx).jsonProfile(ID_B).jsonProfileRegistry(registryWithAbc());
 
             RestClientConfig config = configWithProfile("profile-a");
-            ObjectMapper resolved = builder.resolveEffectiveMapper(config, AnnotatedClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(config, AnnotatedClient.class, "svc"));
 
             assertSame(mapperA, resolved, "config jsonProfile must override builder and annotation");
         }
@@ -243,7 +251,7 @@ class RestClientMapperPrecedenceTest {
 
             // config with no jsonProfile set
             RestClientConfig config = configWithProfile(null);
-            ObjectMapper resolved = builder.resolveEffectiveMapper(config, AnnotatedClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(config, AnnotatedClient.class, "svc"));
 
             assertSame(mapperB, resolved, "builder jsonProfile must override annotation");
         }
@@ -254,7 +262,7 @@ class RestClientMapperPrecedenceTest {
             RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfileRegistry(registryWithAbc());
 
             // null config, no builder profile → only @JsonProfile("profile-c")
-            ObjectMapper resolved = builder.resolveEffectiveMapper(null, AnnotatedClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(null, AnnotatedClient.class, "svc"));
 
             assertSame(mapperC, resolved, "annotation jsonProfile must be used as the lowest non-default source");
         }
@@ -267,7 +275,7 @@ class RestClientMapperPrecedenceTest {
             // builder builds its own reserved-profile registry to satisfy it.
             RestClientBuilder builder = RestClientBuilder.create(vertx);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertNotSame(DatabindCodec.mapper(), resolved, "the floor is vertique, never the raw Vert.x mapper");
             assertEquals(
@@ -295,7 +303,7 @@ class RestClientMapperPrecedenceTest {
             // reserved-profile registry serves it (a guarded copy, never the raw Vert.x mapper itself).
             RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfile(JsonProfileId.SYSTEM);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertNotSame(
                     DatabindCodec.mapper(),
@@ -319,7 +327,7 @@ class RestClientMapperPrecedenceTest {
 
             RestClientConfigurationException ex = assertThrows(
                     RestClientConfigurationException.class,
-                    () -> builder.resolveEffectiveMapper(null, PlainClient.class, "svc"));
+                    () -> builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             String message = ex.getMessage();
             assertTrue(message.contains("svc"), "message should name the client: " + message);
@@ -335,7 +343,7 @@ class RestClientMapperPrecedenceTest {
 
             assertThrows(
                     JsonProfileConfigurationException.class,
-                    () -> builder.resolveEffectiveMapper(null, PlainClient.class, "svc"));
+                    () -> builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
         }
     }
 
@@ -348,7 +356,7 @@ class RestClientMapperPrecedenceTest {
         /**
          * Codegen parity: a generated static proxy goes through the same
          * {@link DefaultRestClientDispatcher} built with the resolved {@code effectiveMapper}. The
-         * dispatcher's mapper is not externally observable, so this asserts that {@link RestClientBuilder#resolveEffectiveMapper} returns the
+         * dispatcher's mapper is not externally observable, so this asserts that {@link RestClientBuilder#resolveEffectiveProfile} returns the
          * profile-A mapper for a generated-proxy client interface, and separately confirms that
          * {@code build()} selects the generated static proxy (not the JDK dynamic proxy) for that
          * interface, proving both halves of the parity path.
@@ -363,8 +371,8 @@ class RestClientMapperPrecedenceTest {
 
             // The interface carries @JsonProfile("profile-a") and has a generated
             // stand-in proxy on the test classpath (GeneratedProfileClient_RestClientProxy).
-            ObjectMapper resolved =
-                    builder.resolveEffectiveMapper(null, GeneratedProfileClient.class, "generated-profile-client");
+            ObjectMapper resolved = mapperOf(
+                    builder.resolveEffectiveProfile(null, GeneratedProfileClient.class, "generated-profile-client"));
             assertSame(mapperA, resolved, "generated-proxy client must resolve to the annotation's profile-A mapper");
 
             // And the same builder selects the generated static proxy, proving the codegen path is
@@ -430,9 +438,9 @@ class RestClientMapperPrecedenceTest {
                     .defaultsJsonProfileId(defaults.jsonProfile())
                     .jsonConfig(jsonConfig);
 
-            // resolveEffectiveMapper must pick profile-a (per-client) over profile-d (defaults) and
+            // resolveEffectiveProfile must pick profile-a (per-client) over profile-d (defaults) and
             // profile-e (global), even though both lower tiers are genuinely present on the builder.
-            ObjectMapper resolved = builder.resolveEffectiveMapper(clientConfig, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(clientConfig, PlainClient.class, "svc"));
 
             assertSame(mapperA, resolved, "per-client jsonProfile must win over restClient.defaults.jsonProfile");
         }
@@ -454,7 +462,7 @@ class RestClientMapperPrecedenceTest {
                     .defaultsJsonProfileId(defaults.jsonProfile())
                     .jsonConfig(jsonConfig);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(clientConfig, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(clientConfig, PlainClient.class, "svc"));
 
             assertSame(mapperD, resolved, "restClient.defaults.jsonProfile must win over json.jsonProfile");
         }
@@ -474,16 +482,16 @@ class RestClientMapperPrecedenceTest {
                     .jsonProfileRegistry(registry)
                     .jsonConfig(jsonConfig);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(clientConfig, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(clientConfig, PlainClient.class, "svc"));
 
             assertSame(mapperE, resolved, "json.jsonProfile must apply when no per-client or defaults profile is set");
         }
 
         @Test
-        @DisplayName("explicitObjectMapper_winsOverAllDefaults — explicit objectMapper wins even when all defaults set")
-        void explicitObjectMapper_winsOverAllDefaults() {
-            // GIVEN: all tiers set, but explicit objectMapper always wins
-            ObjectMapper custom = newVertxAwareMapper();
+        @DisplayName("explicitProfile_winsOverAllDefaults — the explicit profile wins even when all defaults set")
+        void explicitProfile_winsOverAllDefaults() {
+            // GIVEN: all tiers set, but the explicit profile always wins
+            JsonProfileCodec custom = Jackson2JsonProfiles.of(ID_A, newVertxAwareMapper());
             JsonObject root = rootConfig("profile-a", "profile-d");
             ConfigParser parser = configParser();
             RestClientConfig clientConfig =
@@ -491,13 +499,12 @@ class RestClientMapperPrecedenceTest {
 
             JsonProfileRegistry throwingRegistry = new ThrowingRegistry();
             RestClientBuilder builder =
-                    RestClientBuilder.create(vertx).objectMapper(custom).jsonProfileRegistry(throwingRegistry);
+                    RestClientBuilder.create(vertx).jsonProfileOverride(custom).jsonProfileRegistry(throwingRegistry);
 
-            // The explicit objectMapper must win; the registry must never be consulted
-            ObjectMapper resolved = builder.resolveEffectiveMapper(clientConfig, PlainClient.class, "svc");
+            // The explicit profile must win; the registry must never be consulted
+            JsonProfileCodec resolved = builder.resolveEffectiveProfile(clientConfig, PlainClient.class, "svc");
 
-            assertSame(
-                    custom, resolved, "explicit objectMapper must win outright even when all defaults are configured");
+            assertSame(custom, resolved, "explicit profile must win outright even when all defaults are configured");
         }
 
         // --- Helper ---
@@ -549,7 +556,7 @@ class RestClientMapperPrecedenceTest {
             JsonProfileRegistry registry = new DefaultJsonProfileRegistry(Set.of());
             RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfileRegistry(registry);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertSame(
                     Jackson2JsonProfileCodec.objectMapper(registry.profile(JsonProfileId.of("vertique"))),
@@ -563,7 +570,7 @@ class RestClientMapperPrecedenceTest {
         void noRegistry_noProfileAnywhere_resolvesVertiqueSemantics_notRawDatabindCodec() throws Exception {
             RestClientBuilder builder = RestClientBuilder.create(vertx);
 
-            ObjectMapper resolved = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolved = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertNotSame(
                     DatabindCodec.mapper(),
@@ -581,8 +588,8 @@ class RestClientMapperPrecedenceTest {
         void explicitSystem_noRegistry_resolvesBuilderPrivateRegistryCopy_builtOncePerBuilder() throws Exception {
             RestClientBuilder builder = RestClientBuilder.create(vertx).jsonProfile(JsonProfileId.SYSTEM);
 
-            ObjectMapper resolvedFirst = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
-            ObjectMapper resolvedSecond = builder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolvedFirst = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
+            ObjectMapper resolvedSecond = mapperOf(builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertNotSame(
                     DatabindCodec.mapper(),
@@ -608,12 +615,14 @@ class RestClientMapperPrecedenceTest {
                     "the 'system' profile must render LocalDate as ISO-8601");
 
             // System semantics: Optional binds (Jdk8Module registered).
-            Optional<String> deserialized = resolvedFirst.readValue("\"hi\"", new TypeReference<Optional<String>>() {});
+            Optional<String> deserialized = resolvedFirst.readValue(
+                    "\"hi\"", resolvedFirst.getTypeFactory().constructParametricType(Optional.class, String.class));
             assertEquals(Optional.of("hi"), deserialized, "the 'system' profile must bind Optional<String>");
 
             // A different builder must get its own builder-private registry instance.
             RestClientBuilder otherBuilder = RestClientBuilder.create(vertx).jsonProfile(JsonProfileId.SYSTEM);
-            ObjectMapper resolvedFromOtherBuilder = otherBuilder.resolveEffectiveMapper(null, PlainClient.class, "svc");
+            ObjectMapper resolvedFromOtherBuilder =
+                    mapperOf(otherBuilder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             assertNotSame(
                     resolvedFirst,
@@ -628,7 +637,7 @@ class RestClientMapperPrecedenceTest {
 
             RestClientConfigurationException ex = assertThrows(
                     RestClientConfigurationException.class,
-                    () -> builder.resolveEffectiveMapper(null, PlainClient.class, "svc"));
+                    () -> builder.resolveEffectiveProfile(null, PlainClient.class, "svc"));
 
             String message = ex.getMessage();
             assertTrue(message.contains("svc"), "message should name the client: " + message);
@@ -659,13 +668,143 @@ class RestClientMapperPrecedenceTest {
         }
     }
 
+    // --- Explicit profile: encode and decode through it ---
+
+    /** Record exchanged with the echo server; snake-case naming shows which profile encoded it. */
+    record Rec(String itemName, int itemCount) {}
+
+    /** Client with a body and a typed return, served by the JDK reflective proxy. */
+    @RestClient(name = "echo-client")
+    @jakarta.ws.rs.Path("/echo")
+    @Consumes("application/json")
+    @Produces("application/json")
+    interface EchoClient {
+        /** Echoes the record. */
+        @POST
+        io.vertx.core.Future<Rec> echo(Rec body);
+
+        /** Echoes the record, typed as {@code Object}. */
+        @POST
+        @jakarta.ws.rs.Path("/object")
+        io.vertx.core.Future<Object> echoObject(Rec body);
+    }
+
+    /** A running echo server and the request bodies it received. */
+    private record EchoServer(HttpServer server, List<String> received) {
+        String baseUrl() {
+            return "http://127.0.0.1:" + server.actualPort();
+        }
+    }
+
+    private static EchoServer startEchoServer() throws Exception {
+        List<String> received = new CopyOnWriteArrayList<>();
+        HttpServer server = vertx.createHttpServer()
+                .requestHandler(request -> request.body().onSuccess(body -> {
+                    received.add(body.toString());
+                    request.response()
+                            .putHeader("Content-Type", "application/json")
+                            .end(body);
+                }));
+        server.listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        return new EchoServer(server, received);
+    }
+
+    private static Jackson2JsonProfileCodec snakeProfile() {
+        ObjectMapper snakeMapper = newVertxAwareMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+        return Jackson2JsonProfiles.of(JsonProfileId.of("snake"), snakeMapper);
+    }
+
+    @Test
+    @DisplayName("explicitProfileEncodesAndDecodesWithoutTheRegistry — the override encodes the body, decodes the"
+            + " response and the registry is never called")
+    void explicitProfileEncodesAndDecodesWithoutTheRegistry() throws Exception {
+        // GIVEN a client with an explicit snake-case profile, a registry that throws on every lookup and
+        // a profile id that would resolve through that registry if the override did not win.
+        EchoServer echo = startEchoServer();
+        try {
+            EchoClient client = RestClientBuilder.create(vertx)
+                    .baseUrl(echo.baseUrl())
+                    .jsonProfileOverride(snakeProfile())
+                    .jsonProfile(JsonProfileId.of("vertique"))
+                    .jsonProfileRegistry(new ThrowingRegistry())
+                    .build(EchoClient.class);
+
+            // WHEN a method sends a record against a stub that echoes it, and an Object-returning method
+            // does the same.
+            Rec returned = client.echo(new Rec("a", 1))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+            Object untyped = client.echoObject(new Rec("a", 1))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+
+            // THEN the stub received snake-case JSON, the typed return is the record again (the registry
+            // was never called, or the ThrowingRegistry would have failed the build) and the Object return
+            // is a JsonObject.
+            assertEquals(
+                    "{\"item_name\":\"a\",\"item_count\":1}", echo.received().get(0));
+            assertEquals(new Rec("a", 1), returned);
+            assertInstanceOf(JsonObject.class, untyped);
+        } finally {
+            echo.server().close();
+        }
+    }
+
+    @Test
+    @DisplayName("bothProxiesUseOneProfile — the generated proxy and the JDK proxy encode with the same profile"
+            + " instance")
+    void bothProxiesUseOneProfile() throws Exception {
+        // GIVEN one client definition built once as the generated proxy and once as the JDK proxy, with
+        // the same explicit snake-case profile instance.
+        EchoServer echo = startEchoServer();
+        try {
+            Jackson2JsonProfileCodec profile = Mockito.spy(snakeProfile());
+            RestClientBuilder builder =
+                    RestClientBuilder.create(vertx).baseUrl(echo.baseUrl()).jsonProfileOverride(profile);
+            GeneratedEchoClient generated = builder.build(GeneratedEchoClient.class);
+            EchoClient reflective = RestClientBuilder.create(vertx)
+                    .baseUrl(echo.baseUrl())
+                    .jsonProfileOverride(profile)
+                    .build(EchoClient.class);
+            assertFalse(Proxy.isProxyClass(generated.getClass()), "the definition must use the generated proxy");
+            assertTrue(Proxy.isProxyClass(reflective.getClass()), "the definition must use the JDK proxy");
+
+            // WHEN each sends the same record.
+            generated
+                    .echo(new Rec("a", 1))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+            reflective
+                    .echo(new Rec("a", 1))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+
+            // THEN both request bodies are snake-case, and both went through the one profile instance.
+            assertEquals(
+                    List.of("{\"item_name\":\"a\",\"item_count\":1}", "{\"item_name\":\"a\",\"item_count\":1}"),
+                    echo.received());
+            Mockito.verify(profile, Mockito.times(2)).encode(ArgumentMatchers.any());
+        } finally {
+            echo.server().close();
+        }
+    }
+
     // --- Test doubles ---
 
-    /** Registry that fails any consultation, proving the explicit-objectMapper path never calls it. */
+    /** The Jackson mapper behind a resolved profile, so the tests assert which profile was resolved. */
+    private static ObjectMapper mapperOf(JsonProfileCodec profile) {
+        return Jackson2JsonProfileCodec.objectMapper(profile);
+    }
+
+    /** Registry that fails any consultation, proving the explicit-profile path never calls it. */
     private static final class ThrowingRegistry implements JsonProfileRegistry {
         @Override
         public JsonProfileCodec profile(JsonProfileId id) {
-            throw new AssertionError("registry must not be consulted when an explicit objectMapper is set");
+            throw new AssertionError("registry must not be consulted when an explicit profile is set");
         }
 
         @Override

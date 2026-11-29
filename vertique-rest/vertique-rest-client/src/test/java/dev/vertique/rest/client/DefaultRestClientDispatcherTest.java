@@ -166,7 +166,7 @@ class DefaultRestClientDispatcherTest {
                 io.vertx.core.MultiMap.caseInsensitiveMultiMap(),
                 new RestClientInterceptorChain("test-client", List.of()),
                 new DefaultRestClientExceptionMapper(),
-                io.vertx.core.json.jackson.DatabindCodec.mapper(),
+                dev.vertique.core.json.VertiqueJson.codec(),
                 null,
                 new RestClientResiliencePipelineFactory(
                         Resilience.create(vertx),

@@ -3,13 +3,13 @@
 
 package dev.vertique.rest.client;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.core.util.TypeRef;
 import dev.vertique.rest.client.exception.RestClientException;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.ext.web.client.HttpResponse;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -80,36 +80,37 @@ public final class HttpClientResponse {
     }
 
     /**
-     * Deserializes the response body as the given class using the provided {@link ObjectMapper}.
+     * Deserializes the response body as the given class through the given {@link JsonProfileCodec}. An {@code Object}
+     * target yields the profile's {@code JsonObject} or {@code JsonArray}.
      *
      * @param <T> the target type
      * @param type the target class
-     * @param mapper the Jackson ObjectMapper to use for deserialization
+     * @param profile the JSON profile to decode with
      * @return the deserialized body
-     * @throws RestClientException if deserialization fails
+     * @throws RestClientException if deserialization fails; the cause is a {@link JsonCodecException}
      */
-    public <T> T bodyAs(Class<T> type, ObjectMapper mapper) {
+    public <T> T bodyAs(Class<T> type, JsonProfileCodec profile) {
         try {
-            return mapper.readValue(body.getBytes(), type);
-        } catch (IOException e) {
+            return profile.decode(body, type);
+        } catch (JsonCodecException e) {
             throw new RestClientException("Failed to deserialize response body as " + type.getSimpleName(), e);
         }
     }
 
     /**
-     * Deserializes the response body using the provided {@link TypeReference}, supporting generic
+     * Deserializes the response body through the given {@link JsonProfileCodec}, supporting generic
      * types such as {@code List<MyPojo>}.
      *
      * @param <T> the target type
-     * @param typeRef the Jackson type reference for generic deserialization
-     * @param mapper the Jackson ObjectMapper to use for deserialization
+     * @param typeRef the type literal for generic deserialization
+     * @param profile the JSON profile to decode with
      * @return the deserialized body
-     * @throws RestClientException if deserialization fails
+     * @throws RestClientException if deserialization fails; the cause is a {@link JsonCodecException}
      */
-    public <T> T bodyAs(TypeReference<T> typeRef, ObjectMapper mapper) {
+    public <T> T bodyAs(TypeRef<T> typeRef, JsonProfileCodec profile) {
         try {
-            return mapper.readValue(body.getBytes(), typeRef);
-        } catch (IOException e) {
+            return profile.decode(body, typeRef.type());
+        } catch (JsonCodecException e) {
             throw new RestClientException("Failed to deserialize response body", e);
         }
     }
