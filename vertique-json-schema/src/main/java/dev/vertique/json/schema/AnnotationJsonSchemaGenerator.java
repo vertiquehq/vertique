@@ -493,6 +493,8 @@ public final class AnnotationJsonSchemaGenerator {
             builder.forFields().withCustomDefinitionProvider(new SchemaImplementationGuard<FieldScope>(validated));
             builder.forMethods().withCustomDefinitionProvider(new SchemaImplementationGuard<MethodScope>(validated));
         }
+        // After the override provider, so a profile's override for a wrapper still wins.
+        builder.forTypesInGeneral().withCustomDefinitionProvider(new VertxJsonWrapperDefinitionProvider());
         InputPropertyDescriber describer = null;
         OutputPropertyNameResolver outputNames = null;
         HiddenMemberRecorder hiddenMembers = new HiddenMemberRecorder(validated, direction);
