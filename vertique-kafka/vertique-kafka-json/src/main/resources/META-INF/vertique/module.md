@@ -32,20 +32,24 @@ Do not use when only non-JSON payloads are needed (e.g. Avro-only), or when a fu
 
 `vertique-kafka-json` contributes a single `KafkaSerdeProvider` into the `Set<KafkaSerdeProvider>` multibinding declared by `KafkaModule`. Including `KafkaJsonModule` in the Dagger component is the only activation step. The core runtime (`vertique-kafka-core`) has no Jackson dependency and no awareness of JSON formatting; without `KafkaJsonModule`, any consumer or producer that resolves to `"json"` fails fast at startup with an actionable error naming the missing module.
 
-### ObjectMapper resolution via profile registry
+### Profile resolution via the registry
 
-The backing `ObjectMapper` is resolved per endpoint with a two-tier precedence, and profiles resolved through the registry are the only mapper source — no call site reads the shared Vert.x codec mapper directly:
+The backing JSON profile is resolved per endpoint with a two-tier precedence, and profiles resolved through the registry are the only source — no call site reads the shared Vert.x codec mapper directly:
 
 1. **Explicit bag selection** — a **non-blank** `jsonProfile` in the merged serde-config bag (set by the per-binding / `kafka.jsonProfile` resolution in `vertique-kafka-core`) wins outright and stops resolution. Every id, including `"system"`, is looked up in the injected `JsonProfileRegistry` from `vertique-json` (an unknown **bag** id ⇒ `JsonProfileConfigurationException` at deserializer-build time, fail-fast — distinct from the global `json.jsonProfile`, which is pre-resolved and fails fast at provider construction / startup).
-2. **Global `json.jsonProfile`** — when the bag carries no explicit selection, the pre-resolved global default — `Jackson2JsonProfileCodec.objectMapper(registry.profile(jsonConfig.effectiveProfile()))`, the `vertique` floor unless the application configures `json.jsonProfile` otherwise — applies.
+2. **Global `json.jsonProfile`** — when the bag carries no explicit selection, the pre-resolved global default — `registry.profile(jsonConfig.effectiveProfile())`, the `vertique` floor unless the application configures `json.jsonProfile` otherwise — applies.
 
-`JsonProfileRegistry` and `JsonConfig` are available because `KafkaJsonModule` includes `JsonRuntimeModule`. The global-tier mapper is computed once in the `JsonSerdeProvider` constructor (an unknown `json.jsonProfile` fails fast at startup; the per-binding `kafka.jsonProfile` is additionally validated by a `ComposeValidator`).
+`JsonProfileRegistry` and `JsonConfig` are available because `KafkaJsonModule` includes `JsonRuntimeModule`. The global-tier profile is computed once in the `JsonSerdeProvider` constructor (an unknown `json.jsonProfile` fails fast at startup; the per-binding `kafka.jsonProfile` is additionally validated by a `ComposeValidator`).
 
 The per-binding profile (tier 1) is selected by placing `@JsonProfile("profile-id")` (`dev.vertique.core.json.JsonProfile`) on the `@KafkaListener` or `@KafkaProducer` **type**. Placing it on a method instead of the type is rejected at build time. When the annotation is absent, resolution falls through to the global default (the `vertique` floor) above.
 
 ### Trust boundary: no validation gate on JSON consumer deserialization
 
 Kafka JSON consumer deserialization has no validation gate — it is a cross-service trust boundary. The binder (`JacksonKafkaDeserializer`, and `JsonSerdeProvider`'s routing/`convertRouted` path) is authoritative; when the resolved profile is the opinionated `vertique` recipe, its enum leniency (`READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE`) is fully exposed to whatever produced the record, with no schema gate in front of it.
+
+### Object values and routed values
+
+A serde whose value type is `Object` hands the listener the profile's `JsonObject` or `JsonArray`; nothing unwraps it to a `Map` or `List`. A routed listener whose route matched on a payload property still receives a `Map` or `List` for an `Object` value, because routing converts from its own parsed tree.
 
 ### Property-route routing without a second byte-parse
 
@@ -61,11 +65,11 @@ For Model-3 router consumers that use `matchProperty` routing, `JsonSerdeProvide
 
 ### Value-free deserialization failure messages
 
-`JsonSerdeProvider` intentionally omits the offending record value from `DeserializationException` messages. Jackson exception messages can embed scalar values from the untrusted wire record, which must not leak into operator logs or dead-letter queue headers. The Jackson cause is preserved as `DeserializationException.getCause()` for stacktrace debugging.
+`JsonSerdeProvider` intentionally omits the offending record value from `DeserializationException` messages. Codec exception messages can embed scalar values from the untrusted wire record, which must not leak into operator logs or dead-letter queue headers. The cause is preserved as `DeserializationException.getCause()` for stacktrace debugging; for the serdes it is a `JsonCodecException`.
 
 ### Value-free serialization failure messages
 
-`JacksonKafkaSerializer` throws `SerializationException` when a value cannot be serialized. Its message names the value type and the topic and carries no record value, because Jackson exception messages can embed field values of the record being sent. The Jackson exception is preserved as `SerializationException.getCause()` for stacktrace debugging.
+`JacksonKafkaSerializer` throws `SerializationException` when a value cannot be serialized. Its message names the value type and the topic and carries no record value, because codec exception messages can embed field values of the record being sent. The cause, a `JsonCodecException`, is preserved as `SerializationException.getCause()` for stacktrace debugging.
 
 ---
 
@@ -73,7 +77,7 @@ For Model-3 router consumers that use `matchProperty` routing, `JsonSerdeProvide
 
 ### `JsonSerdeProvider`
 
-`KafkaSerdeProvider` implementation for the `"json"` format. Constructed with an injected `JsonProfileRegistry` (resolves named profiles to `ObjectMapper` instances) and `JsonConfig` (the global `json.jsonProfile` default, pre-resolved once at construction).
+`KafkaSerdeProvider` implementation for the `"json"` format. Constructed with an injected `JsonProfileRegistry` (resolves named profiles) and `JsonConfig` (the global `json.jsonProfile` default, pre-resolved once at construction).
 
 ```java
 public final class JsonSerdeProvider implements KafkaSerdeProvider {
@@ -97,7 +101,7 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
     @Override public boolean mayBlock() { return false; }
 
     /**
-     * Returns a new {@link JacksonKafkaSerializer} backed by the {@code ObjectMapper}
+     * Returns a new {@link JacksonKafkaSerializer} backed by the profile
      * resolved from the bag's {@code jsonProfile} key.
      */
     @Override
@@ -105,7 +109,7 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
 
     /**
      * Returns a new {@link JacksonKafkaDeserializer} for {@code type} backed by the
-     * {@code ObjectMapper} resolved from the bag's {@code jsonProfile} key.
+     * profile resolved from the bag's {@code jsonProfile} key.
      */
     @Override
     public <V> KafkaDeserializer<V> deserializer(Class<V> type, JsonObject endpointConfig) { ... }
@@ -146,16 +150,16 @@ public final class JsonSerdeProvider implements KafkaSerdeProvider {
 
 ### `JacksonKafkaSerializer`
 
-Jackson JSON serializer used by `JsonSerdeProvider`. The no-arg constructor does not capture a mapper: it resolves `Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())` — the process JSON codec's mapper — lazily, on every `serialize` call, so a no-arg serde built before the process mapper is installed (e.g. at Dagger graph construction time) still observes the currently-installed mapper at use time. The two-argument constructor accepts a custom `ObjectMapper`, captured eagerly, for testing or specialized use.
+JSON serializer used by `JsonSerdeProvider`. It encodes with `JsonProfileCodec.encodeToBytes`. The no-arg constructor does not capture a profile: it resolves `VertiqueJson.codec()` — the process JSON codec — lazily, on every `serialize` call, so a no-arg serde built before the process codec is installed (e.g. at Dagger graph construction time) still observes the currently-installed codec at use time. The profile constructor accepts a `JsonProfileCodec`, captured eagerly, for testing or specialized use.
 
 ```java
 public class JacksonKafkaSerializer<V> implements KafkaSerializer<V> {
 
-    /** Creates a serializer that resolves {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} lazily, per {@code serialize} call. */
+    /** Creates a serializer that resolves {@code VertiqueJson.codec()} lazily, per {@code serialize} call. */
     public JacksonKafkaSerializer() { ... }
 
-    /** Creates a serializer with a custom ObjectMapper, captured eagerly. */
-    public JacksonKafkaSerializer(ObjectMapper mapper) { ... }
+    /** Creates a serializer that encodes with the given profile, captured eagerly. */
+    public JacksonKafkaSerializer(JsonProfileCodec profile) { ... }
 
     @Override
     public byte[] serialize(V value, String topic, KafkaRecordHeaders headers) { ... }
@@ -170,16 +174,16 @@ both the topic and the headers.
 
 ### `JacksonKafkaDeserializer`
 
-Jackson JSON deserializer used by `JsonSerdeProvider`. The no-arg constructor mirrors `JacksonKafkaSerializer`: it resolves `Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())` lazily, on every `deserialize` call, rather than capturing it at construction. The two-argument constructor accepts a caller-supplied `ObjectMapper`, captured eagerly.
+JSON deserializer used by `JsonSerdeProvider`. It decodes with `JsonProfileCodec.decode(byte[], ..)`. The no-arg constructor mirrors `JacksonKafkaSerializer`: it resolves `VertiqueJson.codec()` lazily, on every `deserialize` call, rather than capturing it at construction. The two-argument constructor accepts a caller-supplied `JsonProfileCodec`, captured eagerly. An `Object` value type receives the profile's `JsonObject` or `JsonArray`.
 
 ```java
 public class JacksonKafkaDeserializer<V> implements KafkaDeserializer<V> {
 
-    /** Creates a deserializer for {@code type} that resolves {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} lazily, per call. */
+    /** Creates a deserializer for {@code type} that resolves {@code VertiqueJson.codec()} lazily, per call. */
     public JacksonKafkaDeserializer(Class<V> type) { ... }
 
-    /** Creates a deserializer for {@code type} with a custom ObjectMapper, captured eagerly. */
-    public JacksonKafkaDeserializer(Class<V> type, ObjectMapper mapper) { ... }
+    /** Creates a deserializer for {@code type} that decodes with the given profile, captured eagerly. */
+    public JacksonKafkaDeserializer(Class<V> type, JsonProfileCodec profile) { ... }
 
     @Override
     public V deserialize(byte[] data, String topic, KafkaRecordHeaders headers)

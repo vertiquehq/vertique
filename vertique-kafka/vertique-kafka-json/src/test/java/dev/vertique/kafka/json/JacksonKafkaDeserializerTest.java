@@ -5,6 +5,7 @@ package dev.vertique.kafka.json;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileId;
+import dev.vertique.json.Jackson2JsonProfiles;
+import dev.vertique.json.JacksonDefaults;
 import dev.vertique.kafka.DeserializationException;
 import dev.vertique.kafka.KafkaRecordHeaders;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +39,26 @@ class JacksonKafkaDeserializerTest {
         return json.getBytes(StandardCharsets.UTF_8);
     }
 
+    record Rec(String itemName, int itemCount) {}
+
+    @Test
+    @DisplayName("failureCarriesAJsonCodecExceptionCause: truncated bytes fail with a DeserializationException whose"
+            + " cause is a JsonCodecException")
+    void failureCarriesAJsonCodecExceptionCause() {
+        // Given a deserializer built with a profile
+        JacksonKafkaDeserializer<Rec> deserializer = new JacksonKafkaDeserializer<>(
+                Rec.class,
+                Jackson2JsonProfiles.of(JsonProfileId.of("camel"), JacksonDefaults.applySystem(new ObjectMapper())));
+
+        // When it deserializes truncated bytes
+        DeserializationException failure = assertThrows(
+                DeserializationException.class,
+                () -> deserializer.deserialize(toBytes("{\"itemName\":"), "test-topic", KafkaRecordHeaders.empty()));
+
+        // Then the cause is a JsonCodecException
+        assertInstanceOf(JsonCodecException.class, failure.getCause());
+    }
+
     // --- Successful deserialization ---
 
     @Nested
@@ -43,8 +68,8 @@ class JacksonKafkaDeserializerTest {
         @Test
         @DisplayName("valid JSON bytes are deserialized into the target type")
         void validJsonDeserializesToTargetType() throws DeserializationException {
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, new ObjectMapper());
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), new ObjectMapper()));
             byte[] bytes = toBytes("{\"name\":\"order\",\"count\":5}");
 
             TestEvent event = deserializer.deserialize(bytes, "test-topic", KafkaRecordHeaders.empty());
@@ -63,8 +88,8 @@ class JacksonKafkaDeserializerTest {
         @Test
         @DisplayName("invalid JSON bytes throw DeserializationException")
         void invalidJsonThrowsDeserializationException() {
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, new ObjectMapper());
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), new ObjectMapper()));
             byte[] bytes = toBytes("this is not json");
 
             assertThrows(
@@ -75,8 +100,8 @@ class JacksonKafkaDeserializerTest {
         @Test
         @DisplayName("empty byte array throws DeserializationException")
         void emptyByteArrayThrowsDeserializationException() {
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, new ObjectMapper());
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), new ObjectMapper()));
 
             assertThrows(
                     DeserializationException.class,
@@ -96,8 +121,8 @@ class JacksonKafkaDeserializerTest {
         void customMapperWithStrictUnknownPropertiesFailsOnUnknownField() {
             ObjectMapper strictMapper =
                     new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true);
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, strictMapper);
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), strictMapper));
 
             // JSON has unknown field "extra" that should cause failure with strict mapper
             byte[] bytes = toBytes("{\"name\":\"order\",\"count\":5,\"extra\":\"unknown\"}");
@@ -113,8 +138,8 @@ class JacksonKafkaDeserializerTest {
         void lenientMapperIgnoresUnknownProperties() throws DeserializationException {
             ObjectMapper lenientMapper =
                     new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, lenientMapper);
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), lenientMapper));
 
             byte[] bytes = toBytes("{\"name\":\"order\",\"count\":5,\"extra\":\"unknown\"}");
 
@@ -148,8 +173,8 @@ class JacksonKafkaDeserializerTest {
             ObjectMapper strictMapper = JsonMapper.builder()
                     .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
                     .build();
-            JacksonKafkaDeserializer<TestEvent> deserializer =
-                    new JacksonKafkaDeserializer<>(TestEvent.class, strictMapper);
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), strictMapper));
             // The scalar "SENTINEL_999" is what Jackson would embed in the exception message
             byte[] bytes = toBytes("{\"name\":\"ok\",\"count\":\"SENTINEL_999\"}");
 

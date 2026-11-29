@@ -14,7 +14,11 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.PropertyNamingStrategy;
 import dev.vertique.core.exception.TechnicalException;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.VertiqueJson;
 import dev.vertique.json.Jackson2JsonProfiles;
@@ -33,7 +37,7 @@ import org.junit.jupiter.api.Test;
  * and custom {@link ObjectMapper} configuration propagation.
  *
  * <p>Additionally proves the no-arg {@link JacksonKafkaSerializer}/
- * {@link JacksonKafkaDeserializer} constructors resolve {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} lazily, per
+ * {@link JacksonKafkaDeserializer} constructors resolve {@code VertiqueJson.codec()} lazily, per
  * call — not eagerly at construction — by building the no-arg serde <em>before</em>
  * {@link VertiqueJson#install} and exercising it <em>after</em>. {@code @AfterEach} restores the raw
  * Vert.x delegate so the process-wide install does not leak across tests (the reset seam is opened by
@@ -60,7 +64,7 @@ class JacksonKafkaSerializerTest {
      * {@code new JacksonKafkaSerializer<>()} is built <strong>before</strong>
      * {@link VertiqueJson#install}. Serializing a record with a {@code null} property
      * <strong>after</strong> the install must omit that property — proof that the no-arg
-     * constructor resolved {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} lazily, at serialize time, not eagerly at
+     * constructor resolved {@code VertiqueJson.codec()} lazily, at serialize time, not eagerly at
      * construction (which would have captured the raw pre-install mapper, which does not apply
      * {@code NON_NULL}).
      *
@@ -77,7 +81,7 @@ class JacksonKafkaSerializerTest {
      * construction, before the install runs, would emit {@code note} as JSON {@code null}, because
      * the raw mapper has no {@code NON_NULL} inclusion, and the assertion would fail.
      *
-     * <p><strong>Sensitivity proof:</strong> capturing {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} eagerly in the
+     * <p><strong>Sensitivity proof:</strong> capturing {@code VertiqueJson.codec()} eagerly in the
      * constructor (instead of resolving it per call) still fails this assertion — the timing, not
      * merely the mapper source, is what the proof pins.
      */
@@ -115,7 +119,7 @@ class JacksonKafkaSerializerTest {
      * the install, would reject the unknown property with {@link DeserializationException}, because
      * the raw Vert.x mapper has {@code FAIL_ON_UNKNOWN_PROPERTIES} enabled (Jackson default).
      *
-     * <p><strong>Sensitivity proof:</strong> eagerly capturing {@code Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec())} in the
+     * <p><strong>Sensitivity proof:</strong> eagerly capturing {@code VertiqueJson.codec()} in the
      * constructor still fails this assertion — only per-call resolution (after the install has run)
      * makes it pass.
      */
@@ -137,6 +141,46 @@ class JacksonKafkaSerializerTest {
         assertEquals(7, bound.count());
     }
 
+    // --- Profile constructor and late resolution ---
+
+    /** Fixture with two camel-case components, written as snake_case under a SNAKE_CASE profile. */
+    record Rec(String itemName, int itemCount) {}
+
+    private static JsonProfileCodec profile(String id, PropertyNamingStrategy naming) {
+        ObjectMapper mapper = JacksonDefaults.applySystem(new ObjectMapper());
+        if (naming != null) {
+            mapper.setPropertyNamingStrategy(naming);
+        }
+        return Jackson2JsonProfiles.of(JsonProfileId.of(id), mapper);
+    }
+
+    @Nested
+    @DisplayName("Profile constructor and late resolution")
+    class ProfileConstructor {
+
+        @Test
+        @DisplayName("noArgResolvesLateAndProfileConstructorUsesItsProfile: the no-arg serializer follows the profile"
+                + " installed after construction; the profile constructor uses its own")
+        void noArgResolvesLateAndProfileConstructorUsesItsProfile() {
+            // Given a no-arg serializer built before a SNAKE_CASE profile is installed, and one built with a camel
+            // profile
+            JacksonKafkaSerializer<Rec> noArg = new JacksonKafkaSerializer<>();
+            JacksonKafkaSerializer<Rec> withProfile = new JacksonKafkaSerializer<>(profile("camel", null));
+            VertiqueJson.install(profile("snake", PropertyNamingStrategies.SNAKE_CASE));
+
+            // When each serializes the record
+            String late = new String(
+                    noArg.serialize(new Rec("a", 1), "test-topic", KafkaRecordHeaders.empty()), StandardCharsets.UTF_8);
+            String explicit = new String(
+                    withProfile.serialize(new Rec("a", 1), "test-topic", KafkaRecordHeaders.empty()),
+                    StandardCharsets.UTF_8);
+
+            // Then the first writes snake_case from the installed profile and the second camelCase from its own
+            assertEquals("{\"item_name\":\"a\",\"item_count\":1}", late);
+            assertEquals("{\"itemName\":\"a\",\"itemCount\":1}", explicit);
+        }
+    }
+
     // --- Successful serialization ---
 
     @Nested
@@ -147,8 +191,10 @@ class JacksonKafkaSerializerTest {
         @DisplayName("serializing an object produces valid JSON bytes that round-trip back to the original")
         void objectSerializesToValidJsonBytes() throws DeserializationException {
             ObjectMapper mapper = new ObjectMapper();
-            JacksonKafkaSerializer<TestEvent> serializer = new JacksonKafkaSerializer<>(mapper);
-            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(TestEvent.class, mapper);
+            JacksonKafkaSerializer<TestEvent> serializer =
+                    new JacksonKafkaSerializer<>(Jackson2JsonProfiles.of(JsonProfileId.of("test"), mapper));
+            JacksonKafkaDeserializer<TestEvent> deserializer = new JacksonKafkaDeserializer<>(
+                    TestEvent.class, Jackson2JsonProfiles.of(JsonProfileId.of("test"), mapper));
 
             TestEvent original = new TestEvent("order", 42);
             byte[] bytes = serializer.serialize(original, "test-topic", KafkaRecordHeaders.empty());
@@ -165,7 +211,8 @@ class JacksonKafkaSerializerTest {
         @DisplayName("serialized bytes contain expected JSON field names")
         void serializedBytesContainExpectedJson() {
             ObjectMapper mapper = new ObjectMapper();
-            JacksonKafkaSerializer<TestEvent> serializer = new JacksonKafkaSerializer<>(mapper);
+            JacksonKafkaSerializer<TestEvent> serializer =
+                    new JacksonKafkaSerializer<>(Jackson2JsonProfiles.of(JsonProfileId.of("test"), mapper));
 
             byte[] bytes = serializer.serialize(new TestEvent("shipment", 7), "test-topic", KafkaRecordHeaders.empty());
             String json = new String(bytes);
@@ -193,7 +240,8 @@ class JacksonKafkaSerializerTest {
         @Test
         @DisplayName("failure is a SerializationException with a value-free message that names the type and topic")
         void failureMessageIsValueFree() {
-            JacksonKafkaSerializer<SecretBean> serializer = new JacksonKafkaSerializer<>(new ObjectMapper());
+            JacksonKafkaSerializer<SecretBean> serializer =
+                    new JacksonKafkaSerializer<>(Jackson2JsonProfiles.of(JsonProfileId.of("test"), new ObjectMapper()));
 
             Throwable thrown = assertThrows(
                     Throwable.class,
@@ -204,8 +252,8 @@ class JacksonKafkaSerializerTest {
             assertFalse(failure.getMessage().contains("secret-123"), "message must not carry the value");
             assertTrue(failure.getMessage().contains("SecretBean"), "message must name the type");
             assertTrue(failure.getMessage().contains("orders-topic"), "message must name the topic");
-            assertInstanceOf(JsonMappingException.class, failure.getCause());
-            assertTrue(failure.getCause().getMessage().contains("secret-123"), "Jackson cause is preserved");
+            JsonCodecException cause = assertInstanceOf(JsonCodecException.class, failure.getCause());
+            assertInstanceOf(JsonMappingException.class, cause.getCause());
         }
 
         @Test
@@ -223,7 +271,8 @@ class JacksonKafkaSerializerTest {
                             throw new java.io.IOException("boom");
                         }
                     });
-            JacksonKafkaSerializer<Object> serializer = new JacksonKafkaSerializer<>(failing);
+            JacksonKafkaSerializer<Object> serializer =
+                    new JacksonKafkaSerializer<>(Jackson2JsonProfiles.of(JsonProfileId.of("test"), failing));
 
             SerializationException failure = assertThrows(
                     SerializationException.class,
@@ -244,7 +293,8 @@ class JacksonKafkaSerializerTest {
         void customMapperIsUsedDuringSerialization() {
             // Use a custom mapper configured identically for round-trip verification
             ObjectMapper customMapper = new ObjectMapper();
-            JacksonKafkaSerializer<TestEvent> serializer = new JacksonKafkaSerializer<>(customMapper);
+            JacksonKafkaSerializer<TestEvent> serializer =
+                    new JacksonKafkaSerializer<>(Jackson2JsonProfiles.of(JsonProfileId.of("test"), customMapper));
 
             byte[] bytes = serializer.serialize(new TestEvent("test", 1), "test-topic", KafkaRecordHeaders.empty());
             assertNotNull(bytes);
