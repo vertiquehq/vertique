@@ -72,8 +72,7 @@ class ProgrammaticCacheApiTest {
 
     @Test
     void nestedTypeRefIsRemoved() {
-        assertTrue(Arrays.stream(CacheBuilder.class.getDeclaredClasses())
-                .noneMatch(type -> type.getSimpleName().equals("TypeRef")));
+        assertThrows(ClassNotFoundException.class, () -> Class.forName(CacheBuilder.class.getName() + "$TypeRef"));
         List<Method> cacheMethods = Arrays.stream(CacheBuilder.class.getDeclaredMethods())
                 .filter(method -> method.getName().equals("cache"))
                 .toList();
