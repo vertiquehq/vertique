@@ -1269,8 +1269,10 @@ as the first step after admission, before the generated invoker's `prepare(...)`
 independently of how invocation later resolves. A missing required client capability answers a JSON
 HTTP `400` with JSON-RPC `-32021`, and a rate-limit rejection answers a JSON HTTP `429` or `503`;
 both are written as JSON before SSE is selected, so the earlier stage wins. A synchronous
-`prepare`/`invoke` throw and a failed invocation future both settle through the bounded pre-encoded
-internal-error fallback, still SSE-framed: once SSE is selected the response never falls back to JSON. No response byte is
+`prepare` throw settles through the bounded pre-encoded internal-error fallback; a synchronous
+`invoke` throw and a failed invocation future are first translated (see
+[Tool failure translation](#tool-failure-translation)) and otherwise settle through the same fallback,
+still SSE-framed: once SSE is selected the response never falls back to JSON. No response byte is
 written until the complete SSE message — one `event: message` / `data:` block carrying the full
 JSON-RPC response — is ready; header mutation alone reaches no byte onto the wire because Vert.x
 defers sending them until the first `write`/`end`, and this dispatcher's only write is that one
@@ -1626,11 +1628,74 @@ The bounded handler-failure mapping is:
 | `ResilienceUnavailableException` | `503`, `Cache-Control: no-store` | `-32603`, `Service unavailable` | `FAILED` / `INTERNAL` |
 | `ResiliencePolicyException` or any other cause | existing `500` fallback | existing `-32603`, `Internal error` | existing `FAILED` / `INTERNAL` |
 
+An invocation failure is first translated through the application's `McpExceptionMapper`, and an
+`McpToolErrorException` nearer than any of these causes answers a tool error instead; see
+[Tool failure translation](#tool-failure-translation).
+
 The cause walk is bounded to eight hops and guarded against cycles. Once SSE
 headers are committed, HTTP status and headers cannot change; only the bounded
 JSON-RPC error payload can carry the selected classification. Operation keys,
 policy names, exception text, and resilience-specific protocol codes never cross
 the MCP boundary.
+
+## Tool failure translation
+
+An application translates a failed tool invocation the way REST, services and database access
+translate failures: through a mapper filled by ordered customizers. `McpServerModule` declares
+`Set<McpExceptionMapperCustomizer>` with `@Multibinds` and assembles one `McpExceptionMapper` at
+startup, applying the customizers in `OrderedExtension.comparator()` order. A customizer that throws
+fails startup. `vertique-mcp-core`'s module documentation describes the types.
+
+```java
+@Provides @IntoSet
+static McpExceptionMapperCustomizer outOfStock() {
+    return mapper -> mapper.on(OutOfStockException.class, e -> new McpToolErrorException("Out of stock"));
+}
+```
+
+**What is translated.** Only a failed invocation: `McpPreparedToolCall#invoke()` throwing a
+`RuntimeException`, or the future it returned failing. The translator for the failure's own class or
+its nearest registered superclass runs once, with the tool name as context; causes are never matched.
+A `VirtualMachineError`, such as a `StackOverflowError` the handler throws, is caught and answered as
+the internal error, but never translated and never answered as a tool error.
+A translator that throws or returns `null` leaves the failure untranslated, and the server logs only
+the translator's class name.
+
+**Translators build fixed text and must not block.** They run on the request's event loop. The message
+of an `McpToolErrorException`, and every content item and structured value of an error result it
+carries, reach the AI client verbatim, so build them from fixed text or values that are safe to show,
+never from `getMessage()`.
+
+**How it is answered.** The translated failure, or the failure itself when no translator matches, is
+classified by the bounded cause walk (the failure and at most eight causes, stopping at a cycle): the
+nearest recognized exception decides. For an invocation failure `McpToolErrorException` is recognized
+beside the rate-limit and resilience exceptions of the
+[handler-failure mapping](#opt-in-aop-resilience-for-mcp-tools); a tool may also throw it directly.
+
+| Failure | Translated | Answer | Terminal |
+| --- | --- | --- | --- |
+| Invocation failure whose nearest recognized exception is `McpToolErrorException` | yes | HTTP `200` SSE, its error result exactly as if the handler had returned it | `TOOL_ERROR` / `HANDLER`, result type `COMPLETE` |
+| Invocation failure whose nearest recognized exception is a rate-limit or resilience exception | yes | the handler-failure mapping | per that mapping |
+| Invocation failure with no recognized exception within the walk | yes | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| `VirtualMachineError` from the invocation | no | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| Preparation failure other than an input rejection | no | the handler-failure mapping; an `McpToolErrorException` here is internal | per that mapping |
+| `null` future or `null` result | no | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| Normalization failure, including structured output over `mcp.outputMaxBytes` | no | `500`, `-32603` `Internal error` | `FAILED` / `SERIALIZATION` |
+| Structured output that fails the output schema | no | `500`, `-32603` `Internal error` | `FAILED` / `OUTPUT_VALIDATION` |
+| Failure after normalization, including one while settling a translated result | no | the handler-failure mapping; an `McpToolErrorException` here is internal | per that mapping |
+
+A translated error result takes the handler-result path exactly. A message form answers
+`McpToolResult.error(message)`; a result form answers the result it was built from, with its content
+items and structured content intact. Its structured content is normalized and validated against the
+tool's output schema like a returned result's, so a mismatch fails `OUTPUT_VALIDATION`, and a result
+over the output cap answers the `SERIALIZATION` fallback. Settling it is never translated again.
+
+**Observability.** An answered translation produces one `TOOL_ERROR` terminal event with error type
+`HANDLER`, and every observer that derives an outcome or an audit reason from the terminal event, such
+as the OpenTelemetry `vertique.mcp.outcome` attribute, follows it. So a rate-limit or resilience
+failure that an application translates to `McpToolErrorException` no longer produces `RATE_LIMIT`,
+`TIMEOUT` or `INTERNAL`, and its answer carries no `Retry-After` or `Cache-Control` header. Protocol errors are never translated: they stay
+framework-owned.
 
 ---
 
@@ -1639,7 +1704,8 @@ the MCP boundary.
 ### `McpServerModule`
 
 Dagger `@Module` that composes the optional MCP HTTP server: multibinds for lifecycle observers,
-completion listeners, request/tool interceptors, and generated tool invokers; optional `Validator`
+completion listeners, request/tool interceptors, tool-failure translation customizers, and generated
+tool invokers; the `McpExceptionMapper` assembled from those customizers; optional `Validator`
 and `ActionRegistry`; compose validators; tool registry; router mount and related wiring. Install it
 explicitly — MCP is never auto-mounted.
 
@@ -1671,6 +1737,8 @@ Enum for `mcp.bodyTracePolicy`: `IGNORE` (default) or `LINK`. Controls whether b
 | `Set<McpRequestInterceptor>` | `@Multibinds` | Ordered pre-dispatch rejective interceptors |
 | `Set<McpToolInterceptor>` | `@Multibinds` | Ordered post-validation rejective interceptors |
 | `Set<McpToolInvoker>` | `@Multibinds` | Generated (or hand-written) tool invokers |
+| `Set<McpExceptionMapperCustomizer>` | `@Multibinds` | Ordered tool-failure translation contributions |
+| `McpExceptionMapper` | `@Provides @Singleton` | Tool-failure mapper assembled once at startup from the customizers |
 | `Validator` | `@BindsOptionalOf` | Optional Bean Validation for generated `prepare` |
 | `ActionRegistry` | `@BindsOptionalOf` | Optional action catalogue for typed-policy tools |
 | `RateLimiters` | `@BindsOptionalOf` | Shared rate-limit runtime; required only when a policy is configured |
@@ -1679,7 +1747,8 @@ Enum for `mcp.bodyTracePolicy`: `IGNORE` (default) or `LINK`. Controls whether b
 | `ComposeValidator` | `@IntoSet` (several) | Profile default + input-processing composition guards |
 | `RouterMount` / auth wiring | `@Provides` / `@IntoSet` | HTTP mount and optional scheme identity path |
 
-Applications contribute observers, listeners, and interceptors into the multibinds above. Generated
+Applications contribute observers, listeners, interceptors, and exception-mapper customizers into the
+multibinds above. Generated
 tools arrive through `GeneratedMcpToolsModule` from `vertique-codegen-mcp`.
 
 ---

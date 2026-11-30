@@ -53,7 +53,6 @@ import io.vertx.json.schema.Validator;
 import jakarta.annotation.Nullable;
 import java.time.Duration;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -74,8 +73,6 @@ final class McpToolsCallHandler {
 
     /** Upper bound for a {@code Retry-After} value; keeps an extreme application-supplied duration from overflowing. */
     private static final long MAX_RETRY_AFTER_SECONDS = 31_536_000L;
-
-    private static final int MAX_HANDLER_FAILURE_CAUSE_HOPS = 8;
 
     /** The fixed, non-leaking response for an exhausted configured admission policy. */
     private static final String RATE_LIMIT_EXCEEDED_MESSAGE = "Rate limit exceeded";
@@ -134,6 +131,7 @@ final class McpToolsCallHandler {
     private final McpToolAdmission toolAdmission;
     private final List<McpToolInterceptor> orderedToolInterceptors;
     private final McpResponseWriter responseWriter;
+    private final McpFailureHandling failureHandling;
 
     /**
      * Creates the handler.
@@ -145,6 +143,7 @@ final class McpToolsCallHandler {
      * @param toolAdmission the tool admission stage
      * @param orderedToolInterceptors the tool interceptors in their validated composition order
      * @param responseWriter the dispatcher's response writer
+     * @param failureHandling the translation and classification of a failed invocation
      */
     McpToolsCallHandler(
             McpRequestDispatcher dispatcher,
@@ -152,13 +151,15 @@ final class McpToolsCallHandler {
             McpPolicyEnforcer policyEnforcer,
             McpToolAdmission toolAdmission,
             List<McpToolInterceptor> orderedToolInterceptors,
-            McpResponseWriter responseWriter) {
+            McpResponseWriter responseWriter,
+            McpFailureHandling failureHandling) {
         this.dispatcher = dispatcher;
         this.toolRegistry = toolRegistry;
         this.policyEnforcer = policyEnforcer;
         this.toolAdmission = toolAdmission;
         this.orderedToolInterceptors = orderedToolInterceptors;
         this.responseWriter = responseWriter;
+        this.failureHandling = failureHandling;
     }
 
     /**
@@ -331,8 +332,9 @@ final class McpToolsCallHandler {
      * {@code InputLocation.PAYLOAD}, materialization through the effective mapper, and Bean Validation)
      * are the generated fixed input boundary's own responsibility inside {@code prepare()}; a stage
      * 2–4 rejection is signalled by {@link McpInputRejectionException} and settles exactly like a
-     * stage-1 rejection, while any other {@code RuntimeException} from {@code prepare()}/{@code
-     * invoke()} stays the pre-existing internal-error fallback.
+     * stage-1 rejection, while any other {@code RuntimeException} from {@code prepare()} stays the
+     * pre-existing internal-error fallback. A failure of {@code invoke()} is first translated through
+     * the application's mapper (see {@link #answerInvocationFailure}).
      */
     private void invokeAndRespond(
             RoutingContext context,
@@ -501,7 +503,8 @@ final class McpToolsCallHandler {
                         // handler — the most direct lifecycle callback on this whole path. Catching
                         // StackOverflowError here, not just RuntimeException, prevents a recursing handler from
                         // stranding the request, exactly like the invocation and terminal-write callbacks below.
-                        writeSseFallback(context, envelope, security, toolName, invokeFailure);
+                        answerInvocationFailure(
+                                context, envelope, security, toolName, invoker, coordinator, invokeFailure);
                         return;
                     }
                     if (result == null) {
@@ -525,69 +528,98 @@ final class McpToolsCallHandler {
                         if (isSettled(context)) {
                             return;
                         }
-                        if (ar.failed() || ar.result() == null) {
-                            writeSseFallback(
-                                    context,
-                                    envelope,
-                                    security,
-                                    toolName,
-                                    ar.failed() ? ar.cause() : new NullPointerException("tool result"));
+                        if (ar.failed()) {
+                            answerInvocationFailure(
+                                    context, envelope, security, toolName, invoker, coordinator, ar.cause());
                             return;
                         }
-                        // Every complete result is normalized exactly once — bounded by
-                        // mcp.output.maxBytes as bytes are produced, exactly like the terminal write below —
-                        // validated against the advertised output schema, encoded into the bounded terminal
-                        // envelope, reported through the completion view's toolOutput only once that
-                        // envelope exists, and only then handed to the single terminal writer. The raw
-                        // application value is converted to its bounded, JSON-compatible canonical shape here —
-                        // once — and that exact same value is reused below for schema validation and the
-                        // wire embed; nothing downstream re-serializes the original application object.
-                        // writeToolResult (not this block) arms the output, strictly after its own
-                        // encodeCapped call succeeds — see its Javadoc — so a listener can never
-                        // see a value the wire cap or the schema check would still reject.
-                        McpToolResult<?> toolResult = ar.result();
-                        Object normalizedOutput;
-                        try {
-                            normalizedOutput =
-                                    dispatcher.normalizeStructuredContent(invoker, toolResult.structuredContent());
-                        } catch (RuntimeException | StackOverflowError serializationFailure) {
-                            // This boundary owns only the sole raw-value serialization and bounded-byte
-                            // reparse. Byte/token exhaustion, cyclic or non-finite output, and recursion are
-                            // therefore serialization failures, never generic handler failures.
+                        if (ar.result() == null) {
                             writeSseFallback(
-                                    context,
-                                    envelope,
-                                    security,
-                                    toolName,
-                                    serializationFailure,
-                                    McpErrorType.SERIALIZATION);
+                                    context, envelope, security, toolName, new NullPointerException("tool result"));
                             return;
                         }
-                        try {
-                            if (!outputSchemaValid(toolName, normalizedOutput)) {
-                                // The schema-invalid value never reaches writeToolResult/encodeCapped: it is
-                                // rejected here, before any wire byte is produced and before the
-                                // output is armed, so an invalid structured result never reaches the wire or a
-                                // listener's view.
-                                writeOutputValidationFailure(context, envelope, security, toolName);
-                                return;
-                            }
-                            writeToolResult(
-                                    context,
-                                    envelope,
-                                    security,
-                                    toolName,
-                                    toolResult,
-                                    normalizedOutput,
-                                    McpErrorType.HANDLER,
-                                    coordinator);
-                        } catch (RuntimeException | StackOverflowError downstreamFailure) {
-                            // Schema infrastructure, observation, and other callbacks after normalization are
-                            // not serialization failures. Keep their existing internal classification.
-                            writeSseFallback(context, envelope, security, toolName, downstreamFailure);
-                        }
+                        settleHandlerResult(context, envelope, security, toolName, invoker, ar.result(), coordinator);
                     });
                 });
+    }
+
+    /**
+     * Answers a failed invocation: the generated call throwing, or its future failing. The failure is translated
+     * through the application's mapper; a translation to (or a failure carrying, within the bounded cause walk) an
+     * {@code McpToolErrorException} answers with its error result on the handler-result path, exactly as if the
+     * handler had returned it. Every other failure keeps the internal fallback's classification. Settling that
+     * result never translates again: what it throws takes the handler-result path's own fallbacks.
+     */
+    private void answerInvocationFailure(
+            RoutingContext context,
+            JsonObject envelope,
+            @Nullable SecurityContextSnapshot security,
+            String toolName,
+            McpToolInvoker invoker,
+            @Nullable McpCompletionCoordinator coordinator,
+            Throwable failure) {
+        McpFailureHandling.Resolution resolution = failureHandling.resolve(failure, toolName);
+        if (resolution.toolErrorResult() != null) {
+            settleHandlerResult(
+                    context, envelope, security, toolName, invoker, resolution.toolErrorResult(), coordinator);
+            return;
+        }
+        writeSseFallback(context, envelope, security, toolName, resolution.failure());
+    }
+
+    /**
+     * Settles a complete tool result on the handler-result path: the result the handler returned, or the error
+     * result of a translated failure.
+     *
+     * <p>Every complete result is normalized exactly once — bounded by mcp.output.maxBytes as bytes are produced,
+     * exactly like the terminal write — validated against the advertised output schema, encoded into the bounded
+     * terminal envelope, reported through the completion view's toolOutput only once that envelope exists, and only
+     * then handed to the single terminal writer. The raw application value is converted to its bounded,
+     * JSON-compatible canonical shape here — once — and that exact same value is reused for schema validation and
+     * the wire embed; nothing downstream re-serializes the original application object. {@link #writeToolResult}
+     * arms the output, strictly after its own encodeCapped call succeeds, so a listener can never see a value the
+     * wire cap or the schema check would still reject.
+     */
+    private void settleHandlerResult(
+            RoutingContext context,
+            JsonObject envelope,
+            @Nullable SecurityContextSnapshot security,
+            String toolName,
+            McpToolInvoker invoker,
+            McpToolResult<?> toolResult,
+            @Nullable McpCompletionCoordinator coordinator) {
+        Object normalizedOutput;
+        try {
+            normalizedOutput = dispatcher.normalizeStructuredContent(invoker, toolResult.structuredContent());
+        } catch (RuntimeException | StackOverflowError serializationFailure) {
+            // This boundary owns only the sole raw-value serialization and bounded-byte reparse.
+            // Byte/token exhaustion, cyclic or non-finite output, and recursion are therefore
+            // serialization failures, never generic handler failures.
+            writeSseFallback(context, envelope, security, toolName, serializationFailure, McpErrorType.SERIALIZATION);
+            return;
+        }
+        try {
+            if (!outputSchemaValid(toolName, normalizedOutput)) {
+                // The schema-invalid value never reaches writeToolResult/encodeCapped: it is rejected
+                // here, before any wire byte is produced and before the output is armed, so an invalid
+                // structured result never reaches the wire or a listener's view.
+                writeOutputValidationFailure(context, envelope, security, toolName);
+                return;
+            }
+            writeToolResult(
+                    context,
+                    envelope,
+                    security,
+                    toolName,
+                    toolResult,
+                    normalizedOutput,
+                    McpErrorType.HANDLER,
+                    coordinator);
+        } catch (RuntimeException | StackOverflowError downstreamFailure) {
+            // Schema infrastructure, observation, and other callbacks after normalization are not
+            // serialization failures. Keep their existing internal classification.
+            writeSseFallback(context, envelope, security, toolName, downstreamFailure);
+        }
     }
 
     private void writeRateLimitExceeded(
@@ -902,10 +934,10 @@ final class McpToolsCallHandler {
     }
 
     /**
-     * Settles an invocation-path failure — a synchronous {@code prepare}/{@code invoke} throw, a
-     * failed invocation future, or a null direct result — through the bounded pre-encoded
-     * internal-error fallback, framed as SSE: SSE was already selected before invocation began, and
-     * the response never falls back to JSON after that point.
+     * Settles an invocation-path failure — a synchronous {@code prepare} throw, an untranslated
+     * {@code invoke} failure, a null direct result, or a failure while settling a result — through
+     * the bounded pre-encoded internal-error fallback, framed as SSE: SSE was already selected before
+     * invocation began, and the response never falls back to JSON after that point.
      */
     private void writeSseFallback(
             RoutingContext context,
@@ -962,54 +994,51 @@ final class McpToolsCallHandler {
         writeSse(context, writeStatus, fallback, terminal);
     }
 
+    /**
+     * Classifies a failure by the nearest rate-limit or resilience exception within the bounded cause walk; an
+     * {@code McpToolErrorException} is not recognized here, so outside an invocation failure it is internal.
+     */
     private static HandlerFailureMapping classifyHandlerFailure(Throwable failure) {
-        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable current = failure;
-        for (int hop = 0; current != null && hop <= MAX_HANDLER_FAILURE_CAUSE_HOPS; hop++) {
-            if (!visited.add(current)) {
-                break;
-            }
-            if (current instanceof dev.vertique.core.exception.TooManyRequestsException rateLimited) {
-                return new HandlerFailureMapping(
-                        McpErrorType.RATE_LIMIT,
-                        429,
-                        RATE_LIMITED,
-                        RATE_LIMIT_EXCEEDED_MESSAGE,
-                        rateLimited.retryAfter(),
-                        true,
-                        true);
-            }
-            if (current instanceof RateLimitUnavailableException) {
-                return new HandlerFailureMapping(
-                        McpErrorType.RATE_LIMIT,
-                        503,
-                        RATE_LIMITED,
-                        RATE_LIMIT_UNAVAILABLE_MESSAGE,
-                        Optional.empty(),
-                        true,
-                        true);
-            }
-            if (current instanceof ResilienceTimeoutException) {
-                return new HandlerFailureMapping(
-                        McpErrorType.TIMEOUT,
-                        504,
-                        INTERNAL_ERROR,
-                        RESILIENCE_TIMEOUT_MESSAGE,
-                        Optional.empty(),
-                        true,
-                        false);
-            }
-            if (current instanceof ResilienceUnavailableException) {
-                return new HandlerFailureMapping(
-                        McpErrorType.INTERNAL,
-                        503,
-                        INTERNAL_ERROR,
-                        RESILIENCE_UNAVAILABLE_MESSAGE,
-                        Optional.empty(),
-                        true,
-                        false);
-            }
-            current = current.getCause();
+        Throwable recognized = McpFailureHandling.nearestRecognized(failure, false);
+        if (recognized instanceof dev.vertique.core.exception.TooManyRequestsException rateLimited) {
+            return new HandlerFailureMapping(
+                    McpErrorType.RATE_LIMIT,
+                    429,
+                    RATE_LIMITED,
+                    RATE_LIMIT_EXCEEDED_MESSAGE,
+                    rateLimited.retryAfter(),
+                    true,
+                    true);
+        }
+        if (recognized instanceof RateLimitUnavailableException) {
+            return new HandlerFailureMapping(
+                    McpErrorType.RATE_LIMIT,
+                    503,
+                    RATE_LIMITED,
+                    RATE_LIMIT_UNAVAILABLE_MESSAGE,
+                    Optional.empty(),
+                    true,
+                    true);
+        }
+        if (recognized instanceof ResilienceTimeoutException) {
+            return new HandlerFailureMapping(
+                    McpErrorType.TIMEOUT,
+                    504,
+                    INTERNAL_ERROR,
+                    RESILIENCE_TIMEOUT_MESSAGE,
+                    Optional.empty(),
+                    true,
+                    false);
+        }
+        if (recognized instanceof ResilienceUnavailableException) {
+            return new HandlerFailureMapping(
+                    McpErrorType.INTERNAL,
+                    503,
+                    INTERNAL_ERROR,
+                    RESILIENCE_UNAVAILABLE_MESSAGE,
+                    Optional.empty(),
+                    true,
+                    false);
         }
         return HandlerFailureMapping.internal(McpErrorType.INTERNAL);
     }

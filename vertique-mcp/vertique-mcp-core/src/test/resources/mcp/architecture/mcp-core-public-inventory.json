@@ -183,6 +183,21 @@
     "dev.vertique.mcp.tool.McpBeanValidation": [
       "public static <T> java.util.Set<jakarta.validation.ConstraintViolation<T>> dev.vertique.mcp.tool.McpBeanValidation.validate(T,java.util.Optional<jakarta.validation.Validator>)"
     ],
+    "dev.vertique.mcp.tool.McpExceptionMapper": [
+      "public dev.vertique.mcp.tool.McpExceptionMapper()",
+      "public <T extends java.lang.Throwable> dev.vertique.mcp.tool.McpExceptionMapper dev.vertique.mcp.tool.McpExceptionMapper.on(java.lang.Class<T>,dev.vertique.core.failure.ContextAwareFailureTranslator<T>)",
+      "public <T extends java.lang.Throwable> dev.vertique.mcp.tool.McpExceptionMapper dev.vertique.mcp.tool.McpExceptionMapper.on(java.lang.Class<T>,dev.vertique.core.failure.FailureTranslator<T>)"
+    ],
+    "dev.vertique.mcp.tool.McpExceptionMapperCustomizer": [
+      "public abstract void dev.vertique.mcp.tool.McpExceptionMapperCustomizer.customize(dev.vertique.mcp.tool.McpExceptionMapper)"
+    ],
+    "dev.vertique.mcp.tool.McpToolErrorException": [
+      "public dev.vertique.mcp.tool.McpToolErrorException(dev.vertique.mcp.tool.McpToolResult<?>)",
+      "public dev.vertique.mcp.tool.McpToolErrorException(dev.vertique.mcp.tool.McpToolResult<?>,java.lang.Throwable)",
+      "public dev.vertique.mcp.tool.McpToolErrorException(java.lang.String)",
+      "public dev.vertique.mcp.tool.McpToolErrorException(java.lang.String,java.lang.Throwable)",
+      "public dev.vertique.mcp.tool.McpToolResult<?> dev.vertique.mcp.tool.McpToolErrorException.errorResult()"
+    ],
     "dev.vertique.mcp.tool.McpInputRejectionException": [
       "public dev.vertique.mcp.tool.McpInputRejectionException(java.lang.String)",
       "public dev.vertique.mcp.tool.McpInputRejectionException(java.lang.String,java.lang.Throwable)"

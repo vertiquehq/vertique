@@ -31,6 +31,7 @@ import dev.vertique.mcp.lifecycle.McpRequestLifecycleObserver;
 import dev.vertique.mcp.lifecycle.McpRequestTerminalEvent;
 import dev.vertique.mcp.lifecycle.McpTransportOutcome;
 import dev.vertique.mcp.tool.McpCancellationSignal;
+import dev.vertique.mcp.tool.McpExceptionMapper;
 import dev.vertique.mcp.tool.McpInputRejectionException;
 import dev.vertique.mcp.tool.McpStructuredOutputWriter;
 import dev.vertique.mcp.tool.McpToolDescriptor;
@@ -347,7 +348,8 @@ final class McpRequestDispatcher {
             McpPolicyEnforcer policyEnforcer,
             McpToolAdmission toolAdmission,
             ContextHolder contextHolder,
-            CorrelationContextFactory correlationContextFactory) {
+            CorrelationContextFactory correlationContextFactory,
+            McpExceptionMapper exceptionMapper) {
         this.config = config;
         this.securityRuntime = securityRuntime;
         this.lifecycleObservers = Set.copyOf(lifecycleObservers);
@@ -366,12 +368,44 @@ final class McpRequestDispatcher {
                 policyEnforcer,
                 toolAdmission,
                 sortedAndValidatedToolInterceptors(toolInterceptors),
-                responseWriter);
+                responseWriter,
+                new McpFailureHandling(exceptionMapper));
         this.contextHolder = contextHolder;
         this.correlationContextFactory = correlationContextFactory;
         this.normalizationDecoder = buildNormalizationDecoder(config.outputMaxBytes(), config.outputMaxTokens());
     }
 
+    /** Builds the dispatcher with an empty exception mapper, so no tool failure is translated. */
+    McpRequestDispatcher(
+            McpServerConfig config,
+            SecurityRuntime securityRuntime,
+            Set<McpRequestLifecycleObserver> lifecycleObservers,
+            Set<McpRequestCompletedListener> completedListeners,
+            Set<McpRequestInterceptor> requestInterceptors,
+            Set<McpToolInterceptor> toolInterceptors,
+            HttpConfig httpConfig,
+            McpToolRegistry toolRegistry,
+            McpPolicyEnforcer policyEnforcer,
+            McpToolAdmission toolAdmission,
+            ContextHolder contextHolder,
+            CorrelationContextFactory correlationContextFactory) {
+        this(
+                config,
+                securityRuntime,
+                lifecycleObservers,
+                completedListeners,
+                requestInterceptors,
+                toolInterceptors,
+                httpConfig,
+                toolRegistry,
+                policyEnforcer,
+                toolAdmission,
+                contextHolder,
+                correlationContextFactory,
+                new McpExceptionMapper());
+    }
+
+    /** Builds the dispatcher with no admission policy and an empty exception mapper. */
     McpRequestDispatcher(
             McpServerConfig config,
             SecurityRuntime securityRuntime,

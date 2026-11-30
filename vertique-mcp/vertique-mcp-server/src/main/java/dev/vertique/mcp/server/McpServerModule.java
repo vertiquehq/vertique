@@ -13,6 +13,8 @@ import dev.vertique.mcp.interceptor.McpRequestInterceptor;
 import dev.vertique.mcp.interceptor.McpToolInterceptor;
 import dev.vertique.mcp.lifecycle.McpRequestCompletedListener;
 import dev.vertique.mcp.lifecycle.McpRequestLifecycleObserver;
+import dev.vertique.mcp.tool.McpExceptionMapper;
+import dev.vertique.mcp.tool.McpExceptionMapperCustomizer;
 import dev.vertique.mcp.tool.McpToolInvoker;
 import dev.vertique.ratelimit.RateLimiters;
 import dev.vertique.rest.core.config.HttpConfig;
@@ -66,6 +68,13 @@ public abstract class McpServerModule {
     abstract Set<McpToolInvoker> toolInvokers();
 
     /**
+     * Declares the zero-or-more ordered tool-failure translation extension set. {@link #exceptionMapper} applies the
+     * contributed set once at startup, so a graph with no contributions resolves a mapper that translates nothing.
+     */
+    @Multibinds
+    abstract Set<McpExceptionMapperCustomizer> mcpExceptionMapperCustomizers();
+
+    /**
      * Declares the optional application-bound {@link Validator}: when present, generated tool
      * invokers route tool-input Bean Validation through it; when absent, they fall back to {@code
      * vertique-mcp-core}'s zero-config {@code McpBeanValidation} default.
@@ -94,6 +103,16 @@ public abstract class McpServerModule {
     @Singleton
     static McpToolRegistry toolRegistry(Set<McpToolInvoker> toolInvokers) {
         return McpToolRegistry.build(toolInvokers);
+    }
+
+    /**
+     * Assembles the tool-failure mapper once at startup, applying every contributed customizer in {@link
+     * dev.vertique.core.extension.OrderedExtension#comparator()} order; a customizer that throws fails startup.
+     */
+    @Provides
+    @Singleton
+    static McpExceptionMapper exceptionMapper(Set<McpExceptionMapperCustomizer> customizers) {
+        return McpFailureHandling.assemble(customizers);
     }
 
     /** Builds the immutable MCP tool-admission plan during component composition. */
