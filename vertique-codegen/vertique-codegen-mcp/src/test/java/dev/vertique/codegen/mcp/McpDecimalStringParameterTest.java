@@ -5,7 +5,6 @@ package dev.vertique.codegen.mcp;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.google.testing.compile.Compilation;
 import dev.vertique.codegen.test.ProcessorTestHarness;
 import dev.vertique.codegen.test.fixtures.SourceFiles;
 import java.io.IOException;
@@ -120,20 +119,9 @@ class McpDecimalStringParameterTest {
     void shouldCarryTheAnnotationForEveryAcceptedShape(Shape shape) {
         // Given a tool whose single parameter has the accepted shape and carries @DecimalString
         String tools = "Accepted" + shape.parameterName() + "Tools";
-        ProcessorTestHarness.Result control = compile(true, parameterTool(tools, shape, false));
 
         // When it is compiled with the processor
         ProcessorTestHarness.Result result = compile(true, parameterTool(tools, shape, true));
-
-        if (control.compilation().status() != Compilation.Status.SUCCESS) {
-            // The processor's existing representability check already refuses this concrete container type
-            // without the annotation; the annotation must neither change that nor add a decimal-rule error.
-            result.assertFailed();
-            assertThat(errorsNaming(result, "DecimalString"))
-                    .as("decimal-rule errors")
-                    .isZero();
-            return;
-        }
 
         // Then compilation succeeds and the Input component carries the annotation
         result.assertSuccess();

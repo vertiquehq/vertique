@@ -255,8 +255,10 @@ The supported parameter shapes are `BigDecimal`, and one level of `Optional<BigD
 `Collection<E>` or `Map<K, V>` supertype. Any other shape is a compile error naming the parameter: a
 nested container such as `List<List<BigDecimal>>` or `Optional<List<BigDecimal>>`, a type with no type
 arguments of its own such as a subclass of `ArrayList<BigDecimal>`, and any type holding a content
-other than `BigDecimal`. A parameter the representability checks already reject (a raw, wildcard or
-type-variable type, or a concrete container such as `ArrayList` or `TreeMap`) keeps its own error.
+other than `BigDecimal`. A concrete collection or map such as `ArrayList<BigDecimal>`,
+`TreeMap<String, BigDecimal>` or `EnumMap<K, BigDecimal>` is supported like its interface form. A
+parameter the representability checks already reject (a raw, wildcard or type-variable type) keeps its
+own error.
 
 `@DecimalString` on a `@McpTool` method is a compile error naming the method, whatever its result
 type, and on the cancellation-signal parameter is a compile error naming it; to render decimals in a result as strings, annotate the record fields of the result instead.
@@ -271,7 +273,7 @@ targeted diagnostic and no model, so a rejected tool never produces a second, de
 | Direct invocability | The tool method is `public`, concrete, non-generic (no type parameters), and an instance method on a Dagger-managed type with exactly one `@Inject` constructor; the declaring type is a `public`, concrete class (not an interface, enum, record or abstract class) that is top-level or a static nested class, never an inner class |
 | Unique tool method name | A tool method's name is unique within its declaring type, because it names the generated invoker. An overload is rejected even when the sibling declaration carries no `@McpTool` |
 | Protocol metadata | Every parameter other than the cancellation signal carries `@McpToolParam`, and the protocol names within one tool are unique; tool names are unique across the compilation and match `[A-Za-z0-9_.-]{1,128}`; the tool description and each parameter description are non-blank and at most 4,096 characters; a blank title is omitted; each `requiredClientCapabilities` entry matches `[A-Za-z][A-Za-z0-9_-]{0,127}` and is not repeated |
-| Honest type contracts | No raw, wildcard, type-variable, or unresolved type in a parameter or result; no `void` result; no input member without a JSON schema representation; an `Optional` parameter is never `@NotNull` (Jakarta Validation), because requiredness is type-derived |
+| Honest type contracts | No raw, wildcard, type-variable, or unresolved type in a parameter or result; no `void` result; no input member or result without a JSON schema representation (see [Collection and map types](#collection-and-map-types)); an `Optional` parameter is never `@NotNull` (Jakarta Validation), because requiredness is type-derived |
 | Effective JSON profile | Resolved method-over-type; a blank id is rejected at compile time rather than surfacing as an unresolvable mapper during composition |
 | `@DecimalString` placement | On a tool parameter it requires a supported shape (`BigDecimal`, or one `Optional`, array, `List`, `Set`, `Collection` or `Map` of `BigDecimal`); on a tool method it is always an error |
 | Input-policy conflicts | A `@Canonicalize`/`@Sanitize` declaration and its `@Skip*` counterpart on the same element (method, declaring type, or parameter) is a compile error |
@@ -279,6 +281,26 @@ targeted diagnostic and no model, so a rejected tool never produces a second, de
 Output-schema synthesis stays a composition-time concern: a result type that is structurally valid
 here but that the shared runtime schema generator cannot synthesize fails startup, before the router
 is mounted.
+
+### Collection and map types
+
+A parameter or result may be any of these collection and map types, described through its type
+arguments as a JSON array of the element schema or a JSON object whose `additionalProperties` is the
+value schema:
+
+- the interfaces `Iterable`, `Collection`, `List`, `Set`, `SortedSet`, `NavigableSet`, `Queue`,
+  `Deque`, `Map`, `SortedMap` and `NavigableMap`, which the tool's JSON profile binds to a default
+  implementation;
+- a concrete collection or map class with type arguments of its own, such as `ArrayList<T>`,
+  `LinkedHashSet<T>`, `ArrayDeque<T>`, `TreeMap<K, V>`, `ConcurrentHashMap<K, V>` or
+  `EnumMap<K, V>`, which the profile binds to the declared class.
+
+The element, key and value types must themselves be representable, so `ArrayList<InputStream>` is
+still rejected. Other platform collection and map types stay a compile error naming the type: an
+abstract type the profile cannot construct, such as `BlockingQueue<T>`, `EnumSet<E>` or
+`AbstractList<T>`, and a type with no type arguments of its own, such as `Properties`. An `EnumMap`
+argument whose key is not a constant of the enum fails materialization and is rejected as invalid tool
+arguments.
 
 ---
 
