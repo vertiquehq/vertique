@@ -817,7 +817,7 @@ complete response over it once its canonical text duplicate is counted.
 
 **The `mcp.outputMaxBytes` cap independently bounds both output representations.** Normalization
 serializes a handler's raw structured value exactly once through the generated invoker's effective-
-profile `McpStructuredOutputWriter` into the same byte-counting sink (`CappedOutputStream`, via
+profile `McpStructuredOutputWriter` — the tool profile's `encodeTo`, and nothing else — into the same byte-counting sink (`CappedOutputStream`, via
 `encodeCapped`) every terminal writer uses, aborting the moment the running byte count would exceed
 the cap — before a full `Map`/`List` tree is ever built. The resulting bounded byte array, never the
 raw value again, is then parsed back into that canonical tree. Hand-written framework fixtures use
@@ -829,17 +829,31 @@ earlier, because a probe-then-convert shape would serialize the handler's raw va
 message is bounded the same way, by the same mechanism, when the normalized value is re-embedded into
 the full envelope.
 
-**The reparse has independent configured byte and token bounds.** `mcp.outputMaxBytes` stops the sole
-raw-value serialization as bytes are produced and also becomes the decoder's document-length limit.
-`mcp.outputMaxTokens` independently becomes that decoder's parser-token limit; it is not derived from
-the byte cap, and no additional fixed node limit is layered beside it. Token exhaustion emits a
+**The reparse has independent configured byte and token bounds.** The bytes are re-read by a fixed,
+framework-owned result reader from `vertique-json` (decimals as exact `BigDecimal`), never by the tool's
+profile or the process codec, and handed on as plain `Map`, `List` or scalar values, never as Vert.x
+`JsonObject`/`JsonArray`. `mcp.outputMaxBytes` stops the sole
+raw-value serialization as bytes are produced and also becomes the reader's document-length limit.
+`mcp.outputMaxTokens` independently becomes that reader's parser-token limit; it is not derived from
+the byte cap, and no additional fixed node limit is layered beside it. The reader's other limits are
+the JSON parser's defaults: nesting depth 1,000, numbers up to 1,000 characters, strings up to
+20,000,000 characters and field names up to 50,000 characters. Token exhaustion emits a
 bounded JSON-RPC `-32603` response, no partial success and no `toolOutput` in the completion view,
 while the terminal event is classified exactly as `McpErrorType.SERIALIZATION`.
 
 Finite JSON numbers retain their canonical representation through the reparse: scale-sensitive
-`BigDecimal` values and large finite decimals reach the wire unchanged. Java `Float`/`Double` NaN and
-infinity values are rejected during the sole serialization pass rather than being converted into
-quoted strings.
+`BigDecimal` values and large finite decimals reach the wire unchanged.
+
+**Non-finite numbers in a result follow the tool's profile.** A Java `Float`/`Double` NaN or infinity
+is written exactly as the tool's effective profile writes it:
+
+- `vertique-strict` refuses to write it, so the result answers the bounded serialization failure
+  (HTTP 500, JSON-RPC `-32603`, `McpErrorType.SERIALIZATION`) with no value detail;
+- `vertique` and `system` write it as a JSON string (`"NaN"`, `"Infinity"`, `"-Infinity"`). In an
+  untyped position the call succeeds and carries that string; in a field the output schema declares a
+  `number`, the string fails output-schema validation (`McpErrorType.OUTPUT_VALIDATION`, `-32603`);
+- an application-supplied profile follows its own setting the same way: if it writes the value as a
+  string, the string goes through; if it refuses, the result answers the serialization failure.
 
 The completion view's `toolOutput()` is armed only after the terminal envelope has been successfully
 encoded and becomes visible only once the write has won logical settlement — never before. A
@@ -856,7 +870,7 @@ appears as a `toolOutput()`: it is rejected before the output is armed and befor
 byte is produced, settling as a bounded internal error (`McpErrorType.OUTPUT_VALIDATION`, JSON-RPC
 `-32603`) through the same non-leaking degrade-to-id-less shape used elsewhere for a serialization or
 handler failure — carrying no schema keyword, property, or value detail. Serialization and reparse
-failures — byte or token exhaustion, a cyclic or non-finite value, or normalization recursion — use
+failures — byte or token exhaustion, a cyclic value, a non-finite number the profile refuses, or normalization recursion — use
 the bounded internal wire response and terminal type `McpErrorType.SERIALIZATION`. Output-schema
 failure remains `McpErrorType.OUTPUT_VALIDATION`; a failure of any other downstream step after
 normalization remains `McpErrorType.INTERNAL`. Every path settles rather than stranding the request with no response,
@@ -885,10 +899,12 @@ method directly.
 `McpToolRuntimeFactory` is the single construction path for a generated tool's descriptor and
 profile binding. It is a generated-runtime contract: application code neither calls nor implements
 it, and `McpToolRuntime` has no public constructor. Per tool it resolves the effective profile and
-returns an immutable binding that privately retains the exact stable mapper. Generated invokers
-publish that binding only as an `McpStructuredOutputWriter`, allowing the dispatcher to stream a
-structured value into its own capped destination without exposing or mutating the mapper. No profile
-lookup happens on the request path.
+returns an immutable binding that privately retains that profile. The tool runtime runs on the
+profile's own operations only: arguments are materialized with the profile's `convert`, wire names are
+projected from the profile, and a structured result is written with the profile's `encodeTo`.
+Generated invokers publish that binding only as an `McpStructuredOutputWriter`, allowing the
+dispatcher to stream a structured value into its own capped destination without exposing or mutating
+the profile. No profile lookup happens on the request path.
 
 ### Immutable registry and startup validation
 
@@ -956,8 +972,8 @@ shares as its installed codec. This tail is scoped to the fallback only — it n
 `json.jsonProfile`; an application that sets `json.jsonProfile`, including to `system`, always gets
 its own configured profile.
 
-The resolved profile governs argument-object *binding* only (a `convertValue` over the already
-decoded argument tree); it never governs envelope byte-level parsing, which the MCP request reader
+The resolved profile governs argument-object *binding* (the profile's `convert` over the already
+decoded argument tree) and the writing of structured results; it never governs envelope byte-level parsing, which the MCP request reader
 performs with its own fixed strict setup, without comment leniency, regardless of the selected profile.
 
 ### JSON mapper safety is the profile's responsibility
@@ -1089,7 +1105,7 @@ call. Its startup purpose remains the fail-fast guarantee above regardless of wh
 registered tool set declares, and it freezes the `McpPreparedToolCall` boundary
 ([Zero-argument tool calls](#zero-argument-tool-calls) describes the interface): the prepared call a
 generated invoker's `prepare(...)` returns exposes exactly `normalizedArguments()` and `invoke()` —
-the descriptor, cancellation signal, effective mapper, and generated input carrier are closure-captured
+the descriptor, cancellation signal, effective profile, and generated input carrier are closure-captured
 implementation detail, never a getter or any other public member.
 
 ### Optional Bean Validation `Validator` binding
@@ -1290,8 +1306,10 @@ application handler ever runs:
    `InputLocation.PAYLOAD` — never `InputLocation.BODY`, at every traversal depth. A custom
    `Canonicalizer`/`Sanitizer`/`CharacterPolicy` that branches on `InputLocation.BODY` silently covers
    nothing on MCP; there is no BODY compatibility mode.
-3. **Materialization** through the effective JSON profile mapper — the same mapper
-   [Tool runtime](#tool-runtime) resolved for this tool's schema.
+3. **Materialization** through the effective JSON profile's `convert` — the same profile
+   [Tool runtime](#tool-runtime) resolved for this tool's schema. A conversion the profile refuses
+   (for example an integer beyond the parameter's `int` range) answers the stage 3 invalid-arguments
+   text.
 4. **Bean Validation** on the materialized carrier.
 
 **Known limit — no pattern-input bound.** The `Validator` this stage runs is compiled straight
@@ -1706,8 +1724,8 @@ An enabled mount also requires `http.idleTimeoutSeconds` or `http.readIdleTimeou
 | `vertique-mcp-core` | Tool/lifecycle/interceptor contracts |
 | `vertique-core` | Correlation, JSON profiles, compose validation, extension ordering |
 | `vertique-sanitization` | Required `InputObjectProcessor` for tool argument pipelines |
-| `vertique-json` / `vertique-json-schema` | Profile mappers and tool schema generation |
-| `jackson-databind` | `ObjectMapper`, `JsonNode` and the `node` tree types, `ObjectWriter`, and `DeserializationFeature` for tool arguments and results |
+| `vertique-json` / `vertique-json-schema` | JSON profiles, the fixed protocol request, output and result setups, and tool schema generation |
+| `jackson-databind` | Configuration binding: the configuration classes' Jackson annotations and the builder annotations Lombok's `@Jacksonized` emits; tool arguments, results and protocol messages go only through `vertique-json`'s profiles |
 | `vertique-rest-core` | HTTP config, router mounts, route auth handler SPI |
 | `vertique-rest-security` | Identity resolution middleware for optional schemes |
 | `vertique-rate-limit-core` | Shared limiter runtime and subject resolution for configured admission |

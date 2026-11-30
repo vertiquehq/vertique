@@ -94,6 +94,12 @@ an unknown id before the router is mounted.
 Profiles apply only to tool arguments and structured results. Protocol envelopes, the JSON-RPC
 codec, and resource limits are profile-independent.
 
+A structured result is written only by the tool profile's `encodeTo`, so a non-finite `Float` or
+`Double` follows the profile: `vertique` and `system` send it as a JSON string (a field the output
+schema declares a `number` then fails output-schema validation), while `vertique-strict` refuses it and
+the call answers the bounded serialization failure. `vertique-mcp-server`'s `module.md` describes the
+output pipeline.
+
 ## Descriptor and invocation contracts
 
 `McpToolDescriptor` is the immutable published description of one tool: name, optional title,
@@ -113,7 +119,7 @@ boundary — the server validates arguments against the input schema, generated 
 input policies, materializes typed parameters through the effective JSON profile, and performs Bean
 Validation. No prepared call exists for a failed stage. A generated invoker's
 `structuredOutputWriter()` exposes only the ability to stream a structured result through the same
-stable profile mapper into a server-owned destination; it does not expose the mapper or own output
+effective profile into a server-owned destination; it does not expose the profile or own output
 limits, validation, observation, or terminal encoding.
 
 `McpToolInvoker#accessPolicy()` is the typed-policy hook. It returns

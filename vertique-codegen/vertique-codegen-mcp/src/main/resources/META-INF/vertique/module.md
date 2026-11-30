@@ -86,6 +86,16 @@ stage 4 Bean Validation call routes through it: `McpBeanValidation.validate(inpu
 falls back to `vertique-mcp-core`'s zero-config static default when the optional binding is absent —
 so a composition that binds no `Validator` at all sees byte-for-byte unchanged behavior.
 
+### Generated `prepare()` maps conversion failures to invalid arguments
+
+`prepare()`'s stage 3 materializes the generated `Input` carrier through the tool runtime, which
+converts the arguments with the tool's effective JSON profile. A conversion the profile refuses (its
+neutral `dev.vertique.core.json.JsonCodecException`), an `IllegalArgumentException` or a
+`ClassCastException` all become the same `McpInputRejectionException` with the fixed text
+`Invalid tool arguments: materialization failed`, carrying the failure as its cause and no detail of
+the value. The generated source names no Jackson data-binding or streaming type; the only Jackson
+name it carries is the `@JsonProperty` annotation on the carrier's components.
+
 ### Where the generated module lands
 
 The module is emitted into the longest common package prefix of every tool's declaring type.

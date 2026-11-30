@@ -10,7 +10,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.mcp.lifecycle.McpErrorType;
 import dev.vertique.mcp.lifecycle.McpMethod;
@@ -27,9 +27,11 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServerResponse;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -113,8 +115,10 @@ class McpProgressReporterTest {
             McpCompletionCoordinator coordinator = new McpCompletionCoordinator(
                     context, Set.of(), Set.of(), Instant.now(), InstantSource.system(), routing);
             Promise<Void> finished = Promise.promise();
-            JsonNode token = McpRequestDispatcher.progressTokenOf(
-                    new ObjectMapper().readTree("{\"params\":{\"_meta\":{\"progressToken\":9223372036854775808}}}"));
+            Object token = McpRequestDispatcher.progressTokenOf(new JsonObject(new ObjectMapper()
+                    .readValue(
+                            "{\"params\":{\"_meta\":{\"progressToken\":9223372036854775808}}}",
+                            new TypeReference<Map<String, Object>>() {})));
 
             context.runOnContext(ignored -> {
                 coordinator.bindProgressToken(token);

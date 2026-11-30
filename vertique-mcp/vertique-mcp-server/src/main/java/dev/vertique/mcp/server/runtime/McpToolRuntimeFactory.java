@@ -8,7 +8,6 @@ import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
-import dev.vertique.json.Jackson2JsonProfileCodec;
 import dev.vertique.json.JsonConfig;
 import dev.vertique.json.schema.AnnotationJsonSchemaGenerator;
 import dev.vertique.mcp.server.McpServerConfig;
@@ -36,16 +35,16 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>One generated invoker obtains exactly one {@link McpToolRuntime} from this factory during
  * application composition. The factory resolves the effective JSON profile once and returns an
- * immutable binding that privately retains the exact stable mapper. No profile lookup, generator
+ * immutable binding that privately retains that {@link JsonProfileCodec}. No profile lookup, generator
  * construction, or descriptor assembly happens on the request path. Application code neither calls
  * nor implements this type; its injected constructor is package-private so Dagger can create the
  * binding without adding an application-callable construction path.
  *
- * <p>The framework does not statically prove the selected mapper safe for remote input: a profile
- * exposes an application-owned {@link com.fasterxml.jackson.databind.ObjectMapper}, and the
- * framework-shipped profiles are safe by default. The unsafe mapper configurations an
- * application-supplied profile must not enable for a remotely reachable tool are documented in the
- * module reference, not enforced here.
+ * <p>The framework does not statically prove the selected profile safe for remote input: an
+ * application-supplied profile carries application-owned data-binding configuration, and the
+ * framework-shipped profiles are safe by default. The unsafe configurations an application-supplied
+ * profile must not enable for a remotely reachable tool are documented in the module reference, not
+ * enforced here.
  *
  * <p>Schema construction: for each distinct effective profile used by a tool, this factory
  * creates or reuses one {@link AnnotationJsonSchemaGenerator#forInputProfile(JsonProfileCodec)}
@@ -117,8 +116,8 @@ public final class McpToolRuntimeFactory {
      *
      * <p>The effective JSON profile is resolved once, {@code vertique-json-schema}'s profile-aware generator
      * builds the canonical input (and, when declared, output) schema, MCP's own hardening and
-     * canonical re-serialization apply to the input schema, and the resulting descriptor and stable
-     * mapper are bound into the returned, immutable runtime.
+     * canonical re-serialization apply to the input schema, and the resulting descriptor and the
+     * resolved profile are bound into the returned, immutable runtime.
      *
      * @param <I> the generated input-carrier record type
      * @param name the unique published tool name
@@ -132,7 +131,7 @@ public final class McpToolRuntimeFactory {
      * @param declaredJsonProfile the method- or type-declared profile id, or {@code null} when the
      *     tool declares none
      * @param access the resolved authorization policy
-     * @return the immutable schema-and-mapper binding for this tool
+     * @return the immutable schema-and-profile binding for this tool
      * @throws ConfigurationException if two parameters declare the same external name
      */
     public <I> McpToolRuntime<I> create(
@@ -161,7 +160,7 @@ public final class McpToolRuntimeFactory {
 
         McpToolDescriptor descriptor =
                 new McpToolDescriptor(name, title, description, annotations, hardenedInputSchema, outputSchema, access);
-        return new McpToolRuntime<>(descriptor, Jackson2JsonProfileCodec.objectMapper(profile), inputCarrierType);
+        return new McpToolRuntime<>(descriptor, profile, inputCarrierType);
     }
 
     /**

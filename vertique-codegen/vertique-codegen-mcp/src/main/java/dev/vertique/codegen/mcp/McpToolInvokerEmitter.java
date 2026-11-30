@@ -88,7 +88,7 @@ import javax.lang.model.type.TypeMirror;
  *         try {
  *             normalizedArguments = (Map<String, Object>) processed;
  *             input = runtime.materializeArguments(normalizedArguments);
- *         } catch (IllegalArgumentException | ClassCastException malformed) {
+ *         } catch (IllegalArgumentException | ClassCastException | JsonCodecException malformed) {
  *             throw new McpInputRejectionException("Invalid tool arguments: materialization failed", malformed);
  *         }
  *
@@ -161,6 +161,7 @@ final class McpToolInvokerEmitter {
     private static final ClassName JAKARTA_INJECT = ClassName.get("jakarta.inject", "Inject");
     private static final ClassName JAKARTA_SINGLETON = ClassName.get("jakarta.inject", "Singleton");
     private static final ClassName JSON_PROFILE_ID = ClassName.get("dev.vertique.core.json", "JsonProfileId");
+    private static final ClassName JSON_CODEC_EXCEPTION = ClassName.get("dev.vertique.core.json", "JsonCodecException");
     private static final ClassName JSON_PROPERTY = ClassName.get("com.fasterxml.jackson.annotation", "JsonProperty");
     private static final ClassName DECIMAL_STRING = ClassName.get("dev.vertique.json", "DecimalString");
     private static final ClassName CANONICALIZE = ClassName.get(Canonicalize.class);
@@ -484,7 +485,8 @@ final class McpToolInvokerEmitter {
                 "throw new $T($S, $N)", MCP_INPUT_REJECTION_EXCEPTION, SANITIZATION_MESSAGE, SANITIZATION_FAILURE_VAR);
         prepare.endControlFlow();
 
-        // Stage 3 — materialization through the effective mapper. The cast is
+        // Stage 3 — materialization through the tool's effective JSON profile. The profile's
+        // conversion failure (JsonCodecException) settles as the same bounded rejection. The cast is
         // guarded here too: a wrong-typed processed tree must settle as the bounded rejection below,
         // never propagate as an uncaught ClassCastException the dispatcher would misclassify as an
         // internal server fault.
@@ -494,7 +496,11 @@ final class McpToolInvokerEmitter {
         prepare.addStatement("$N = ($T) $N", NORMALIZED_ARGUMENTS, ARGUMENT_MAP, PROCESSED_VAR);
         prepare.addStatement("$N = $N.materializeArguments($N)", INPUT_FIELD, RUNTIME_FIELD, NORMALIZED_ARGUMENTS);
         prepare.nextControlFlow(
-                "catch ($T | $T $N)", IllegalArgumentException.class, ClassCastException.class, MALFORMED_VAR);
+                "catch ($T | $T | $T $N)",
+                IllegalArgumentException.class,
+                ClassCastException.class,
+                JSON_CODEC_EXCEPTION,
+                MALFORMED_VAR);
         prepare.addStatement(
                 "throw new $T($S, $N)", MCP_INPUT_REJECTION_EXCEPTION, MATERIALIZATION_MESSAGE, MALFORMED_VAR);
         prepare.endControlFlow();

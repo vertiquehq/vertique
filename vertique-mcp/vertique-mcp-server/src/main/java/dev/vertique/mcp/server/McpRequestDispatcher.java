@@ -9,12 +9,6 @@ import static dev.vertique.mcp.server.McpTerminalEvents.startedAt;
 import static dev.vertique.mcp.server.McpTerminalEvents.terminalForResponseBudget;
 import static dev.vertique.mcp.server.McpTerminalEvents.toolNameFor;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.correlation.CorrelationContext;
 import dev.vertique.core.correlation.TraceReference;
@@ -24,6 +18,7 @@ import dev.vertique.core.extension.ObserverFailureReporter;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.correlation.CorrelationContextFactory;
+import dev.vertique.json.JsonReadLimits;
 import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.mcp.interceptor.McpRequestContext;
 import dev.vertique.mcp.interceptor.McpRequestInterceptor;
@@ -63,6 +58,7 @@ import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.core.http.HttpVersion;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.annotation.Nullable;
@@ -71,7 +67,6 @@ import jakarta.inject.Singleton;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -288,15 +283,32 @@ final class McpRequestDispatcher {
             (value, destination) -> OUTPUT.encodeTo(value, destination);
 
     /**
-     * Parses the bytes {@link #encodeCapped} already produced back into the canonical {@code
-     * Map}/{@code List}/scalar output shape. Its independent document and token constraints come from
-     * {@code mcp.outputMaxBytes} and {@code mcp.outputMaxTokens}; no fixed node budget remains.
-     *
-     * <p>{@link DeserializationFeature#USE_BIG_DECIMAL_FOR_FLOATS} preserves scale-sensitive and
-     * large finite decimals. This reader never sees the raw application object and therefore does not
-     * create a second serialization pass.
+     * The result reader's nesting-depth limit: the parser library's default, as the reader this one
+     * replaces applied. Copied as a literal so this class names no parser type.
      */
-    private final ObjectMapper normalizationDecoder;
+    private static final int RESULT_MAX_NESTING_DEPTH = 1_000;
+
+    /** The result reader's longest numeric token, in characters: the parser library's default. */
+    private static final int RESULT_MAX_NUMBER_LENGTH = 1_000;
+
+    /** The result reader's longest string value, in characters: the parser library's default. */
+    private static final int RESULT_MAX_STRING_LENGTH = 20_000_000;
+
+    /** The result reader's longest object field name, in characters: the parser library's default. */
+    private static final int RESULT_MAX_NAME_LENGTH = 50_000;
+
+    /**
+     * Parses the bytes {@link #encodeCapped} already produced back into the canonical {@code
+     * Map}/{@code List}/scalar output shape: {@link ProtocolJsonProfiles#result(JsonReadLimits)}, whose
+     * independent document and token limits come from {@code mcp.outputMaxBytes} and {@code
+     * mcp.outputMaxTokens}; no fixed node budget remains. Nesting depth and number, string and name
+     * lengths stay at the parser library's defaults.
+     *
+     * <p>The result reader reads decimals as exact {@code BigDecimal}, preserving scale-sensitive and
+     * large finite decimals. It never sees the raw application object and therefore does not create a
+     * second serialization pass.
+     */
+    private final JsonProfileCodec normalizationDecoder;
 
     private final McpServerConfig config;
     private final SecurityRuntime securityRuntime;
@@ -394,25 +406,23 @@ final class McpRequestDispatcher {
      * @param outputMaxTokens this instance's configured {@code mcp.outputMaxTokens}
      * @return a reader bounded independently by bytes and parser tokens
      */
-    private static ObjectMapper buildNormalizationDecoder(int outputMaxBytes, int outputMaxTokens) {
-        StreamReadConstraints constraints = StreamReadConstraints.builder()
-                .maxTokenCount(outputMaxTokens)
-                .maxDocumentLength(outputMaxBytes)
-                .build();
-        JsonFactory factory =
-                JsonFactory.builder().streamReadConstraints(constraints).build();
-        return JsonMapper.builder(factory)
-                .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
-                .build();
+    private static JsonProfileCodec buildNormalizationDecoder(int outputMaxBytes, int outputMaxTokens) {
+        return ProtocolJsonProfiles.result(new JsonReadLimits(
+                RESULT_MAX_NESTING_DEPTH,
+                RESULT_MAX_NUMBER_LENGTH,
+                RESULT_MAX_STRING_LENGTH,
+                RESULT_MAX_NAME_LENGTH,
+                outputMaxBytes,
+                outputMaxTokens));
     }
 
     /**
-     * Exposes {@link #normalizationDecoder}'s constraints for structural regression assertions
-     * (test-only seam; no production caller).
+     * Exposes {@link #normalizationDecoder} for structural regression assertions (test-only seam; no
+     * production caller).
      *
      * @return this instance's normalization reader
      */
-    ObjectMapper normalizationDecoder() {
+    JsonProfileCodec normalizationDecoder() {
         return normalizationDecoder;
     }
 
@@ -1418,27 +1428,6 @@ final class McpRequestDispatcher {
     }
 
     /**
-     * Returns the progress token of an envelope held as a Jackson tree, under the same rules as {@link
-     * #progressTokenOf(JsonObject)}. No production path calls it; it remains for the progress-reporter
-     * test, which builds its token this way.
-     */
-    @Nullable
-    static JsonNode progressTokenOf(JsonNode envelope) {
-        return boundedProgressToken(envelope.path("params").path("_meta").path("progressToken"));
-    }
-
-    /** Returns {@code token} when it is a string or integer whose JSON form fits the progress-token byte bound. */
-    @Nullable
-    private static JsonNode boundedProgressToken(@Nullable JsonNode token) {
-        if (token != null
-                && (token.isTextual() || token.isIntegralNumber())
-                && token.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_PROGRESS_TOKEN_BYTES) {
-            return token.deepCopy();
-        }
-        return null;
-    }
-
-    /**
      * Runs the output stage's single, bounded normalization pass: converts an application handler's
      * structured result value to the one bounded, JSON-compatible canonical shape ({@code Map}/
      * {@code List}/scalar) reused for output-schema validation, the completion view's {@code toolOutput},
@@ -1459,8 +1448,8 @@ final class McpRequestDispatcher {
      * count would exceed {@code mcp.output.maxBytes} — before a full byte array, let alone a full tree,
      * is ever materialized. The resulting bounded byte array — never {@code value} itself again — is
      * then parsed back into the canonical {@code Map}/{@code List}/scalar shape through {@link
-     * #normalizationDecoder}, never {@link #OUTPUT}: a plain {@code readValue} loses precision
-     * relative to {@link #encodeCapped}'s own {@code WRITE_BIGDECIMAL_AS_PLAIN} encode (see {@link #normalizationDecoder}'s own javadoc for the two ways that showed up on the wire).
+     * #normalizationDecoder}, never {@link #OUTPUT}: the output setup reads floats as {@code Double},
+     * which would lose the exact decimals the tool profile wrote.
      * This still touches
      * {@code value}'s own state (bean getters, {@code toString}, custom serializers) exactly once: the
      * parse step reads the bytes {@link #encodeCapped} already produced, not {@code value}. A
@@ -1493,14 +1482,23 @@ final class McpRequestDispatcher {
             return null;
         }
         byte[] bounded = encodeCapped(value, writer);
-        try {
-            return normalizationDecoder.readValue(bounded, Object.class);
-        } catch (IOException parseFailure) {
-            // Parsing bytes encodeCapped just produced from a well-formed write cannot fail on I/O or
-            // malformed content; a failure here is a programming error, not a wire condition — mirrors
-            // encodeCapped's own IOException-to-UncheckedIOException conversion.
-            throw new UncheckedIOException(parseFailure);
-        }
+        // A bound or a non-finite token the reader refuses fails here with the profile's neutral codec
+        // exception, which the caller answers as a serialization failure.
+        return plainValue(normalizationDecoder.decode(bounded, Object.class));
+    }
+
+    /**
+     * Unwraps the result reader's top-level {@code JsonObject} or {@code JsonArray} to its plain {@code
+     * Map} or {@code List}, so the handed-on output never carries a Vert.x JSON type; nested values are
+     * already plain and a scalar passes through unchanged.
+     */
+    @Nullable
+    private static Object plainValue(@Nullable Object decoded) {
+        return switch (decoded) {
+            case JsonObject object -> object.getMap();
+            case JsonArray array -> array.getList();
+            case null, default -> decoded;
+        };
     }
 
     /**
