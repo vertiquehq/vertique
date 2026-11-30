@@ -151,11 +151,9 @@ For every parameterized tool the processor emits:
   by the package-private `McpInputPolicyResolver` through the shared `ElementInvocationPolicies`
   adapter — route-level chains for the tool method over its declaring type, then each parameter's own
   override;
-- every Jakarta Bean Validation constraint annotation (recognized by the `@Constraint`
-  meta-annotation, so a custom constraint is copied too) and `@Valid` declared directly on the source
-  parameter, copied onto the component so stage 4 validates them;
-- `@dev.vertique.json.DecimalString` declared on the source parameter, copied onto that component only,
-  so the decimal travels as a JSON string (see the decimal-string notes below);
+- every other annotation declared on the source parameter, copied verbatim (members included) in
+  declaration order, so argument binding, the input schema and stage 4 see what the tool method
+  declares (see the copy rule below);
 - a position-stable `List<McpToolParameterMetadata>` pairing each component name with its external
   protocol name and description.
 
@@ -241,11 +239,31 @@ would replace the type policy.
 
 ---
 
+### Parameter annotations on the generated carrier
+
+Jackson and the schema generator see only the generated `Input` record, never the tool method, so the
+processor copies every annotation declared on a tool parameter onto its carrier component: Jackson
+annotations (`@JsonFormat`, `@JsonAlias`, `@JsonDeserialize`, ...), custom `@JacksonAnnotationsInside`
+composites, Jakarta Bean Validation constraints and `@Valid`, `@DecimalString`, and application
+annotations. The exceptions:
+
+- `@McpToolParam` is tool metadata, already turned into the protocol name and description;
+- `@JsonProperty` belongs to the generator, which writes it from the protocol name. A bare
+  `@JsonProperty` or one repeating the protocol name is ignored; one naming a different wire name is
+  a compile error naming the parameter, because the wire name comes from `@McpToolParam(name = ...)`;
+- `@Canonicalize`, `@Sanitize`, `@SkipCanonicalization`, `@SkipSanitization`, and any annotation
+  composed from them, are resolved across method, type and parameter into the one chain the component
+  carries;
+- type-use annotations the emitted component type already carries. The component type is emitted
+  without type-use annotations, so an annotation that targets both parameters and type uses (such as
+  `@NotBlank`) is copied once, as a declaration annotation. A type-use-only annotation, or one on a
+  type argument (`List<@NotBlank String>`), is not carried onto the component.
+
 ### `@DecimalString` on tool parameters
 
-Annotate a tool parameter with `@DecimalString` (from `vertique-json`) to have the generated input
-record carry the annotation on the matching component, so the argument is read as a JSON string rather
-than a JSON number. The processor matches the annotation by name; it adds no dependency on
+Annotate a tool parameter with `@DecimalString` (from `vertique-json`) to have the argument read as a
+JSON string rather than a JSON number; like any parameter annotation it is copied onto the matching
+carrier component. The processor matches the annotation by name; it adds no dependency on
 `vertique-json`, so the application must have that module on its compile classpath to use the
 annotation.
 
@@ -274,6 +292,7 @@ targeted diagnostic and no model, so a rejected tool never produces a second, de
 | Honest type contracts | No raw, wildcard, type-variable, or unresolved type in a parameter or result; no `void` result; no input member without a JSON schema representation; an `Optional` parameter is never `@NotNull` (Jakarta Validation), because requiredness is type-derived |
 | Effective JSON profile | Resolved method-over-type; a blank id is rejected at compile time rather than surfacing as an unresolvable mapper during composition |
 | `@DecimalString` placement | On a tool parameter it requires a supported shape (`BigDecimal`, or one `Optional`, array, `List`, `Set`, `Collection` or `Map` of `BigDecimal`); on a tool method it is always an error |
+| Parameter `@JsonProperty` | A `@JsonProperty` on a tool parameter naming a wire name other than its protocol name is a compile error naming the parameter |
 | Input-policy conflicts | A `@Canonicalize`/`@Sanitize` declaration and its `@Skip*` counterpart on the same element (method, declaring type, or parameter) is a compile error |
 
 Output-schema synthesis stays a composition-time concern: a result type that is structurally valid

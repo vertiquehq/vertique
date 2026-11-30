@@ -70,6 +70,12 @@ public final class McpToolProcessor extends AbstractProcessor {
     /** The parameter annotation carrying protocol names and descriptions. */
     static final String MCP_TOOL_PARAM = "dev.vertique.mcp.annotation.McpToolParam";
 
+    /**
+     * The Jackson property annotation the generator writes on every input-carrier component from the protocol name; a
+     * tool parameter's own one is never copied, and one naming a different wire name is a compile error.
+     */
+    static final String JSON_PROPERTY = "com.fasterxml.jackson.annotation.JsonProperty";
+
     /** The only framework-supplied tool parameter; excluded from the input schema. */
     static final String MCP_CANCELLATION_SIGNAL = "dev.vertique.mcp.tool.McpCancellationSignal";
 
@@ -179,7 +185,9 @@ public final class McpToolProcessor extends AbstractProcessor {
                     valid = false;
                     continue;
                 }
-                if (!validateDecimalStringParameters(method, model.get())) {
+                boolean decimalStringsValid = validateDecimalStringParameters(method, model.get());
+                boolean jsonPropertiesValid = validateJsonPropertyParameters(method, model.get());
+                if (!decimalStringsValid || !jsonPropertiesValid) {
                     valid = false;
                     continue;
                 }
@@ -217,6 +225,34 @@ public final class McpToolProcessor extends AbstractProcessor {
                                 parameter.element().getSimpleName(),
                                 method.getSimpleName(),
                                 parameter.type());
+                valid = false;
+            }
+        }
+        return valid;
+    }
+
+    /**
+     * Reports every input parameter whose own {@code @JsonProperty} names a wire name other than its protocol name. The
+     * generator writes {@code @JsonProperty} from the protocol name and never copies the parameter's own, so a different
+     * value would be silently ignored. A bare {@code @JsonProperty} or one repeating the protocol name is accepted.
+     */
+    private boolean validateJsonPropertyParameters(ExecutableElement method, McpToolModel model) {
+        boolean valid = true;
+        for (McpToolParameterModel parameter : model.schemaParameters()) {
+            String declared = AnnotationMirrors.findByFqn(parameter.element(), JSON_PROPERTY)
+                    .flatMap(mirror -> ctx.annotations().attribute(mirror, "value", String.class))
+                    .orElse("");
+            if (!declared.isEmpty() && !declared.equals(parameter.protocolName())) {
+                ctx.diagnostics()
+                        .error(
+                                parameter.element(),
+                                "@JsonProperty(\"%s\") on parameter '%s' of tool method '%s' conflicts with its protocol"
+                                        + " name '%s'; the wire name comes from @McpToolParam(name = ...), so remove"
+                                        + " the @JsonProperty",
+                                declared,
+                                parameter.element().getSimpleName(),
+                                method.getSimpleName(),
+                                parameter.protocolName());
                 valid = false;
             }
         }
