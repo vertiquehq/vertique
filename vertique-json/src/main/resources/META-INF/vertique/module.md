@@ -62,7 +62,7 @@ Three profiles are always registered:
 |---|---|---|
 | `system` | `JacksonDefaults.applySystem(DatabindCodec.mapper().copy())` | The baseline every other profile layers on. Byte-identical to the raw Vert.x mapper for every type that mapper already handled, **except `java.util.Date`/`Calendar`** (epoch millis → ISO-8601); `Optional` and `java.time` start working. Inherits Vert.x's `ALLOW_COMMENTS` and its `vertx.jackson.defaultRead*` stream-read limits. No inclusion, number, or enum opinion. The shared mapper itself is never exposed or mutated |
 | `vertique` | `JacksonDefaults.applySystem(new ObjectMapper())` then `JacksonDefaults.applyOpinionated(mapper)` — i.e. `JacksonDefaults.apply(new ObjectMapper())` | The baseline recipe plus the opinions (see below); `BigDecimal` and `String` stay stock. Seeded from a **fresh** mapper, so unlike `system` it does **not** accept JSON comments |
-| `vertique-strict` | `vertique` plus the strict overlay | Decimals as exact, bounded plain JSON numbers (typed and untyped); repeated keys rejected; no scalar→`String` coercion; no schema override |
+| `vertique-strict` | `vertique` plus the strict overlay | Decimals as exact, bounded plain JSON numbers (typed and untyped); every JSON value binds only to a target of its own JSON type; finite numbers only, both ways; repeated keys rejected; no schema override |
 
 All three ids are **reserved**: an application profile that claims one fails startup. So does the
 retired `vertx` id, and so does any id starting with the reserved `vertique-protocol-` prefix, which
@@ -407,7 +407,7 @@ characters. A refusal names the bound with the offending scale and the computed 
 
 **Coercion-dependent clients break.** A client that sent quoted numbers, quoted booleans, enum ordinals,
 epoch numbers for date-times, fractional values for integers or `null` for primitives to a
-`vertique-strict` endpoint now receives a 400 (REST) or an invalid-params error (MCP). A service that
+`vertique-strict` endpoint now receives a 400 (REST) or an invalid-arguments tool error result (MCP). A service that
 holds a NaN or an infinity in a response body now fails to write it; replace it with `null` or a
 domain value before writing.
 
@@ -516,9 +516,10 @@ through this helper or `JacksonDefaults.applySystem`, keeps Vert.x's deserialize
 ### Opt-in serdes
 
 Three public serdes are available for an application-owned profile mapper. **None** is registered by
-`JacksonDefaults` or the `vertique` profile. `vertique-strict` registers only `StrictStringDeserializer`;
-it writes and reads `BigDecimal` as a plain number. Use `@DecimalString` to give one property the string
-form, or register the pair on an application-owned mapper to give every `BigDecimal` that form.
+`JacksonDefaults` or the `vertique` profile. `vertique-strict` registers `StrictStringDeserializer` among
+its own strict serdes and writes and reads `BigDecimal` as a plain number. Use `@DecimalString` to give one
+property the string form, or register the pair on an application-owned mapper to give every `BigDecimal`
+that form.
 
 | Class | Behavior |
 |---|---|
@@ -792,8 +793,8 @@ them; applications use `@DecimalString` and never name them.
 An application reaches the registry through `dev.vertique.core.json.JsonProfileRegistry`,
 which `vertique-core` owns and documents. What this module promises an application is the three
 profile ids and their recipes, the two configuration keys, `JacksonDefaults` and the factories
-beside it, the opt-in serdes, the projection contract above, and the `JsonProfileCodec` extension
-point.
+beside it, the opt-in serdes, `@DecimalString` and its constants, the projection contract above, and
+the `JsonProfileCodec` extension point.
 
 ---
 

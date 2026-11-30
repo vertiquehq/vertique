@@ -1174,10 +1174,13 @@ whatever the mapper's own setting, and for an `Object` target returns `JsonObjec
 Pick the form by what the caller holds: a caller that already holds or needs a `byte[]` (a Kafka serde,
 a byte-array cache entry) uses `encodeToBytes` and `decode(byte[], Type)`, which produce or read the array in
 place; a caller that holds a `Buffer` uses `encode` and `decode(Buffer, Type)`. `encode` returns a new
-`Buffer` the caller owns, which may hold capacity above its length.
+`Buffer` the caller owns, which may hold capacity above its length. `encodeTo` never closes or flushes the
+caller's stream, and an unchecked exception that stream throws propagates as the same instance, unwrapped, at
+any output size, so a byte-capped stream can signal its limit to its caller.
 Failures throw `JsonCodecException` with a fixed message (`JSON encoding failed`, `JSON decoding
 failed`, `JSON conversion failed`) and the Jackson exception as the cause; the cause may quote the
-input, so never return it to a client.
+input, so never return it to a client; every encoding failure other than the stream's own unchecked
+exception is a `JsonCodecException`.
 
 `jsonSchemaTypeOverrides()` declares the schema overrides described under
 [JSON schema overrides on a profile](#json-schema-overrides-on-a-profile). It defaults to an empty
