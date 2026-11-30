@@ -30,8 +30,9 @@ Measures clean Maven compilation for three representative applications using:
   1. their manually selected Vertique processor leaves; and
   2. dev.vertique:vertique-codegen-all.
 
-The benchmark always uses Maven 3.10.1, two unrecorded warmups, seven measured
-samples per configuration, and a 15% facade-median overhead gate.
+The benchmark always uses the Maven version that pom.xml pins
+(maven.required.version), two unrecorded warmups, seven measured samples per
+configuration, and a 15% facade-median overhead gate.
 
 Options:
   --dependencies-prepared
@@ -236,11 +237,14 @@ run_maven() {
 verify_maven_version() {
     local version_output
     local detected_version
+    local required_version
+
+    required_version="$(sed -n 's:.*<maven.required.version>\(.*\)</maven.required.version>.*:\1:p' "$repository_root/pom.xml")"
 
     version_output="$("$maven_wrapper" -v 2>&1)"
     detected_version="$(printf '%s\n' "$version_output" | awk '/^Apache Maven / { print $3; exit }')"
-    if [[ "$detected_version" != "3.10.1" ]]; then
-        echo "CODEGEN-014 benchmark requires Maven 3.10.1; detected '${detected_version:-unknown}'" >&2
+    if [[ -z "$required_version" || "$detected_version" != "$required_version" ]]; then
+        echo "Benchmark requires Maven '${required_version:-unknown}' (maven.required.version in pom.xml); detected '${detected_version:-unknown}'" >&2
         printf '%s\n' "$version_output" >&2
         exit 1
     fi
