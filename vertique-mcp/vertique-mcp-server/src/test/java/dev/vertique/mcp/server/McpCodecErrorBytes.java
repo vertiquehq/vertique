@@ -10,8 +10,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.vertx.core.json.JsonObject;
 import jakarta.annotation.Nullable;
 import java.io.UncheckedIOException;
+import java.math.BigInteger;
 
 /**
  * Test-side canonical encoder and expected JSON-RPC error bytes for the codec tests.
@@ -38,9 +40,9 @@ final class McpCodecErrorBytes {
      * @param value the JSON value to encode
      * @return the canonical UTF-8 byte encoding
      */
-    static byte[] encode(JsonNode value) {
+    static byte[] encode(Object value) {
         try {
-            return ENCODER.writeValueAsBytes(value);
+            return ENCODER.writeValueAsBytes(value instanceof JsonObject object ? object.getMap() : value);
         } catch (JacksonException encodeFailure) {
             throw new UncheckedIOException(encodeFailure);
         }
@@ -73,8 +75,9 @@ final class McpCodecErrorBytes {
         if (decoded.isError()) {
             return errorResponseFor(decoded);
         }
-        JsonNode id = decoded.envelope().get("id");
-        boolean usable = id != null && (id.isTextual() || id.isIntegralNumber());
+        Object id = decoded.envelope().getValue("id");
+        boolean usable =
+                id instanceof String || id instanceof Integer || id instanceof Long || id instanceof BigInteger;
         return internalFallback(usable ? id : null);
     }
 
@@ -84,14 +87,15 @@ final class McpCodecErrorBytes {
      * @param id the original usable request id, or {@code null} when none is available
      * @return the complete internal-error response bytes
      */
-    private static byte[] internalFallback(@Nullable JsonNode id) {
+    private static byte[] internalFallback(@Nullable Object id) {
         return encodeError(id, McpProtocolCodec.INTERNAL_ERROR, MSG_INTERNAL_ERROR);
     }
 
-    private static byte[] encodeError(@Nullable JsonNode id, int code, String message) {
+    private static byte[] encodeError(@Nullable Object id, int code, String message) {
         ObjectNode response = ENCODER.createObjectNode();
         response.put("jsonrpc", JSONRPC_VERSION);
-        response.set("id", id != null ? id : NullNode.getInstance());
+        JsonNode idNode = ENCODER.valueToTree(id);
+        response.set("id", idNode != null ? idNode : NullNode.getInstance());
         ObjectNode error = ENCODER.createObjectNode();
         error.put("code", code);
         error.put("message", message);

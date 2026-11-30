@@ -31,9 +31,9 @@ normalization, output-schema validation, and write placement described in
 Configuration is disabled by default. When enabled, `serverName` and `serverVersion` are required,
 the mount is one literal path ending in `/*`, and every configured value is validated for range and
 consistency at startup, before the router is mounted — so an out-of-range value fails composition
-rather than a live request. JSON-RPC envelope parsing is bounded by Jackson's own frozen
-`StreamReadConstraints` inside the private
-[Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec) — MCP owns JSON-RPC envelope
+rather than a live request. JSON-RPC request parsing uses the framework's strict JSON rule set with
+MCP's own fixed read limits inside the private request reader (see
+[Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec)) — MCP owns JSON-RPC envelope
 semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no per-constraint
 generic JSON configuration keys for it. Request body size is enforced from `http.maxBodySize`, which
 also bounds the maximum decodable envelope document length. A configured `jsonProfile` is validated during composition even
@@ -145,8 +145,8 @@ ingress body-size and maximum-decodable-document limit, while `mcp.outputMaxByte
 response/output byte limit.
 
 **Both token budgets are actively enforced.** `McpRequestDispatcher` passes the validated scalar
-`config.ingressMaxTokens()` to `McpProtocolCodec`, which passes that same scalar to
-`McpEnvelopeJsonCodec` as Jackson's `maxTokenCount`; it is neither derived from `http.maxBodySize`
+`config.ingressMaxTokens()` to `McpProtocolCodec`, which builds its request reader's read limits
+with that same scalar as the token-count limit; it is neither derived from `http.maxBodySize`
 nor replaced by a fixed internal ingress limit. Token exhaustion is a malformed JSON-RPC frame:
 HTTP `400` with JSON-RPC code `-32700`, before dispatch. Independently, the dispatcher applies
 `config.outputMaxTokens()` to the reparse of bytes already bounded by `mcp.outputMaxBytes`; there is
@@ -159,7 +159,7 @@ shipped in any release; supplying any of them is silently ignored exactly like a
 key (see the forward-compatibility note above), not rejected. Where their underlying concern still
 matters, it moved elsewhere rather than surviving as an MCP setting: whole-request liveness is
 `http.idleTimeoutSeconds` / `http.readIdleTimeoutSeconds` / `http.writeIdleTimeoutSeconds`; JSON-shape
-limits are Jackson's own frozen `StreamReadConstraints` inside the private envelope codec (see
+limits are the fixed read limits of the private request reader (see
 [Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec)); and the `toolsListDeadlineMs`
 concern is owned jointly by per-decision authorization timeouts and the shared HTTP liveness
 settings, with no direct replacement MCP setting.
@@ -426,7 +426,7 @@ an official-params or unknown-or-unauthorized `-32602`, an interceptor rejection
 (`-32700`/`-32600`/`-32601`), and every internal-error fallback — serializes through this exact same
 capped mechanism, never a separate unrestricted encode measured only after the fact. The one
 unbounded element any of these shapes can carry is the echoed request `id` (bounded only by the
-envelope codec's own frozen `maxStringLength`,
+request reader's fixed string-length limit,
 far above this cap's floor): when even the id-bearing shape would exceed `mcp.outputMaxBytes`, the
 response degrades to the minimal id-less generic internal-error shape instead — itself encoded through
 the same capped writer — so a client that sent an oversized id receives a bounded response with a
@@ -435,50 +435,53 @@ the same capped writer — so a client that sent an oversized id receives a boun
 ## Bounded JSON-RPC envelope codec
 
 Wire decoding is framework-owned and trusts no application mapper. A package-private
-`McpEnvelopeJsonCodec`, built on Jackson's own `StreamReadConstraints`, decodes exactly one complete
-JSON value and rejects — with a classified, bounded outcome and **no partial value** — any frame that
-carries:
+`McpRequestReader` decodes each request body once with the framework's strict JSON rule set — the
+same rules as the built-in `vertique-strict` profile, built from that recipe for MCP alone at startup,
+never registered and never reachable through an installed or configured application profile or the
+process JSON codec. It decodes exactly one complete JSON value and rejects — with a classified,
+bounded outcome and **no partial value** — any frame that carries:
 
-- **duplicate object keys** (`StreamReadFeature.STRICT_DUPLICATE_DETECTION`), or **trailing tokens**
-  after one complete top-level value (`DeserializationFeature.FAIL_ON_TRAILING_TOKENS`);
-- nesting deeper than 1,000 levels (`maxNestingDepth`), a numeric token longer than 1,000 characters
-  (`maxNumberLength`), a string longer than 20,000,000 characters (`maxStringLength`), or a property
-  name longer than 50,000 characters (`maxNameLength`) — Jackson's own default values, restated
-  explicitly so the codec never silently inherits a changed upstream default;
-- a document larger than the effective `http.maxBodySize` in bytes (`maxDocumentLength`) — the one
-  Jackson default (unlimited) this codec narrows, read from the shared `HttpConfig` rather than a
-  separate MCP configuration key;
-- more than the configured `mcp.ingressMaxTokens` JSON tokens (`maxTokenCount`). This is independent
-  of the `http.maxBodySize` document-length limit: byte length and parser-token count bound different
-  properties, and either may reject first. The dispatcher-to-protocol-to-envelope scalar seam preserves
+- **duplicate object keys**, or **trailing tokens** after one complete top-level value;
+- a decimal whose scale magnitude exceeds 1,000 (for example `1e-1001` or `1e1001`), at any position
+  in the body;
+- nesting deeper than 1,000 levels, a numeric token longer than 1,000 characters, a string longer than
+  20,000,000 characters, or a property name longer than 50,000 characters — fixed values, not
+  configuration keys;
+- a document larger than the effective `http.maxBodySize` in bytes, read from the shared `HttpConfig`
+  rather than a separate MCP configuration key;
+- more than the configured `mcp.ingressMaxTokens` JSON tokens. This is independent of the
+  `http.maxBodySize` document-length limit: byte length and parser-token count bound different
+  properties, and either may reject first. The dispatcher-to-protocol-to-reader scalar seam preserves
   the configured token value unchanged, so there is no byte-derived ratio or fixed ingress fallback;
-- invalid UTF-8.
+- invalid UTF-8, including a non-shortest ("overlong") encoding, checked with the JDK's strict decoder
+  before the JSON is read.
 
-The generic limits above are not consumer-visible configuration keys: the four generic JSON-limit
-properties and the handcrafted strict JSON reader that used to enforce them were removed in favor
-of Jackson's own bounded read constraints. MCP owns JSON-RPC
-envelope semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no
-public parser API. Tool argument and result values continue to use the existing
-`JsonProfileCodec`/`JsonProfileRegistry` contract, unaffected by this codec.
+Every one of these, and any other failure while decoding — an exponent that overflows, or a stack
+overflow — is JSON-RPC `-32700` *Parse error* with HTTP 400 and a `null` id, carrying no detail from
+the body. A body that decodes to an array, a scalar or `null` is `-32600` *Invalid Request* with a
+`null` id.
 
-Numeric values keep their exact lexical precision: a 64-bit-overflowing integer such as
-`9007199254740993` and a decimal such as `0.10000000000000001` survive decode and canonical
-re-encode without lossy `double` rounding, so downstream schema validation sees exactly what the
-client sent. Canonical encoding is a compact, insertion-order-preserving re-encode; an
-already-compact frame round-trips byte-for-byte. A decimal whose scale magnitude is far beyond any
-legitimate value — the vector that would otherwise drive an out-of-memory plain-form encode — is
-rejected against a fixed internal hardening bound (a
-decimal whose scale magnitude exceeds 9,999) rather than materialized into a value the encoder could
-later choke on.
+The generic limits above are not consumer-visible configuration keys. MCP owns JSON-RPC envelope
+semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no public parser
+API. MCP holds no Jackson envelope codec of its own: the strict rule set and the conversion to plain
+values live in `vertique-json`. Tool argument binding continues to use the resolved
+`JsonProfileCodec`, unaffected by the reader.
 
-Over that codec, `McpProtocolCodec` validates the final-2026 JSON-RPC request envelope — `jsonrpc`
+The decoded envelope is a Vert.x `JsonObject` whose nested objects are `Map` and arrays `List`.
+Numeric values keep their exact lexical value: an integer is an `Integer`, `Long` or `BigInteger`
+(so a 64-bit-overflowing id such as `123456789012345678901234567890` is echoed exactly), and a
+decimal is the `BigDecimal` of its text with its scale (`1e-5` keeps scale 5, `0.1000` keeps scale 4),
+whatever the process JSON codec would do with floats. A tool receives these exact values in its
+`arguments` map, and the official params schema validates the same values.
+
+Over that reader, `McpProtocolCodec` validates the final-2026 JSON-RPC request envelope — `jsonrpc`
 must be `"2.0"`, `method` must name one of the bounded supported set (`server/discover`,
 `tools/list`, `tools/call`), the request `id` must be present and a string or integer (all three
 supported methods are requests, never notifications), and `params` must be present and an object
 (the vendored final-2026 request schema marks it required for every supported method) — and
 classifies failures deterministically to the standard JSON-RPC codes with the standard messages and
-no `data`: `-32700` *Parse error* (malformed JSON, or an envelope-codec rejection such as a duplicate
-key or trailing token; null id), `-32600` *Invalid Request* (bad envelope — wrong version, a missing
+no `data`: `-32700` *Parse error* (malformed JSON, or a request-reader rejection such as a duplicate
+key, a trailing token or an over-scaled decimal; null id), `-32600` *Invalid Request* (bad envelope — wrong version, a missing
 or non-string/non-integer id, a missing method, or a missing or non-object `params`; original usable
 id when the id itself is a trustworthy string or integer, else null), and `-32601` *Method not
 found* (unknown method; original usable id). Unknown-or-unauthorized tool classification (`-32602`)
@@ -951,8 +954,8 @@ shares as its installed codec. This tail is scoped to the fallback only — it n
 its own configured profile.
 
 The resolved profile governs argument-object *binding* only (a `convertValue` over the already
-decoded argument tree); it never governs envelope byte-level parsing, which the MCP envelope codec
-performs with its own fixed factory, without comment leniency, regardless of the selected profile.
+decoded argument tree); it never governs envelope byte-level parsing, which the MCP request reader
+performs with its own fixed strict setup, without comment leniency, regardless of the selected profile.
 
 ### JSON mapper safety is the profile's responsibility
 

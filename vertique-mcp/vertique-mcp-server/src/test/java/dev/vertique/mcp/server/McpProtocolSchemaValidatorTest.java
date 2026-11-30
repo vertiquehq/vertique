@@ -5,6 +5,7 @@ package dev.vertique.mcp.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
@@ -19,6 +20,7 @@ import io.vertx.json.schema.Validator;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -46,7 +48,10 @@ class McpProtocolSchemaValidatorTest {
 
         McpProtocolSchemaValidator pinnedValidator = new McpProtocolSchemaValidator();
 
-        assertThat(pinnedValidator.isValid("tools/call", scalarArguments))
+        assertThat(pinnedValidator.isValid(
+                        "tools/call",
+                        new JsonObject(
+                                CONVERTER.convertValue(scalarArguments, new TypeReference<Map<String, Object>>() {}))))
                 .as("the packaged official tools/call schema must reject scalar arguments")
                 .isFalse();
 

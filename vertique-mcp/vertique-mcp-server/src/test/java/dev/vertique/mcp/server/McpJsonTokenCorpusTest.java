@@ -10,10 +10,14 @@ import static org.mockito.Mockito.mock;
 
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.context.ContextValue;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.correlation.CorrelationContextFactory;
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.mcp.server.support.McpJsonTokenCorpus;
 import dev.vertique.rest.core.config.HttpConfig;
 import dev.vertique.rest.core.security.SecurityRuntime;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -185,16 +189,20 @@ class McpJsonTokenCorpusTest {
     @Test
     @DisplayName("every shared JSON shape fitting the configured defaults reaches both production consumers")
     void shouldFitEveryCorpusShapeWithinBothConfiguredDefaults() {
-        McpEnvelopeJsonCodec ingress = new McpEnvelopeJsonCodec(
-                HttpConfig.builder().maxBodySize(2_097_152).build(), DEFAULT_TOKENS);
+        JsonProfileCodec ingressProfile =
+                requestProfile(HttpConfig.builder().maxBodySize(2_097_152).build(), DEFAULT_TOKENS);
+        McpRequestReader ingress = new McpRequestReader(ingressProfile);
         McpRequestDispatcher output = outputDispatcher();
 
         for (McpJsonTokenCorpus.Row row : McpJsonTokenCorpus.bothConfiguredDefaultsRows()) {
-            McpEnvelopeJsonCodec.Result decoded = ingress.decode(row.renderedUtf8());
-            assertThat(decoded.isRejected())
+            McpProtocolCodec.Decoded decoded = ingress.read(row.renderedUtf8());
+            assertThat(isRejected(decoded))
                     .as("%s must fit the default ingress token budget", row.id())
                     .isFalse();
-            assertThat(output.normalizeStructuredContent(decoded.value()))
+            // The reader keeps only a request object, so the decoded value of every shape, arrays and scalars
+            // included, comes from the same request setup.
+            Object value = plainValue(ingressProfile.decode(row.renderedUtf8(), Object.class));
+            assertThat(output.normalizeStructuredContent(value))
                     .as("%s must fit the independent default output token budget", row.id())
                     .isNotNull();
         }
@@ -207,14 +215,15 @@ class McpJsonTokenCorpusTest {
                 .filter(row -> row.id().equals("output-numeric-fidelity"))
                 .findFirst()
                 .orElseThrow();
-        McpEnvelopeJsonCodec ingress = new McpEnvelopeJsonCodec(
-                HttpConfig.builder().maxBodySize(numericRow.maxBodyBytes()).build(), DEFAULT_TOKENS);
-        McpEnvelopeJsonCodec.Result decoded = ingress.decode(numericRow.renderedUtf8());
-        assertThat(decoded.isRejected()).isFalse();
+        McpRequestReader ingress = new McpRequestReader(requestProfile(
+                HttpConfig.builder().maxBodySize(numericRow.maxBodyBytes()).build(), DEFAULT_TOKENS));
+        McpProtocolCodec.Decoded decoded = ingress.read(numericRow.renderedUtf8());
+        assertThat(isRejected(decoded)).isFalse();
 
         McpRequestDispatcher dispatcher = outputDispatcher();
         @SuppressWarnings("unchecked")
-        Map<String, Object> normalized = (Map<String, Object>) dispatcher.normalizeStructuredContent(decoded.value());
+        Map<String, Object> normalized = (Map<String, Object>)
+                dispatcher.normalizeStructuredContent(decoded.envelope().getMap());
         assertThat(normalized.get("precise"))
                 .isInstanceOf(BigDecimal.class)
                 .extracting(value -> ((BigDecimal) value).toPlainString())
@@ -222,7 +231,7 @@ class McpJsonTokenCorpusTest {
         assertThat(normalized.get("large"))
                 .isInstanceOf(BigDecimal.class)
                 .extracting(value -> ((BigDecimal) value).toPlainString())
-                .isEqualTo(decoded.value().get("large").decimalValue().toPlainString());
+                .isEqualTo(((BigDecimal) decoded.envelope().getValue("large")).toPlainString());
         for (Number nonFinite : List.of(
                 Double.NaN,
                 Double.POSITIVE_INFINITY,
@@ -234,6 +243,25 @@ class McpJsonTokenCorpusTest {
                     .as("non-finite Java value %s must not cross output normalization as a quoted string", nonFinite)
                     .isInstanceOf(RuntimeException.class);
         }
+    }
+
+    /** Builds the request setup production builds from these settings. */
+    private static JsonProfileCodec requestProfile(HttpConfig httpConfig, int ingressMaxTokens) {
+        return ProtocolJsonProfiles.request(McpRequestReader.limits(httpConfig.maxBodySize(), ingressMaxTokens));
+    }
+
+    /** Reports whether the reader refused the bytes as malformed: a parse error, never a decoded value. */
+    private static boolean isRejected(McpProtocolCodec.Decoded decoded) {
+        return decoded.isError() && decoded.error().code() == McpProtocolCodec.PARSE_ERROR;
+    }
+
+    /** Unwraps the request setup's top-level {@code JsonObject} or {@code JsonArray} to its plain map or list. */
+    private static Object plainValue(Object decoded) {
+        return switch (decoded) {
+            case JsonObject object -> object.getMap();
+            case JsonArray array -> array.getList();
+            case null, default -> decoded;
+        };
     }
 
     private static void assertBoundary(

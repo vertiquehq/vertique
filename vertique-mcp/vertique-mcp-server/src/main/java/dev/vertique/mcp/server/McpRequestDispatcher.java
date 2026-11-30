@@ -7,12 +7,12 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamWriteFeature;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.vertique.core.context.ContextHolder;
@@ -84,6 +84,7 @@ import jakarta.inject.Singleton;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -484,8 +485,7 @@ final class McpRequestDispatcher {
 
     /**
      * Exposes {@link #normalizationDecoder}'s constraints for structural regression assertions
-     * (test-only seam; no production caller) — mirrors {@link McpEnvelopeJsonCodec#mapper()}'s
-     * established pattern for the same purpose on the ingress side.
+     * (test-only seam; no production caller).
      *
      * @return this instance's normalization reader
      */
@@ -1064,8 +1064,8 @@ final class McpRequestDispatcher {
             emitProtocolError(context, decoded, security);
             return;
         }
-        JsonNode envelope = decoded.envelope();
-        McpMethod method = classifyMethod(envelope.get("method").asText());
+        JsonObject envelope = decoded.envelope();
+        McpMethod method = classifyMethod(envelope.getString("method"));
         // Stored immediately after classification so a disconnect/reset abort terminal for
         // this request — however far it later progresses — reports the identity already legitimately
         // known here, rather than always inventing McpMethod.OTHER (see settlementTerminal).
@@ -1156,12 +1156,37 @@ final class McpRequestDispatcher {
      * @param envelope the decoded envelope
      * @return the id's textual form, or {@code null} when absent or explicitly {@code null}
      */
-    private static @Nullable String jsonRpcIdOf(JsonNode envelope) {
-        JsonNode id = envelope.get("id");
-        if (id == null || id.isNull()) {
-            return null;
-        }
-        return id.isTextual() ? id.asText() : id.toString();
+    private static @Nullable String jsonRpcIdOf(JsonObject envelope) {
+        Object id = envelope.getValue("id");
+        return id == null ? null : id.toString();
+    }
+
+    /**
+     * Returns the validated envelope's {@code id} as the node a response echoes.
+     *
+     * @param envelope the decoded envelope
+     * @return the id node, or {@code null} when the envelope carries no usable id
+     */
+    private static @Nullable JsonNode idOf(JsonObject envelope) {
+        return scalarNode(envelope.getValue("id"));
+    }
+
+    /**
+     * Converts a decoded string or integer, the only shapes a usable request id or progress token takes, to the
+     * node a response echoes. Response building still writes Jackson nodes; the decoded request holds plain
+     * values.
+     *
+     * @param value a decoded value
+     * @return the matching text or integer node, or {@code null} for {@code null} or any other value
+     */
+    private static @Nullable JsonNode scalarNode(@Nullable Object value) {
+        return switch (value) {
+            case String text -> JsonNodeFactory.instance.textNode(text);
+            case Integer number -> JsonNodeFactory.instance.numberNode(number);
+            case Long number -> JsonNodeFactory.instance.numberNode(number);
+            case BigInteger number -> JsonNodeFactory.instance.numberNode(number);
+            case null, default -> null;
+        };
     }
 
     /**
@@ -1214,7 +1239,7 @@ final class McpRequestDispatcher {
      * @param security the established security snapshot, recorded on the terminal event
      */
     private void dispatchByMethod(
-            RoutingContext context, JsonNode envelope, McpMethod method, @Nullable SecurityContextSnapshot security) {
+            RoutingContext context, JsonObject envelope, McpMethod method, @Nullable SecurityContextSnapshot security) {
         switch (method) {
             case SERVER_DISCOVER:
                 writeDiscovery(context, envelope, security);
@@ -1241,8 +1266,8 @@ final class McpRequestDispatcher {
      * {@code mcp.output.maxBytes} cap check as every other terminal writer in this class.
      */
     private void writeDispatchFallback(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security) {
-        byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security) {
+        byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
         McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                 startedAt(context),
                 Instant.now(),
@@ -1274,13 +1299,13 @@ final class McpRequestDispatcher {
      */
     private void writeDispatchByMethodFailure(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             McpMethod method,
             @Nullable SecurityContextSnapshot security,
             Throwable cause) {
         // cause is deliberately never read: only its occurrence matters, routed through
         // boundedErrorResponse like every other terminal writer in this class.
-        byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+        byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
         McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                 startedAt(context),
                 Instant.now(),
@@ -1425,13 +1450,13 @@ final class McpRequestDispatcher {
      * @param security the established security snapshot, recorded on the terminal event
      */
     private void writeInterceptorRejection(
-            RoutingContext context, JsonNode envelope, McpMethod method, @Nullable SecurityContextSnapshot security) {
+            RoutingContext context, JsonObject envelope, McpMethod method, @Nullable SecurityContextSnapshot security) {
         context.response().putHeader("content-type", JSON_CONTENT_TYPE);
-        JsonNode id = envelope.get("id");
+        JsonNode id = idOf(envelope);
         int status = httpStatusFor(INTERCEPTOR_REJECTED);
         byte[] responseBytes;
         try {
-            // The echoed id is client-controlled (up to the envelope codec's bounded maxStringLength),
+            // The echoed id is client-controlled (up to the request reader's bounded maxStringLength),
             // so — exactly like every other terminal writer in this class — this response is bounded at
             // mcp.output.maxBytes through encodeCapped rather than the unbounded codec.encode, with the
             // same degrade-to-id-less fallback below when even that cannot fit.
@@ -1491,7 +1516,7 @@ final class McpRequestDispatcher {
      */
     private void writePreDispatchProtocolRejection(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             McpMethod method,
             @Nullable SecurityContextSnapshot security,
             McpProtocolCodec.CodecError error) {
@@ -1504,7 +1529,7 @@ final class McpRequestDispatcher {
             // uses, so a large client-controlled id can never allocate the entire response before the
             // promised cap applies, degrading to the id-less internal error below only when the cap
             // actually trips while bytes are being produced.
-            errorBytes = encodeCapped(errorNode(envelope.get("id"), code, error.message(), error.data()));
+            errorBytes = encodeCapped(errorNode(idOf(envelope), code, error.message(), error.data()));
         } catch (OutputCapExceededException overCap) {
             byte[] fallback = boundedErrorResponse(null, INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
             McpRequestTerminalEvent overCapTerminal = McpRequestTerminalEvent.failed(
@@ -1543,7 +1568,7 @@ final class McpRequestDispatcher {
      * Writes the discovery result, bounding serialization at {@code mcp.output.maxBytes} as bytes are
      * produced. An over-cap response is classified as a bounded internal error and never emitted.
      */
-    private void writeDiscovery(RoutingContext context, JsonNode envelope, SecurityContextSnapshot security) {
+    private void writeDiscovery(RoutingContext context, JsonObject envelope, SecurityContextSnapshot security) {
         context.response().putHeader("content-type", JSON_CONTENT_TYPE);
         putIdentityFilteredCacheHeaders(context);
         byte[] payload;
@@ -1553,7 +1578,7 @@ final class McpRequestDispatcher {
             // boundedErrorResponse serializes the id-bearing attempt through the same capped stream
             // and degrades to the minimal id-less internal error — itself encoded the same bounded way,
             // not assumed to fit — only when that attempt also exceeds the cap.
-            byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+            byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
             McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                     startedAt(context),
                     Instant.now(),
@@ -1607,7 +1632,7 @@ final class McpRequestDispatcher {
      * @param envelope the validated request envelope whose id is echoed
      * @return the JSON-RPC response node
      */
-    private ObjectNode discoveryResponse(JsonNode envelope) {
+    private ObjectNode discoveryResponse(JsonObject envelope) {
         ObjectNode serverInfo = OUTPUT_ENCODER.createObjectNode();
         serverInfo.put("name", config.serverName());
         serverInfo.put("version", config.serverVersion());
@@ -1632,7 +1657,7 @@ final class McpRequestDispatcher {
         ObjectNode response = OUTPUT_ENCODER.createObjectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", result);
-        JsonNode id = envelope.get("id");
+        JsonNode id = idOf(envelope);
         response.set("id", id != null ? id : NullNode.getInstance());
         return response;
     }
@@ -1662,21 +1687,24 @@ final class McpRequestDispatcher {
      * @param envelope the validated {@code tools/list} request envelope
      * @param security the established security snapshot, recorded on the terminal event
      */
-    private void writeToolsList(RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security) {
+    private void writeToolsList(
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security) {
         McpCompletionCoordinator coordinator = ownedCoordinator(context);
         if (coordinator != null && coordinator.cancellation().isCancelled()) {
             return;
         }
-        JsonNode cursorNode = envelope.get("params").get("cursor");
-        if (cursorNode != null && !cursorNode.isTextual()) {
+        Map<String, Object> params = McpProtocolCodec.paramsOf(envelope);
+        Object cursorValue = params.get("cursor");
+        // An explicit null cursor is present and not a string, so it is rejected like any other non-string.
+        if (params.containsKey("cursor") && !(cursorValue instanceof String)) {
             writeUnknownOrUnauthorized(
                     context, envelope, security, McpMethod.TOOLS_LIST, McpRequestTerminalEvent.UNKNOWN_TOOL_NAME);
             return;
         }
         String anchor = null;
         Integer positionAnchorIndex = null;
-        if (cursorNode != null) {
-            McpCursorCodec.Decoded decoded = cursorCodec.decode(cursorNode.asText(), toolRegistry.digest());
+        if (cursorValue instanceof String cursor) {
+            McpCursorCodec.Decoded decoded = cursorCodec.decode(cursor, toolRegistry.digest());
             if (decoded.isInvalid()) {
                 writeUnknownOrUnauthorized(
                         context, envelope, security, McpMethod.TOOLS_LIST, McpRequestTerminalEvent.UNKNOWN_TOOL_NAME);
@@ -1911,9 +1939,9 @@ final class McpRequestDispatcher {
      * {@code mcp.output.maxBytes} cap check.
      */
     private void writeToolsListFallback(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security, Throwable cause) {
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security, Throwable cause) {
         // cause is deliberately never read (see writeDispatchByMethodFailure's identical note).
-        byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+        byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
         McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                 startedAt(context),
                 Instant.now(),
@@ -1937,9 +1965,9 @@ final class McpRequestDispatcher {
      * generic response cannot present an incomplete authorization computation as a cacheable page.
      */
     private void writeToolsListAuthorizationFailure(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security) {
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security) {
         context.response().putHeader("content-type", JSON_CONTENT_TYPE);
-        byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+        byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
         McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                 startedAt(context),
                 Instant.now(),
@@ -1961,7 +1989,10 @@ final class McpRequestDispatcher {
      * mcp.output.maxBytes} exactly like discovery.
      */
     private void writeToolsListResult(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security, ScanResult result) {
+            RoutingContext context,
+            JsonObject envelope,
+            @Nullable SecurityContextSnapshot security,
+            ScanResult result) {
         context.response().putHeader("content-type", JSON_CONTENT_TYPE);
         putIdentityFilteredCacheHeaders(context);
         byte[] payload;
@@ -1970,7 +2001,7 @@ final class McpRequestDispatcher {
         } catch (OutputCapExceededException overCap) {
             // boundedErrorResponse serializes through the capped stream rather than materializing the
             // full response before measuring it — see writeDiscovery's identical note.
-            byte[] fallback = boundedErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+            byte[] fallback = boundedErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
             McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                     startedAt(context),
                     Instant.now(),
@@ -2006,7 +2037,7 @@ final class McpRequestDispatcher {
      * an opaque {@code nextCursor} only after this page examined a candidate and candidates remain,
      * and the mandatory {@code ttlMs} and {@code cacheScope=private} cache hints.
      */
-    private ObjectNode toolsListResponse(JsonNode envelope, ScanResult result) {
+    private ObjectNode toolsListResponse(JsonObject envelope, ScanResult result) {
         ArrayNode tools = OUTPUT_ENCODER.createArrayNode();
         for (McpToolDescriptor descriptor : result.visible()) {
             tools.add(toolNode(descriptor));
@@ -2032,7 +2063,7 @@ final class McpRequestDispatcher {
         ObjectNode response = OUTPUT_ENCODER.createObjectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", result0);
-        JsonNode id = envelope.get("id");
+        JsonNode id = idOf(envelope);
         response.set("id", id != null ? id : NullNode.getInstance());
         return response;
     }
@@ -2090,17 +2121,17 @@ final class McpRequestDispatcher {
      */
     private void writeUnknownOrUnauthorized(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             McpMethod method,
             String toolName) {
         context.response().putHeader("content-type", JSON_CONTENT_TYPE);
         McpProtocolCodec.CodecError error = McpPolicyEnforcer.unknownOrUnauthorizedError();
-        JsonNode id = envelope.get("id");
+        JsonNode id = idOf(envelope);
         int status = httpStatusFor(error.code());
         byte[] body;
         try {
-            // The echoed id is client-controlled (up to the envelope codec's bounded maxStringLength),
+            // The echoed id is client-controlled (up to the request reader's bounded maxStringLength),
             // so — exactly like every other terminal writer in this class — this response is bounded at
             // mcp.output.maxBytes through encodeCapped rather than the unbounded codec.encode, with the
             // same degrade-to-id-less fallback below when even that cannot fit.
@@ -2142,7 +2173,7 @@ final class McpRequestDispatcher {
 
     private void writeRateLimitExceeded(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             Optional<Duration> retryAfter) {
@@ -2151,13 +2182,13 @@ final class McpRequestDispatcher {
     }
 
     private void writeRateLimitUnavailable(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security, String toolName) {
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security, String toolName) {
         writeRateLimitResponse(context, envelope, security, toolName, 503, RATE_LIMIT_UNAVAILABLE_MESSAGE, true);
     }
 
     private void writeRateLimitResponse(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             int status,
@@ -2165,7 +2196,7 @@ final class McpRequestDispatcher {
             boolean failed) {
         byte[] body;
         try {
-            body = encodeCapped(errorNode(envelope.get("id"), RATE_LIMITED, message));
+            body = encodeCapped(errorNode(idOf(envelope), RATE_LIMITED, message));
         } catch (OutputCapExceededException overCap) {
             body = boundedErrorResponse(null, RATE_LIMITED, message);
         }
@@ -2231,19 +2262,18 @@ final class McpRequestDispatcher {
      * @param envelope the validated {@code tools/call} request envelope
      * @param security the established security snapshot, recorded on the terminal event
      */
-    private void writeToolsCall(RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security) {
+    private void writeToolsCall(
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security) {
         // The settlement guard, mirroring writeToolsList's own entry check for this sibling
         // stage.
         if (isSettled(context)) {
             return;
         }
-        JsonNode nameNode = envelope.get("params").get("name");
-        if (nameNode == null || !nameNode.isTextual() || nameNode.asText().isBlank()) {
+        if (!(McpProtocolCodec.paramsOf(envelope).get("name") instanceof String toolName) || toolName.isBlank()) {
             writeUnknownOrUnauthorized(
                     context, envelope, security, McpMethod.TOOLS_CALL, McpRequestTerminalEvent.UNKNOWN_TOOL_NAME);
             return;
         }
-        String toolName = nameNode.asText();
         McpToolInvoker invoker = toolRegistry.invokersByName().get(toolName);
         // establishedSecurityContext() (never null) rather than the raw securityRuntime.current():
         // McpPolicyEnforcer#decide null-checks its caller and would throw for the null the raw runtime
@@ -2329,12 +2359,12 @@ final class McpRequestDispatcher {
     /** Writes the standard pre-invocation error for a tool whose client capability is absent. */
     private void writeMissingRequiredClientCapability(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             Set<String> missingCapabilities) {
         ObjectNode response =
-                errorNode(envelope.get("id"), MISSING_REQUIRED_CLIENT_CAPABILITY, "Missing required client capability");
+                errorNode(idOf(envelope), MISSING_REQUIRED_CLIENT_CAPABILITY, "Missing required client capability");
         ObjectNode requiredCapabilities = OUTPUT_ENCODER.createObjectNode();
         missingCapabilities.forEach(name -> requiredCapabilities.set(name, OUTPUT_ENCODER.createObjectNode()));
         ObjectNode data = OUTPUT_ENCODER.createObjectNode();
@@ -2368,11 +2398,11 @@ final class McpRequestDispatcher {
         write(context, status, body, terminal);
     }
 
-    private static Set<String> missingRequiredClientCapabilities(JsonNode envelope, McpToolInvoker invoker) {
-        JsonNode clientCapabilities = McpProtocolCodec.clientCapabilitiesOf(envelope);
+    private static Set<String> missingRequiredClientCapabilities(JsonObject envelope, McpToolInvoker invoker) {
+        Map<String, Object> clientCapabilities = McpProtocolCodec.clientCapabilitiesOf(envelope);
         Set<String> missing = new java.util.LinkedHashSet<>();
         for (String required : invoker.requiredClientCapabilities()) {
-            if (!clientCapabilities.has(required)) {
+            if (!clientCapabilities.containsKey(required)) {
                 missing.add(required);
             }
         }
@@ -2405,7 +2435,7 @@ final class McpRequestDispatcher {
      */
     private void invokeAndRespond(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             McpToolInvoker invoker) {
@@ -2442,7 +2472,7 @@ final class McpRequestDispatcher {
 
     private void invokeAfterAdmission(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             McpToolInvoker invoker) {
@@ -2672,9 +2702,27 @@ final class McpRequestDispatcher {
 
     /** Returns the already-schema-validated request progress token, when one was supplied. */
     @Nullable
+    static JsonNode progressTokenOf(JsonObject envelope) {
+        Object meta = McpProtocolCodec.paramsOf(envelope).get("_meta");
+        return meta instanceof Map<?, ?> metaMap
+                ? boundedProgressToken(scalarNode(metaMap.get("progressToken")))
+                : null;
+    }
+
+    /**
+     * Returns the progress token of an envelope held as a Jackson tree, under the same rules as {@link
+     * #progressTokenOf(JsonObject)}.
+     */
+    @Nullable
     static JsonNode progressTokenOf(JsonNode envelope) {
-        JsonNode token = envelope.path("params").path("_meta").path("progressToken");
-        if ((token.isTextual() || token.isIntegralNumber())
+        return boundedProgressToken(envelope.path("params").path("_meta").path("progressToken"));
+    }
+
+    /** Returns {@code token} when it is a string or integer whose JSON form fits the progress-token byte bound. */
+    @Nullable
+    private static JsonNode boundedProgressToken(@Nullable JsonNode token) {
+        if (token != null
+                && (token.isTextual() || token.isIntegralNumber())
                 && token.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_PROGRESS_TOKEN_BYTES) {
             return token.deepCopy();
         }
@@ -2806,11 +2854,11 @@ final class McpRequestDispatcher {
      * @param toolName the resolved tool's name, recorded on the terminal event
      */
     private void writeOutputValidationFailure(
-            RoutingContext context, JsonNode envelope, @Nullable SecurityContextSnapshot security, String toolName) {
+            RoutingContext context, JsonObject envelope, @Nullable SecurityContextSnapshot security, String toolName) {
         // boundedErrorResponse serializes the id-bearing attempt through the capped stream and
         // degrades to the id-less internal error, itself encoded the same bounded way, only when that
         // attempt also exceeds the cap.
-        byte[] fallback = boundedSseErrorResponse(envelope.get("id"), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
+        byte[] fallback = boundedSseErrorResponse(idOf(envelope), INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE);
         McpRequestTerminalEvent terminal = McpRequestTerminalEvent.failed(
                 startedAt(context),
                 Instant.now(),
@@ -2832,16 +2880,16 @@ final class McpRequestDispatcher {
      * member normalizes to the immutable empty map ({@code {}}); the official per-method schema already
      * guaranteed that any present member is an object. The defensive explicit-{@code null} branch is
      * unreachable on the dispatch path because {@code null} is rejected as {@code -32602} before SSE
-     * selection. A present object is shallow-converted to {@code Map<String, Object>}; deeper structure
-     * is preserved as nested {@code Map}/{@code List}/scalar values exactly as Jackson's generic
-     * conversion produces them.
+     * selection. A present object is the decoded {@code Map<String, Object>} itself: nested objects are
+     * {@code Map}, arrays {@code List}, and every number keeps the exact value the request reader decoded.
      */
-    private static Map<String, Object> argumentsOf(JsonNode envelope) {
-        JsonNode arguments = envelope.get("params").get("arguments");
-        if (arguments == null || arguments.isNull()) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> argumentsOf(JsonObject envelope) {
+        Object arguments = McpProtocolCodec.paramsOf(envelope).get("arguments");
+        if (arguments == null) {
             return Map.of();
         }
-        return OUTPUT_ENCODER.convertValue(arguments, new TypeReference<Map<String, Object>>() {});
+        return (Map<String, Object>) arguments;
     }
 
     /**
@@ -2886,7 +2934,7 @@ final class McpRequestDispatcher {
      */
     private void writeToolResult(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             McpToolResult<?> result,
@@ -3014,7 +3062,7 @@ final class McpRequestDispatcher {
      * other byte of this response — no separate accounting exists for it.
      */
     private ObjectNode toolCallResponse(
-            JsonNode envelope, McpToolResult<?> result, @Nullable Object normalizedStructuredContent) {
+            JsonObject envelope, McpToolResult<?> result, @Nullable Object normalizedStructuredContent) {
         ArrayNode content = OUTPUT_ENCODER.createArrayNode();
         for (McpContent item : result.content()) {
             content.add(contentNode(item));
@@ -3041,7 +3089,7 @@ final class McpRequestDispatcher {
         ObjectNode response = OUTPUT_ENCODER.createObjectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", toolResult);
-        JsonNode id = envelope.get("id");
+        JsonNode id = idOf(envelope);
         response.set("id", id != null ? id : NullNode.getInstance());
         return response;
     }
@@ -3116,7 +3164,7 @@ final class McpRequestDispatcher {
      */
     private void writeSseFallback(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             Throwable cause) {
@@ -3126,7 +3174,7 @@ final class McpRequestDispatcher {
     /** Settles one invocation-path failure with its operation-owned lifecycle classification. */
     private void writeSseFallback(
             RoutingContext context,
-            JsonNode envelope,
+            JsonObject envelope,
             @Nullable SecurityContextSnapshot security,
             String toolName,
             Throwable cause,
@@ -3146,7 +3194,7 @@ final class McpRequestDispatcher {
         // full response before measuring it. The selected mapping is still recorded on the terminal
         // event after SSE has committed, while the write status is kept at the transport's already
         // committed status in that case.
-        byte[] fallback = boundedSseErrorResponse(envelope.get("id"), mapping.protocolCode(), mapping.message());
+        byte[] fallback = boundedSseErrorResponse(idOf(envelope), mapping.protocolCode(), mapping.message());
         McpRequestTerminalEvent terminal = mapping.rejected()
                 ? McpRequestTerminalEvent.rejected(
                         startedAt(context),
@@ -3743,7 +3791,7 @@ final class McpRequestDispatcher {
      */
     private void emitProtocolError(
             RoutingContext context, McpProtocolCodec.Decoded decoded, @Nullable SecurityContextSnapshot security) {
-        JsonNode id = decoded.isError() ? decoded.id() : null;
+        JsonNode id = decoded.isError() ? scalarNode(decoded.id()) : null;
         int code = decoded.isError() ? decoded.error().code() : INTERNAL_ERROR;
         String message = decoded.isError() ? decoded.error().message() : INTERNAL_ERROR_MESSAGE;
         int status = httpStatusFor(code);
@@ -3753,7 +3801,7 @@ final class McpRequestDispatcher {
             errorBytes = encodeCapped(errorNode(id, code, message));
         } catch (OutputCapExceededException overCap) {
             // The classified error echoes the request id, whose only unbounded element can push the
-            // response past mcp.output.maxBytes (a string id is bounded by the envelope codec's frozen
+            // response past mcp.output.maxBytes (a string id is bounded by the request reader's fixed
             // maxStringLength, 20,000,000 chars, far above the minimum cap). Degrade to a bounded
             // id-less internal error so the hard cap holds — the emitted status, terminal, and body
             // stay consistent as a 500 internal error. boundedErrorResponse(null, ...) is trusted to

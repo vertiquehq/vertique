@@ -5,6 +5,9 @@ package dev.vertique.mcp.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import dev.vertique.core.json.JsonProfileCodec;
+import dev.vertique.json.Jackson2JsonProfileCodec;
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.mcp.server.support.McpJsonTokenCorpus;
 import dev.vertique.rest.core.config.HttpConfig;
 import java.util.Set;
@@ -51,18 +54,14 @@ class McpEnvelopeTokenBudgetTest {
             HttpConfig httpConfig =
                     HttpConfig.builder().maxBodySize(row.maxBodyBytes()).build();
 
-            McpEnvelopeJsonCodec lowOutputCodec =
-                    new McpEnvelopeJsonCodec(httpConfig, lowOutputConfig.ingressMaxTokens());
-            McpEnvelopeJsonCodec highOutputCodec =
-                    new McpEnvelopeJsonCodec(httpConfig, highOutputConfig.ingressMaxTokens());
+            JsonProfileCodec lowOutputProfile = requestProfile(httpConfig, lowOutputConfig);
+            McpRequestReader lowOutputCodec = new McpRequestReader(lowOutputProfile);
+            McpRequestReader highOutputCodec = new McpRequestReader(requestProfile(httpConfig, highOutputConfig));
 
-            boolean rejectedWithLowOutput =
-                    lowOutputCodec.decode(row.renderedUtf8()).isRejected();
-            boolean rejectedWithHighOutput =
-                    highOutputCodec.decode(row.renderedUtf8()).isRejected();
+            boolean rejectedWithLowOutput = isRejected(lowOutputCodec.read(row.renderedUtf8()));
+            boolean rejectedWithHighOutput = isRejected(highOutputCodec.read(row.renderedUtf8()));
 
-            assertThat(lowOutputCodec
-                            .mapper()
+            assertThat(Jackson2JsonProfileCodec.objectMapper(lowOutputProfile)
                             .getFactory()
                             .streamReadConstraints()
                             .getMaxTokenCount())
@@ -79,8 +78,7 @@ class McpEnvelopeTokenBudgetTest {
                 assertThat(row.renderedUtf8().length)
                         .as("%s must exceed its independent HTTP byte cap before token exhaustion", row.id())
                         .isGreaterThan(row.maxBodyBytes());
-                assertThat(lowOutputCodec
-                                .mapper()
+                assertThat(Jackson2JsonProfileCodec.objectMapper(lowOutputProfile)
                                 .getFactory()
                                 .streamReadConstraints()
                                 .getMaxDocumentLength())
@@ -88,6 +86,17 @@ class McpEnvelopeTokenBudgetTest {
                         .isEqualTo(row.maxBodyBytes());
             }
         }
+    }
+
+    /** Builds the request setup production builds from these settings. */
+    private static JsonProfileCodec requestProfile(HttpConfig httpConfig, McpServerConfig config) {
+        return ProtocolJsonProfiles.request(
+                McpRequestReader.limits(httpConfig.maxBodySize(), config.ingressMaxTokens()));
+    }
+
+    /** Reports whether the reader refused the bytes as malformed: a parse error, never a decoded value. */
+    private static boolean isRejected(McpProtocolCodec.Decoded decoded) {
+        return decoded.isError() && decoded.error().code() == McpProtocolCodec.PARSE_ERROR;
     }
 
     private static McpServerConfig config(int ingressMaxTokens, int outputMaxTokens) {
