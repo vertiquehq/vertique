@@ -278,6 +278,19 @@ SPDX-License-Identifier: EUPL-1.2
                 <version>${opentelemetry-semconv.version}</version>
             </dependency>
 
+            <!-- Jackson BOM — explicitly pin the Jackson 2.x line. Vert.x 5 ships both Jackson 2.x
+                 and 3.x BOMs; importing the Jackson 2 BOM keeps the framework on 2.x deliberately.
+                 The 2.x -> 3.x migration is tracked as a separate (riskier) effort. Declared before
+                 vertx-dependencies, because the first import wins: imported after it, the Jackson 2
+                 version that Vert.x manages would override ${jackson.version}. -->
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
             <!-- Vert.x BOM -->
             <dependency>
                 <groupId>io.vertx</groupId>
@@ -292,17 +305,6 @@ SPDX-License-Identifier: EUPL-1.2
                 <groupId>io.lettuce</groupId>
                 <artifactId>lettuce-core</artifactId>
                 <version>${lettuce.version}</version>
-            </dependency>
-
-            <!-- Jackson BOM — explicitly pin the Jackson 2.x line. Vert.x 5 ships both Jackson 2.x
-                 and 3.x BOMs; importing the Jackson 2 BOM keeps the framework on 2.x deliberately.
-                 The 2.x -> 3.x migration is tracked as a separate (riskier) effort. -->
-            <dependency>
-                <groupId>com.fasterxml.jackson</groupId>
-                <artifactId>jackson-bom</artifactId>
-                <version>${jackson.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
             </dependency>
 
             <!-- Framework modules -->
