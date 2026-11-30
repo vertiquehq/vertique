@@ -10,6 +10,7 @@ import static dev.vertique.mcp.server.McpRequestDispatcher.idOf;
 import static dev.vertique.mcp.server.McpRequestDispatcher.ownedCoordinator;
 import static dev.vertique.mcp.server.McpRequestDispatcher.putIdentityFilteredCacheHeaders;
 import static dev.vertique.mcp.server.McpRequestDispatcher.write;
+import static dev.vertique.mcp.server.McpRequestDispatcher.writeJsonFallback;
 
 import dev.vertique.mcp.lifecycle.McpErrorType;
 import dev.vertique.mcp.lifecycle.McpMethod;
@@ -362,7 +363,7 @@ final class McpToolsListHandler {
                 500,
                 INTERNAL_ERROR,
                 security);
-        write(context, 500, fallback, terminal);
+        writeJsonFallback(context, fallback, terminal);
     }
 
     /**
