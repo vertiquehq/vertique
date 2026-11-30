@@ -684,7 +684,7 @@ zero-interceptor composition is valid and always permits.
 Once a `tools/call` invocation has passed schema validation (stage 1) and the generated invoker's
 `prepare(...)` has returned — meaning stages 2–4 of the [Request-time input
 pipeline](#request-time-input-pipeline), including Bean Validation, already succeeded —
-`McpRequestDispatcher` runs the ordered, fail-closed post-validation `McpToolInterceptor` stage
+`McpRequestDispatcher`'s `tools/call` handler runs the ordered, fail-closed post-validation `McpToolInterceptor` stage
 strictly before the generated invocation (`McpPreparedToolCall#invoke()`) ever
 runs. This is the second and final live interceptor stage; the pre-dispatch
 [Request interceptor stage](#request-interceptor-stage) above already ran, earlier, before any tool
@@ -1280,7 +1280,7 @@ post-validation tool-interceptor stage is described in
 Every parameterized `tools/call` runs a fixed, fail-closed order before the
 application handler ever runs:
 
-1. **Schema validation.** `McpRequestDispatcher` validates `arguments` against the compiled `Validator`
+1. **Schema validation.** `McpRequestDispatcher`'s `tools/call` handler validates `arguments` against the compiled `Validator`
    `McpSchemaRegistry` ([Tool runtime](#tool-runtime)) already compiled for this tool at composition —
    no schema is generated, hardened, or compiled on the request path. A rejection here means the
    generated invoker's `prepare(...)` is never called. This stage is also the legitimate request-time

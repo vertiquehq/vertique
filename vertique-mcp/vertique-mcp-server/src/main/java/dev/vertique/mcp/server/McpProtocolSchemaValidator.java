@@ -3,6 +3,7 @@
 
 package dev.vertique.mcp.server;
 
+import dev.vertique.json.ProtocolJsonProfiles;
 import io.vertx.core.json.JsonObject;
 import io.vertx.json.schema.Draft;
 import io.vertx.json.schema.JsonSchema;
@@ -12,7 +13,6 @@ import io.vertx.json.schema.Validator;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -153,13 +153,17 @@ final class McpProtocolSchemaValidator {
     /** One container still to copy: a decoded {@code Map} or {@code List} and its empty copy. */
     private record Copy(Object source, Object target) {}
 
+    /**
+     * Reads the pinned schema through the fixed output setup ({@link ProtocolJsonProfiles#output()}),
+     * never the application's process-wide codec, so the compiled validators do not depend on it.
+     */
     private static JsonObject loadPinnedSchema() {
         try (InputStream schemaStream = McpProtocolSchemaValidator.class.getResourceAsStream(SCHEMA_RESOURCE)) {
             if (schemaStream == null) {
                 throw new IllegalStateException(
                         "pinned official MCP schema resource not found on the " + "classpath: " + SCHEMA_RESOURCE);
             }
-            return new JsonObject(new String(schemaStream.readAllBytes(), StandardCharsets.UTF_8));
+            return ProtocolJsonProfiles.output().decode(schemaStream.readAllBytes(), JsonObject.class);
         } catch (IOException loadFailure) {
             throw new UncheckedIOException(loadFailure);
         }

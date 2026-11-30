@@ -3,9 +3,6 @@
 
 package dev.vertique.mcp.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.vertique.core.correlation.TraceReference;
 import dev.vertique.core.extension.ObserverFailureReporter;
 import dev.vertique.core.payload.PayloadSource;
@@ -69,8 +66,9 @@ final class McpCompletionCoordinator {
     @Nullable
     private final RoutingContext responseContext;
 
+    /** The client's progress token: a string or integer value, echoed as given on every progress frame. */
     @Nullable
-    private JsonNode progressToken;
+    private Object progressToken;
 
     private double lastProgress = -1;
     private int progressMessages;
@@ -292,7 +290,7 @@ final class McpCompletionCoordinator {
         return progressReporter;
     }
 
-    void bindProgressToken(@Nullable JsonNode progressToken) {
+    void bindProgressToken(@Nullable Object progressToken) {
         this.progressToken = progressToken;
     }
 
@@ -344,16 +342,7 @@ final class McpCompletionCoordinator {
             }
             lastProgress = progress;
             progressMessages++;
-            ObjectNode notification = JsonNodeFactory.instance.objectNode();
-            notification.put("jsonrpc", "2.0");
-            notification.put("method", "notifications/progress");
-            ObjectNode params = notification.putObject("params");
-            params.set("progressToken", progressToken.deepCopy());
-            params.put("progress", progress);
-            if (total != null) params.put("total", total);
-            if (message != null) params.put("message", message);
-            byte[] frame = McpRequestDispatcher.sseFrame(
-                    notification.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] frame = McpResponseWriter.progressFrame(progressToken, progress, total, message);
             if (!reserveProgressBytes(frame.length)) {
                 result.complete();
                 return;

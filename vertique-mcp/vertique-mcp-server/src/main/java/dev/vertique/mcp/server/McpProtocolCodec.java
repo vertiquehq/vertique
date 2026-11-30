@@ -3,9 +3,6 @@
 
 package dev.vertique.mcp.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.vertique.core.correlation.TraceReference;
 import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.rest.core.config.HttpConfig;
@@ -88,9 +85,6 @@ final class McpProtocolCodec {
     private static final String MSG_NEGOTIATION_MISMATCH = "Header/body mismatch";
 
     private static final String MSG_UNSUPPORTED_PROTOCOL_VERSION = "Unsupported protocol version";
-
-    /** The {@code error.data} member carrying a {@link NegotiationReason} constant. */
-    private static final String DATA_REASON = "reason";
 
     // --- Protocol negotiation ---
 
@@ -460,9 +454,8 @@ final class McpProtocolCodec {
      */
     private static CodecError negotiationError(NegotiationReason reason) {
         logRejection(reason);
-        ObjectNode data = JsonNodeFactory.instance.objectNode();
-        data.put(DATA_REASON, reason.name());
-        return new CodecError(NEGOTIATION_MISMATCH, MSG_NEGOTIATION_MISMATCH, data);
+        return new CodecError(
+                NEGOTIATION_MISMATCH, MSG_NEGOTIATION_MISMATCH, McpResponseWriter.negotiationErrorData(reason.name()));
     }
 
     private static void logRejection(NegotiationReason reason) {
@@ -470,10 +463,8 @@ final class McpProtocolCodec {
     }
 
     private static CodecError unsupportedProtocolVersionError(String requested) {
-        ObjectNode data = JsonNodeFactory.instance.objectNode();
-        data.putArray("supported").add(McpCursorCodec.PROTOCOL_VERSION);
-        data.put("requested", requested);
-        data.put(DATA_REASON, NegotiationReason.UNSUPPORTED_VERSION.name());
+        JsonObject data = McpResponseWriter.unsupportedVersionErrorData(
+                McpCursorCodec.PROTOCOL_VERSION, requested, NegotiationReason.UNSUPPORTED_VERSION.name());
         logRejection(NegotiationReason.UNSUPPORTED_VERSION);
         return new CodecError(UNSUPPORTED_PROTOCOL_VERSION, MSG_UNSUPPORTED_PROTOCOL_VERSION, data);
     }
@@ -674,7 +665,8 @@ final class McpProtocolCodec {
      *
      * @param code the final-spec JSON-RPC error code
      * @param message a short, non-leaking description
-     * @param data optional bounded, non-leaking error data, or {@code null}
+     * @param data optional bounded, non-leaking error data built by {@link McpResponseWriter}, or {@code
+     *     null}
      */
-    record CodecError(int code, String message, @Nullable JsonNode data) {}
+    record CodecError(int code, String message, @Nullable JsonObject data) {}
 }

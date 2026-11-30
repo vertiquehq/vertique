@@ -5,8 +5,6 @@ package dev.vertique.mcp.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.json.JsonObject;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -93,7 +91,7 @@ class McpCursorCharacterizationTest {
     /** Owns the instrumented codec wiring used to classify one literal seed exactly once. */
     private static final class McpCursorCharacterizationTestFixture {
         private int decoderInvocations;
-        private final CountingObjectMapper mapper = new CountingObjectMapper();
+        private final CountingCursorParser mapper = new CountingCursorParser();
         private final McpCursorCodec codec = new McpCursorCodec(2_048, mapper, cursor -> {
             decoderInvocations++;
             return Base64.getUrlDecoder().decode(cursor);
@@ -107,13 +105,13 @@ class McpCursorCharacterizationTest {
     }
 
     /** Counts parser entry so the corpus pins which malformed inputs are rejected before parsing. */
-    private static final class CountingObjectMapper extends ObjectMapper {
+    private static final class CountingCursorParser implements McpCursorCodec.CursorParser {
         private int readTreeCount;
 
         @Override
-        public JsonNode readTree(byte[] content) throws IOException {
+        public Object parse(byte[] content) {
             readTreeCount++;
-            return super.readTree(content);
+            return McpCursorCodec.OUTPUT_PARSER.parse(content);
         }
 
         private int readTreeCount() {
