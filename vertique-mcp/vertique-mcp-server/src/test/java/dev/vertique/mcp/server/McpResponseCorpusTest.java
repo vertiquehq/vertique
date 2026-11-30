@@ -416,17 +416,25 @@ class McpResponseCorpusTest {
             client.request(options)
                     .compose(outgoing -> {
                         request.headers().forEach(header -> outgoing.putHeader(header.getKey(), header.getValue()));
-                        Future<io.vertx.core.http.HttpClientResponse> sent =
-                                body.length == 0 ? outgoing.send() : outgoing.send(Buffer.buffer(body));
-                        return sent.compose(response -> response.body().map(received -> {
-                            List<Map.Entry<String, String>> headers = new ArrayList<>();
-                            response.headers().forEach(header -> {
-                                if (!VOLATILE_HEADERS.contains(header.getKey().toLowerCase(java.util.Locale.ROOT))) {
-                                    headers.add(Map.entry(header.getKey(), header.getValue()));
-                                }
-                            });
-                            return new Captured(response.statusCode(), List.copyOf(headers), received.getBytes());
-                        }));
+                        // Attach the body read to response() before end(), so no body buffer arrives unobserved.
+                        Future<Captured> result = outgoing.response()
+                                .compose(response -> response.body().map(received -> {
+                                    List<Map.Entry<String, String>> headers = new ArrayList<>();
+                                    response.headers().forEach(header -> {
+                                        if (!VOLATILE_HEADERS.contains(
+                                                header.getKey().toLowerCase(java.util.Locale.ROOT))) {
+                                            headers.add(Map.entry(header.getKey(), header.getValue()));
+                                        }
+                                    });
+                                    return new Captured(
+                                            response.statusCode(), List.copyOf(headers), received.getBytes());
+                                }));
+                        if (body.length == 0) {
+                            outgoing.end();
+                        } else {
+                            outgoing.end(Buffer.buffer(body));
+                        }
+                        return result;
                     })
                     .onComplete(ar -> {
                         if (ar.succeeded()) {

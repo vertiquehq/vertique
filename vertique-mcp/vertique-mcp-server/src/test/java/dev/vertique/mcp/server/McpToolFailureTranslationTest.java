@@ -1196,13 +1196,23 @@ class McpToolFailureTranslationTest {
                     outgoing.putHeader("MCP-Protocol-Version", PROTOCOL_VERSION);
                     outgoing.putHeader("Mcp-Method", "tools/call");
                     outgoing.putHeader("Mcp-Name", TOOL);
-                    return outgoing.send(Buffer.buffer(body));
+                    // Attach the body read to response() before end(), so no body buffer arrives unobserved.
+                    Future<Exchange> result = outgoing.response()
+                            .compose((HttpClientResponse response) -> response.body()
+                                    .map(received -> {
+                                        List<Map.Entry<String, String>> headers = new ArrayList<>();
+                                        response.headers()
+                                                .forEach(header ->
+                                                        headers.add(Map.entry(header.getKey(), header.getValue())));
+                                        return new Exchange(
+                                                response.statusCode(),
+                                                List.copyOf(headers),
+                                                received.getBytes(),
+                                                List.of());
+                                    }));
+                    outgoing.end(Buffer.buffer(body));
+                    return result;
                 })
-                .compose((HttpClientResponse response) -> response.body().map(received -> {
-                    List<Map.Entry<String, String>> headers = new ArrayList<>();
-                    response.headers().forEach(header -> headers.add(Map.entry(header.getKey(), header.getValue())));
-                    return new Exchange(response.statusCode(), List.copyOf(headers), received.getBytes(), List.of());
-                }))
                 .onComplete(ar -> {
                     if (ar.succeeded()) {
                         exchange.complete(ar.result());

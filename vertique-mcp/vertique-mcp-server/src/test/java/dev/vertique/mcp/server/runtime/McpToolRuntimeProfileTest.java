@@ -894,13 +894,17 @@ class McpToolRuntimeProfileTest {
                     .setPort(started.port())
                     .setURI("/mcp/");
             return client.request(options)
-                    .compose(request -> request.putHeader("content-type", "application/json")
-                            .putHeader("MCP-Protocol-Version", PROTOCOL_VERSION)
-                            .putHeader("Mcp-Method", method)
-                            .putHeader("Mcp-Name", name)
-                            .send(Buffer.buffer(body.getBytes(UTF_8)))
-                            .compose(response -> response.body()
-                                    .map(received -> new Exchange(response.statusCode(), received.toString(UTF_8)))))
+                    .compose(request -> {
+                        request.putHeader("content-type", "application/json")
+                                .putHeader("MCP-Protocol-Version", PROTOCOL_VERSION)
+                                .putHeader("Mcp-Method", method)
+                                .putHeader("Mcp-Name", name);
+                        // Attach the body read to response() before end(), so no body buffer arrives unobserved.
+                        Future<Exchange> result = request.response().compose(response -> response.body()
+                                .map(received -> new Exchange(response.statusCode(), received.toString(UTF_8))));
+                        request.end(Buffer.buffer(body.getBytes(UTF_8)));
+                        return result;
+                    })
                     .toCompletionStage()
                     .toCompletableFuture()
                     .get(30, TimeUnit.SECONDS);
