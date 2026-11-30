@@ -416,7 +416,10 @@ described above, plus the opt-in [request deadline](#request-deadline).
 The response write is bounded by `mcp.outputMaxBytes`: serialization streams through a byte-counting
 writer that stops the moment the running count would exceed the cap, so an over-cap response is
 classified as a bounded internal error and never emitted — the full over-cap byte array is never
-materialized. Discovery and `tools/list` responses are far below the default cap; a `tools/call`
+materialized. The cap holds at any response size, however far past it the response would run, and an
+over-cap response degrades to the same bounded error every time. Every response is written by one
+fixed, framework-owned output setup (plain decimals, non-finite numbers as bare tokens, insertion order,
+compact output) that no application profile or process codec changes. Discovery and `tools/list` responses are far below the default cap; a `tools/call`
 structured result is bounded the same way — see [Bounded output pipeline](#bounded-output-pipeline)
 for the full output-stage order this cap is one part of. For SSE tool calls, the coordinator accounts
 for every progress and terminal frame against the same request-scoped byte budget.

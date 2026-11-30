@@ -5,8 +5,6 @@ package dev.vertique.mcp.server;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamWriteFeature;
-import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,7 +21,9 @@ import dev.vertique.core.exception.TechnicalException;
 import dev.vertique.core.extension.ExtensionPhase;
 import dev.vertique.core.extension.ObserverFailureReporter;
 import dev.vertique.core.extension.OrderedExtension;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.correlation.CorrelationContextFactory;
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.mcp.interceptor.McpRequestContext;
 import dev.vertique.mcp.interceptor.McpRequestInterceptor;
 import dev.vertique.mcp.interceptor.McpToolInterceptor;
@@ -357,21 +357,19 @@ final class McpRequestDispatcher {
     private static final String RESOLVED_TOOL_NAME_KEY = KEY_PREFIX + ".resolvedToolName";
 
     /**
-     * Compact, insertion-order-preserving success encoder, canonicalized identically to the codec's
-     * encoder ({@code WRITE_BIGDECIMAL_AS_PLAIN}). The response is streamed through a byte-bounded
-     * {@link CappedOutputStream} so serialization stops at {@code mcp.output.maxBytes} as bytes are
-     * produced, rather than materializing a full buffer that the cap then rejects.
+     * The fixed output setup: compact, insertion-order-preserving, plain decimals and bare non-finite
+     * tokens. Every response is streamed through it into a byte-bounded {@link CappedOutputStream} so
+     * serialization stops at {@code mcp.output.maxBytes} as bytes are produced, at any response size,
+     * rather than materializing a full buffer that the cap then rejects.
      */
-    private static final ObjectMapper OUTPUT_ENCODER = JsonMapper.builder()
-            .enable(StreamWriteFeature.WRITE_BIGDECIMAL_AS_PLAIN)
-            // Keep non-finite spellings unquoted so the strict normalization reparse rejects them
-            // rather than admitting a JSON string value.
-            .disable(JsonWriteFeature.WRITE_NAN_AS_STRINGS)
-            .build();
+    private static final JsonProfileCodec OUTPUT = ProtocolJsonProfiles.output();
+
+    /** Creates the response nodes; the output setup writes them natively. */
+    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
     /** Compatibility writer for protocol-owned values and hand-written framework fixtures. */
     private static final McpStructuredOutputWriter NEUTRAL_OUTPUT_WRITER =
-            (value, destination) -> OUTPUT_ENCODER.writeValue(destination, value);
+            (value, destination) -> OUTPUT.encodeTo(value, destination);
 
     /**
      * Parses the bytes {@link #encodeCapped} already produced back into the canonical {@code
@@ -1633,19 +1631,19 @@ final class McpRequestDispatcher {
      * @return the JSON-RPC response node
      */
     private ObjectNode discoveryResponse(JsonObject envelope) {
-        ObjectNode serverInfo = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode serverInfo = NODES.objectNode();
         serverInfo.put("name", config.serverName());
         serverInfo.put("version", config.serverVersion());
-        ObjectNode meta = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode meta = NODES.objectNode();
         meta.set(SERVER_INFO_META_KEY, serverInfo);
-        ArrayNode supportedVersions = OUTPUT_ENCODER.createArrayNode();
+        ArrayNode supportedVersions = NODES.arrayNode();
         supportedVersions.add(PROTOCOL_VERSION);
-        ObjectNode capabilities = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode capabilities = NODES.objectNode();
         // Capability means the operation family is implemented, not that this immutable
         // registry (or a caller's authorized view) currently contains a tool. listChanged stays
         // absent because this server has no dynamic-registry notification mechanism.
-        capabilities.set("tools", OUTPUT_ENCODER.createObjectNode());
-        ObjectNode result = OUTPUT_ENCODER.createObjectNode();
+        capabilities.set("tools", NODES.objectNode());
+        ObjectNode result = NODES.objectNode();
         // The official DiscoverResult requires resultType, supportedVersions, capabilities, ttlMs,
         // and cacheScope; the configured server identity is stamped into result _meta.
         result.put("resultType", COMPLETE_RESULT_TYPE);
@@ -1654,7 +1652,7 @@ final class McpRequestDispatcher {
         result.put("ttlMs", config.toolsTtlMs());
         result.put("cacheScope", PRIVATE_CACHE_SCOPE);
         result.set("_meta", meta);
-        ObjectNode response = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode response = NODES.objectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", result);
         JsonNode id = idOf(envelope);
@@ -2038,16 +2036,16 @@ final class McpRequestDispatcher {
      * and the mandatory {@code ttlMs} and {@code cacheScope=private} cache hints.
      */
     private ObjectNode toolsListResponse(JsonObject envelope, ScanResult result) {
-        ArrayNode tools = OUTPUT_ENCODER.createArrayNode();
+        ArrayNode tools = NODES.arrayNode();
         for (McpToolDescriptor descriptor : result.visible()) {
             tools.add(toolNode(descriptor));
         }
-        ObjectNode serverInfo = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode serverInfo = NODES.objectNode();
         serverInfo.put("name", config.serverName());
         serverInfo.put("version", config.serverVersion());
-        ObjectNode meta = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode meta = NODES.objectNode();
         meta.set(SERVER_INFO_META_KEY, serverInfo);
-        ObjectNode result0 = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode result0 = NODES.objectNode();
         result0.put("resultType", COMPLETE_RESULT_TYPE);
         result0.set("tools", tools);
         NextAnchor nextAnchor = result.nextAnchor();
@@ -2060,7 +2058,7 @@ final class McpRequestDispatcher {
         result0.put("ttlMs", config.toolsTtlMs());
         result0.put("cacheScope", PRIVATE_CACHE_SCOPE);
         result0.set("_meta", meta);
-        ObjectNode response = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode response = NODES.objectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", result0);
         JsonNode id = idOf(envelope);
@@ -2070,7 +2068,7 @@ final class McpRequestDispatcher {
 
     /** Builds one {@code Tool} node from a visible descriptor. */
     private static JsonNode toolNode(McpToolDescriptor descriptor) {
-        ObjectNode node = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode node = NODES.objectNode();
         node.put("name", descriptor.name());
         if (descriptor.title() != null) {
             node.put("title", descriptor.title());
@@ -2086,7 +2084,7 @@ final class McpRequestDispatcher {
 
     /** Builds the {@code ToolAnnotations} node from the descriptor's published behavior hints. */
     private static JsonNode annotationsNode(McpToolAnnotations annotations) {
-        ObjectNode node = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode node = NODES.objectNode();
         node.put("readOnlyHint", annotations.readOnlyHint());
         node.put("destructiveHint", annotations.destructiveHint());
         node.put("idempotentHint", annotations.idempotentHint());
@@ -2096,13 +2094,9 @@ final class McpRequestDispatcher {
 
     /** Parses an already-validated canonical schema JSON string into a node for embedding. */
     private static JsonNode parseSchema(String json) {
-        try {
-            return OUTPUT_ENCODER.readTree(json);
-        } catch (IOException impossible) {
-            // The schema strings embedded here were already compiled by McpSchemaRegistry at startup;
-            // a failure here is a programming error, not a wire condition.
-            throw new UncheckedIOException(impossible);
-        }
+        // The schema strings embedded here were already compiled by McpSchemaRegistry at startup;
+        // a failure here is a programming error, not a wire condition.
+        return OUTPUT.decode(json, JsonNode.class);
     }
 
     /**
@@ -2365,9 +2359,9 @@ final class McpRequestDispatcher {
             Set<String> missingCapabilities) {
         ObjectNode response =
                 errorNode(idOf(envelope), MISSING_REQUIRED_CLIENT_CAPABILITY, "Missing required client capability");
-        ObjectNode requiredCapabilities = OUTPUT_ENCODER.createObjectNode();
-        missingCapabilities.forEach(name -> requiredCapabilities.set(name, OUTPUT_ENCODER.createObjectNode()));
-        ObjectNode data = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode requiredCapabilities = NODES.objectNode();
+        missingCapabilities.forEach(name -> requiredCapabilities.set(name, NODES.objectNode()));
+        ObjectNode data = NODES.objectNode();
         data.set("requiredCapabilities", requiredCapabilities);
         ((ObjectNode) response.get("error")).set("data", data);
 
@@ -2769,7 +2763,7 @@ final class McpRequestDispatcher {
      * count would exceed {@code mcp.output.maxBytes} — before a full byte array, let alone a full tree,
      * is ever materialized. The resulting bounded byte array — never {@code value} itself again — is
      * then parsed back into the canonical {@code Map}/{@code List}/scalar shape through {@link
-     * #normalizationDecoder}, never {@link #OUTPUT_ENCODER}: a plain {@code readValue} loses precision
+     * #normalizationDecoder}, never {@link #OUTPUT}: a plain {@code readValue} loses precision
      * relative to {@link #encodeCapped}'s own {@code WRITE_BIGDECIMAL_AS_PLAIN} encode (see {@link #normalizationDecoder}'s own javadoc for the two ways that showed up on the wire).
      * This still touches
      * {@code value}'s own state (bean getters, {@code toString}, custom serializers) exactly once: the
@@ -3050,7 +3044,7 @@ final class McpRequestDispatcher {
      * that only read {@code content}. When the handler contributed no text of its own ({@code
      * result.textContent()} is empty) and structured content exists, this method appends exactly one
      * synthesized text item: the canonical JSON rendering of {@code normalizedStructuredContent},
-     * produced through the very same {@link #OUTPUT_ENCODER} instance and configuration {@code
+     * produced through the very same {@link #OUTPUT} instance and configuration {@code
      * putPOJO}'s deferred serialization below uses for the {@code structuredContent} member. Reusing
      * the identical encoder against the identical already-normalized value — never {@code
      * result.structuredContent()}, the raw application object — is what keeps the duplicated text
@@ -3063,22 +3057,22 @@ final class McpRequestDispatcher {
      */
     private ObjectNode toolCallResponse(
             JsonObject envelope, McpToolResult<?> result, @Nullable Object normalizedStructuredContent) {
-        ArrayNode content = OUTPUT_ENCODER.createArrayNode();
+        ArrayNode content = NODES.arrayNode();
         for (McpContent item : result.content()) {
             content.add(contentNode(item));
         }
         if (result.textContent().isEmpty() && normalizedStructuredContent != null) {
-            ObjectNode item = OUTPUT_ENCODER.createObjectNode();
+            ObjectNode item = NODES.objectNode();
             item.put("type", "text");
             item.put("text", canonicalStructuredText(normalizedStructuredContent));
             content.add(item);
         }
-        ObjectNode serverInfo = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode serverInfo = NODES.objectNode();
         serverInfo.put("name", config.serverName());
         serverInfo.put("version", config.serverVersion());
-        ObjectNode meta = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode meta = NODES.objectNode();
         meta.set(SERVER_INFO_META_KEY, serverInfo);
-        ObjectNode toolResult = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode toolResult = NODES.objectNode();
         toolResult.put("resultType", COMPLETE_RESULT_TYPE);
         toolResult.set("content", content);
         toolResult.put("isError", result.isError());
@@ -3086,7 +3080,7 @@ final class McpRequestDispatcher {
             toolResult.putPOJO("structuredContent", normalizedStructuredContent);
         }
         toolResult.set("_meta", meta);
-        ObjectNode response = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode response = NODES.objectNode();
         response.put("jsonrpc", "2.0");
         response.set("result", toolResult);
         JsonNode id = idOf(envelope);
@@ -3095,7 +3089,7 @@ final class McpRequestDispatcher {
     }
 
     private static ObjectNode contentNode(McpContent content) {
-        ObjectNode node = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode node = NODES.objectNode();
         switch (content) {
             case McpContent.Text text -> {
                 node.put("type", "text");
@@ -3121,7 +3115,7 @@ final class McpRequestDispatcher {
             }
             case McpContent.EmbeddedResource embedded -> {
                 node.put("type", "resource");
-                ObjectNode resource = OUTPUT_ENCODER.createObjectNode();
+                ObjectNode resource = NODES.objectNode();
                 McpContent.Resource value = embedded.resource();
                 resource.put("uri", value.uri());
                 if (value.mimeType() != null) resource.put("mimeType", value.mimeType());
@@ -3137,7 +3131,7 @@ final class McpRequestDispatcher {
 
     /**
      * Renders {@code normalizedStructuredContent} as canonical JSON text for {@link
-     * #toolCallResponse}'s duplicated text item, through the exact same {@link #OUTPUT_ENCODER}
+     * #toolCallResponse}'s duplicated text item, through the exact same {@link #OUTPUT}
      * instance {@code putPOJO}'s deferred {@code structuredContent} serialization uses — so the two
      * representations of the same already-normalized value can never diverge in spelling.
      *
@@ -3145,15 +3139,7 @@ final class McpRequestDispatcher {
      * @return the canonical JSON serialization of {@code normalizedStructuredContent}
      */
     private static String canonicalStructuredText(Object normalizedStructuredContent) {
-        try {
-            return OUTPUT_ENCODER.writeValueAsString(normalizedStructuredContent);
-        } catch (IOException encodeFailure) {
-            // Re-serializing an already-normalized Map/List/scalar value this exact encoder just wrote
-            // once as structuredContent cannot fail on I/O or type coercion; a failure here is a
-            // programming error, not a wire condition — mirrors normalizeStructuredContent's own
-            // IOException-to-UncheckedIOException conversion.
-            throw new UncheckedIOException(encodeFailure);
-        }
+        return OUTPUT.encodeToString(normalizedStructuredContent);
     }
 
     /**
@@ -4059,10 +4045,10 @@ final class McpRequestDispatcher {
     }
 
     private static ObjectNode errorNode(@Nullable JsonNode id, int code, String message, @Nullable JsonNode data) {
-        ObjectNode response = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode response = NODES.objectNode();
         response.put("jsonrpc", "2.0");
         response.set("id", id != null ? id : NullNode.getInstance());
-        ObjectNode error = OUTPUT_ENCODER.createObjectNode();
+        ObjectNode error = NODES.objectNode();
         error.put("code", code);
         error.put("message", message);
         if (data != null) {
@@ -4140,7 +4126,11 @@ final class McpRequestDispatcher {
     }
 
     private byte[] encodeCapped(Object value, int maxBytes) {
-        return encodeCapped(value, NEUTRAL_OUTPUT_WRITER, maxBytes);
+        CappedOutputStream out = new CappedOutputStream(maxBytes);
+        // A cap trip surfaces here as the bare OutputCapExceededException; any other failure is a
+        // JsonCodecException for a genuine serialization problem.
+        OUTPUT.encodeTo(value, out);
+        return out.toByteArray();
     }
 
     /** Encodes through the selected writer while the dispatcher-owned sink enforces the byte cap. */
