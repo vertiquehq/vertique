@@ -837,9 +837,9 @@ final class McpToolModelValidator {
      * assignable to {@code Collection} or {@code Map}. The JSON profile binds such a type to the declared class, so it
      * is described like the interface it implements, through its type arguments.
      *
-     * <p>An abstract type ({@code BlockingQueue<T>}, {@code EnumSet<E>}) is excluded because the profile has no
-     * implementation to construct for it, and a type with no type arguments of its own ({@code Properties}) because
-     * its content type is not declared.
+     * <p>An abstract type ({@code BlockingQueue<T>}, {@code EnumSet<E>}) is excluded: whether the profile can
+     * construct one depends on the type, so only the listed interfaces are accepted. A type with no type arguments of
+     * its own ({@code Properties}) is excluded because its content type is not declared.
      *
      * @param declared the declared type to inspect
      * @return {@code true} when the type is a concrete collection or map class

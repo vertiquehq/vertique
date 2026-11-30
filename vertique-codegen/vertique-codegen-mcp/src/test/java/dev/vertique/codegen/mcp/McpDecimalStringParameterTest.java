@@ -145,7 +145,7 @@ class McpDecimalStringParameterTest {
                 .isGreaterThanOrEqualTo(1);
     }
 
-    // --- AC-015: parameters ---
+    // --- Parameters ---
 
     @Test
     @DisplayName("a scalar and a List parameter carry the annotation and an unannotated BigDecimal does not")
@@ -247,7 +247,7 @@ class McpDecimalStringParameterTest {
         assertThat(errorsNaming(methodLevel, "describe")).isGreaterThanOrEqualTo(1);
     }
 
-    // --- AC-016: methods ---
+    // --- Methods ---
 
     static Stream<String> methodResultTypes() {
         return Stream.of("BigDecimal", "List<BigDecimal>", "String");

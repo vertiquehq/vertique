@@ -284,9 +284,9 @@ is mounted.
 
 ### Collection and map types
 
-A parameter or result may be any of these collection and map types, described through its type
-arguments as a JSON array of the element schema or a JSON object whose `additionalProperties` is the
-value schema:
+A parameter or result may be any of these collection and map types. In the input schema a collection
+is a JSON array of its element schema and a map is a JSON object whose `additionalProperties` is the
+value schema; in the output schema each publishes the same schema as its interface form:
 
 - the interfaces `Iterable`, `Collection`, `List`, `Set`, `SortedSet`, `NavigableSet`, `Queue`,
   `Deque`, `Map`, `SortedMap` and `NavigableMap`, which the tool's JSON profile binds to a default
@@ -296,11 +296,13 @@ value schema:
   `EnumMap<K, V>`, which the profile binds to the declared class.
 
 The element, key and value types must themselves be representable, so `ArrayList<InputStream>` is
-still rejected. Other platform collection and map types stay a compile error naming the type: an
-abstract type the profile cannot construct, such as `BlockingQueue<T>`, `EnumSet<E>` or
-`AbstractList<T>`, and a type with no type arguments of its own, such as `Properties`. An `EnumMap`
-argument whose key is not a constant of the enum fails materialization and is rejected as invalid tool
-arguments.
+still rejected. Other platform collection and map types stay a compile error naming the type: any
+other abstract type or interface, such as `BlockingQueue<T>`, `EnumSet<E>` or `AbstractList<T>`, and a
+type with no type arguments of its own, such as `Properties`. An `EnumMap` argument whose key is not a
+constant of the enum fails materialization and is rejected as invalid tool arguments. A sorted or
+priority container (`TreeSet`, `TreeMap`, `PriorityQueue`, and the `SortedSet`/`SortedMap` interfaces)
+needs `Comparable` elements or keys; with any other element type every non-empty argument fails
+materialization the same way.
 
 ---
 

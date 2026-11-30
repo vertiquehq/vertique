@@ -41,6 +41,7 @@ import io.vertx.ext.web.client.HttpRequest;
 import io.vertx.ext.web.client.HttpResponse;
 import io.vertx.ext.web.client.WebClient;
 import java.lang.reflect.Constructor;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,8 +59,8 @@ import org.junit.jupiter.api.Timeout;
  * Proves a generated tool whose parameters are concrete collection and map types ({@code ArrayList}, {@code
  * LinkedHashSet}, {@code Deque}, {@code TreeMap}, {@code EnumMap}): the published input schema describes each like its
  * interface form, the tool's JSON profile binds each argument to the declared class, an unknown enum map key is
- * rejected as invalid tool arguments, and a concrete map result publishes an object output schema and structured
- * content. The tools are produced by the real annotation processor from a real {@code @McpTool} source, as in
+ * rejected as invalid tool arguments, and concrete map results publish the same output schema as a {@code Map} result
+ * and return their structured content. The tools are produced by the real annotation processor from a real {@code @McpTool} source, as in
  * {@link McpGeneratedHelloToolIT}.
  */
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -107,42 +108,32 @@ class McpGeneratedConcreteContainerToolIT {
     @Test
     @DisplayName("shouldDescribeEachConcreteContainerLikeItsInterfaceForm")
     void shouldDescribeEachConcreteContainerLikeItsInterfaceForm() throws Exception {
-        // Given a running server whose generated tool takes concrete collection and map parameters
+        // Given a running server publishing a tool with concrete container parameters and a twin tool declaring the
+        // matching interface forms (List, Set, Collection, Map) under the same names
         // When tools/list is read
         HttpResponse<Buffer> list = await(post("tools/list", "tools/list").sendBuffer(listBody()));
 
-        // Then each collection is an array of its element schema and each map an object of its value schema
+        // Then every concrete parameter's schema equals its interface twin's, and the twins are the expected shapes
         assertThat(list.statusCode()).isEqualTo(200);
-        JsonObject properties = tool(list, ContainerFixture.DESCRIBE_TOOL)
+        JsonObject concrete = tool(list, ContainerFixture.DESCRIBE_TOOL)
+                .getJsonObject("inputSchema")
+                .getJsonObject("properties");
+        JsonObject twins = tool(list, ContainerFixture.TWINS_TOOL)
                 .getJsonObject("inputSchema")
                 .getJsonObject("properties");
         SoftAssertions softly = new SoftAssertions();
-        for (Map.Entry<String, String> collection :
-                Map.of("tags", "string", "ids", "integer", "steps", "string").entrySet()) {
-            JsonObject schema = properties.getJsonObject(collection.getKey());
-            softly.assertThat(schema.getString("type"))
-                    .as("%s type", collection.getKey())
-                    .isEqualTo("array");
-            softly.assertThat(schema.getJsonObject("items").getString("type"))
-                    .as("%s items type", collection.getKey())
-                    .isEqualTo(collection.getValue());
+        for (String name : List.of("tags", "ids", "steps", "scores", "labels", "prices")) {
+            softly.assertThat(concrete.getJsonObject(name))
+                    .as("%s schema", name)
+                    .isEqualTo(twins.getJsonObject(name));
         }
-        for (Map.Entry<String, String> map :
-                Map.of("scores", "integer", "labels", "string").entrySet()) {
-            JsonObject schema = properties.getJsonObject(map.getKey());
-            softly.assertThat(schema.getString("type"))
-                    .as("%s type", map.getKey())
-                    .isEqualTo("object");
-            softly.assertThat(schema.getJsonObject("additionalProperties"))
-                    .as("%s additionalProperties", map.getKey())
-                    .isNotNull();
-            if (schema.getJsonObject("additionalProperties") != null) {
-                softly.assertThat(schema.getJsonObject("additionalProperties").getString("type"))
-                        .as("%s additionalProperties type", map.getKey())
-                        .isEqualTo(map.getValue());
-            }
-        }
-        JsonObject priceItems = properties.getJsonObject("prices").getJsonObject("items");
+        softly.assertThat(withoutDescription(concrete, "tags"))
+                .isEqualTo(new JsonObject("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"));
+        softly.assertThat(withoutDescription(concrete, "scores"))
+                .isEqualTo(new JsonObject("{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}}"));
+        softly.assertThat(withoutDescription(concrete, "labels"))
+                .isEqualTo(new JsonObject("{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}"));
+        JsonObject priceItems = concrete.getJsonObject("prices").getJsonObject("items");
         softly.assertThat(priceItems.getString("type")).as("prices items type").isEqualTo("string");
         softly.assertThat(priceItems.getString("format"))
                 .as("prices items format")
@@ -190,23 +181,32 @@ class McpGeneratedConcreteContainerToolIT {
     }
 
     @Test
-    @DisplayName("shouldPublishAndReturnAConcreteMapResult")
-    void shouldPublishAndReturnAConcreteMapResult() throws Exception {
-        // Given a running server whose second generated tool returns a TreeMap
-        // When tools/list is read and the tool is called
+    @DisplayName("shouldPublishAndReturnConcreteMapResults")
+    void shouldPublishAndReturnConcreteMapResults() throws Exception {
+        // Given a running server whose tools return a TreeMap, an EnumMap, and (the twin) a Map
+        // When tools/list is read and the TreeMap and EnumMap tools are called
         HttpResponse<Buffer> list = await(post("tools/list", "tools/list").sendBuffer(listBody()));
-        HttpResponse<Buffer> call = await(post("tools/call", ContainerFixture.TALLY_TOOL)
+        HttpResponse<Buffer> tally = await(post("tools/call", ContainerFixture.TALLY_TOOL)
                 .sendBuffer(callBody(ContainerFixture.TALLY_TOOL, "{\"words\":[\"b\",\"a\",\"b\"]}")));
+        HttpResponse<Buffer> levels = await(post("tools/call", ContainerFixture.LEVELS_TOOL)
+                .sendBuffer(callBody(ContainerFixture.LEVELS_TOOL, "{\"seen\":[\"HIGH\",\"LOW\",\"HIGH\"]}")));
 
-        // Then the output schema is an object and the structured content is the tallied map
-        assertThat(tool(list, ContainerFixture.TALLY_TOOL)
-                        .getJsonObject("outputSchema")
-                        .getString("type"))
-                .isEqualTo("object");
+        // Then both output schemas equal the Map twin's object schema and each call returns its map
+        JsonObject mapOutput = tool(list, ContainerFixture.TWINS_TOOL).getJsonObject("outputSchema");
+        assertThat(mapOutput.getString("type")).isEqualTo("object");
+        assertThat(tool(list, ContainerFixture.TALLY_TOOL).getJsonObject("outputSchema"))
+                .isEqualTo(mapOutput);
+        assertThat(tool(list, ContainerFixture.LEVELS_TOOL).getJsonObject("outputSchema"))
+                .isEqualTo(mapOutput);
+        assertStructuredContent(tally, Map.of("a", 1, "b", 2));
+        assertStructuredContent(levels, Map.of("LOW", 1, "HIGH", 2));
+    }
+
+    private static void assertStructuredContent(HttpResponse<Buffer> call, Map<String, Object> expected) {
         assertThat(call.statusCode()).isEqualTo(200);
         JsonObject result = sseResult(call.bodyAsString());
         assertThat(result.getBoolean("isError")).as(result.encode()).isFalse();
-        assertThat(result.getJsonObject("structuredContent").getMap()).isEqualTo(Map.of("a", 1, "b", 2));
+        assertThat(result.getJsonObject("structuredContent").getMap()).isEqualTo(expected);
     }
 
     // --- Wire helpers ---
@@ -228,6 +228,12 @@ class McpGeneratedConcreteContainerToolIT {
             }
         }
         throw new AssertionError("tools/list does not publish " + name + ": " + tools);
+    }
+
+    private static JsonObject withoutDescription(JsonObject properties, String name) {
+        JsonObject schema = properties.getJsonObject(name).copy();
+        schema.remove("description");
+        return schema;
     }
 
     private static Buffer listBody() {
@@ -275,10 +281,14 @@ class McpGeneratedConcreteContainerToolIT {
         static final String TOOL_PACKAGE = "com.example.containers";
         static final String DESCRIBE_TOOL = "containers.describe";
         static final String TALLY_TOOL = "containers.tally";
+        static final String LEVELS_TOOL = "containers.levels";
+        static final String TWINS_TOOL = "containers.twins";
         static final String TOOLS_SOURCE_FQN = TOOL_PACKAGE + ".ContainerTools";
         static final String LEVEL_SOURCE_FQN = TOOL_PACKAGE + ".Level";
         static final String DESCRIBE_INVOKER_FQN = TOOL_PACKAGE + ".ContainerTools_describe_McpToolInvoker";
         static final String TALLY_INVOKER_FQN = TOOL_PACKAGE + ".ContainerTools_tally_McpToolInvoker";
+        static final String LEVELS_INVOKER_FQN = TOOL_PACKAGE + ".ContainerTools_levels_McpToolInvoker";
+        static final String TWINS_INVOKER_FQN = TOOL_PACKAGE + ".ContainerTools_twins_McpToolInvoker";
 
         private static final String SERVER_NAME = "vertique-test";
         private static final String SERVER_VERSION = "1.0";
@@ -310,9 +320,13 @@ class McpGeneratedConcreteContainerToolIT {
                     import jakarta.inject.Inject;
                     import java.math.BigDecimal;
                     import java.util.ArrayList;
+                    import java.util.Collection;
                     import java.util.Deque;
                     import java.util.EnumMap;
                     import java.util.LinkedHashSet;
+                    import java.util.List;
+                    import java.util.Map;
+                    import java.util.Set;
                     import java.util.TreeMap;
 
                     public class ContainerTools {
@@ -347,12 +361,38 @@ class McpGeneratedConcreteContainerToolIT {
                             words.forEach(word -> counts.merge(word, 1, Integer::sum));
                             return Future.succeededFuture(counts);
                         }
+
+                        @McpTool(name = "containers.levels", description = "Counts each level.")
+                        public Future<EnumMap<Level, Integer>> levels(
+                                @McpToolParam(name = "seen", description = "The levels seen.") ArrayList<Level> seen) {
+                            EnumMap<Level, Integer> counts = new EnumMap<>(Level.class);
+                            seen.forEach(level -> counts.merge(level, 1, Integer::sum));
+                            return Future.succeededFuture(counts);
+                        }
+
+                        @McpTool(name = "containers.twins", description = "The interface forms of describe.")
+                        public Future<Map<Level, Integer>> twins(
+                                @McpToolParam(name = "tags", description = "The tags.") List<String> tags,
+                                @McpToolParam(name = "ids", description = "The ids.") Set<Integer> ids,
+                                @McpToolParam(name = "steps", description = "The steps.") Collection<String> steps,
+                                @McpToolParam(name = "scores", description = "The scores.")
+                                Map<String, Integer> scores,
+                                @McpToolParam(name = "labels", description = "The labels.")
+                                Map<Level, String> labels,
+                                @McpToolParam(name = "prices", description = "The prices.")
+                                @DecimalString List<BigDecimal> prices) {
+                            return Future.succeededFuture(Map.of());
+                        }
                     }
                     """);
             this.result = ProcessorTestHarness.run(new McpToolProcessor(), level, source);
             result.assertSuccess();
 
-            Set<McpToolInvoker> invokers = Set.of(loadInvoker(DESCRIBE_INVOKER_FQN), loadInvoker(TALLY_INVOKER_FQN));
+            Set<McpToolInvoker> invokers = Set.of(
+                    loadInvoker(DESCRIBE_INVOKER_FQN),
+                    loadInvoker(TALLY_INVOKER_FQN),
+                    loadInvoker(LEVELS_INVOKER_FQN),
+                    loadInvoker(TWINS_INVOKER_FQN));
 
             McpServerConfig config = McpServerConfig.builder()
                     .enabled(true)
