@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import dev.vertique.core.json.JsonProfileId;
+import jakarta.annotation.Nullable;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.List;
@@ -137,7 +138,7 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
      * The single independent {@link ObjectMapper} backing this profile, built once at construction.
      * It is never the shared Vert.x {@code DatabindCodec.mapper()}.
      */
-    private final ObjectMapper mapper = buildMapper();
+    private final ObjectMapper mapper = buildMapper(null);
 
     /**
      * Builds this profile's mapper: the {@code vertique} defaults, then the strict overlay.
@@ -148,9 +149,11 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
      * {@code vertique-strict} module, last — a later module wins over the serializers and deserializers
      * registered before it, including Vert.x's {@code JsonObject} and {@code JsonArray} deserializers.
      *
+     * @param limits the read limits to apply in place of the inherited operator limits, or {@code null} to keep the
+     *     inherited ones (the numeric token length is lowered to the decimal bound either way)
      * @return a freshly configured, profile-owned {@link ObjectMapper}
      */
-    private static ObjectMapper buildMapper() {
+    static ObjectMapper buildMapper(@Nullable JsonReadLimits limits) {
         // Every generator of this mapper refuses non-finite numbers and oversized decimals, from any position.
         JsonFactory factory = JsonFactory.builder()
                 .addDecorator(new FiniteGeneratorDecorator())
@@ -167,10 +170,20 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
         m.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
         // Keep the operator's read limits, with the numeric token length lowered to the decimal bound.
         StreamReadConstraints inherited = m.getFactory().streamReadConstraints();
+        StreamReadConstraints.Builder constraints = inherited.rebuild();
+        if (limits != null) {
+            constraints
+                    .maxNestingDepth(limits.maxNestingDepth())
+                    .maxNumberLength(limits.maxNumberLength())
+                    .maxStringLength(limits.maxStringLength())
+                    .maxNameLength(limits.maxNameLength())
+                    .maxDocumentLength(limits.maxDocumentLength())
+                    .maxTokenCount(limits.maxTokenCount());
+        }
+        StreamReadConstraints applied = constraints.build();
         m.getFactory()
-                .setStreamReadConstraints(inherited
-                        .rebuild()
-                        .maxNumberLength(DecimalBound.maxNumberLength(inherited.getMaxNumberLength()))
+                .setStreamReadConstraints(constraints
+                        .maxNumberLength(DecimalBound.maxNumberLength(applied.getMaxNumberLength()))
                         .build());
         // A JSON value binds only to a target of its own JSON type.
         m.configure(MapperFeature.ALLOW_COERCION_OF_SCALARS, false);

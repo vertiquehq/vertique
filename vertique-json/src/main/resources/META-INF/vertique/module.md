@@ -65,7 +65,8 @@ Three profiles are always registered:
 | `vertique-strict` | `vertique` plus the strict overlay | Decimals as exact, bounded plain JSON numbers (typed and untyped); repeated keys rejected; no scalar→`String` coercion; no schema override |
 
 All three ids are **reserved**: an application profile that claims one fails startup. So does the
-retired `vertx` id.
+retired `vertx` id, and so does any id starting with the reserved `vertique-protocol-` prefix, which
+the framework's fixed protocol setups use (see Framework seams).
 
 Each profile's mapper (read with `Jackson2JsonProfileCodec.objectMapper(profile)`) is **one stable instance** — the same reference on every call.
 
@@ -605,6 +606,10 @@ this module never sees the processing engine.
 // The mapper that materializes the body decides the projection.
 JacksonFieldNameResolver resolver = JacksonFieldNameResolver.forMapper(mapper);
 
+// A resolved profile works as well: forProfile(profile) is the projection forMapper returns for that
+// profile's Jackson 2 mapper (it fails with a JsonProfileConfigurationException when there is none).
+JacksonFieldNameResolver.forProfile(profile);
+
 // forRoute(null) means "no profile selected": the process codec's mapper, Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).
 JacksonFieldNameResolver unprofiledRoute = JacksonFieldNameResolver.forRoute(null);
 
@@ -677,7 +682,8 @@ abstract class PaymentsModule {
 ```
 
 The profile must be a `Jackson2JsonProfileCodec` (built by `Jackson2JsonProfiles.of` or a subclass), its
-id must not be `system`, `vertique`, `vertique-strict`, or the retired `vertx`, and its mapper must not
+id must not be `system`, `vertique`, `vertique-strict`, the retired `vertx`, or start with
+`vertique-protocol-`, and its mapper must not
 have Jackson default typing active — the registry rejects each of these at construction, naming the id.
 
 Select it anywhere a profile id is accepted — `@JsonProfile("strict-payments")`, a per-binding config
@@ -695,7 +701,7 @@ All profile validation happens eagerly, when the registry is first constructed. 
 
 | Check | Failure |
 |---|---|
-| Reserved id | An application profile claiming `system`, `vertique`, or `vertique-strict` is rejected. |
+| Reserved id | An application profile claiming `system`, `vertique`, or `vertique-strict`, or an id starting with `vertique-protocol-`, is rejected. |
 | Retired id | An application profile claiming `vertx` is rejected with a message naming the rename to `system`; so is a configured `vertx` id at any tier. |
 | Default typing | An application profile whose mapper has `activateDefaultTyping(...)` active is rejected — every profile binds untrusted input. Annotation-driven `@JsonTypeInfo` stays allowed. |
 | Uniqueness | Two application profiles sharing an id are rejected. |
@@ -755,6 +761,14 @@ sibling framework modules reference them across package boundaries — the REST 
 cache stores resolve mappers through the registry, and the JAX-RS module composes its own
 default-profile validator on top of the validator here. Their Javadoc marks them INTERNAL and they
 sit outside this module's compatibility promise.
+
+Two more types are INTERNAL and public only for sibling framework modules: `ProtocolJsonProfiles` and
+`JsonReadLimits`. `ProtocolJsonProfiles` returns three fixed JSON setups for protocol endpoints
+(`request(JsonReadLimits)`, `output()`, `result(JsonReadLimits)`) under the reserved ids
+`vertique-protocol-request`, `vertique-protocol-output` and `vertique-protocol-result`. They register
+nothing, no registry lists them and no process codec reaches them. `JsonReadLimits` carries the six read
+limits (nesting depth, number length, string length, name length, document length, token count), each
+required to be positive. Both sit outside this module's compatibility promise.
 
 One more type is INTERNAL and sits outside this module's compatibility promise; it is public only
 because sibling framework modules (`vertique-rest-jaxrs`, `vertique-workflow-engine`) use it.

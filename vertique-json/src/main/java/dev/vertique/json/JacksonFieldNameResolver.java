@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.util.NameTransformer;
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.input.InputFieldNameResolver;
 import dev.vertique.core.input.InputFieldNameResolver.PromotedField;
+import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.VertiqueJson;
 import jakarta.annotation.Nullable;
 import java.util.ArrayList;
@@ -160,6 +161,19 @@ public final class JacksonFieldNameResolver implements InputFieldNameResolver {
      */
     public static JacksonFieldNameResolver forMapper(ObjectMapper mapper) {
         return new JacksonFieldNameResolver(mapper);
+    }
+
+    /**
+     * Creates a resolver projecting against the mapper behind {@code profile}; the same projection
+     * {@link #forMapper(ObjectMapper)} returns for that mapper.
+     *
+     * @param profile the profile whose mapper materializes the bodies this resolver serves; must not be
+     *                {@code null} and must have a Jackson 2 mapper
+     * @return a resolver for the profile's mapper; never {@code null}
+     * @throws dev.vertique.core.json.JsonProfileConfigurationException if {@code profile} has no Jackson 2 mapper
+     */
+    public static InputFieldNameResolver forProfile(JsonProfileCodec profile) {
+        return forMapper(Jackson2JsonProfileCodec.objectMapper(profile));
     }
 
     /**
