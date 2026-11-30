@@ -14,6 +14,7 @@ import dev.vertique.mcp.tool.McpToolResult;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.annotation.Nullable;
+import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -187,13 +188,15 @@ final class McpResponseWriter {
      * rendering of {@code normalizedStructuredContent}, produced through the same output setup that
      * writes the {@code structuredContent} member, so the duplicated text is byte-for-byte reproducible
      * from the embedded value. A handler-supplied explicit text alongside structured content is left
-     * exactly as authored. The appended item is ordinary content of the envelope, so it is bounded by
-     * the envelope's capped encode like every other byte of the response.
+     * exactly as authored. The value is first encoded through the capped stream at the SSE payload cap, so
+     * an over-cap value is refused before the text is rendered; the appended item is then ordinary content of
+     * the envelope, bounded by its capped encode like every other byte of the response.
      *
      * @param id the request id to echo, or {@code null}
      * @param result the tool result whose content items and error flag are written
      * @param normalizedStructuredContent the normalized structured value, or {@code null}
      * @return the JSON-RPC response
+     * @throws OutputCapExceededException when the structured value alone exceeds the SSE payload cap
      */
     JsonObject toolCallResponse(
             @Nullable Object id, McpToolResult<?> result, @Nullable Object normalizedStructuredContent) {
@@ -204,6 +207,9 @@ final class McpResponseWriter {
         if (result.textContent().isEmpty() && normalizedStructuredContent != null) {
             JsonObject item = new JsonObject();
             item.put("type", "text");
+            // The envelope embeds the value in full, so a value over the payload cap can never fit: refuse it
+            // by counting its bytes against the cap before the unbounded character rendering is allocated.
+            requireWithinCap(normalizedStructuredContent, ssePayloadMaxBytes());
             item.put("text", canonicalStructuredText(normalizedStructuredContent));
             content.add(item);
         }
@@ -267,8 +273,8 @@ final class McpResponseWriter {
      *
      * <p>The text is rendered as characters, not through the byte stream: the byte generator escapes a
      * supplementary character as a surrogate pair, which embedded in the text would arrive at the client
-     * as literal escape sequences. Its size needs no separate bound, because the envelope that embeds
-     * it is encoded through the capped stream.
+     * as literal escape sequences. The caller bounds the value first: the character rendering is never
+     * longer than the capped byte rendering of the same value.
      */
     private static String canonicalStructuredText(Object normalizedStructuredContent) {
         return OUTPUT.encodeToString(normalizedStructuredContent);
@@ -552,6 +558,39 @@ final class McpResponseWriter {
         System.arraycopy(jsonPayload, 0, framed, SSE_PREFIX.length, jsonPayload.length);
         System.arraycopy(SSE_SUFFIX, 0, framed, SSE_PREFIX.length + jsonPayload.length, SSE_SUFFIX.length);
         return framed;
+    }
+
+    /** Refuses {@code value} when its output-setup bytes would exceed {@code maxBytes}. */
+    private static void requireWithinCap(Object value, int maxBytes) {
+        // Counts without keeping the bytes; a cap trip surfaces as the bare OutputCapExceededException.
+        OUTPUT.encodeTo(value, new CountingCapStream(maxBytes));
+    }
+
+    /** Counts written bytes and aborts the moment the count would exceed the cap; stores nothing. */
+    private static final class CountingCapStream extends OutputStream {
+        private final int cap;
+        private long count;
+
+        CountingCapStream(int cap) {
+            this.cap = cap;
+        }
+
+        @Override
+        public void write(int b) {
+            add(1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            add(len);
+        }
+
+        private void add(int len) {
+            if (count + len > cap) {
+                throw new OutputCapExceededException();
+            }
+            count += len;
+        }
     }
 
     /**

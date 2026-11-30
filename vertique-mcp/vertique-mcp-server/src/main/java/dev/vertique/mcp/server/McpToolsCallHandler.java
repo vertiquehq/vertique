@@ -22,6 +22,7 @@ import static dev.vertique.mcp.server.McpRequestDispatcher.write;
 import static dev.vertique.mcp.server.McpRequestDispatcher.writeSse;
 import static dev.vertique.mcp.server.McpTerminalEvents.correlationOf;
 
+import dev.vertique.core.json.JsonCodecException;
 import dev.vertique.mcp.interceptor.McpRequestContext;
 import dev.vertique.mcp.interceptor.McpToolInterceptor;
 import dev.vertique.mcp.interceptor.McpToolInvocationContext;
@@ -498,11 +499,13 @@ final class McpToolsCallHandler {
                     Future<McpToolResult<?>> result;
                     try {
                         result = prepared.invoke();
-                    } catch (RuntimeException | StackOverflowError invokeFailure) {
+                    } catch (Throwable invokeFailure) {
                         // prepared.invoke() is the generated call directly into the application's own tool
-                        // handler — the most direct lifecycle callback on this whole path. Catching
-                        // StackOverflowError here, not just RuntimeException, prevents a recursing handler from
-                        // stranding the request, exactly like the invocation and terminal-write callbacks below.
+                        // handler — the most direct lifecycle callback on this whole path. Every throwable is
+                        // settled exactly like a failed future (an Error, a sneaky checked exception, a
+                        // recursing handler's StackOverflowError); the failure handling itself leaves a
+                        // VirtualMachineError untranslated, so it answers the internal fallback. Nothing may
+                        // strand the request without a response.
                         answerInvocationFailure(
                                 context, envelope, security, toolName, invoker, coordinator, invokeFailure);
                         return;
@@ -890,6 +893,11 @@ final class McpToolsCallHandler {
                     responseWriter.toolCallResponse(idOf(envelope), result, normalizedStructuredContent));
         } catch (OutputCapExceededException overCap) {
             writeSseFallback(context, envelope, security, toolName, overCap, McpErrorType.SERIALIZATION);
+            return;
+        } catch (JsonCodecException refused) {
+            // A value the canonical writer refuses (a decimal beyond the plain-form scale) is a
+            // serialization failure, exactly like an over-cap value.
+            writeSseFallback(context, envelope, security, toolName, refused, McpErrorType.SERIALIZATION);
             return;
         }
         McpRequestTerminalEvent terminal = toolResultTerminal(context, security, toolName, result, errorType);

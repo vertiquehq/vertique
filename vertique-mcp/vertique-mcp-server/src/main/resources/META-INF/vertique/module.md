@@ -870,7 +870,8 @@ appears as a `toolOutput()`: it is rejected before the output is armed and befor
 byte is produced, settling as a bounded internal error (`McpErrorType.OUTPUT_VALIDATION`, JSON-RPC
 `-32603`) through the same non-leaking degrade-to-id-less shape used elsewhere for a serialization or
 handler failure — carrying no schema keyword, property, or value detail. Serialization and reparse
-failures — byte or token exhaustion, a cyclic value, a non-finite number the profile refuses, or normalization recursion — use
+failures — byte or token exhaustion, a cyclic value, a non-finite number the profile refuses, normalization recursion, or a
+decimal the fixed output writer refuses (a scale beyond its plain form) — use
 the bounded internal wire response and terminal type `McpErrorType.SERIALIZATION`. Output-schema
 failure remains `McpErrorType.OUTPUT_VALIDATION`; a failure of any other downstream step after
 normalization remains `McpErrorType.INTERNAL`. Every path settles rather than stranding the request with no response,
@@ -1653,8 +1654,9 @@ static McpExceptionMapperCustomizer outOfStock() {
 }
 ```
 
-**What is translated.** Only a failed invocation: `McpPreparedToolCall#invoke()` throwing a
-`RuntimeException`, or the future it returned failing. The translator for the failure's own class or
+**What is translated.** Only a failed invocation: `McpPreparedToolCall#invoke()` throwing anything (a
+`RuntimeException`, an `Error`, a checked exception thrown without a declaration), or the future it returned
+failing. The translator for the failure's own class or
 its nearest registered superclass runs once, with the tool name as context; causes are never matched.
 A `VirtualMachineError`, such as a `StackOverflowError` the handler throws, is caught and answered as
 the internal error, but never translated and never answered as a tool error.
@@ -1682,7 +1684,7 @@ beside the rate-limit and resilience exceptions of the
 | `null` future or `null` result | no | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
 | Normalization failure, including structured output over `mcp.outputMaxBytes` | no | `500`, `-32603` `Internal error` | `FAILED` / `SERIALIZATION` |
 | Structured output that fails the output schema | no | `500`, `-32603` `Internal error` | `FAILED` / `OUTPUT_VALIDATION` |
-| Failure after normalization, including one while settling a translated result | no | the handler-failure mapping; an `McpToolErrorException` here is internal | per that mapping |
+| Failure after normalization, including one while settling a translated result | no | the handler-failure mapping (an output-writer refusal or cap trip is `SERIALIZATION`); an `McpToolErrorException` here is internal | per that mapping |
 
 A translated error result takes the handler-result path exactly. A message form answers
 `McpToolResult.error(message)`; a result form answers the result it was built from, with its content

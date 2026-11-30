@@ -189,6 +189,53 @@ class McpToolFailureTranslationTest {
         }
 
         @Test
+        @DisplayName("a synchronously thrown AssertionError is translated like a failed future")
+        void shouldTranslateASynchronouslyThrownAssertionError() throws Exception {
+            // Given a handler whose invoke() throws an Error that is not a VirtualMachineError, and a translator for it
+            // When it is called (the call fails if no answer arrives within the fixture's bound)
+            Exchange translated = call(scenario(
+                    ScriptedTool.throwing(new AssertionError("secret sku 77")),
+                    customizer(mapper -> mapper.on(AssertionError.class, e -> new McpToolErrorException("Failed")))));
+
+            // Then the answer is the translated tool error with one HANDLER terminal, and the detail stays out
+            assertTextToolError(translated, "Failed");
+            assertThat(new String(translated.body(), UTF_8)).doesNotContain("secret sku 77");
+            assertSameAnswer(translated, call(scenario(ScriptedTool.returning(McpToolResult.error("Failed")))));
+        }
+
+        @Test
+        @DisplayName("a synchronously thrown checked exception is translated like a failed future")
+        void shouldTranslateASynchronouslyThrownCheckedException() throws Exception {
+            // Given a handler whose invoke() throws a checked IOException, and a translator for Throwable
+            // When it is called
+            Exchange translated = call(scenario(
+                    ScriptedTool.throwing(new java.io.IOException("secret sku 77")),
+                    customizer(mapper -> mapper.on(Throwable.class, e -> new McpToolErrorException("Failed")))));
+
+            // Then the answer is the translated tool error
+            assertTextToolError(translated, "Failed");
+            assertThat(new String(translated.body(), UTF_8)).doesNotContain("secret sku 77");
+        }
+
+        @Test
+        @DisplayName("a synchronously thrown InternalError answers the internal error without translation")
+        void shouldAnswerInternalErrorForASynchronouslyThrownVirtualMachineError() throws Exception {
+            // Given a handler whose invoke() throws a VirtualMachineError, and translators that would accept it
+            CountingTranslator translator = new CountingTranslator("translated");
+
+            // When it is called
+            Exchange exchange = call(
+                    scenario(ScriptedTool.throwing(new InternalError("handler fault")), customizer(mapper -> mapper.on(
+                                    Throwable.class, translator)
+                            .on(InternalError.class, translator::translate))));
+
+            // Then the answer is the 500 internal error with exactly one terminal event, and no translator ran
+            assertInternalError(exchange);
+            assertThat(exchange.terminals()).hasSize(1);
+            assertThat(translator.invocations).as("translator invocations").hasValue(0);
+        }
+
+        @Test
         @DisplayName("a failed invocation future with the same exception answers the same tool error")
         void shouldAnswerToolErrorForFailedInvocationFuture() throws Exception {
             Exchange translated = call(scenario(

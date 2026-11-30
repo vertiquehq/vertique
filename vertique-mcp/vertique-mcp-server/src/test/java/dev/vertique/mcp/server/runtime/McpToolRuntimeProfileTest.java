@@ -277,6 +277,22 @@ class McpToolRuntimeProfileTest {
             assertThat(terminal().errorType()).hasToString("SERIALIZATION");
         }
 
+        @Test
+        @DisplayName("a decimal beyond the plain-form scale answers the serialization failure under vertique")
+        void shouldAnswerTheSerializationFailureForADecimalBeyondThePlainFormScale() throws Exception {
+            // Given a vertique tool returning 1E+10000 in an untyped value
+            start(Profile.VERTIQUE);
+
+            // When it is called
+            Exchange exchange = call(Profile.VERTIQUE.reply(), "{\"shape\":\"huge-exponent\"}");
+
+            // Then the answer is the bounded serialization failure, not an internal one
+            assertThat(exchange.status()).isEqualTo(500);
+            assertThat(exchange.message().at("/error/code").intValue()).isEqualTo(-32603);
+            assertThat(exchange.body().length()).isLessThan(1_024);
+            assertThat(terminal().errorType()).hasToString("SERIALIZATION");
+        }
+
         @ParameterizedTest(name = "{0}")
         @MethodSource("dev.vertique.mcp.server.runtime.McpToolRuntimeProfileTest#profiles")
         @DisplayName("a result over mcp.outputMaxTokens answers the serialization failure, one under it goes through")
@@ -1008,6 +1024,7 @@ class McpToolRuntimeProfileTest {
                             case "infinity-double" -> new Reply(shape, Double.POSITIVE_INFINITY, "finite", amount);
                             case "nan-untyped" -> new Reply(shape, 0.5, Double.NaN, amount);
                             case "infinity-untyped" -> new Reply(shape, 0.5, Double.POSITIVE_INFINITY, amount);
+                            case "huge-exponent" -> new Reply(shape, 0.5, new BigDecimal("1E+10000"), amount);
                             case "long-text" -> new Reply(shape, 0.5, "x".repeat(n), amount);
                             case "many-tokens" -> new Reply(shape, 0.5, Collections.nCopies(n, 0), amount);
                             default -> throw new IllegalArgumentException("unknown shape");
