@@ -207,8 +207,7 @@ public final class McpToolProcessor extends AbstractProcessor {
         DecimalStringShapes shapes = new DecimalStringShapes(ctx.types());
         boolean valid = true;
         for (McpToolParameterModel parameter : model.parameters()) {
-            if (parameter.schemaMember()
-                    && AnnotationMirrors.isPresent(parameter.element(), DecimalStringShapes.DECIMAL_STRING)
+            if (AnnotationMirrors.isPresent(parameter.element(), DecimalStringShapes.DECIMAL_STRING)
                     && !shapes.isSupported(parameter.type())) {
                 ctx.diagnostics()
                         .error(

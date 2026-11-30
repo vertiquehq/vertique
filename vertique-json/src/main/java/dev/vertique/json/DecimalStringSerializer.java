@@ -3,6 +3,8 @@
 
 package dev.vertique.json;
 
+import com.fasterxml.jackson.annotation.JsonAnyGetter;
+import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.BeanProperty;
 import com.fasterxml.jackson.databind.JavaType;
@@ -68,6 +70,10 @@ public final class DecimalStringSerializer extends JsonSerializer<Object> implem
             return "@DecimalString needs a property to annotate";
         }
         JavaType type = property.getType();
+        String anyRejection = anyMemberRejection(property);
+        if (anyRejection != null) {
+            return anyRejection;
+        }
         if (supported(type) && !hasWildcard(property.getMember())) {
             return null;
         }
@@ -96,6 +102,39 @@ public final class DecimalStringSerializer extends JsonSerializer<Object> implem
         // The element type must come from the declared type's own type arguments, not from a subclass's supertype.
         int bindings = type.containedTypeCount();
         return container && bindings > 0 && type.containedType(bindings - 1).hasRawClass(BigDecimal.class);
+    }
+
+    /**
+     * Returns the failure message when {@code property} is an any-getter or any-setter member, otherwise
+     * {@code null}; shared with {@link DecimalStringValueDeserializer}. The message names the property and quotes
+     * no value.
+     */
+    static String anyMemberRejection(BeanProperty property) {
+        if (property == null || !isAnyMember(property.getMember())) {
+            return null;
+        }
+        return "@DecimalString on property '" + property.getName()
+                + "' is not supported on a @JsonAnyGetter or @JsonAnySetter member";
+    }
+
+    /** An any-getter or any-setter has no property of its own to render as a string. */
+    private static boolean isAnyMember(AnnotatedMember member) {
+        if (member == null) {
+            return false;
+        }
+        if (carriesEnabledAnyAnnotation(member)) {
+            return true;
+        }
+        return member instanceof AnnotatedParameter parameter
+                && parameter.getOwner() instanceof AnnotatedMember owner
+                && carriesEnabledAnyAnnotation(owner);
+    }
+
+    /** {@code enabled = false} turns an any-getter or any-setter back into an ordinary property. */
+    private static boolean carriesEnabledAnyAnnotation(AnnotatedMember member) {
+        JsonAnyGetter getter = member.getAnnotation(JsonAnyGetter.class);
+        JsonAnySetter setter = member.getAnnotation(JsonAnySetter.class);
+        return (getter != null && getter.enabled()) || (setter != null && setter.enabled());
     }
 
     /** Jackson resolves a wildcard to its bound, so the declared member is checked for one. */

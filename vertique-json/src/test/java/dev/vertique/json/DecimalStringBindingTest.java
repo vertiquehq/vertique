@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.annotation.JsonAnyGetter;
+import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonMappingException;
@@ -27,7 +29,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -440,6 +444,111 @@ class DecimalStringBindingTest {
         }
     }
 
+    // --- An any-getter or any-setter is not a supported position ---
+
+    public static class OnAnyGetter {
+        private final Map<String, BigDecimal> extras = Map.of("k", new BigDecimal("4711.4711"));
+
+        @JsonAnyGetter
+        @DecimalString
+        public Map<String, BigDecimal> extras() {
+            return extras;
+        }
+    }
+
+    public static class OnAnySetterField {
+        @JsonAnySetter
+        @DecimalString
+        public Map<String, BigDecimal> extras = new HashMap<>();
+    }
+
+    public static class OnAnySetterMethod {
+        private final Map<String, BigDecimal> extras = new HashMap<>();
+
+        @JsonAnySetter
+        @DecimalString
+        public void extra(String key, BigDecimal value) {
+            extras.put(key, value);
+        }
+    }
+
+    public static class OnDisabledAnyGetter {
+        @JsonAnyGetter(enabled = false)
+        @DecimalString
+        public Map<String, BigDecimal> getExtras() {
+            return Map.of("k", new BigDecimal("1.50"));
+        }
+    }
+
+    @Test
+    @DisplayName("a disabled any-getter is an ordinary map property, so its values are written as strings")
+    void disabledAnyGetterIsAnOrdinaryProperty() throws Exception {
+        for (ObjectMapper mapper :
+                List.of(plain(), profile("system"), profile("vertique"), profile("vertique-strict"))) {
+            // When: a mapper writes a bean whose annotated map getter has its any-getter role switched off.
+            String json = mapper.writeValueAsString(new OnDisabledAnyGetter());
+
+            // Then: the map is the property "extras" and its value is a decimal string.
+            assertEquals("{\"extras\":{\"k\":\"1.50\"}}", json);
+        }
+    }
+
+    @Test
+    @DisplayName("an annotated any-getter fails on write with a bounded message naming the property, quoting no value")
+    void anyGetterFailsBoundedOnWrite() {
+        for (ObjectMapper mapper :
+                List.of(plain(), profile("system"), profile("vertique"), profile("vertique-strict"))) {
+            // When: a mapper writes a bean whose any-getter map carries the annotation.
+            JsonMappingException failure =
+                    assertThrows(JsonMappingException.class, () -> mapper.writeValueAsString(new OnAnyGetter()));
+
+            // Then: the failure is the bounded refusal, not a wrapped ClassCastException.
+            assertBoundedAnyRefusal(failure, "extras");
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "an annotated any-setter field fails while its deserializer is built, with a bounded message naming it")
+    void anySetterFieldFailsBoundedOnRead() {
+        for (ObjectMapper mapper :
+                List.of(plain(), profile("system"), profile("vertique"), profile("vertique-strict"))) {
+            // When: a mapper builds the deserializer of a bean whose any-setter field carries the annotation.
+            JsonMappingException failure = assertThrows(
+                    JsonMappingException.class,
+                    () -> mapper.readValue("{\"k\":\"4711.4711\"}", OnAnySetterField.class));
+
+            // Then: the failure is the bounded refusal naming the property.
+            assertBoundedAnyRefusal(failure, "extras");
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "an annotated any-setter method fails while its deserializer is built, with a bounded message naming it")
+    void anySetterMethodFailsBoundedOnRead() {
+        for (ObjectMapper mapper :
+                List.of(plain(), profile("system"), profile("vertique"), profile("vertique-strict"))) {
+            // When: a mapper builds the deserializer of a bean whose any-setter method carries the annotation.
+            JsonMappingException failure = assertThrows(
+                    JsonMappingException.class,
+                    () -> mapper.readValue("{\"k\":\"4711.4711\"}", OnAnySetterMethod.class));
+
+            // Then: the failure is the bounded refusal naming the position.
+            assertBoundedAnyRefusal(failure, "extra");
+        }
+    }
+
+    private static void assertBoundedAnyRefusal(JsonMappingException failure, String name) {
+        for (Throwable link = failure; link != null; link = link.getCause()) {
+            assertFalse(link instanceof ClassCastException, "must not be a ClassCastException: " + link);
+        }
+        String message = originalMessage(failure);
+        assertTrue(message.contains(name), "message must name the property: " + message);
+        assertTrue(message.length() < 1000, "message must be bounded");
+        assertFalse(message.contains("4711"), "message quotes a value: " + message);
+    }
+
     // --- The shared case table: one holder per entry, found by id ---
 
     public enum Kind {
@@ -484,6 +593,11 @@ class DecimalStringBindingTest {
     public static class HCollection {
         @DecimalString
         public Collection<BigDecimal> amount;
+    }
+
+    public static class HDeque {
+        @DecimalString
+        public Deque<BigDecimal> amount;
     }
 
     public static class HMapStringKey {
@@ -580,6 +694,7 @@ class DecimalStringBindingTest {
             Map.entry("set", HSet.class),
             Map.entry("sortedset", HSortedSet.class),
             Map.entry("collection", HCollection.class),
+            Map.entry("deque", HDeque.class),
             Map.entry("map-string-key", HMapStringKey.class),
             Map.entry("map-decimal-key", HMapDecimalKey.class),
             Map.entry("treemap", HTreeMap.class),
@@ -607,6 +722,7 @@ class DecimalStringBindingTest {
             Map.entry("set", "{\"amount\":[\"1.10\"]}"),
             Map.entry("sortedset", "{\"amount\":[\"1.10\"]}"),
             Map.entry("collection", "{\"amount\":[\"1.10\"]}"),
+            Map.entry("deque", "{\"amount\":[\"1.10\"]}"),
             Map.entry("map-string-key", "{\"amount\":{\"k\":\"1.10\"}}"),
             Map.entry("map-decimal-key", "{\"amount\":{\"1.5\":\"1.10\"}}"),
             Map.entry("treemap", "{\"amount\":{\"k\":\"1.10\"}}"),

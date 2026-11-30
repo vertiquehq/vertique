@@ -60,7 +60,7 @@ final class FiniteGeneratorDecorator implements JsonGeneratorDecorator {
         @Override
         public void writeNumber(BigDecimal v) throws IOException {
             if (v != null && !DecimalBound.withinWriteBound(v)) {
-                throw JsonMappingException.from(this, DecimalBound.WRITE_MESSAGE);
+                throw JsonMappingException.from(this, DecimalBound.writeMessage(v));
             }
             super.writeNumber(v);
         }

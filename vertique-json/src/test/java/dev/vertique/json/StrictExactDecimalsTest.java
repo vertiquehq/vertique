@@ -170,6 +170,43 @@ class StrictExactDecimalsTest {
     }
 
     @Test
+    @DisplayName("a refused scale is reported with the offending scale, and the bound, but not the value")
+    void scaleRefusalNamesTheScale() {
+        // Given: the strict mapper and 1E+1001, whose scale is -1001.
+        ObjectMapper mapper = strict();
+
+        // When: it is written.
+        JsonMappingException e =
+                assertThrows(JsonMappingException.class, () -> mapper.writeValueAsString(new BigDecimal("1E+1001")));
+
+        // Then: the message holds the scale as a number and still names the bound.
+        String message = e.getOriginalMessage();
+        assertAll(
+                () -> assertTrue(message.contains("-1001") || message.contains("1001"), "names the scale: " + message),
+                () -> assertTrue(message.matches("(?s).*1,?000.*"), "names the bound: " + message),
+                () -> assertTrue(!message.contains("E+"), "no value text: " + message));
+    }
+
+    @Test
+    @DisplayName("a refused plain length is reported with the computed length, and the bound, but not the digits")
+    void lengthRefusalNamesThePlainLength() {
+        // Given: the strict mapper and a value of scale 0 whose plain form is 1,001 digits long.
+        ObjectMapper mapper = strict();
+        BigDecimal oversized = new BigDecimal("1E+1000");
+        assertEquals(1001, oversized.toPlainString().length());
+
+        // When: it is written.
+        JsonMappingException e = assertThrows(JsonMappingException.class, () -> mapper.writeValueAsString(oversized));
+
+        // Then: the message holds the plain length and the bound, and none of the digits.
+        String message = e.getOriginalMessage();
+        assertAll(
+                () -> assertTrue(message.contains("1001"), "names the plain length: " + message),
+                () -> assertTrue(message.matches("(?s).*1,?000.*"), "names the bound: " + message),
+                () -> assertTrue(!message.contains("0000000000"), "carries no digits: " + message));
+    }
+
+    @Test
     @DisplayName("decimals whose plain form fits in 1,000 characters write as plain numbers and read back equal")
     void decimalsAtTheBoundRoundTrip() throws Exception {
         // Given: the strict mapper, a scale-998 value ("0." and 998 digits) and 1E+999 (1,000 digits).

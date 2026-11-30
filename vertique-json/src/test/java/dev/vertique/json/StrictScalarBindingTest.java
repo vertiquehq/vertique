@@ -102,6 +102,10 @@ class StrictScalarBindingTest {
 
     record Untyped(Object value) {}
 
+    record Chars(CharSequence c) {}
+
+    record Text(String c) {}
+
     /**
      * A refusal or acceptance target. {@code bean} holds it as property {@code v}; {@code element} is its
      * boxed type for the list-item and map-value shapes, or {@code null} for a primitive and an array;
@@ -590,6 +594,33 @@ class StrictScalarBindingTest {
                 () -> assertEquals(new BigDecimal("12.50"), ok.plain()),
                 () -> assertTrue(originalMessage(failure).contains("BigDecimal"), originalMessage(failure)),
                 () -> assertValueFree(failure, "12.50"));
+    }
+
+    @Test
+    @DisplayName("a CharSequence target is a string target: a number or boolean is refused like for a String")
+    void charSequenceRefusesNonStrings() throws Exception {
+        // Given: the strict mapper, a CharSequence property and a String property.
+        ObjectMapper mapper = strict();
+
+        // When: a number and a boolean are decoded into each.
+        for (String token : List.of("5", "true")) {
+            MismatchedInputException forString = assertThrows(
+                    MismatchedInputException.class, () -> mapper.readValue("{\"c\":" + token + "}", Text.class));
+            MismatchedInputException forChars = assertThrows(
+                    MismatchedInputException.class, () -> mapper.readValue("{\"c\":" + token + "}", Chars.class));
+
+            // Then: the CharSequence refusal names the same token kind as the String one and quotes no value.
+            List<String> kind = token.equals("5") ? NUMBER_KIND : BOOLEAN_KIND;
+            String stringMessage = originalMessage(forString).toLowerCase(Locale.ROOT);
+            String charsMessage = originalMessage(forChars).toLowerCase(Locale.ROOT);
+            assertAll(
+                    () -> assertTrue(kind.stream().anyMatch(stringMessage::contains), stringMessage),
+                    () -> assertTrue(kind.stream().anyMatch(charsMessage::contains), charsMessage),
+                    () -> assertValueFree(forChars, token.equals("5") ? "5" : null));
+        }
+
+        // And: a string still binds.
+        assertEquals("x", mapper.readValue("{\"c\":\"x\"}", Chars.class).c().toString());
     }
 
     // --- TP-002 (AC-030): non-finite reads ---

@@ -338,7 +338,7 @@ enabled). These forms are refused, in a property, an array or collection element
 optional and an atomic number:
 
 - a JSON string into a number or boolean target — `"5"`, `"true"`, `""`;
-- a JSON boolean into a number, string, character or date-time target;
+- a JSON boolean into a number, string (`String` or `CharSequence`), character or date-time target;
 - a JSON number into a boolean, enum, string, character or date-time target — including an enum ordinal and
   an epoch number into an `Instant` or `Date`;
 - a JSON number with a non-zero fraction, or outside the target's range, into an integer target — `1.5`,
@@ -349,7 +349,7 @@ optional and an atomic number:
 
 A document that omits a primitive property still binds it to its default (`0`, `false`), and a `null`
 into a wrapper, a `String`, an enum or a date-time target still binds `null`. A JSON string still binds
-into a string, enum (by name), character, date-time, UUID or other text-shaped target, and a property
+into a string (`String` or `CharSequence`), enum (by name), character, date-time, UUID or other text-shaped target, and a property
 carrying [`@DecimalString`](#decimalstring) still reads its decimal from a JSON string. Every refusal is
 a `MismatchedInputException` whose message names the JSON token kind and the target type, never the
 value, and carries no cause; this applies as well to a string a date-time or enum target does not accept.
@@ -403,7 +403,7 @@ their wire shape and their precision. Code that casts an untyped decimal to `Dou
 **Tree nodes write through the generator.** The mapper enables plain `BigDecimal` output on its
 generator, so a decimal node is written in plain form like a typed value, and the generator holds it
 to the same write bound: a scale magnitude of at most 1,000 and a plain form of at most 1,000
-characters.
+characters. A refusal names the bound with the offending scale and the computed plain length, never the value.
 
 **Coercion-dependent clients break.** A client that sent quoted numbers, quoted booleans, enum ordinals,
 epoch numbers for date-times, fractional values for integers or `null` for primitives to a
@@ -524,7 +524,7 @@ form, or register the pair on an application-owned mapper to give every `BigDeci
 |---|---|
 | `BigDecimalAsStringSerializer` | Writes `BigDecimal` as a quoted JSON string via `toPlainString()`, bounded to 100 characters; rejects an over-length value with a value-free `JsonMappingException` |
 | `BigDecimalStrictStringDeserializer` | Accepts only a JSON string matching `-?[0-9]+(\.[0-9]+)?` of at most 100 characters; every other input raises `MismatchedInputException` without echoing the value (a wrong token names its type, a rejected string only its length) |
-| `StrictStringDeserializer` | Rejects scalar→`String` coercion: only `VALUE_STRING` is accepted |
+| `StrictStringDeserializer` | Rejects scalar→`String` (and `CharSequence`) coercion: only `VALUE_STRING` is accepted |
 
 The two `BigDecimal` serdes are a **matched pair** — activating either alone produces an asymmetric
 wire shape. The 100-character bound is deliberate: Jackson's `StreamReadConstraints` number limits do
@@ -553,6 +553,9 @@ refuses an over-length value before building any string.
 - **Supported shapes.** `BigDecimal`, and one container level around it: `Optional<BigDecimal>`,
   `BigDecimal[]`, a `List`, `Set` or `Collection` of `BigDecimal` (subtypes such as `ArrayList`,
   `SortedSet` included), and a `Map` of any key type with `BigDecimal` values.
+- **Not on an any-getter or any-setter.** `@JsonAnyGetter` and `@JsonAnySetter` members have no property of
+  their own to render as a string, so the annotation on one fails when the mapper builds the serializer or
+  deserializer, with the same bounded message naming the member.
 - **Map keys are untouched.** They use Jackson's key handling, so a `BigDecimal` key keeps the mapper's key
   form.
 - **Empty, null and absent values** follow Jackson's standard behaviour for the container.
@@ -783,7 +786,7 @@ them; applications use `@DecimalString` and never name them.
 
 | Type | Shape |
 |---|---|
-| `DecimalStringSerializer`, `DecimalStringDeserializer` | INTERNAL routers named by `@DecimalString`, `public final` with public no-arg constructors; `createContextual` returns the value serde for a `BigDecimal` property and otherwise Jackson's standard serde for the property's type, which applies the value serde to each element; an unsupported property type fails with a bounded message naming the property |
+| `DecimalStringSerializer`, `DecimalStringDeserializer` | INTERNAL routers named by `@DecimalString`, `public final` with public no-arg constructors; `createContextual` returns the value serde for a `BigDecimal` property and otherwise Jackson's standard serde for the property's type, which applies the value serde to each element; an unsupported property type, or an any-getter or any-setter member, fails with a bounded message naming the property |
 | `DecimalStringValueSerializer`, `DecimalStringValueDeserializer` | INTERNAL value serdes, `public final` with public no-arg constructors; they delegate the bounded plain form and the string-only grammar and bound to `BigDecimalAsStringSerializer` and `BigDecimalStrictStringDeserializer` |
 
 An application reaches the registry through `dev.vertique.core.json.JsonProfileRegistry`,

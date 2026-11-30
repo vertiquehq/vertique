@@ -6,6 +6,7 @@
   {"id": "set", "type": "Set<BigDecimal>", "accepted": true, "reason": "a Set of BigDecimal"},
   {"id": "sortedset", "type": "SortedSet<BigDecimal>", "accepted": true, "reason": "a declared type assignable to Set"},
   {"id": "collection", "type": "Collection<BigDecimal>", "accepted": true, "reason": "a Collection of BigDecimal"},
+  {"id": "deque", "type": "Deque<BigDecimal>", "accepted": true, "reason": "a declared type assignable to Collection"},
   {"id": "map-string-key", "type": "Map<String, BigDecimal>", "accepted": true, "reason": "a Map of any key type with BigDecimal values"},
   {"id": "map-decimal-key", "type": "Map<BigDecimal, BigDecimal>", "accepted": true, "reason": "BigDecimal keys go through Jackson's key handling"},
   {"id": "treemap", "type": "TreeMap<String, BigDecimal>", "accepted": true, "reason": "a declared type assignable to Map"},

@@ -41,7 +41,7 @@ final class BoundedBigIntegerDeserializer extends StdScalarDeserializer<BigInteg
             throw MismatchedInputException.from(
                     p, BigInteger.class, "Expected a JSON number for BigInteger; got " + token);
         }
-        BigDecimal decimal = DecimalBound.checkRead(p.getDecimalValue(), p);
+        BigDecimal decimal = DecimalBound.checkRead(DecimalBound.readDecimal(p), p);
         try {
             return decimal.toBigIntegerExact();
         } catch (ArithmeticException fraction) {

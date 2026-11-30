@@ -249,7 +249,7 @@ other than `BigDecimal`. A parameter the representability checks already reject 
 type-variable type, or a concrete container such as `ArrayList` or `TreeMap`) keeps its own error.
 
 `@DecimalString` on a `@McpTool` method is a compile error naming the method, whatever its result
-type; to render decimals in a result as strings, annotate the record fields of the result instead.
+type, and on the cancellation-signal parameter is a compile error naming it; to render decimals in a result as strings, annotate the record fields of the result instead.
 
 ## Validation Boundaries
 

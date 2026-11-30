@@ -20,7 +20,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Swagger {@link ModelConverter} that publishes the {@code vertique-strict} decimal string schema
@@ -151,7 +150,7 @@ public final class BigDecimalModelConverter implements ModelConverter {
             return BigDecimal.class.equals(raw.getComponentType());
         }
         if (!(Optional.class.equals(raw)
-                || Collection.class.isAssignableFrom(raw) && isSupportedCollection(raw)
+                || Collection.class.isAssignableFrom(raw)
                 || Map.class.isAssignableFrom(raw))) {
             return false;
         }
@@ -165,10 +164,6 @@ public final class BigDecimalModelConverter implements ModelConverter {
             return last != null && BigDecimal.class.equals(last.getRawClass());
         }
         return false;
-    }
-
-    private static boolean isSupportedCollection(Class<?> raw) {
-        return List.class.isAssignableFrom(raw) || Set.class.isAssignableFrom(raw) || Collection.class.equals(raw);
     }
 
     private static JavaType lastOwnTypeArgument(JavaType javaType) {

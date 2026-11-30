@@ -52,18 +52,18 @@ final class BoundedTreeDeserializer extends DelegatingDeserializer {
 
     @Override
     public Object deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
-        return checked(super.deserialize(p, ctxt), p);
+        return checked(DecimalBound.guarded(() -> super.deserialize(p, ctxt), p), p);
     }
 
     @Override
     public Object deserialize(JsonParser p, DeserializationContext ctxt, Object intoValue) throws IOException {
-        return checked(super.deserialize(p, ctxt, intoValue), p);
+        return checked(DecimalBound.guarded(() -> super.deserialize(p, ctxt, intoValue), p), p);
     }
 
     @Override
     public Object deserializeWithType(JsonParser p, DeserializationContext ctxt, TypeDeserializer typeDeserializer)
             throws IOException {
-        return checked(super.deserializeWithType(p, ctxt, typeDeserializer), p);
+        return checked(DecimalBound.guarded(() -> super.deserializeWithType(p, ctxt, typeDeserializer), p), p);
     }
 
     /**

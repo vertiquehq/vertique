@@ -210,6 +210,7 @@ final class VertiqueStrictJsonProfileCodec extends Jackson2JsonProfileCodec {
             super("vertique-strict");
             addSerializer(BigDecimal.class, new BigDecimalPlainNumberSerializer());
             addDeserializer(String.class, new StrictStringDeserializer());
+            addDeserializer(CharSequence.class, new StrictStringDeserializer());
             addKeySerializer(BigDecimal.class, new BigDecimalKeySerializer());
             addKeyDeserializer(BigDecimal.class, new BigDecimalKeyDeserializer());
         }

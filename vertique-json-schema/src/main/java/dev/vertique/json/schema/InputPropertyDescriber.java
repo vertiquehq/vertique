@@ -1279,6 +1279,7 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
                 || name.startsWith("com.fasterxml.jackson.")) {
             return;
         }
+        AnnotationJsonSchemaGenerator.DecimalStringProperty.requireNoAnyMember(mapper, raw);
         List<BeanPropertyDefinition> definitions = introspection(type).findProperties();
         for (BeanPropertyDefinition definition : definitions) {
             if (!definition.couldDeserialize()) {

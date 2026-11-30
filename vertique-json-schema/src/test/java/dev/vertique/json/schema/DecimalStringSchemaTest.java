@@ -10,6 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.annotation.JsonAnyGetter;
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,7 +36,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -117,6 +123,11 @@ class DecimalStringSchemaTest {
     public static class HCollection {
         @DecimalString
         public Collection<BigDecimal> amount;
+    }
+
+    public static class HDeque {
+        @DecimalString
+        public Deque<BigDecimal> amount;
     }
 
     public static class HMapStringKey {
@@ -213,6 +224,7 @@ class DecimalStringSchemaTest {
             Map.entry("set", HSet.class),
             Map.entry("sortedset", HSortedSet.class),
             Map.entry("collection", HCollection.class),
+            Map.entry("deque", HDeque.class),
             Map.entry("map-string-key", HMapStringKey.class),
             Map.entry("map-decimal-key", HMapDecimalKey.class),
             Map.entry("treemap", HTreeMap.class),
@@ -240,6 +252,7 @@ class DecimalStringSchemaTest {
             Map.entry("set", "/items"),
             Map.entry("sortedset", "/items"),
             Map.entry("collection", "/items"),
+            Map.entry("deque", "/items"),
             Map.entry("map-string-key", "/additionalProperties"),
             Map.entry("map-decimal-key", "/additionalProperties"),
             Map.entry("treemap", "/additionalProperties"),
@@ -522,5 +535,143 @@ class DecimalStringSchemaTest {
         assertEquals(json(FRAGMENT_JSON), bean.at("/properties/total"), name + " bean total");
         assertEquals("number", record.at("/properties/fee/type").asText(), name + " record fee");
         assertEquals("number", bean.at("/properties/fee/type").asText(), name + " bean fee");
+    }
+
+    /** A bean whose setters, and nothing else, carry the annotation. */
+    public static final class SetterOnlyBean {
+        private BigDecimal total;
+        private List<BigDecimal> lines;
+
+        public BigDecimal getTotal() {
+            return total;
+        }
+
+        @DecimalString
+        public void setTotal(BigDecimal total) {
+            this.total = total;
+        }
+
+        public List<BigDecimal> getLines() {
+            return lines;
+        }
+
+        @DecimalString
+        public void setLines(List<BigDecimal> lines) {
+            this.lines = lines;
+        }
+    }
+
+    /** A bean whose creator parameters, and nothing else, carry the annotation. */
+    public static final class CreatorOnlyBean {
+        private final BigDecimal total;
+        private final List<BigDecimal> lines;
+
+        @JsonCreator
+        public CreatorOnlyBean(
+                @JsonProperty("total") @DecimalString BigDecimal total,
+                @JsonProperty("lines") @DecimalString List<BigDecimal> lines) {
+            this.total = total;
+            this.lines = lines;
+        }
+
+        public BigDecimal getTotal() {
+            return total;
+        }
+
+        public List<BigDecimal> getLines() {
+            return lines;
+        }
+    }
+
+    static Stream<Arguments> inputModes() {
+        return Stream.of(
+                mode("input system", () -> AnnotationJsonSchemaGenerator.forInputProfile(builtIn("system"))),
+                mode("input vertique", () -> AnnotationJsonSchemaGenerator.forInputProfile(builtIn("vertique"))),
+                mode(
+                        "input vertique-strict",
+                        () -> AnnotationJsonSchemaGenerator.forInputProfile(builtIn("vertique-strict"))));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("inputModes")
+    @DisplayName("an annotation on a setter only, or on a creator parameter only, publishes the fragment as input")
+    void setterOnlyAndCreatorOnlyPlacementsPublishTheFragment(
+            String name, Supplier<AnnotationJsonSchemaGenerator> generator) {
+        // Given: a bean annotated only on its setters and a bean annotated only on its creator parameters.
+        // When: their input schemas are generated.
+        JsonNode setter = document(generator.get(), SetterOnlyBean.class);
+        JsonNode creator = document(generator.get(), CreatorOnlyBean.class);
+
+        // Then: the scalar and the list element are the decimal-string fragment in both.
+        JsonNode fragment = json(FRAGMENT_JSON);
+        assertEquals(fragment, setter.at("/properties/total"), name + " setter total");
+        assertEquals(fragment, setter.at("/properties/lines/items"), name + " setter lines");
+        assertEquals(fragment, creator.at("/properties/total"), name + " creator total");
+        assertEquals(fragment, creator.at("/properties/lines/items"), name + " creator lines");
+    }
+
+    /** A bean whose any-getter map carries the annotation. */
+    public static final class AnyGetterBean {
+        public BigDecimal fee;
+
+        @JsonAnyGetter
+        @DecimalString
+        public Map<String, BigDecimal> extras() {
+            return Map.of();
+        }
+    }
+
+    /** A bean whose any-setter field carries the annotation. */
+    public static final class AnySetterFieldBean {
+        public BigDecimal fee;
+
+        @JsonAnySetter
+        @DecimalString
+        public Map<String, BigDecimal> extras = new HashMap<>();
+    }
+
+    /** A bean whose two-argument any-setter method carries the annotation. */
+    public static final class AnySetterMethodBean {
+        public BigDecimal fee;
+
+        @JsonAnySetter
+        @DecimalString
+        public void extra(String key, BigDecimal value) {}
+    }
+
+    private static void assertRefusedNamingTheProperty(
+            Supplier<AnnotationJsonSchemaGenerator> generator, Class<?> holder, String property, String label) {
+        JsonSchemaGenerationException failure = assertThrows(
+                JsonSchemaGenerationException.class, () -> generator.get().generateCanonical(holder), label);
+        String message = String.valueOf(failure.getMessage());
+        assertTrue(message.contains(property), label + " must name the property: " + message);
+        assertTrue(message.length() < 1000, label + " message must be bounded");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("modes")
+    @DisplayName("an annotated any-getter fails schema generation with a diagnostic naming the property")
+    void anyGetterFailsBounded(String name, Supplier<AnnotationJsonSchemaGenerator> generator) {
+        // Given: a bean whose any-getter carries @DecimalString.
+        // When / Then: schema generation fails in every mode, naming the property.
+        assertRefusedNamingTheProperty(generator, AnyGetterBean.class, "extras", name + " any-getter");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("inputModes")
+    @DisplayName("an annotated any-setter field fails input schema generation with a diagnostic naming the property")
+    void anySetterFieldFailsBounded(String name, Supplier<AnnotationJsonSchemaGenerator> generator) {
+        // Given: a bean whose any-setter field carries @DecimalString.
+        // When / Then: input schema generation fails, naming the property.
+        assertRefusedNamingTheProperty(generator, AnySetterFieldBean.class, "extras", name + " any-setter field");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("inputModes")
+    @DisplayName("an annotated any-setter method fails input schema generation with a diagnostic naming the property")
+    void anySetterMethodFailsBounded(String name, Supplier<AnnotationJsonSchemaGenerator> generator) {
+        // Given: a bean whose two-argument any-setter method carries @DecimalString.
+        // When / Then: input schema generation fails, naming the property.
+        assertRefusedNamingTheProperty(generator, AnySetterMethodBean.class, "extra", name + " any-setter method");
     }
 }

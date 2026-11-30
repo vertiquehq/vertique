@@ -32,7 +32,7 @@ final class BoundedBigDecimalDeserializer extends StdScalarDeserializer<BigDecim
     public BigDecimal deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
         JsonToken token = p.currentToken();
         if (token == JsonToken.VALUE_NUMBER_INT || token == JsonToken.VALUE_NUMBER_FLOAT) {
-            return DecimalBound.checkRead(p.getDecimalValue(), p);
+            return DecimalBound.checkRead(DecimalBound.readDecimal(p), p);
         }
         throw MismatchedInputException.from(p, BigDecimal.class, "Expected a JSON number for BigDecimal; got " + token);
     }

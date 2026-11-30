@@ -295,7 +295,43 @@ class McpDecimalStringParameterTest {
         result.assertSuccess();
     }
 
+    @Test
+    @DisplayName("@DecimalString on the cancellation-signal parameter fails compilation naming the parameter")
+    void shouldRejectTheAnnotationOnTheCancellationSignalParameter() {
+        // Given the same tool with and without @DecimalString on its cancellation-signal parameter
+        // When both are compiled
+        ProcessorTestHarness.Result control = compile(true, signalTool(false));
+        ProcessorTestHarness.Result annotated = compile(true, signalTool(true));
+
+        // Then the plain tool compiles and the annotated one fails with an error naming the parameter
+        control.assertSuccess();
+        annotated.assertFailed();
+        assertThat(errorsNaming(annotated, "cancelToken")).isGreaterThanOrEqualTo(1);
+    }
+
     // --- Fixtures ---
+
+    private static JavaFileObject signalTool(boolean annotated) {
+        return SourceFiles.inline(PACKAGE + ".SignalTools", """
+                package com.example.tools;
+
+                import dev.vertique.json.DecimalString;
+                import dev.vertique.mcp.annotation.McpTool;
+                import dev.vertique.mcp.tool.McpCancellationSignal;
+                import jakarta.inject.Inject;
+
+                public class SignalTools {
+
+                    @Inject
+                    public SignalTools() {}
+
+                    @McpTool(name = "decimal.signal", description = "A cancellable tool.")
+                    public String run(%s McpCancellationSignal cancelToken) {
+                        return "ok";
+                    }
+                }
+                """.formatted(annotated ? "@DecimalString" : ""));
+    }
 
     private static JavaFileObject nestedTool(boolean annotated) {
         Shape shape = new Shape("grid", "List<List<BigDecimal>>", false);
@@ -319,6 +355,7 @@ class McpDecimalStringParameterTest {
                 import java.math.BigDecimal;
                 import java.util.ArrayList;
                 import java.util.Collection;
+                import java.util.Deque;
                 import java.util.EnumMap;
                 import java.util.List;
                 import java.util.Map;

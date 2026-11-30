@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.type.TypeFactory;
 import com.github.victools.jsonschema.generator.CustomDefinition;
+import com.github.victools.jsonschema.generator.CustomDefinitionProviderV2;
 import com.github.victools.jsonschema.generator.CustomPropertyDefinition;
 import com.github.victools.jsonschema.generator.CustomPropertyDefinitionProvider;
 import com.github.victools.jsonschema.generator.FieldScope;
@@ -1485,12 +1486,78 @@ public final class AnnotationJsonSchemaGenerator {
         }
 
         /**
+         * Fails with a bounded diagnostic naming the property when {@code type}'s any-getter or any-setter
+         * carries the annotation: such a member has no property of its own to publish as a string, and the
+         * annotation's serdes refuse it.
+         *
+         * @param mapper the mapper whose introspection finds the members
+         * @param type   the bean type to inspect
+         * @throws JsonSchemaGenerationException when its any-getter or any-setter carries the annotation
+         */
+        static void requireNoAnyMember(ObjectMapper mapper, Class<?> type) {
+            String name = type.getName();
+            if (type.isPrimitive()
+                    || type.isArray()
+                    || type.isEnum()
+                    || type.isAnnotation()
+                    || name.startsWith("java.")
+                    || name.startsWith("javax.")
+                    || name.startsWith("jakarta.")
+                    || name.startsWith("com.fasterxml.jackson.")) {
+                return;
+            }
+            AnnotatedMember getter;
+            AnnotatedMember setter;
+            try {
+                JavaType javaType = mapper.constructType(type);
+                getter = mapper.getSerializationConfig().introspect(javaType).findAnyGetter();
+                setter = mapper.getDeserializationConfig().introspect(javaType).findAnySetterAccessor();
+            } catch (RuntimeException unavailable) {
+                // Jackson cannot introspect the type: the schema library and the mapper report that themselves.
+                return;
+            }
+            for (AnnotatedMember member : Arrays.asList(getter, setter)) {
+                if (member != null && carriedBy(member.annotations())) {
+                    throw Diagnostics.failure(
+                            "@DecimalString on property '"
+                                    + Diagnostics.truncate(member.getName(), Diagnostics.MAX_SHORT_IDENTITY_LENGTH)
+                                    + "' of " + Diagnostics.typeIdentity(type)
+                                    + " is not supported on a @JsonAnyGetter or @JsonAnySetter member",
+                            null);
+                }
+            }
+        }
+
+        /** Refuses a type whose any-getter or any-setter carries the annotation, and supplies no definition. */
+        private static final class AnyMemberGuard implements CustomDefinitionProviderV2 {
+
+            /** The types already inspected. */
+            private final Set<Class<?>> inspected = ConcurrentHashMap.newKeySet();
+
+            @Override
+            public CustomDefinition provideCustomSchemaDefinition(ResolvedType type, SchemaGenerationContext context) {
+                Class<?> raw = type.getErasedType();
+                if (inspected.add(raw)) {
+                    ObjectMapper mapper = context.getGeneratorConfig().getObjectMapper();
+                    try {
+                        requireNoAnyMember(mapper, raw);
+                    } catch (JsonSchemaGenerationException misplaced) {
+                        inspected.remove(raw);
+                        throw misplaced;
+                    }
+                }
+                return null;
+            }
+        }
+
+        /**
          * Registers the member-scope provider for fields and methods; called before any other member-scope
          * provider, so an annotated property is decided ahead of the profile-override and declared-type paths.
          *
          * @param builder the configuration builder
          */
         static void register(SchemaGeneratorConfigBuilder builder) {
+            builder.forTypesInGeneral().withCustomDefinitionProvider(new AnyMemberGuard());
             builder.forFields().withCustomDefinitionProvider(new Provider<FieldScope>());
             builder.forMethods().withCustomDefinitionProvider(new Provider<MethodScope>());
         }

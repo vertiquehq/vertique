@@ -43,9 +43,8 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  * <em>number</em>, matching {@code vertique-strict}) and
  * {@code dev.vertique.openapi.ScalarOptionalModelConverter} (so {@code OptionalGreeting.rank} is a
  * scalar {@code integer}, matching the {@code Jdk8Module} wire form) alongside
- * {@code FutureModelConverter}. The converters and the strategy are one composition: the default
- * {@code web-validation} strategy synthesizes schemas from the Java types and is profile-agnostic,
- * so it would reject a correct {@code vertique-strict} decimal-string discount.
+ * {@code FutureModelConverter}. The converters and the strategy are one composition: the server
+ * enforces the same generated document the clients and this filter read.
  */
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
 class JsonProfilesDemoIT {

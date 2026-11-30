@@ -43,6 +43,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.List;
@@ -117,6 +118,9 @@ class BigDecimalModelConverterTest {
 
         @DecimalString
         public Collection<BigDecimal> collection;
+
+        @DecimalString
+        public Deque<BigDecimal> deque;
 
         @DecimalString
         public Map<String, BigDecimal> mapStringKey;

@@ -5,6 +5,9 @@ package dev.vertique.json;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.exc.StreamConstraintsException;
+import com.fasterxml.jackson.core.exc.StreamReadException;
+import com.fasterxml.jackson.databind.exc.InvalidFormatException;
+import java.io.IOException;
 import java.math.BigDecimal;
 
 /**
@@ -61,20 +64,111 @@ final class DecimalBound {
     }
 
     /**
+     * Reads the decimal of the parser's current numeric token, refusing a token the parser cannot convert, such as
+     * one whose exponent overflows {@code int}, with the value-free read-side rejection instead of a message that
+     * quotes the token.
+     *
+     * @param parser the parser positioned on a numeric token; never {@code null}
+     * @return the exact decimal
+     * @throws StreamConstraintsException when the token cannot be converted
+     * @throws IOException                when the parser fails for another reason
+     */
+    static BigDecimal readDecimal(JsonParser parser) throws IOException {
+        if (parser.isNaN()) {
+            // A non-finite double from a token buffer or a conversion has no decimal form.
+            throw new StreamConstraintsException(FiniteFloatingPointSerdes.TREE_MESSAGE, parser.currentTokenLocation());
+        }
+        try {
+            return parser.getDecimalValue();
+        } catch (NumberFormatException | StreamReadException unreadable) {
+            if (unreadable instanceof StreamConstraintsException constraint) {
+                throw constraint;
+            }
+            throw unreadable(parser);
+        }
+    }
+
+    /**
+     * Maps the failure of a Jackson deserializer that could not convert a numeric token to a {@link BigDecimal} to
+     * the value-free read-side refusal, because Jackson's own message quotes the token.
+     *
+     * @param failure the failure raised by the delegate; never {@code null}
+     * @param parser  the parser, used only for the error location; may be {@code null}
+     * @return the value-free refusal to throw when {@code failure} is such a conversion failure, else
+     *     {@code failure} itself
+     */
+    static IOException refuseUnreadable(InvalidFormatException failure, JsonParser parser) {
+        return BigDecimal.class.equals(failure.getTargetType()) ? unreadable(parser) : failure;
+    }
+
+    /** A read performed by a delegate deserializer. */
+    @FunctionalInterface
+    interface DelegateRead {
+        /**
+         * Performs the read.
+         *
+         * @return the value read
+         * @throws IOException when the read fails
+         */
+        Object read() throws IOException;
+    }
+
+    /**
+     * Runs a delegate deserializer, mapping its failure to convert a numeric token to the value-free read-side
+     * refusal, because Jackson's own message quotes the token.
+     *
+     * @param delegate the read to run
+     * @param parser   the parser, used only for the error location
+     * @return what the delegate read
+     * @throws IOException the value-free refusal, or any other failure of the delegate unchanged
+     */
+    static Object guarded(DelegateRead delegate, JsonParser parser) throws IOException {
+        try {
+            return delegate.read();
+        } catch (NumberFormatException unreadable) {
+            throw unreadable(parser);
+        } catch (InvalidFormatException unreadable) {
+            throw refuseUnreadable(unreadable, parser);
+        }
+    }
+
+    /**
+     * Builds the value-free refusal of a numeric token the parser cannot convert. The cause is deliberately not
+     * chained, because the parser's own message quotes the token.
+     *
+     * @param parser the parser, used only for the error location; may be {@code null}
+     * @return the refusal to throw
+     */
+    static StreamConstraintsException unreadable(JsonParser parser) {
+        return new StreamConstraintsException(READ_MESSAGE, parser == null ? null : parser.currentTokenLocation());
+    }
+
+    /**
      * Returns the plain form of a decimal about to be written, refusing it first when it exceeds the write bound.
      * The length is computed from precision and scale, so an oversized value is refused without building its
      * digits.
      *
      * @param value the decimal; never {@code null}
      * @return {@link BigDecimal#toPlainString()} of {@code value}
-     * @throws IllegalArgumentException with {@link #WRITE_MESSAGE} when the scale magnitude exceeds {@value #MAX} or
+     * @throws IllegalArgumentException with {@link #writeMessage} when the scale magnitude exceeds {@value #MAX} or
      *     the plain form would exceed {@value #MAX} characters
      */
     static String plainForWrite(BigDecimal value) {
         if (!withinWriteBound(value)) {
-            throw new IllegalArgumentException(WRITE_MESSAGE);
+            throw new IllegalArgumentException(writeMessage(value));
         }
         return value.toPlainString();
+    }
+
+    /**
+     * Builds the message of a write-side rejection: the bound, the offending scale and the computed plain length,
+     * never the value.
+     *
+     * @param value the refused decimal; never {@code null}
+     * @return {@link #WRITE_MESSAGE} followed by the scale and the plain length of {@code value}
+     */
+    static String writeMessage(BigDecimal value) {
+        return WRITE_MESSAGE + " (scale " + value.scale() + ", plain form length " + plainLength(value) + ")";
     }
 
     /**

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.deser.std.NumberDeserializers;
 import com.fasterxml.jackson.databind.deser.std.StdScalarDeserializer;
+import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.type.LogicalType;
 import java.io.IOException;
@@ -34,7 +35,14 @@ final class BoundedNumberDeserializer extends StdScalarDeserializer<Object> {
         if (token != JsonToken.VALUE_NUMBER_INT && token != JsonToken.VALUE_NUMBER_FLOAT) {
             throw MismatchedInputException.from(p, Number.class, "Expected a JSON number for Number; got " + token);
         }
-        Object value = NumberDeserializers.NumberDeserializer.instance.deserialize(p, ctxt);
+        Object value;
+        try {
+            value = NumberDeserializers.NumberDeserializer.instance.deserialize(p, ctxt);
+        } catch (NumberFormatException unreadable) {
+            throw DecimalBound.unreadable(p);
+        } catch (InvalidFormatException unreadable) {
+            throw DecimalBound.refuseUnreadable(unreadable, p);
+        }
         if (value instanceof BigDecimal decimal) {
             DecimalBound.checkRead(decimal, p);
         }

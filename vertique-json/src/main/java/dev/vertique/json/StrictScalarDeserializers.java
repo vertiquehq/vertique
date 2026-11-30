@@ -382,6 +382,8 @@ final class StrictScalarDeserializers extends Deserializers.Base {
             BigDecimal decimal;
             try {
                 decimal = p.getDecimalValue();
+            } catch (NumberFormatException unreadable) {
+                throw DecimalBound.unreadable(p);
             } catch (StreamReadException unreadable) {
                 throw refusal(p, type, notWholeMessage(target));
             }

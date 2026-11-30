@@ -260,6 +260,82 @@ class StrictDecimalBoundTest {
         assertRejectedNamingNoValue(e, token);
     }
 
+    // --- An exponent beyond int range ---
+
+    private static final List<String> OVERFLOWING_EXPONENTS = List.of("1e99999999999", "-1.5e-99999999999");
+
+    /** A decode target and the document that places the token in it. */
+    record Overflow(String name, JavaType type, Function<String, String> document) {
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    static Stream<Arguments> overflowingExponentCases() {
+        ObjectMapper m = strict();
+        List<Overflow> targets = List.of(
+                new Overflow("BigDecimal", type(BigDecimal.class), BARE),
+                new Overflow("Number", type(Number.class), BARE),
+                new Overflow("BigInteger", type(BigInteger.class), BARE),
+                new Overflow("long", m.constructType(long.class), BARE),
+                new Overflow("int", m.constructType(int.class), BARE),
+                new Overflow("Object", type(Object.class), BARE),
+                new Overflow("JsonNode", type(JsonNode.class), BARE),
+                new Overflow(
+                        "JsonObject field", type(Note.class), t -> "{\"title\":\"t\",\"meta\":{\"k\":" + t + "}}"));
+        List<Arguments> cases = new ArrayList<>();
+        for (Overflow target : targets) {
+            for (String token : OVERFLOWING_EXPONENTS) {
+                cases.add(Arguments.of(target.name() + " token " + token, target, token));
+            }
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("overflowingExponentCases")
+    @DisplayName("a number whose exponent overflows int is refused without quoting the number text")
+    void overflowingExponentIsRefusedWithoutQuotingIt(String name, Overflow target, String token) {
+        // Given: the strict mapper and a document placing a number with an exponent beyond int range in the target.
+        ObjectMapper mapper = strict();
+
+        // When: the document is decoded.
+        Exception e = assertThrows(
+                Exception.class, () -> mapper.readValue(target.document().apply(token), target.type()));
+
+        // Then: neither the exception nor any cause quotes the exponent digits.
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            String original = t instanceof JsonProcessingException jpe ? jpe.getOriginalMessage() : null;
+            for (String message : new String[] {original, t.getMessage()}) {
+                assertTrue(
+                        message == null || !message.contains("99999999999"),
+                        () -> "message must not echo the number text: " + message);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("converting a non-finite double into BigDecimal or BigInteger is refused as non-finite")
+    void nonFiniteConversionIsRefusedAsNonFinite() {
+        // Given: the strict mapper.
+        ObjectMapper mapper = strict();
+
+        for (double value : new double[] {Double.NaN, Double.POSITIVE_INFINITY}) {
+            for (Class<?> target : List.of(BigDecimal.class, BigInteger.class)) {
+                // When: an in-memory non-finite double is converted to the exact type.
+                Exception e = assertThrows(IllegalArgumentException.class, () -> mapper.convertValue(value, target));
+
+                // Then: the refusal says the number is not finite, not that it exceeds the scale bound.
+                boolean named = false;
+                for (Throwable t = e; t != null; t = t.getCause()) {
+                    named |= t.getMessage() != null && t.getMessage().contains("non-finite");
+                }
+                assertTrue(named, () -> "refusal must name a non-finite number: " + e.getMessage());
+            }
+        }
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("nonStringTargets")
     @DisplayName("a quoted oversized number into a Number target is refused")

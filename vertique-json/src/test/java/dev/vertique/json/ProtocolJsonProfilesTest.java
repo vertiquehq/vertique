@@ -121,6 +121,21 @@ class ProtocolJsonProfilesTest {
     }
 
     @Test
+    @DisplayName("request refuses a number whose exponent overflows int without quoting the number text")
+    void request_overflowingExponent_refusedWithoutQuotingIt() {
+        for (String token : new String[] {"1e99999999999", "-1.5e-99999999999"}) {
+            for (String json : new String[] {token, "{\"d\":" + token + "}", "[" + token + "]"}) {
+                JsonCodecException ex =
+                        assertThrows(JsonCodecException.class, () -> request().decode(utf8(json), Object.class), json);
+                for (Throwable t = ex; t != null; t = t.getCause()) {
+                    String message = String.valueOf(t.getMessage());
+                    assertFalse(message.contains("99999999999"), () -> "message must not echo the number: " + message);
+                }
+            }
+        }
+    }
+
+    @Test
     @DisplayName("request nesting depth: 1,001 levels refused, 1,000 accepted")
     void request_depth_boundary() {
         assertRefused(request(), nestedArrays(DEPTH + 1));

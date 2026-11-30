@@ -863,7 +863,8 @@ with the decimal-string fragment at every position where it holds a `BigDecimal`
   A map key is described by neither the annotation nor any profile override.
 - **Where the annotation may sit.** On the property's field, getter, setter, creator parameter or
   record component, wherever Jackson reads it for the property. On a method that is not a property
-  it has no effect.
+  it has no effect. On a `@JsonAnyGetter` or `@JsonAnySetter` member it fails generation, in every
+  construction mode, with a bounded diagnostic naming the member.
 - **Precedence.** The annotation is decided ahead of a profile's `BigDecimal` override and of the
   declared type, so it wins at the property's own positions; the override still applies to every
   other `BigDecimal` position. The property's own description and constraints stay beside the
