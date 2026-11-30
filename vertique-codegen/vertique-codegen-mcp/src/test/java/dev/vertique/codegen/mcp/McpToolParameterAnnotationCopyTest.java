@@ -44,6 +44,7 @@ class McpToolParameterAnnotationCopyTest {
             import dev.vertique.sanitization.processing.testkit.B;
             import io.vertx.core.Future;
             import jakarta.inject.Inject;
+            import jakarta.validation.constraints.Pattern;
             import java.util.List;
 
             @Sanitize(B.class)
@@ -62,7 +63,10 @@ class McpToolParameterAnnotationCopyTest {
                         @McpToolParam(name = "zone", description = "Zone.") @JsonProperty("zone") String zone,
                         @McpToolParam(name = "cleaned", description = "Cleaned.") @Cleaned String cleaned,
                         @McpToolParam(name = "raw", description = "Raw.") @SkipSanitization String raw,
-                        @McpToolParam(name = "marker", description = "Marker.") @Tagged String marker) {
+                        @McpToolParam(name = "marker", description = "Marker.") @Tagged String marker,
+                        @McpToolParam(name = "user", description = "User.") @Username String user,
+                        @McpToolParam(name = "code", description = "Code.")
+                        @Pattern(regexp = "a.*") @Pattern(regexp = ".*z") String code) {
                     return Future.succeededFuture("ok");
                 }
             }
@@ -129,6 +133,33 @@ class McpToolParameterAnnotationCopyTest {
                     @Retention(RetentionPolicy.RUNTIME)
                     @Target({ElementType.PARAMETER, ElementType.TYPE_USE})
                     public @interface Tagged {}
+                    """),
+            SourceFiles.inline(PACKAGE + ".Username", """
+                    package com.example.tools;
+
+                    import dev.vertique.sanitization.Sanitize;
+                    import dev.vertique.sanitization.processing.testkit.C;
+                    import jakarta.validation.Constraint;
+                    import jakarta.validation.Payload;
+                    import jakarta.validation.constraints.NotBlank;
+                    import java.lang.annotation.ElementType;
+                    import java.lang.annotation.Retention;
+                    import java.lang.annotation.RetentionPolicy;
+                    import java.lang.annotation.Target;
+
+                    /** A Bean Validation constraint composed with an input policy. */
+                    @Retention(RetentionPolicy.RUNTIME)
+                    @Target({ElementType.PARAMETER, ElementType.FIELD, ElementType.METHOD, ElementType.ANNOTATION_TYPE})
+                    @Constraint(validatedBy = {})
+                    @NotBlank
+                    @Sanitize(C.class)
+                    public @interface Username {
+                        String message() default "invalid user name";
+
+                        Class<?>[] groups() default {};
+
+                        Class<? extends Payload>[] payload() default {};
+                    }
                     """));
 
     @Test
@@ -145,6 +176,24 @@ class McpToolParameterAnnotationCopyTest {
         assertThat(component(input, 1)).contains("@JsonAlias({\"town\", \"place\"})");
         assertThat(component(input, 2)).contains("@SingleOrMany");
         assertThat(component(input, 3)).contains("@Audited(\"lookup\")");
+    }
+
+    @Test
+    @DisplayName("a constraint composed with an input policy and a repeated constraint are carried for Bean Validation")
+    void shouldCarryConstraintCompositesAndRepeatedConstraints() {
+        // Given a parameter carrying a constraint that is also composed with @Sanitize, and one repeating @Pattern
+        // When the tool is compiled with the processor
+        ProcessorTestHarness.Result result = compile(SourceFiles.inline(PACKAGE + ".CopyTools", TOOLS));
+
+        // Then the composite is copied whole, so stage 4 still enforces it, and the repeated constraints are copied as
+        // their container
+        result.assertSuccess();
+        String input = inputRecord(result, "CopyTools");
+        assertThat(component(input, 8)).contains("@Username");
+        assertThat(component(input, 9))
+                .contains("Pattern.List")
+                .contains("regexp = \"a.*\"")
+                .contains("regexp = \".*z\"");
     }
 
     @Test

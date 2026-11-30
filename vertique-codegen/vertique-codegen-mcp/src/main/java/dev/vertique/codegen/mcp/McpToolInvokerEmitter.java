@@ -14,6 +14,7 @@ import com.palantir.javapoet.ParameterizedTypeName;
 import com.palantir.javapoet.TypeName;
 import com.palantir.javapoet.TypeSpec;
 import com.palantir.javapoet.WildcardTypeName;
+import dev.vertique.codegen.AnnotationMirrors;
 import dev.vertique.codegen.CodegenContext;
 import dev.vertique.codegen.support.GeneratedMarker;
 import dev.vertique.core.input.InputLocation;
@@ -204,6 +205,9 @@ final class McpToolInvokerEmitter {
             Sanitize.class.getName(),
             SkipCanonicalization.class.getName(),
             SkipSanitization.class.getName());
+
+    /** The meta-annotation marking a Jakarta Bean Validation constraint. */
+    private static final String JAKARTA_CONSTRAINT = "jakarta.validation.Constraint";
 
     /** Package prefix of the JDK meta-annotations the composed-policy walk never descends. */
     private static final String JDK_META_ANNOTATION_PREFIX = "java.lang.annotation.";
@@ -765,7 +769,9 @@ final class McpToolInvokerEmitter {
      *       different wire name is rejected by the processor before emission);</li>
      *   <li>{@code @Canonicalize}, {@code @Sanitize}, {@code @SkipCanonicalization}, {@code @SkipSanitization} and any
      *       annotation composed from them: resolved across method, type and parameter into the one chain
-     *       {@link #addPolicyAnnotation} writes.</li>
+     *       {@link #addPolicyAnnotation} writes. A composed one that is also a Bean Validation constraint is still
+     *       copied, as it always was, so stage 4 enforces its constraints. A non-empty resolved chain shadows its
+     *       policy part, because the runtime prefers a direct annotation over a composed one.</li>
      * </ul>
      *
      * <p>The component type is emitted without type-use annotations, so an annotation that targets both parameters and
@@ -778,7 +784,8 @@ final class McpToolInvokerEmitter {
             String name = annotationType.getQualifiedName().toString();
             if (!name.equals(McpToolProcessor.MCP_TOOL_PARAM)
                     && !name.equals(McpToolProcessor.JSON_PROPERTY)
-                    && !isInputPolicy(annotationType, new HashSet<>())) {
+                    && (!isInputPolicy(annotationType, new HashSet<>())
+                            || AnnotationMirrors.isPresent(annotationType, JAKARTA_CONSTRAINT))) {
                 component.addAnnotation(AnnotationSpec.get(mirror));
             }
         }

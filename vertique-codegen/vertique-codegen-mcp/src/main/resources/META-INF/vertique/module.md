@@ -248,16 +248,23 @@ composites, Jakarta Bean Validation constraints and `@Valid`, `@DecimalString`, 
 annotations. The exceptions:
 
 - `@McpToolParam` is tool metadata, already turned into the protocol name and description;
-- `@JsonProperty` belongs to the generator, which writes it from the protocol name. A bare
-  `@JsonProperty` or one repeating the protocol name is ignored; one naming a different wire name is
-  a compile error naming the parameter, because the wire name comes from `@McpToolParam(name = ...)`;
+- `@JsonProperty` belongs to the generator, which writes it from the protocol name. A parameter
+  `@JsonProperty` whose value is empty or repeats the protocol name is dropped, with any other members
+  it sets (`required`, `access`, ...); one naming a different wire name is a compile error naming the
+  parameter, because the wire name comes from `@McpToolParam(name = ...)`. Keep `@JsonProperty` out of
+  Jackson composites used on tool parameters: the check reads only a direct one;
 - `@Canonicalize`, `@Sanitize`, `@SkipCanonicalization`, `@SkipSanitization`, and any annotation
   composed from them, are resolved across method, type and parameter into the one chain the component
-  carries;
+  carries. A composed annotation that is also a Bean Validation constraint is still copied, so its
+  constraints are enforced;
 - type-use annotations the emitted component type already carries. The component type is emitted
   without type-use annotations, so an annotation that targets both parameters and type uses (such as
   `@NotBlank`) is copied once, as a declaration annotation. A type-use-only annotation, or one on a
   type argument (`List<@NotBlank String>`), is not carried onto the component.
+
+The generated invoker is a separate class in the tool's package, so a type an annotation member names
+(`@JsonDeserialize(using = ...)`, a constraint payload) must be accessible from that package; a
+`private` nested type fails compilation of the generated source.
 
 ### `@DecimalString` on tool parameters
 

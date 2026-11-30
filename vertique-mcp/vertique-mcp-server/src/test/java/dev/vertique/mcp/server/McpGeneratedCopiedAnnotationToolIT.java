@@ -300,11 +300,6 @@ class McpGeneratedCopiedAnnotationToolIT {
             return port;
         }
 
-        /** The raw {@code compile-testing} result, exposed so the test can independently assert on it. */
-        ProcessorTestHarness.Result result() {
-            return result;
-        }
-
         /**
          * Loads the generated {@code CopiedTools} bean and its generated invoker, and constructs the
          * invoker through its generated {@code @Inject} constructor: the tool bean, a real

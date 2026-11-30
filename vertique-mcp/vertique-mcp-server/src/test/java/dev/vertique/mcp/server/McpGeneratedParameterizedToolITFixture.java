@@ -132,8 +132,8 @@ final class McpGeneratedParameterizedToolITFixture {
                 }
                 """);
         // A custom Bean Validation constraint, declared @Target({PARAMETER, FIELD}) only. Using a custom
-        // constraint proves the meta-annotation-based McpToolInvokerEmitter#addValidationAnnotations
-        // detection generalizes beyond the built-in constraints.
+        // constraint proves the generated carrier carries application-authored constraints, not only the
+        // built-in ones.
         JavaFileObject constraintSource = SourceFiles.inline(CONSTRAINT_SOURCE_FQN, """
                 package com.example.greeting;
 
