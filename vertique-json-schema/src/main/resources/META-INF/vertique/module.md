@@ -457,7 +457,9 @@ described value position uses: `V`'s own type (including a profile override on `
 with the type-use overlay source read from the subclass's own supertype chain
 (`Class.getAnnotatedSuperclass()`/`getAnnotatedInterfaces()`) rather than a member position, since a
 type-level reach carries no member of its own — a further subclass declaring no type argument of its
-own still resolves to the nearest ancestor that does. `V` of `Object`, `JsonNode`, `TreeNode`, or
+own still resolves to the nearest ancestor that does. An `EnumMap<K, V>`, which Jackson binds through its
+own deserializer rather than the plain map one, is described exactly like the `Map<K, V>` it implements;
+before, it published an unconstrained `{}`. `V` of `Object`, `JsonNode`, `TreeNode`, or
 another entry of the generator's own unconstrained-value-type list stays open, exactly like that same
 type at a named position. A `Map`-valued `Optional<T>` entry is described as `T`'s own schema, marked
 nullable, through the same `Optional`-null-and-constraint rendering a named `Optional<T>` member

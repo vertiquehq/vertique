@@ -28,6 +28,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.Size;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -674,6 +675,29 @@ class MapValueDescriptionTest {
                         + document);
     }
 
+    // --- An EnumMap<K,V> property is described as a map, like Map<K,V> ---
+
+    @Test
+    @DisplayName("An EnumMap<K,V> property is described exactly like the Map<K,V> property it binds as")
+    void enumMapPropertyIsDescribedLikeTheEquivalentMapProperty() {
+        JsonNode document = inputDocument(EnumMapHolder.class);
+
+        JsonNode byTier = property(document, "byTier");
+        assertEquals(
+                "{\"additionalProperties\":{\"type\":\"integer\"},\"type\":\"object\"}",
+                byTier.toString(),
+                "an EnumMap binds as a map, so its schema must be an object whose additionalProperties is the"
+                        + " value type's schema, not an unconstrained {}; document: " + document);
+        assertEquals(
+                property(document, "plainByTier"),
+                byTier,
+                "EnumMap<K,V> and Map<K,V> must publish the same schema; document: " + document);
+        assertEquals(
+                property(document, "constrainedPlainByTier"),
+                property(document, "constrainedByTier"),
+                "a type-use constraint on an EnumMap value must render as on a Map value; document: " + document);
+    }
+
     // --- Optional/nullability helpers, mirroring OptionalExtrasAndMapValueNullTest ---
 
     private static boolean isNullMarker(JsonNode node) {
@@ -1112,5 +1136,27 @@ class MapValueDescriptionTest {
 
         /** The described property. */
         public ReorderedTags byNumber;
+    }
+
+    /** The enum key of {@link EnumMapHolder}. */
+    enum Tier {
+        LOW,
+        HIGH
+    }
+
+    /** An {@code EnumMap} property beside the {@code Map} property it binds as. */
+    static final class EnumMapHolder {
+
+        /** The EnumMap under test. */
+        public EnumMap<Tier, Integer> byTier;
+
+        /** The equivalent Map. */
+        public Map<Tier, Integer> plainByTier;
+
+        /** An EnumMap whose value carries a type-use constraint. */
+        public EnumMap<Tier, @Size(max = 3) String> constrainedByTier;
+
+        /** The equivalent constrained Map. */
+        public Map<Tier, @Size(max = 3) String> constrainedPlainByTier;
     }
 }

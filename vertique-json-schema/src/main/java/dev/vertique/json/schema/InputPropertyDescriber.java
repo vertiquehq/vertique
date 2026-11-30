@@ -30,6 +30,7 @@ import com.fasterxml.jackson.databind.deser.SettableBeanProperty;
 import com.fasterxml.jackson.databind.deser.ValueInstantiator;
 import com.fasterxml.jackson.databind.deser.impl.TypeWrappedDeserializer;
 import com.fasterxml.jackson.databind.deser.std.DelegatingDeserializer;
+import com.fasterxml.jackson.databind.deser.std.EnumMapDeserializer;
 import com.fasterxml.jackson.databind.deser.std.MapDeserializer;
 import com.fasterxml.jackson.databind.deser.std.StdDelegatingDeserializer;
 import com.fasterxml.jackson.databind.introspect.AnnotatedClass;
@@ -327,7 +328,9 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
             // A polymorphic base: the Jackson module's subtype resolver owns it.
             return null;
         }
-        if (deserializer instanceof MapDeserializer) {
+        // An EnumMap binds through its own deserializer rather than MapDeserializer, but it is a map all the same:
+        // its entries are its values, so it is described exactly like the Map<K, V> it implements.
+        if (deserializer instanceof MapDeserializer || deserializer instanceof EnumMapDeserializer) {
             return describeMapLike(javaType, context);
         }
         if (!(deserializer instanceof BeanDeserializerBase bean)) {
