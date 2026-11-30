@@ -68,7 +68,7 @@ final class McpGeneratedInputCarrierITFixture {
                 "{\"type\":\"object\"}",
                 null,
                 new McpToolAccess(McpAccessMode.PERMIT_ALL, List.of(), null));
-        return new McpToolRuntime<>(descriptor, Jackson2JsonProfileCodec.objectMapper(profile), inputCarrierType);
+        return new McpToolRuntime<>(descriptor, profile, inputCarrierType);
     }
 
     /**

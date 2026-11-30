@@ -60,8 +60,22 @@ public abstract class Jackson2JsonProfileCodec implements JsonProfileCodec {
     @Override
     public final Buffer encode(@Nullable Object value) {
         Buffer out = Buffer.buffer();
-        encodeTo(value, new BufferOutputStream(out));
+        try {
+            write(value, bufferStream(out));
+        } catch (IOException | RuntimeException e) {
+            throw encodingFailure(e);
+        }
         return out;
+    }
+
+    /**
+     * Returns the stream {@link #encode(Object)} writes into; a seam for same-package tests.
+     *
+     * @param out the buffer to append to
+     * @return a stream appending to {@code out}
+     */
+    OutputStream bufferStream(Buffer out) {
+        return new BufferOutputStream(out);
     }
 
     @Override
@@ -85,14 +99,84 @@ public abstract class Jackson2JsonProfileCodec implements JsonProfileCodec {
     @Override
     public final void encodeTo(@Nullable Object value, OutputStream out) {
         Objects.requireNonNull(out, "out must not be null");
+        RecordingOutputStream recording = new RecordingOutputStream(out);
         try {
-            captured()
-                    .writer()
-                    .without(JsonGenerator.Feature.AUTO_CLOSE_TARGET)
-                    .without(JsonGenerator.Feature.FLUSH_PASSED_TO_STREAM)
-                    .writeValue(out, value);
-        } catch (IOException | IllegalArgumentException e) {
-            throw new JsonCodecException(ENCODING_FAILED, e);
+            write(value, recording);
+        } catch (IOException | RuntimeException e) {
+            RuntimeException streamFailure = recording.failure();
+            if (streamFailure != null) {
+                // The caller's own signal (for example a byte cap) reaches it unwrapped at any output size,
+                // although Jackson wraps a stream exception once output passes its write buffer.
+                throw streamFailure;
+            }
+            throw encodingFailure(e);
+        }
+    }
+
+    /** Writes {@code value} to {@code out}, leaving the stream open and unflushed. */
+    private void write(@Nullable Object value, OutputStream out) throws IOException {
+        captured()
+                .writer()
+                .without(JsonGenerator.Feature.AUTO_CLOSE_TARGET)
+                .without(JsonGenerator.Feature.FLUSH_PASSED_TO_STREAM)
+                .writeValue(out, value);
+    }
+
+    /** Wraps an encoding failure in the fixed-message neutral exception, keeping one already neutral. */
+    private static JsonCodecException encodingFailure(Exception e) {
+        return e instanceof JsonCodecException neutral ? neutral : new JsonCodecException(ENCODING_FAILED, e);
+    }
+
+    /** Delegates to the caller's stream and records the first unchecked exception it throws. */
+    private static final class RecordingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private RuntimeException failure;
+
+        RecordingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        RuntimeException failure() {
+            return failure;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            try {
+                delegate.write(b);
+            } catch (RuntimeException e) {
+                throw record(e);
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            try {
+                delegate.write(b, off, len);
+            } catch (RuntimeException e) {
+                throw record(e);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            try {
+                delegate.flush();
+            } catch (RuntimeException e) {
+                throw record(e);
+            }
+        }
+
+        @Override
+        public void close() {
+            // Never closes the caller's stream: encodeTo leaves it open.
+        }
+
+        private RuntimeException record(RuntimeException e) {
+            if (failure == null) {
+                failure = e;
+            }
+            return e;
         }
     }
 

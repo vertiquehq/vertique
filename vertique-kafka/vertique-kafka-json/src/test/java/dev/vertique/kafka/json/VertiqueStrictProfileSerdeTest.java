@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Smoke test proving {@link JsonSerdeProvider} resolves the built-in {@code vertique-strict} profile
- * by id and honors its strict {@link BigDecimal} string wire form.
+ * by id and honors its plain-number {@link BigDecimal} wire form.
  *
  * <p>Mirrors the direct-construction wiring used by {@link JsonSerdeProviderProfileTest} and
  * {@link JsonSerdeProviderTest}: the provider is built from a
@@ -31,7 +31,7 @@ import org.junit.jupiter.api.Test;
  */
 class VertiqueStrictProfileSerdeTest {
 
-    /** Test record carrying a {@link BigDecimal} property, used to exercise the strict wire form. */
+    /** Test record carrying a {@link BigDecimal} property, used to exercise the decimal wire form. */
     record Money(BigDecimal amount) {}
 
     private final JsonSerdeProvider provider =
@@ -42,15 +42,15 @@ class VertiqueStrictProfileSerdeTest {
     }
 
     @Test
-    @DisplayName("serializer() under vertique-strict writes BigDecimal as a JSON string")
-    void serializer_underVertiqueStrict_writesBigDecimalAsString() {
+    @DisplayName("serializer() under vertique-strict writes BigDecimal as a JSON number")
+    void serializer_underVertiqueStrict_writesBigDecimalAsNumber() {
         JsonObject bag = bagWithProfile("vertique-strict");
         KafkaSerializer<Money> serializer = provider.serializer(Money.class, bag);
 
         byte[] bytes = serializer.serialize(new Money(new BigDecimal("1.50")), "t", KafkaRecordHeaders.empty());
         String json = new String(bytes, StandardCharsets.UTF_8);
 
-        assertTrue(json.contains("\"1.50\""), "amount must be serialized as the JSON string \"1.50\": " + json);
+        assertTrue(json.contains("\"amount\":1.50"), "amount must be serialized as the JSON number 1.50: " + json);
     }
 
     @Test
@@ -59,7 +59,7 @@ class VertiqueStrictProfileSerdeTest {
         JsonObject bag = bagWithProfile("vertique-strict");
         KafkaDeserializer<Money> deserializer = provider.deserializer(Money.class, bag);
 
-        byte[] bytes = "{\"amount\":\"1.50\"}".getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = "{\"amount\":1.50}".getBytes(StandardCharsets.UTF_8);
         Money decoded = deserializer.deserialize(bytes, "t", KafkaRecordHeaders.empty());
 
         assertEquals(0, decoded.amount().compareTo(new BigDecimal("1.50")));

@@ -186,7 +186,7 @@ class NestedVertxJsonBindingTest {
     // --- number handling ---
 
     @Test
-    @DisplayName("a nested decimal binds as BigDecimal under vertique and as double under system and vertique-strict")
+    @DisplayName("a nested decimal binds as BigDecimal under vertique and vertique-strict and as double under system")
     void nestedDecimalFollowsProfileNumberPolicy() {
         String json = "{\"meta\":{\"d\":1.5},\"title\":\"a\"}";
         assertInstanceOf(
@@ -202,7 +202,7 @@ class NestedVertxJsonBindingTest {
                         .meta()
                         .getValue("d"));
         assertInstanceOf(
-                Double.class,
+                BigDecimal.class,
                 new VertiqueStrictJsonProfileCodec()
                         .<Note>decode(json, Note.class)
                         .meta()

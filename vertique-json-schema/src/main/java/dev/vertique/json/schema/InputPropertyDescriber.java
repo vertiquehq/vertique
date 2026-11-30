@@ -83,6 +83,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -1041,6 +1042,13 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
             List<String> required) {
         AnnotatedMember member = property.getMember();
         Member raw = member == null ? null : member.getMember();
+        // A @DecimalString property is decided first, ahead of the inline, converter, map-member and declared-type
+        // paths below: a member-scope path whose own field or getter carries the annotation reaches the generator's
+        // member-scope decimal-string provider; every other path is described here, from Jackson's merged member.
+        AnnotationJsonSchemaGenerator.DecimalStringProperty.Shape decimal = decimalStringShape(property, builtClass);
+        if (decimal != null && !decimalStringOnScopedMember(member, raw, builtClass, property.getName())) {
+            return decimalStringProperty(property, member, builtClass, decimal, context, required);
+        }
         // unwrap() alone strips only a TypeWrappedDeserializer; under a
         // mapper-wide BeanDeserializerModifier that wraps every bean deserializer in a forwarding
         // DelegatingDeserializer, the member's own contextual deserializer is still that wrapper, so the
@@ -1116,7 +1124,7 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
         // an ignored @Schema(additionalProperties) and for the shared-definition leakage control. Checked
         // ahead of the Field/Method/Parameter dispatch below so it covers a field-, getter-, setter-, or
         // creator-parameter-backed Map member uniformly, through one path.
-        if (property.getType().isMapLikeType()) {
+        if (decimal == null && property.getType().isMapLikeType()) {
             JsonNode mapSchema = mapMemberSchema(property, member, raw, builtClass, context);
             if (mapSchema != null) {
                 return new DescribedProperty(mapSchema, false);
@@ -1158,6 +1166,134 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
             required.add(property.getName());
         }
         return new DescribedProperty(schema, false);
+    }
+
+    /**
+     * The decimal-string shape of a bound property whose Jackson member carries {@code @DecimalString}, read from
+     * the member's merged annotations (its field, getter, setter and creator parameter), or {@code null} when it
+     * carries none.
+     *
+     * @param property   the bound property
+     * @param builtClass the type the property is described on, named in a diagnostic
+     * @return the shape, or {@code null} when the property carries no annotation
+     * @throws JsonSchemaGenerationException when the property's declared type is none of the supported shapes
+     */
+    private static AnnotationJsonSchemaGenerator.DecimalStringProperty.Shape decimalStringShape(
+            SettableBeanProperty property, Class<?> builtClass) {
+        AnnotatedMember member = property.getMember();
+        if (member == null || !AnnotationJsonSchemaGenerator.DecimalStringProperty.carriedBy(member.annotations())) {
+            return null;
+        }
+        return AnnotationJsonSchemaGenerator.DecimalStringProperty.require(
+                property.getType(),
+                AnnotationJsonSchemaGenerator.DecimalStringProperty.declaredType(member),
+                builtClass,
+                property.getName());
+    }
+
+    /**
+     * Whether the path {@link #propertySchema} takes for this member asks the schema library for a member-scope
+     * definition whose own field or getter carries {@code @DecimalString}, so the generator's member-scope
+     * decimal-string provider describes it: a field, a getter, or a constructor creator's backing field.
+     *
+     * @param member     the property's Jackson member, possibly {@code null}
+     * @param raw        the property's raw member, possibly {@code null}
+     * @param builtClass the type the property is described on
+     * @param wireName   the property's wire name
+     * @return {@code true} when that member-scope path describes the annotated property
+     */
+    private static boolean decimalStringOnScopedMember(
+            AnnotatedMember member, Member raw, Class<?> builtClass, String wireName) {
+        if (raw instanceof Field field) {
+            return AnnotationJsonSchemaGenerator.DecimalStringProperty.carriedBy(field);
+        }
+        if (raw instanceof Method method) {
+            boolean setter = method.getReturnType() == void.class || method.getParameterCount() > 0;
+            return !setter && AnnotationJsonSchemaGenerator.DecimalStringProperty.carriedBy(method);
+        }
+        if (member instanceof AnnotatedParameter parameter) {
+            return AnnotationJsonSchemaGenerator.DecimalStringProperty.carriedBy(
+                    backingField(builtClass, parameter, wireName));
+        }
+        return false;
+    }
+
+    /**
+     * Describes a {@code @DecimalString} property on a path without a schema-library member scope (a setter, a
+     * builder method, a creator parameter without a backing field that carries the annotation): the decimal-string
+     * schema, with the constraints and required-ness Jackson's merged annotation map declares, exactly as the
+     * unscoped path describes any other property. Numeric constraints are removed from the fragment after
+     * generation.
+     */
+    private DescribedProperty decimalStringProperty(
+            SettableBeanProperty property,
+            AnnotatedMember member,
+            Class<?> builtClass,
+            AnnotationJsonSchemaGenerator.DecimalStringProperty.Shape shape,
+            SchemaGenerationContext context,
+            List<String> required) {
+        ObjectNode schema =
+                AnnotationJsonSchemaGenerator.DecimalStringProperty.schema(shape, context.getGeneratorConfig());
+        if (property.getType().hasRawClass(Optional.class)) {
+            // An Optional admits an explicit null, as the field and getter paths publish it.
+            markNullable(schema);
+        }
+        translateConstraints(member, builtClass, schema, property.getName(), property.getType(), required);
+        if (property.getMetadata() != null
+                && Boolean.TRUE.equals(property.getMetadata().getRequired())) {
+            required.add(property.getName());
+        }
+        return new DescribedProperty(schema, false);
+    }
+
+    /**
+     * Fails with the decimal-string diagnostic when a property the profile's mapper binds, on {@code type} or on a
+     * type it reaches through its bindable properties and their one-level contents, carries {@code @DecimalString}
+     * on a declared type that is none of the supported shapes. Called when the mapper cannot build {@code type}'s
+     * deserializer, so a misplaced annotation, which the annotation's own Jackson serdes refuse while the mapper
+     * builds the deserializer graph, is reported by property rather than as the mapper's failure. Only properties
+     * the mapper could bind ({@code couldDeserialize()}) are inspected: an annotation on any other method has no
+     * effect. Its caller reports the mapper's own failure when this walk fails for any other reason.
+     *
+     * @param type    the type whose deserializer could not be built
+     * @param visited the types already inspected
+     * @param depth   the current depth, bounded by {@link TypeGrammar#MAX_DEPTH}
+     * @throws JsonSchemaGenerationException naming the first misplaced property found
+     */
+    private void requireDecimalStringPlacements(JavaType type, Set<JavaType> visited, int depth) {
+        if (type == null || depth > TypeGrammar.MAX_DEPTH || !visited.add(type)) {
+            return;
+        }
+        if (type.isContainerType() || type.isReferenceType()) {
+            requireDecimalStringPlacements(type.getContentType(), visited, depth + 1);
+            return;
+        }
+        Class<?> raw = type.getRawClass();
+        String name = raw.getName();
+        if (raw.isPrimitive()
+                || raw.isEnum()
+                || raw.isAnnotation()
+                || name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("jakarta.")
+                || name.startsWith("com.fasterxml.jackson.")) {
+            return;
+        }
+        AnnotationJsonSchemaGenerator.DecimalStringProperty.requireNoAnyMember(mapper, raw);
+        List<BeanPropertyDefinition> definitions = introspection(type).findProperties();
+        for (BeanPropertyDefinition definition : definitions) {
+            if (!definition.couldDeserialize()) {
+                continue;
+            }
+            if (AnnotationJsonSchemaGenerator.DecimalStringProperty.carriedBy(definition)) {
+                AnnotationJsonSchemaGenerator.DecimalStringProperty.require(
+                        definition.getPrimaryType(),
+                        AnnotationJsonSchemaGenerator.DecimalStringProperty.declaredType(definition.getPrimaryMember()),
+                        raw,
+                        definition.getName());
+            }
+            requireDecimalStringPlacements(definition.getPrimaryType(), visited, depth + 1);
+        }
     }
 
     /**
@@ -3313,6 +3449,15 @@ final class InputPropertyDescriber implements CustomDefinitionProviderV2 {
         } catch (JsonSchemaGenerationException refused) {
             throw refused;
         } catch (Exception | LinkageError failed) {
+            // A misplaced @DecimalString is reported by property, ahead of the mapper's own failure; any other
+            // failure of that walk (a property Jackson cannot resolve) leaves the mapper's failure to be reported.
+            try {
+                requireDecimalStringPlacements(type, new HashSet<>(), 0);
+            } catch (JsonSchemaGenerationException misplaced) {
+                throw misplaced;
+            } catch (RuntimeException unresolvable) {
+                failed.addSuppressed(unresolvable);
+            }
             throw Diagnostics.failure(
                     "JSON Schema generation failed for " + Diagnostics.typeIdentity(type.getRawClass())
                             + ": the profile's mapper cannot deserialize it",

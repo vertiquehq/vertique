@@ -31,6 +31,7 @@ import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.json.jackson.DatabindCodec;
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.DisplayName;
@@ -111,6 +112,41 @@ class DefaultJsonProfileRegistryTest {
         JsonProfileCodec bad = Jackson2JsonProfiles.of(JsonProfileId.SYSTEM, vertxAwareMapper());
 
         assertThrows(JsonProfileConfigurationException.class, () -> new DefaultJsonProfileRegistry(Set.of(bad)));
+    }
+
+    @Test
+    @DisplayName("application profile id with the reserved protocol prefix fails construction")
+    void appWithReservedProtocolPrefix_failsConstruction() {
+        for (String id : List.of("vertique-protocol-request", "vertique-protocol-x", "vertique-protocol-")) {
+            JsonProfileCodec bad = Jackson2JsonProfiles.of(JsonProfileId.of(id), vertxAwareMapper());
+
+            assertThrows(
+                    JsonProfileConfigurationException.class, () -> new DefaultJsonProfileRegistry(Set.of(bad)), id);
+        }
+    }
+
+    @Test
+    @DisplayName("reserved built-in ids still fail construction")
+    void reservedBuiltInIds_stillFailConstruction() {
+        for (String id : List.of("system", "vertique", "vertique-strict")) {
+            JsonProfileCodec bad = Jackson2JsonProfiles.of(JsonProfileId.of(id), vertxAwareMapper());
+
+            assertThrows(
+                    JsonProfileConfigurationException.class, () -> new DefaultJsonProfileRegistry(Set.of(bad)), id);
+        }
+    }
+
+    @Test
+    @DisplayName("application profile ids that only resemble the protocol prefix are accepted")
+    void idsResemblingProtocolPrefix_areAccepted() {
+        for (String id : List.of("vertique-protocolx", "my-protocol-x", "vertique-proto")) {
+            JsonProfileCodec ok = Jackson2JsonProfiles.of(JsonProfileId.of(id), vertxAwareMapper());
+
+            DefaultJsonProfileRegistry registry =
+                    assertDoesNotThrow(() -> new DefaultJsonProfileRegistry(Set.of(ok)), id);
+
+            assertSame(ok, registry.profile(JsonProfileId.of(id)));
+        }
     }
 
     @Test

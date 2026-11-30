@@ -38,13 +38,13 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  * <p><strong>Spec/wire alignment.</strong> Both this filter and — because the application selects
  * the {@code openapi-contract} validation strategy — the server itself validate against the
  * generated spec, so the spec must describe the profiles' real wire form. {@code pom.xml} therefore
- * registers {@code dev.vertique.openapi.BigDecimalModelConverter} (so {@code PriceQuote.amount}/
- * {@code discount} are decimal <em>strings</em>, matching {@code vertique-strict}) and
+ * registers {@code dev.vertique.openapi.BigDecimalModelConverter} (so {@code PriceQuote.discount},
+ * the one {@code @DecimalString} decimal, is a decimal <em>string</em> while {@code amount} stays a
+ * <em>number</em>, matching {@code vertique-strict}) and
  * {@code dev.vertique.openapi.ScalarOptionalModelConverter} (so {@code OptionalGreeting.rank} is a
  * scalar {@code integer}, matching the {@code Jdk8Module} wire form) alongside
- * {@code FutureModelConverter}. The converters and the strategy are one composition: the default
- * {@code web-validation} strategy synthesizes schemas from the Java types and is profile-agnostic,
- * so it would reject a correct {@code vertique-strict} decimal-string body.
+ * {@code FutureModelConverter}. The converters and the strategy are one composition: the server
+ * enforces the same generated document the clients and this filter read.
  */
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
 class JsonProfilesDemoIT {
@@ -181,14 +181,14 @@ class JsonProfilesDemoIT {
     // --- vertique-strict profile: GET /json-demo/price ---
 
     @Test
-    @DisplayName("GET /json-demo/price returns amount and discount as plain-decimal JSON strings")
+    @DisplayName("GET /json-demo/price returns amount as a JSON number and discount as a plain-decimal JSON string")
     void getPriceQuote_present() {
         given().when()
                 .get("/json-demo/price")
                 .then()
                 .statusCode(200)
                 .contentType("application/json")
-                .body(containsString("\"amount\":\"1.50\""))
+                .body(containsString("\"amount\":1.50"))
                 .body(containsString("\"discount\":\"0.25\""));
     }
 
@@ -210,10 +210,10 @@ class JsonProfilesDemoIT {
     // --- vertique-strict profile: POST /json-demo/price ---
 
     @Test
-    @DisplayName("POST /json-demo/price with a plain-decimal string amount binds full precision")
+    @DisplayName("POST /json-demo/price with a JSON number amount binds full precision")
     void postPriceQuote_stringAmount_binds() {
         given().contentType("application/json")
-                .body("{\"sku\":\"SKU-1\",\"amount\":\"1.50\"}")
+                .body("{\"sku\":\"SKU-1\",\"amount\":1.50,\"discount\":\"0.25\"}")
                 .when()
                 .post("/json-demo/price")
                 .then()
@@ -225,23 +225,23 @@ class JsonProfilesDemoIT {
 
     /**
      * Proves the <em>server-side</em> rejection of a JSON number for a {@code vertique-strict}
-     * {@code BigDecimal} property. Under the {@code openapi-contract} strategy the rejecting gate is
+     * {@code @DecimalString} {@code BigDecimal} property. Under the {@code openapi-contract} strategy the rejecting gate is
      * the contract validator — the response is the sanitized {@code "Request validation failed"}
-     * problem with {@code /amount … "type": "type"}, not the strict deserializer's
+     * problem with {@code /discount … "type": "type"}, not the strict deserializer's
      * {@code "Request body rejected by JSON profile"}, because the contract gate runs before the
      * body is bound. The strict deserializer remains the second line of defence on paths that do not
      * validate against the contract.
      *
      * <p>The {@link OpenApiValidationFilter} is bypassed because the generated spec declares
-     * {@code amount} as a decimal string: with the filter on, this deliberately spec-invalid body is
+     * {@code discount} as a decimal string: with the filter on, this deliberately spec-invalid body is
      * aborted client-side and the server is never reached.
      */
     @Test
-    @DisplayName("POST /json-demo/price with a numeric (non-string) amount is rejected with 400")
-    void postPriceQuote_numericAmount_rejected() {
+    @DisplayName("POST /json-demo/price with a numeric (non-string) discount is rejected with 400")
+    void postPriceQuote_numericDiscount_rejected() {
         given().noFiltersOfType(OpenApiValidationFilter.class)
                 .contentType("application/json")
-                .body("{\"sku\":\"SKU-1\",\"amount\":1.5}")
+                .body("{\"sku\":\"SKU-1\",\"amount\":1.5,\"discount\":0.25}")
                 .when()
                 .post("/json-demo/price")
                 .then()

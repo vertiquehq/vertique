@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 import dev.vertique.mcp.server.McpRequestDispatcher.CappedOutputStream;
 import dev.vertique.mcp.server.McpRequestDispatcher.OutputCapExceededException;
+import dev.vertique.mcp.tool.McpToolResult;
+import java.math.BigDecimal;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -57,5 +59,20 @@ class McpOutputCapTest {
     void shouldNotLeakPayloadInFailure() {
         OutputCapExceededException failure = new OutputCapExceededException();
         assertThat(failure.getMessage()).isEqualTo("MCP response exceeded mcp.outputMaxBytes");
+    }
+
+    @Test
+    @DisplayName("a structured value whose rendering exceeds the cap is refused before the text item is built")
+    void shouldRefuseAnOverCapValueBeforeRenderingTheTextItem() {
+        // Given a value of a few bytes as a number that expands to about ten thousand digits in plain form, and the
+        // smallest allowed cap
+        McpResponseWriter writer = new McpResponseWriter(
+                McpServerConfig.builder().enabled(true).outputMaxBytes(1_024).build());
+        Object expanding = new BigDecimal("1E+9999");
+
+        // When the tool-call response is built from it
+        // Then the cap refuses it before the text item is rendered
+        assertThatExceptionOfType(OutputCapExceededException.class)
+                .isThrownBy(() -> writer.toolCallResponse(1, McpToolResult.structured(expanding), expanding));
     }
 }

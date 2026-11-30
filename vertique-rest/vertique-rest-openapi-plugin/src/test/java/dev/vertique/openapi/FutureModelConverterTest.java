@@ -5,6 +5,7 @@ package dev.vertique.openapi;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -15,6 +16,7 @@ import io.swagger.v3.core.converter.AnnotatedType;
 import io.swagger.v3.core.converter.ModelConverter;
 import io.swagger.v3.core.converter.ModelConverterContextImpl;
 import io.swagger.v3.core.converter.ModelConverters;
+import io.swagger.v3.core.jackson.ModelResolver;
 import io.swagger.v3.core.util.Json;
 import io.swagger.v3.jaxrs2.Reader;
 import io.swagger.v3.oas.models.OpenAPI;
@@ -23,6 +25,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Timer;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -160,6 +163,47 @@ class FutureModelConverterTest {
         } finally {
             ModelConverters.getInstance().removeConverter(converter);
         }
+    }
+
+    @Test
+    @DisplayName("resolve() unwraps Future<BigDecimal> to an unannotated BigDecimal, so it resolves as a number")
+    void futureOfBigDecimal_resolvesAsUnannotatedBigDecimal() {
+        FutureModelConverter converter = new FutureModelConverter();
+        Schema<?> marker = new Schema<>();
+        CapturingModelConverter next = new CapturingModelConverter(marker);
+        ModelConverterContextImpl context = new ModelConverterContextImpl(List.of(converter, next));
+        JavaType futureOfBigDecimal =
+                Json.mapper().getTypeFactory().constructParametricType(Future.class, BigDecimal.class);
+
+        Schema<?> result = context.resolve(new AnnotatedType().type(futureOfBigDecimal));
+
+        assertSame(marker, result);
+        assertEquals(
+                BigDecimal.class,
+                Json.mapper().constructType(next.capturedType.getType()).getRawClass());
+        assertTrue(
+                next.capturedType.getCtxAnnotations() == null || next.capturedType.getCtxAnnotations().length == 0,
+                "the unwrapped BigDecimal must carry no annotation");
+    }
+
+    @Test
+    @DisplayName("Future<BigDecimal> resolves as a number schema through the full chain in either order")
+    void futureOfBigDecimal_isNumberInEitherChainOrder() {
+        JavaType futureOfBigDecimal =
+                Json.mapper().getTypeFactory().constructParametricType(Future.class, BigDecimal.class);
+        AnnotatedType type = new AnnotatedType().type(futureOfBigDecimal);
+
+        Schema<?> futureFirst = new ModelConverterContextImpl(List.of(
+                        new FutureModelConverter(), new BigDecimalModelConverter(), new ModelResolver(Json.mapper())))
+                .resolve(type);
+        Schema<?> bigDecimalFirst = new ModelConverterContextImpl(List.of(
+                        new BigDecimalModelConverter(), new FutureModelConverter(), new ModelResolver(Json.mapper())))
+                .resolve(type);
+
+        assertEquals("number", futureFirst.getType());
+        assertEquals("number", bigDecimalFirst.getType());
+        assertNotEquals("decimal", futureFirst.getFormat());
+        assertNotEquals("decimal", bigDecimalFirst.getFormat());
     }
 
     /** A non-generic subtype whose own type parameters are empty. */

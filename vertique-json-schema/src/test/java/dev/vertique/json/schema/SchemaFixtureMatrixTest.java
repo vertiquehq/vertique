@@ -354,9 +354,9 @@ class SchemaFixtureMatrixTest {
     @Test
     @DisplayName("@DecimalMin on a string-form BigDecimal does not emit 'minimum' on the string schema")
     void jakartaConstraintInapplicableToWireTypeNotEmitted() {
-        // Given: the real vertique-strict profile, whose BigDecimal override declares a string wire
+        // Given: a profile whose BigDecimal override declares a string wire
         // type, and a property additionally carrying a Jakarta numeric-domain constraint.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
 
         // When: the input-mode generator produces the document.
         String canonical = AnnotationJsonSchemaGenerator.forInputProfile(strict)

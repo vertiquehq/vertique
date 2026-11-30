@@ -12,6 +12,7 @@ import dev.vertique.core.json.JsonSchemaFragment;
 import dev.vertique.core.json.JsonSchemaTypeOverride;
 import dev.vertique.json.DefaultJsonProfileRegistry;
 import dev.vertique.json.Jackson2JsonProfileCodec;
+import dev.vertique.json.Jackson2JsonProfiles;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.lang.reflect.ParameterizedType;
@@ -58,13 +59,24 @@ final class HardeningFixtures {
     // --- Profiles ---
 
     /**
-     * Resolves the real built-in {@code vertique-strict} profile, whose only declared override is a
-     * {@code BOTH}-direction {@code BigDecimal} decimal-string fragment.
+     * Builds a profile declaring a {@code BOTH}-direction {@code BigDecimal} decimal-string fragment
+     * (type {@code string}, format {@code decimal}, at most 100 characters, an anchored plain-decimal
+     * pattern), on the {@code vertique} mapper. No built-in profile declares an override, so tests of
+     * how the generator composes an override with a type use this one.
      *
-     * @return the {@code vertique-strict} profile
+     * @return the decimal-override profile
      */
-    static JsonProfileCodec strictProfile() {
-        return new DefaultJsonProfileRegistry(Set.of()).profile(JsonProfileId.of("vertique-strict"));
+    static JsonProfileCodec decimalOverrideProfile() {
+        ObjectMapper mapper = Jackson2JsonProfileCodec.objectMapper(
+                        new DefaultJsonProfileRegistry(Set.of()).profile(JsonProfileId.of("vertique")))
+                .copy();
+        JsonSchemaFragment fragment =
+                JsonSchemaFragment.parse("{\"type\":\"string\",\"format\":\"decimal\",\"maxLength\":100,"
+                        + "\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\"}");
+        return Jackson2JsonProfiles.of(
+                JsonProfileId.of("decimal-override"),
+                mapper,
+                List.of(JsonSchemaTypeOverride.both(BigDecimal.class, fragment)));
     }
 
     /**

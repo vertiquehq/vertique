@@ -316,9 +316,7 @@ class McpJsonProfileBindingTest {
                     "{\"type\":\"object\"}",
                     null,
                     new McpToolAccess(McpAccessMode.PERMIT_ALL, List.of(), null));
-            return new McpToolRuntime<>(
-                    descriptor, Jackson2JsonProfileCodec.objectMapper(profile), (Class<Map<String, Object>>)
-                            (Class<?>) Map.class);
+            return new McpToolRuntime<>(descriptor, profile, (Class<Map<String, Object>>) (Class<?>) Map.class);
         }
     }
 

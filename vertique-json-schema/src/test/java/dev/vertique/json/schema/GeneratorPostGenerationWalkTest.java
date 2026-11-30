@@ -328,11 +328,11 @@ class GeneratorPostGenerationWalkTest {
                         .generateCanonical(HardeningFixtures.SimpleDto.class),
                 "the Victools-defaults factory must construct and generate under the pinned dialect");
         assertDoesNotThrow(
-                () -> AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile())
+                () -> AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile())
                         .generateCanonical(HardeningFixtures.OverriddenDecimalDto.class),
                 "the profile-aware input factory must construct and generate under the pinned dialect");
         assertDoesNotThrow(
-                () -> AnnotationJsonSchemaGenerator.forOutputProfile(HardeningFixtures.strictProfile())
+                () -> AnnotationJsonSchemaGenerator.forOutputProfile(HardeningFixtures.decimalOverrideProfile())
                         .generateCanonical(HardeningFixtures.OverriddenDecimalDto.class),
                 "the profile-aware output factory must construct and generate under the pinned dialect");
     }

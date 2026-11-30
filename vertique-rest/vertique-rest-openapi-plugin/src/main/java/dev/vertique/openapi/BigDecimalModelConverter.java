@@ -10,18 +10,26 @@ import io.swagger.v3.core.converter.ModelConverterContext;
 import io.swagger.v3.core.util.Json;
 import io.swagger.v3.oas.models.media.Schema;
 import io.swagger.v3.oas.models.media.StringSchema;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /**
- * Swagger {@link ModelConverter} that resolves {@link BigDecimal} return/field types to the
- * {@code vertique-strict} string wire-form schema in the generated OpenAPI specification.
+ * Swagger {@link ModelConverter} that publishes the {@code vertique-strict} decimal string schema
+ * for a {@link BigDecimal} held by a schema property annotated with {@code
+ * dev.vertique.json.DecimalString}.
  *
- * <p>Without this converter, swagger-maven-plugin emits {@code BigDecimal} as a JSON {@code
- * number} schema — the default Jackson wire form. This converter instead emits a {@code string}
- * schema so the generated spec matches applications that opt into the {@code vertique-strict}
- * JSON profile, where {@code BigDecimal} is serialized/deserialized as a plain decimal string
- * (see {@code dev.vertique.json.VertiqueStrictJsonProfileCodec} in {@code vertique-json}).
+ * <p>Every other {@code BigDecimal} (unannotated, a body parameter, a return value, the payload of
+ * a {@code Future}) stays a JSON {@code number}, the default Jackson wire form. The annotation is
+ * matched by its fully qualified name, so this module carries no dependency on {@code
+ * vertique-json}; a look-alike annotation from another package is ignored.
  *
  * <p>Register this converter in the {@code swagger-maven-plugin} configuration, typically
  * alongside {@link FutureModelConverter}:
@@ -33,21 +41,15 @@ import java.util.Iterator;
  * </modelConverterClasses>
  * }</pre>
  *
- * <p><strong>Pairing contract.</strong> This converter is spec-global: it applies to every {@code
- * BigDecimal} <em>schema</em> occurrence Swagger resolves (return types, properties, collection
- * elements), producing one decimal wire-form policy per spec. It does <strong>not</strong> apply to
- * {@code Map<BigDecimal, ?>} <strong>keys</strong> — Swagger resolves a map to {@code
- * additionalProperties} describing only the value type, so this converter is never asked to
- * resolve the key type; OAS 3.0.1 has no {@code propertyNames} keyword, so the generated spec
- * leaves decimal map keys unbounded even though the runtime key deserializer still rejects a
- * malformed key with a 400. It is <strong>required</strong> when the application selects the
- * {@code vertique-strict} JSON profile, so the generated spec's schema type (a decimal string)
- * matches the runtime wire form the profile actually produces. Mixing string and number decimal
- * wire forms within a single application's spec is <strong>unsupported</strong> by this converter —
- * an application with a mixed profile posture (some {@code BigDecimal} fields as numbers, others as
- * strings) should not register this converter and instead annotate the string-form properties
- * individually with {@code @Schema(type = "string", format = "decimal")}, which is the escape hatch
- * for mixed-profile applications.
+ * <p><strong>Supported shapes.</strong> Swagger passes the property's annotations to every resolve
+ * call below the property, so the converter publishes strings for one container level: a {@code
+ * BigDecimal}, an {@code Optional<BigDecimal>}, a {@code BigDecimal[]}, a {@code List}, {@code Set}
+ * or {@code Collection} subtype whose own last type argument is exactly {@code BigDecimal}, and a
+ * {@code Map} subtype whose own last type argument is exactly {@code BigDecimal} (the values; map
+ * keys are never resolved as schemas). Any other annotated shape (nested containers, wildcard or
+ * raw element types, a subclass with a fixed element type) is left to the next converter, which
+ * publishes the stock schema: the annotation is dropped from the call so deeper calls do not see
+ * it.
  *
  * <p><strong>Grammar mirror.</strong> The emitted {@code pattern} and {@code maxLength} describe the
  * same plain decimal literal grammar enforced at runtime by {@code
@@ -56,29 +58,16 @@ import java.util.Iterator;
  * ({@code ^-?[0-9]+(\.[0-9]+)?$}), unlike the deserializer's unanchored {@code -?[0-9]+(\.[0-9]+)?}.
  * JSON Schema {@code pattern} has ECMA-262 <em>search</em> semantics — like {@link
  * java.util.regex.Matcher#find()} — so an unanchored pattern would match any string that merely
- * <em>contains</em> a digit run (e.g. {@code "not 1.50 a number"} would incorrectly validate).
- * {@link java.util.regex.Matcher#matches()}, which the deserializer uses, is implicitly anchored to
- * the whole input, so it needs no {@code ^}/{@code $}. Anchoring the spec pattern is what makes
- * generated client validation reject the malformed inputs the server would reject — but honestly,
- * it is not a perfect substitute for the runtime check, and the gap is <strong>engine-dependent</strong>.
+ * <em>contains</em> a digit run. {@link java.util.regex.Matcher#matches()}, which the deserializer
+ * uses, is implicitly anchored to the whole input.
  *
  * <p>A <em>Java</em>-based validator can still accept a value carrying one trailing line terminator
  * (e.g. {@code "1.50\n"}), because Java's {@code $} — without {@code MULTILINE} — matches either at
- * the end of input or immediately before a final line terminator. Java's notion of a line terminator
- * is wider than {@code \n} alone: {@code \n}, {@code \r\n}, {@code \r}, {@code U+0085} (NEL),
- * {@code U+2028} (LS), and {@code U+2029} (PS) all slip through, and all six were measured against
- * this exact pattern. Only a <em>single</em> final terminator slips through — {@code "1.50\n\n"} and
- * {@code "1.50\nX"} are both rejected.
- *
- * <p>An <em>ECMA-262</em> validator has no such gap: without the {@code m} flag its {@code $} matches
- * only at the very end of input, so a JavaScript client rejects all six. A generated JS client is
- * therefore <em>stricter</em> here than a JVM one, which is why this residual cannot be stated as a
- * property of "the spec pattern" — it is a property of the engine evaluating it.
- *
- * <p>In every case the direction is safe: the deserializer's own unanchored {@code matches()} call
- * requires the entire input, terminator included, to fall inside the grammar, so a value a lenient
- * JVM-side validator let through is still rejected with a 400 at the boundary. The residual costs a
- * client-side rejection that never happens, never a server-side acceptance that should not.
+ * the end of input or immediately before a final line terminator ({@code \n}, {@code \r\n}, {@code
+ * \r}, {@code U+0085}, {@code U+2028} and {@code U+2029} all slip through). An <em>ECMA-262</em>
+ * validator has no such gap. In every case the direction is safe: the deserializer requires the
+ * entire input, terminator included, to fall inside the grammar, so a value a lenient client-side
+ * validator let through is still rejected with a 400 at the boundary.
  *
  * <p><strong>Chain-end contract:</strong> delegates to the next converter via {@link
  * ConverterChain#delegate}, which returns {@code null} rather than throwing when this converter is
@@ -103,24 +92,108 @@ public final class BigDecimalModelConverter implements ModelConverter {
      */
     private static final String DECIMAL_PATTERN = "^-?[0-9]+(\\.[0-9]+)?$";
 
+    /** Fully qualified name of the annotation that selects the string form. */
+    private static final String DECIMAL_STRING = "dev.vertique.json.DecimalString";
+
     /**
-     * Resolves the schema for the given type. If the type is {@link BigDecimal}, this converter
-     * returns a string schema with the {@code decimal} format, the anchored plain decimal pattern,
-     * and the matching max length. Otherwise, the call is delegated to the next converter in the
-     * chain.
+     * Resolves the schema for the given type. The call whose raw class is exactly {@link
+     * BigDecimal} and which carries the decimal-string annotation for a schema property returns the
+     * string schema. A container-level call carrying the annotation for an unsupported shape
+     * continues the chain without the annotation. Everything else is delegated unchanged.
      *
      * @param type the annotated type being resolved
      * @param context the current model converter context
      * @param chain the remaining converters in the resolution chain
-     * @return a {@link StringSchema} for {@link BigDecimal} types, or the result of the next
-     *     converter in {@code chain}, or {@code null} if the chain is exhausted
+     * @return a {@link StringSchema} for an annotated {@link BigDecimal} property, or the result of
+     *     the next converter in {@code chain}, or {@code null} if the chain is exhausted
      */
     @Override
     public Schema<?> resolve(AnnotatedType type, ModelConverterContext context, Iterator<ModelConverter> chain) {
+        if (!isAnnotated(type)) {
+            return ConverterChain.delegate(type, context, chain);
+        }
         JavaType javaType = Json.mapper().constructType(type.getType());
         if (javaType != null && BigDecimal.class.equals(javaType.getRawClass())) {
-            return new StringSchema().format("decimal").pattern(DECIMAL_PATTERN).maxLength(MAX_LENGTH);
+            if (type.isSchemaProperty()) {
+                return new StringSchema()
+                        .format("decimal")
+                        .pattern(DECIMAL_PATTERN)
+                        .maxLength(MAX_LENGTH);
+            }
+            return ConverterChain.delegate(type, context, chain);
         }
-        return ConverterChain.delegate(type, context, chain);
+        if (isSupportedContainer(type.getType(), javaType)) {
+            return ConverterChain.delegate(type, context, chain);
+        }
+        return ConverterChain.delegate(withoutDecimalString(type), context, chain);
+    }
+
+    private static boolean isAnnotated(AnnotatedType type) {
+        Annotation[] annotations = type.getCtxAnnotations();
+        if (annotations == null) {
+            return false;
+        }
+        for (Annotation annotation : annotations) {
+            if (DECIMAL_STRING.equals(annotation.annotationType().getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSupportedContainer(Type declared, JavaType javaType) {
+        if (javaType == null) {
+            return false;
+        }
+        Class<?> raw = javaType.getRawClass();
+        if (raw.isArray()) {
+            return BigDecimal.class.equals(raw.getComponentType());
+        }
+        if (!(Optional.class.equals(raw)
+                || Collection.class.isAssignableFrom(raw)
+                || Map.class.isAssignableFrom(raw))) {
+            return false;
+        }
+        if (declared instanceof ParameterizedType parameterized) {
+            Type[] arguments = parameterized.getActualTypeArguments();
+            return arguments.length > 0 && BigDecimal.class.equals(arguments[arguments.length - 1]);
+        }
+        if (declared instanceof JavaType) {
+            // Jackson already resolved wildcards to their bound, so it cannot tell them apart.
+            JavaType last = lastOwnTypeArgument(javaType);
+            return last != null && BigDecimal.class.equals(last.getRawClass());
+        }
+        return false;
+    }
+
+    private static JavaType lastOwnTypeArgument(JavaType javaType) {
+        int count = javaType.containedTypeCount();
+        return count == 0 ? null : javaType.containedType(count - 1);
+    }
+
+    private static AnnotatedType withoutDecimalString(AnnotatedType type) {
+        List<Annotation> kept = new ArrayList<>();
+        for (Annotation annotation : type.getCtxAnnotations()) {
+            if (!DECIMAL_STRING.equals(annotation.annotationType().getName())) {
+                kept.add(annotation);
+            }
+        }
+        return new AnnotatedType()
+                .type(type.getType())
+                .name(type.getName())
+                .parent(type.getParent())
+                .jsonUnwrappedHandler(type.getJsonUnwrappedHandler())
+                .skipOverride(type.isSkipOverride())
+                .schemaProperty(type.isSchemaProperty())
+                .ctxAnnotations(kept.toArray(Annotation[]::new))
+                .resolveAsRef(type.isResolveAsRef())
+                .resolveEnumAsRef(type.isResolveEnumAsRef())
+                .jsonViewAnnotation(type.getJsonViewAnnotation())
+                .includePropertiesWithoutJSONView(type.isIncludePropertiesWithoutJSONView())
+                .skipSchemaName(type.isSkipSchemaName())
+                .skipJsonIdentity(type.isSkipJsonIdentity())
+                .propertyName(type.getPropertyName())
+                .subtype(type.isSubtype())
+                .components(type.getComponents());
     }
 }

@@ -6,6 +6,7 @@ package dev.vertique.openapi;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -65,6 +66,23 @@ import org.junit.jupiter.params.provider.ValueSource;
  * bound the proof to a build artifact produced through the same static singleton. They are stated
  * here, against the converters themselves, instead.
  *
+ * <p><strong>What each converter is load-bearing for:</strong> the fixtures carry no
+ * {@code @DecimalString}, so {@link BigDecimalModelConverter} must leave {@code amount} and
+ * {@code discount} to the stock number schema (it publishes strings only for annotated
+ * properties; see {@link BigDecimalModelConverterTest}). {@link ScalarOptionalModelConverter}
+ * carries {@code rank} <em>only</em>. The {@code nickname} and {@code tags} assertions stay green
+ * without it, because swagger-core's {@link ModelResolver} unwraps generic {@code Optional<T>}
+ * natively. {@link FutureModelConverter} carries no DTO assertion; its removal reddens
+ * {@link RegistrationOrder#futureOfBigDecimal_resolvesAsNumberBecauseFutureRestartsResolution()},
+ * where the un-unwrapped {@code Future} reaches the {@link ModelResolver} and resolves as a
+ * JavaBean object schema with a {@code complete} property instead of the number schema.
+ *
+ * <p>These assertions previously lived in {@code vertique-example-hello} as
+ * {@code OpenApiSchemaAssertionsTest}, where they read the {@code openapi.json} that example's
+ * Maven build generated. That made an example module the proving ground for framework behaviour and
+ * bound the proof to a build artifact produced through the same static singleton. They are stated
+ * here, against the converters themselves, instead.
+ *
  * <p><strong>What each converter is load-bearing for</strong> (measured by removing it from
  * {@link #chainConverters()} and observing which assertions turn red): {@link
  * BigDecimalModelConverter} carries {@code amount} and {@code discount};
@@ -82,14 +100,11 @@ import org.junit.jupiter.params.provider.ValueSource;
  */
 class OpenApiSchemaCompositionTest {
 
-    /** The anchored plain-decimal pattern {@link BigDecimalModelConverter} emits. */
-    private static final String DECIMAL_PATTERN = "^-?[0-9]+(\\.[0-9]+)?$";
-
     // --- Fixtures ---
 
     /**
-     * Price-quote-shaped fixture: a required {@code sku}, a required {@link BigDecimal}
-     * {@code amount}, and an unmarked {@code Optional<BigDecimal> discount}.
+     * Price-quote-shaped fixture: a required {@code sku}, a required unannotated {@link BigDecimal}
+     * {@code amount}, and an unannotated {@code Optional<BigDecimal> discount}.
      *
      * @param sku the product SKU
      * @param amount the price amount
@@ -201,23 +216,23 @@ class OpenApiSchemaCompositionTest {
     // --- BigDecimal string wire form ---
 
     @Nested
-    @DisplayName("BigDecimal decimal-string wire form")
-    class DecimalStringWireForm {
+    @DisplayName("unannotated BigDecimal wire form")
+    class UnannotatedDecimalForm {
 
         @Test
-        @DisplayName("amount is the vertique-strict decimal-string schema")
-        void amount_isDecimalStringSchema() {
+        @DisplayName("an unannotated amount is a number schema, not a decimal string")
+        void amount_isNumberSchema() {
             Schema<?> quote = resolveModel(QuoteFixture.class);
 
-            assertDecimalStringSchema(property(quote, "amount"), "amount");
+            assertNumberSchema(property(quote, "amount"), "amount");
         }
 
         @Test
-        @DisplayName("discount is the vertique-strict decimal-string schema (Optional<BigDecimal> unwrapped)")
-        void discount_isUnwrappedDecimalStringSchema() {
+        @DisplayName("an unannotated Optional<BigDecimal> discount is an unwrapped number schema")
+        void discount_isUnwrappedNumberSchema() {
             Schema<?> quote = resolveModel(QuoteFixture.class);
 
-            assertDecimalStringSchema(property(quote, "discount"), "discount");
+            assertNumberSchema(property(quote, "discount"), "discount");
             assertFalse(isRequired(quote, "discount"), "discount must not appear in the required list");
         }
 
@@ -383,8 +398,8 @@ class OpenApiSchemaCompositionTest {
          * prepends produce from the hello-example declaration).
          */
         @Test
-        @DisplayName("Future<BigDecimal> resolves as the decimal-string schema (Future restarts resolution)")
-        void futureOfBigDecimal_resolvesAsDecimalStringBecauseFutureRestartsResolution() {
+        @DisplayName("Future<BigDecimal> resolves as the number schema of an unannotated BigDecimal")
+        void futureOfBigDecimal_resolvesAsNumberBecauseFutureRestartsResolution() {
             ModelConverterContextImpl context = new ModelConverterContextImpl(chainConverters());
             JavaType futureOfBigDecimal =
                     Json.mapper().getTypeFactory().constructParametricType(Future.class, BigDecimal.class);
@@ -392,7 +407,7 @@ class OpenApiSchemaCompositionTest {
             Schema<?> resolved = context.resolve(new AnnotatedType().type(futureOfBigDecimal));
 
             assertNotNull(resolved, "Future<BigDecimal> must resolve to a schema through the registered chain");
-            assertDecimalStringSchema(resolved, "Future<BigDecimal>");
+            assertNumberSchema(resolved, "Future<BigDecimal>");
             assertNull(resolved.getProperties(), "the Future must be unwrapped, not resolved as a bean: " + resolved);
         }
 
@@ -473,18 +488,15 @@ class OpenApiSchemaCompositionTest {
     }
 
     /**
-     * Asserts that {@code schema} is the decimal-string schema
-     * {@link BigDecimalModelConverter} emits: a {@code string} type, {@code decimal} format, the
-     * anchored plain decimal pattern, and the 100-character max length.
+     * Asserts that {@code schema} is the stock number schema of an unannotated {@link BigDecimal}.
      *
      * @param schema the schema to assert against
      * @param label a human-readable property name used in assertion failure messages
      */
-    private static void assertDecimalStringSchema(Schema<?> schema, String label) {
-        assertEquals("string", schema.getType(), label + " must resolve to a string schema");
-        assertEquals("decimal", schema.getFormat(), label + " must carry the decimal format");
-        assertEquals(DECIMAL_PATTERN, schema.getPattern(), label + " must carry the anchored plain decimal pattern");
-        assertEquals(Integer.valueOf(100), schema.getMaxLength(), label + " must carry the 100-character max length");
+    private static void assertNumberSchema(Schema<?> schema, String label) {
+        assertEquals("number", schema.getType(), label + " must resolve to a number schema");
+        assertNull(schema.getPattern(), label + " must carry no decimal-string pattern");
+        assertNotEquals("decimal", schema.getFormat(), label + " must not carry the decimal-string format");
     }
 
     /**

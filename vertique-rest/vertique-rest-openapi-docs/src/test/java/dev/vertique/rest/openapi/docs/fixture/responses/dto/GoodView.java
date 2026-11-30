@@ -4,8 +4,8 @@
 package dev.vertique.rest.openapi.docs.fixture.responses.dto;
 
 /**
- * A flat output view with one string member {@code name}. Every built-in profile, {@code
- * vertique-strict} included, generates its output schema; it is the control beside {@link BadView}.
+ * A flat output view with one string member {@code name}. Every built-in profile and the
+ * decimal-override test profile generate its output schema; it is the control beside {@link BadView}.
  */
 public class GoodView {
 

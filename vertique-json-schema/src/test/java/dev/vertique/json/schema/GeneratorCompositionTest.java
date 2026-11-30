@@ -37,8 +37,8 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@Schema(implementation) on an override-bearing declared type fails generation")
     void schemaImplementationOnOverriddenDeclaredTypeFailsGeneration() {
-        // Given: the real vertique-strict profile, whose BigDecimal override applies in both directions.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        // Given: a profile whose BigDecimal override applies in both directions.
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
         AnnotationJsonSchemaGenerator generator = AnnotationJsonSchemaGenerator.forInputProfile(strict);
 
         // When/Then: a directly overridden declared type fails, naming the property.
@@ -55,9 +55,9 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@ArraySchema(schema = @Schema(implementation)) over an overridden element fails generation")
     void arraySchemaItemImplementationOnOverriddenElementFailsGeneration() {
-        // Given: the strict profile, whose BigDecimal override applies in both directions.
+        // Given: the decimal-override profile, whose BigDecimal override applies in both directions.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the element redirect — resolved by the Swagger module only in a fake container
         // item scope — is caught, and the message names the overridden class.
@@ -71,11 +71,11 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@ArraySchema(arraySchema = @Schema(implementation)) over an overridden type fails generation")
     void arraySchemaContainerImplementationOnOverriddenTypeFailsGeneration() {
-        // Given: the strict profile and a non-container property whose only redirect is declared
+        // Given: the decimal-override profile and a non-container property whose only redirect is declared
         // through the @ArraySchema container fallback the Swagger module reads when no direct
         // @Schema is present.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the fallback redirect is caught exactly like a direct one.
         String message = assertFailsNamingProperty(
@@ -88,9 +88,9 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@ArraySchema over a non-overridden element type redirects normally")
     void arraySchemaWithoutOverriddenDeclaredTypeRedirectsNormally() {
-        // Given: the strict profile and an element redirect whose element type carries no override.
+        // Given: the decimal-override profile and an element redirect whose element type carries no override.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.ArraySchemaWithoutOverrideDto.class);
@@ -104,10 +104,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("An inherited generic member bound to an overridden class fails generation")
     void inheritedGenericMemberWithImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property declared as a type variable in a
+        // Given: the decimal-override profile and a redirected property declared as a type variable in a
         // supertype, which only a declaring-context resolution can bind to BigDecimal.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the binding subtype's member resolves to the overridden class and fails.
         String message =
@@ -120,10 +120,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A declared type graph nested past the supported depth fails closed")
     void deeplyNestedMemberTypeGraphFailsClosed() {
-        // Given: the strict profile and a redirected property whose declared type graph nests the
+        // Given: the decimal-override profile and a redirected property whose declared type graph nests the
         // overridden class deeper than the guard can walk.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the depth bound refuses the member rather than resolving to "no override found".
         String message =
@@ -136,11 +136,11 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a List subclass carrying the override as its element fails generation")
     void containerSubclassElementImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property typed as a List subclass that binds its
+        // Given: the decimal-override profile and a redirected property typed as a List subclass that binds its
         // element in the extends clause, so the class declares no type parameters of its own while
         // Victools still publishes the element as the array's item schema.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the inherited element position is walked, so the drop is refused.
         String message = assertFailsNamingProperty(
@@ -153,10 +153,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a Map subclass carrying the override as its value fails generation")
     void mapSubclassValueImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property typed as a Map subclass that binds both
+        // Given: the decimal-override profile and a redirected property typed as a Map subclass that binds both
         // its key and value in the extends clause, with the overridden class in the value position.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the inherited value position is walked exactly like a directly declared one.
         String message = assertFailsNamingProperty(
@@ -169,10 +169,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a Map subclass whose override is key-only does not fail generation")
     void mapSubclassKeyOnlyOverrideDoesNotFail() {
-        // Given: the strict profile and a redirected property typed as a Map subclass whose only
+        // Given: the decimal-override profile and a redirected property typed as a Map subclass whose only
         // overridden class is inherited into the excluded key position.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.MapSubclassKeyOnlyImplementationDto.class);
@@ -186,10 +186,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a container subclass nested in a wrapper fails generation")
     void nestedContainerSubclassImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property whose overridden class is two descents
+        // Given: the decimal-override profile and a redirected property whose overridden class is two descents
         // away — through the wrapper's own parameter, then through the subclass's inherited element.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the walk stays sighted after descending into a nested container subclass.
         String message = assertFailsNamingProperty(
@@ -202,11 +202,11 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a Supplier implementor carrying the override as its payload fails generation")
     void supplierImplementorImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property typed as a concrete Supplier implementor
+        // Given: the decimal-override profile and a redirected property typed as a concrete Supplier implementor
         // that binds its payload in the implements clause — no self-declared parameters, and neither
         // an Iterable nor a Map — while Victools flattens the wrapper and publishes the payload.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the inherited supplier payload is walked, so the drop is refused.
         String message = assertFailsNamingProperty(
@@ -219,10 +219,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A redirect over a Supplier implementor nested in a container fails generation")
     void nestedSupplierImplementorImplementationRedirectFailsGeneration() {
-        // Given: the strict profile and a redirected property whose overridden class is two descents
+        // Given: the decimal-override profile and a redirected property whose overridden class is two descents
         // away — through the list's element, then through the implementor's inherited payload.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When/Then: the walk stays sighted after descending into a nested supplier implementor.
         String message = assertFailsNamingProperty(
@@ -235,9 +235,9 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@Schema(implementation) without an overridden declared type redirects normally")
     void schemaImplementationWithoutOverriddenDeclaredTypeRedirectsNormally() {
-        // Given: the strict profile and a property whose declared type carries no override.
+        // Given: the decimal-override profile and a property whose declared type carries no override.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.ImplementationWithoutOverrideDto.class);
@@ -251,9 +251,9 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("@Schema(implementation) over a map-key-only override does not fail generation")
     void schemaImplementationOnMapKeyOnlyOverrideDoesNotFail() {
-        // Given: the strict profile and a property whose only overridden class is a map key.
+        // Given: the decimal-override profile and a property whose only overridden class is a map key.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.ImplementationOnMapKeyDto.class);
@@ -266,10 +266,10 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A disjoint explicit type conflict fails generation end to end")
     void disjointExplicitTypeConflictFailsGeneration() {
-        // Given: the strict profile, whose BigDecimal fragment declares type "string", and a property
+        // Given: the decimal-override profile, whose BigDecimal fragment declares type "string", and a property
         // whose Swagger allOf contribution declares an object type in the same conjunctive location.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: generation is attempted.
         JsonSchemaGenerationException failure = assertThrows(
@@ -345,11 +345,11 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("An alternation of otherwise disjoint types is not a conflict")
     void alternationOfDisjointTypesGeneratesNormally() {
-        // Given: the strict profile and a nullable overridden property whose override is shared with a
+        // Given: the decimal-override profile and a nullable overridden property whose override is shared with a
         // second property, which Victools represents as an anyOf alternation of a null branch and a
         // reference to the string fragment.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.NullableOverriddenDto.class);
@@ -370,11 +370,11 @@ class GeneratorCompositionTest {
     @Test
     @DisplayName("A nullable inline overridden property is not a conflict in either nullable rendering")
     void nullableInlineOverriddenPropertyGeneratesNormally() {
-        // Given: the strict profile and a nullable overridden property that is the override's only user.
+        // Given: the decimal-override profile and a nullable overridden property that is the override's only user.
         // Swagger releases differ in how they render it — an anyOf alternation of a null branch and the
         // string fragment, or the fragment's own type extended to ["string", "null"] — and both are valid.
         AnnotationJsonSchemaGenerator generator =
-                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.strictProfile());
+                AnnotationJsonSchemaGenerator.forInputProfile(HardeningFixtures.decimalOverrideProfile());
 
         // When: the document is generated.
         String canonical = generator.generateCanonical(HardeningFixtures.NullableInlineOverriddenDto.class);

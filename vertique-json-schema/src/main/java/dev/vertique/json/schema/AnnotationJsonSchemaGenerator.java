@@ -3,6 +3,7 @@
 
 package dev.vertique.json.schema;
 
+import com.fasterxml.classmate.ResolvedType;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -12,10 +13,16 @@ import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
+import com.fasterxml.jackson.databind.introspect.AnnotatedParameter;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.type.TypeFactory;
+import com.github.victools.jsonschema.generator.CustomDefinition;
+import com.github.victools.jsonschema.generator.CustomDefinitionProviderV2;
+import com.github.victools.jsonschema.generator.CustomPropertyDefinition;
+import com.github.victools.jsonschema.generator.CustomPropertyDefinitionProvider;
 import com.github.victools.jsonschema.generator.FieldScope;
 import com.github.victools.jsonschema.generator.MemberScope;
 import com.github.victools.jsonschema.generator.MethodScope;
@@ -32,13 +39,21 @@ import com.github.victools.jsonschema.module.swagger2.Swagger2Module;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonSchemaTypeOverride.Direction;
 import jakarta.validation.Validator;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.AnnotatedElement;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Member;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -48,8 +63,11 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * INTERNAL framework seam — callable by sibling Vertique modules only; not an application contract and outside the application maturity promise.
@@ -392,8 +410,10 @@ public final class AnnotationJsonSchemaGenerator {
      * @return a generator configured with Victools' own default mapper
      */
     public static AnnotationJsonSchemaGenerator withVictoolsDefaults() {
-        return new AnnotationJsonSchemaGenerator(
-                build(new SchemaGeneratorConfigBuilder(SchemaVersion.DRAFT_2020_12, OptionPreset.PLAIN_JSON)));
+        SchemaGeneratorConfigBuilder builder =
+                new SchemaGeneratorConfigBuilder(SchemaVersion.DRAFT_2020_12, OptionPreset.PLAIN_JSON);
+        DecimalStringProperty.register(builder);
+        return new AnnotationJsonSchemaGenerator(build(builder));
     }
 
     /**
@@ -485,6 +505,9 @@ public final class AnnotationJsonSchemaGenerator {
 
         SchemaGeneratorConfigBuilder builder = new SchemaGeneratorConfigBuilder(
                 validated.mapper(), SchemaVersion.DRAFT_2020_12, OptionPreset.PLAIN_JSON);
+        // First of the member-scope providers: an annotated property is decided ahead of the profile override
+        // provider and the @Schema(implementation) guard.
+        DecimalStringProperty.register(builder);
         boolean hasOverrides = validated.hasOverrides();
         if (hasOverrides) {
             builder.forTypesInGeneral().withCustomDefinitionProvider(new ProfileOverrideDefinitionProvider(validated));
@@ -972,6 +995,9 @@ public final class AnnotationJsonSchemaGenerator {
                     // must not be advertised against a wire type an override replaced with a non-number.
                     NumericDomainKeywordFilter.suppressInapplicableNumericKeywords(generated);
                 }
+                // Every mode: a @DecimalString position is a string, so a numeric constraint on its property is
+                // never advertised there; this pass also removes the fragment's private marker.
+                NumericDomainKeywordFilter.suppressAtDecimalStrings(generated);
                 if (describer != null) {
                     // Input direction only: a consumer such as the MCP hardener closes a non-root
                     // object by provenance (non-empty properties, no $ref, no declared
@@ -1180,6 +1206,433 @@ public final class AnnotationJsonSchemaGenerator {
     }
 
     /**
+     * The decimal-string fragment published for a property carrying {@code dev.vertique.json.DecimalString}, the
+     * placement rule deciding where it applies, and the member-scope definition provider that applies it.
+     *
+     * <p>The annotation is recognised by its fully qualified name, {@value #ANNOTATION}: this module depends on
+     * {@code vertique-json} at test scope only. The fragment's constants are stated here once and equal the
+     * annotation's own: type {@value #TYPE}, format {@value #FORMAT}, {@code maxLength} {@value #MAX_LENGTH} and the
+     * anchored plain-decimal pattern {@value #PATTERN}.
+     *
+     * <p>A property may hold a {@code BigDecimal} at the property itself or one container level around it: an
+     * {@code Optional} (its content is the property's own value), an array, a declared type assignable to {@code
+     * Collection} (its items) or to {@code Map} (its values; the key is never described by the annotation). The rule
+     * mirrors the annotation's own Jackson serdes, so the generator and any mapper agree: the element must come from
+     * the declared type's own last type argument, not from a supertype binding (a {@code class Prices extends
+     * ArrayList<BigDecimal>} is refused), a wildcard argument is refused, and a nested container is one level too deep.
+     * Any other declared type fails generation with a bounded diagnostic naming the property and holding no value.
+     *
+     * <p>Each published fragment carries the generator-private keyword {@link
+     * NumericDomainKeywordFilter#DECIMAL_STRING_MARKER} until {@link
+     * NumericDomainKeywordFilter#suppressAtDecimalStrings(JsonNode)} strips the numeric-domain keywords a member
+     * constraint added beside it and removes the keyword. A profile override fragment carrying it is refused.
+     */
+    static final class DecimalStringProperty {
+
+        /** The fully qualified name of the annotation. */
+        static final String ANNOTATION = "dev.vertique.json.DecimalString";
+
+        /** The fragment's {@code type}. */
+        static final String TYPE = "string";
+
+        /** The fragment's {@code format}. */
+        static final String FORMAT = "decimal";
+
+        /** The fragment's {@code maxLength}: the longest accepted or written plain form, in characters. */
+        static final int MAX_LENGTH = 100;
+
+        /** The fragment's {@code pattern}: the anchored plain-decimal grammar. */
+        static final String PATTERN = "^-?[0-9]+(\\.[0-9]+)?$";
+
+        /** Where a property holds its {@code BigDecimal} values. */
+        enum Shape {
+            /** The property itself, or an {@code Optional}'s content. */
+            VALUE,
+            /** The items of an array or a collection. */
+            ITEMS,
+            /** The values of a map. */
+            VALUES
+        }
+
+        private DecimalStringProperty() {}
+
+        /**
+         * Whether one of {@code annotations} is the decimal-string annotation, by its fully qualified name.
+         *
+         * @param annotations the annotations to inspect, possibly {@code null}
+         * @return {@code true} when the annotation is among them
+         */
+        static boolean carriedBy(Iterable<Annotation> annotations) {
+            if (annotations == null) {
+                return false;
+            }
+            for (Annotation annotation : annotations) {
+                if (ANNOTATION.equals(annotation.annotationType().getName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Whether a reflected element carries the decimal-string annotation.
+         *
+         * @param element the field, method or parameter, possibly {@code null}
+         * @return {@code true} when the element carries the annotation
+         */
+        static boolean carriedBy(AnnotatedElement element) {
+            return element != null && carriedBy(Arrays.asList(element.getAnnotations()));
+        }
+
+        /**
+         * Whether any member of a Jackson property carries the decimal-string annotation: its field, getter, setter
+         * or creator parameter. Jackson merges a property's annotations across exactly these members, so the
+         * annotation on any one of them applies to the property in either direction. An accessor Jackson cannot
+         * resolve (two setters it cannot rank) counts as absent here: whether such a property can be described at
+         * all is left to the path that describes it, exactly as for a property without the annotation.
+         *
+         * @param definition the Jackson property
+         * @return {@code true} when one of its members carries the annotation
+         */
+        static boolean carriedBy(BeanPropertyDefinition definition) {
+            List<AnnotatedMember> members = new ArrayList<>();
+            members.add(accessor(definition::getField));
+            members.add(accessor(definition::getGetter));
+            members.add(accessor(definition::getSetter));
+            definition.getConstructorParameters().forEachRemaining(members::add);
+            for (AnnotatedMember member : members) {
+                if (member != null && carriedBy(member.annotations())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** One accessor of a Jackson property, or {@code null} when Jackson cannot resolve conflicting ones. */
+        private static AnnotatedMember accessor(Supplier<? extends AnnotatedMember> lookup) {
+            try {
+                return lookup.get();
+            } catch (IllegalArgumentException conflicting) {
+                return null;
+            }
+        }
+
+        /**
+         * The shape of an annotated property, or a failure when its declared type is none of the supported shapes.
+         *
+         * @param type     the property's resolved type
+         * @param declared the member's declared generic type, read for a wildcard argument; possibly {@code null}
+         * @param owner    the type declaring the property, named in the diagnostic
+         * @param property the property's name, named in the diagnostic
+         * @return the shape
+         * @throws JsonSchemaGenerationException when the declared type is none of the supported shapes
+         */
+        static Shape require(JavaType type, Type declared, Class<?> owner, String property) {
+            Shape shape = shape(type, declared);
+            if (shape == null) {
+                throw Diagnostics.failure(
+                        "@DecimalString on property '"
+                                + Diagnostics.truncate(property, Diagnostics.MAX_SHORT_IDENTITY_LENGTH)
+                                + "' of " + Diagnostics.typeIdentity(owner) + " ("
+                                + Diagnostics.typeIdentity(type == null ? null : type.getRawClass())
+                                + ") is not supported: use BigDecimal, Optional<BigDecimal>, BigDecimal[],"
+                                + " List/Set/Collection<BigDecimal> or Map<K, BigDecimal>, one container level only",
+                        null);
+            }
+            return shape;
+        }
+
+        /**
+         * The shape of a property's type, or {@code null} when it is none of the supported shapes.
+         *
+         * @param type     the property's resolved type
+         * @param declared the member's declared generic type, possibly {@code null}
+         * @return the shape, or {@code null}
+         */
+        static Shape shape(JavaType type, Type declared) {
+            if (type == null || hasWildcard(declared)) {
+                return null;
+            }
+            if (type.hasRawClass(BigDecimal.class)) {
+                return Shape.VALUE;
+            }
+            if (type.hasRawClass(Optional.class)) {
+                // By its type argument, not as a reference type: without a mapper (the default mode) Jackson's
+                // type factory models Optional as a plain generic type.
+                return type.containedTypeCount() == 1 && type.containedType(0).hasRawClass(BigDecimal.class)
+                        ? Shape.VALUE
+                        : null;
+            }
+            JavaType content = type.getContentType();
+            if (content == null || !content.hasRawClass(BigDecimal.class)) {
+                return null;
+            }
+            if (type.isArrayType()) {
+                return Shape.ITEMS;
+            }
+            if (type.isReferenceType()) {
+                return null;
+            }
+            // The element must come from the declared type's own type arguments, not from a supertype binding.
+            int bindings = type.containedTypeCount();
+            if (bindings == 0 || !type.containedType(bindings - 1).hasRawClass(BigDecimal.class)) {
+                return null;
+            }
+            Class<?> raw = type.getRawClass();
+            if (Map.class.isAssignableFrom(raw)) {
+                return Shape.VALUES;
+            }
+            return Collection.class.isAssignableFrom(raw) ? Shape.ITEMS : null;
+        }
+
+        /** Jackson and the schema library resolve a wildcard to its bound, so the declared type is read for one. */
+        private static boolean hasWildcard(Type declared) {
+            if (declared instanceof ParameterizedType parameterized) {
+                for (Type argument : parameterized.getActualTypeArguments()) {
+                    if (argument instanceof WildcardType) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * The declared generic type of a reflected member: a field's type, a one-argument method's parameter, or
+         * any other method's return type.
+         *
+         * @param member the reflected member, possibly {@code null}
+         * @return the declared type, or {@code null}
+         */
+        static Type declaredType(Member member) {
+            if (member instanceof Field field) {
+                return field.getGenericType();
+            }
+            if (member instanceof Method method) {
+                Type[] parameters = method.getGenericParameterTypes();
+                return parameters.length == 1 ? parameters[0] : method.getGenericReturnType();
+            }
+            return null;
+        }
+
+        /**
+         * The declared generic type of a Jackson member, including a creator parameter.
+         *
+         * @param member the Jackson member, possibly {@code null}
+         * @return the declared type, or {@code null}
+         */
+        static Type declaredType(AnnotatedMember member) {
+            if (member instanceof AnnotatedParameter parameter) {
+                Member owner = parameter.getOwner() == null
+                        ? null
+                        : parameter.getOwner().getMember();
+                Type[] parameters =
+                        owner instanceof Executable executable ? executable.getGenericParameterTypes() : null;
+                return parameters != null && parameter.getIndex() < parameters.length
+                        ? parameters[parameter.getIndex()]
+                        : null;
+            }
+            return member == null ? null : declaredType(member.getMember());
+        }
+
+        /**
+         * The published schema of an annotated property: the fragment, or an array or object schema holding it.
+         *
+         * @param shape  the property's shape
+         * @param config the active configuration, supplying the node factory
+         * @return a new schema node
+         */
+        static ObjectNode schema(Shape shape, SchemaGeneratorConfig config) {
+            ObjectNode fragment = config.createObjectNode();
+            fragment.put("type", TYPE);
+            fragment.put("format", FORMAT);
+            fragment.put("maxLength", MAX_LENGTH);
+            fragment.put("pattern", PATTERN);
+            fragment.put(NumericDomainKeywordFilter.DECIMAL_STRING_MARKER, true);
+            if (shape == Shape.VALUE) {
+                return fragment;
+            }
+            ObjectNode container = config.createObjectNode();
+            if (shape == Shape.ITEMS) {
+                container.put("type", "array");
+                container.set("items", fragment);
+            } else {
+                container.put("type", "object");
+                container.set("additionalProperties", fragment);
+            }
+            return container;
+        }
+
+        /**
+         * The Jackson type of a schema-library type, through {@code types}.
+         *
+         * @param resolved the schema library's resolved type
+         * @param types    the type factory
+         * @return the Jackson type
+         */
+        static JavaType javaType(ResolvedType resolved, TypeFactory types) {
+            if (resolved.isArray()) {
+                return types.constructArrayType(javaType(resolved.getArrayElementType(), types));
+            }
+            List<ResolvedType> parameters = resolved.getTypeParameters();
+            if (parameters.isEmpty()) {
+                return types.constructType((Type) resolved.getErasedType());
+            }
+            JavaType[] arguments = new JavaType[parameters.size()];
+            for (int i = 0; i < arguments.length; i++) {
+                arguments[i] = javaType(parameters.get(i), types);
+            }
+            return types.constructParametricType(resolved.getErasedType(), arguments);
+        }
+
+        /**
+         * Fails with a bounded diagnostic naming the property when {@code type}'s any-getter or any-setter
+         * carries the annotation: such a member has no property of its own to publish as a string, and the
+         * annotation's serdes refuse it.
+         *
+         * @param mapper the mapper whose introspection finds the members
+         * @param type   the bean type to inspect
+         * @throws JsonSchemaGenerationException when its any-getter or any-setter carries the annotation
+         */
+        static void requireNoAnyMember(ObjectMapper mapper, Class<?> type) {
+            String name = type.getName();
+            if (type.isPrimitive()
+                    || type.isArray()
+                    || type.isEnum()
+                    || type.isAnnotation()
+                    || name.startsWith("java.")
+                    || name.startsWith("javax.")
+                    || name.startsWith("jakarta.")
+                    || name.startsWith("com.fasterxml.jackson.")) {
+                return;
+            }
+            AnnotatedMember getter;
+            AnnotatedMember setter;
+            try {
+                JavaType javaType = mapper.constructType(type);
+                getter = mapper.getSerializationConfig().introspect(javaType).findAnyGetter();
+                setter = mapper.getDeserializationConfig().introspect(javaType).findAnySetterAccessor();
+            } catch (RuntimeException unavailable) {
+                // Jackson cannot introspect the type: the schema library and the mapper report that themselves.
+                return;
+            }
+            for (AnnotatedMember member : Arrays.asList(getter, setter)) {
+                if (member != null && carriedBy(member.annotations())) {
+                    throw Diagnostics.failure(
+                            "@DecimalString on property '"
+                                    + Diagnostics.truncate(member.getName(), Diagnostics.MAX_SHORT_IDENTITY_LENGTH)
+                                    + "' of " + Diagnostics.typeIdentity(type)
+                                    + " is not supported on a @JsonAnyGetter or @JsonAnySetter member",
+                            null);
+                }
+            }
+        }
+
+        /** Refuses a type whose any-getter or any-setter carries the annotation, and supplies no definition. */
+        private static final class AnyMemberGuard implements CustomDefinitionProviderV2 {
+
+            /** The types already inspected. */
+            private final Set<Class<?>> inspected = ConcurrentHashMap.newKeySet();
+
+            @Override
+            public CustomDefinition provideCustomSchemaDefinition(ResolvedType type, SchemaGenerationContext context) {
+                Class<?> raw = type.getErasedType();
+                if (inspected.add(raw)) {
+                    ObjectMapper mapper = context.getGeneratorConfig().getObjectMapper();
+                    try {
+                        requireNoAnyMember(mapper, raw);
+                    } catch (JsonSchemaGenerationException misplaced) {
+                        inspected.remove(raw);
+                        throw misplaced;
+                    }
+                }
+                return null;
+            }
+        }
+
+        /**
+         * Registers the member-scope provider for fields and methods; called before any other member-scope
+         * provider, so an annotated property is decided ahead of the profile-override and declared-type paths.
+         *
+         * @param builder the configuration builder
+         */
+        static void register(SchemaGeneratorConfigBuilder builder) {
+            builder.forTypesInGeneral().withCustomDefinitionProvider(new AnyMemberGuard());
+            builder.forFields().withCustomDefinitionProvider(new Provider<FieldScope>());
+            builder.forMethods().withCustomDefinitionProvider(new Provider<MethodScope>());
+        }
+
+        /**
+         * Supplies the decimal-string schema for a field or getter whose Jackson property carries the annotation,
+         * with the member's own attributes (description, constraints) added beside it, and fails for a misplaced
+         * annotation.
+         *
+         * <p>The property is found through the configuration's own {@link ObjectMapper} (the profile's mapper, or
+         * the schema library's default one), so an annotation on the property's setter or creator parameter counts
+         * exactly as Jackson counts it when it writes the property.
+         *
+         * @param <M> the member scope type
+         */
+        private static final class Provider<M extends MemberScope<?, ?>>
+                implements CustomPropertyDefinitionProvider<M> {
+
+            /** The fields and getters of each described type whose Jackson property carries the annotation. */
+            private final Map<Class<?>, Set<Member>> annotatedByType = new ConcurrentHashMap<>();
+
+            @Override
+            public CustomPropertyDefinition provideCustomSchemaDefinition(M scope, SchemaGenerationContext context) {
+                if (scope.isFakeContainerItemScope()) {
+                    return null;
+                }
+                Member raw = scope.getRawMember();
+                ObjectMapper mapper = context.getGeneratorConfig().getObjectMapper();
+                Class<?> target =
+                        scope.getDeclarationDetails().getSchemaTargetType().getErasedType();
+                if (!(raw instanceof AnnotatedElement element && carriedBy(element))
+                        && !annotatedByType
+                                .computeIfAbsent(target, type -> annotatedMembers(mapper, type))
+                                .contains(raw)) {
+                    return null;
+                }
+                Shape shape = require(
+                        javaType(scope.getDeclaredType(), mapper.getTypeFactory()),
+                        declaredType(raw),
+                        scope.getDeclaringType().getErasedType(),
+                        scope.getDeclaredName());
+                return new CustomPropertyDefinition(
+                        schema(shape, context.getGeneratorConfig()), CustomDefinition.AttributeInclusion.YES);
+            }
+
+            /**
+             * The fields and getters of {@code type}'s Jackson properties that carry the annotation on any member;
+             * empty when Jackson cannot introspect the type, which leaves every member to the schema library.
+             */
+            private static Set<Member> annotatedMembers(ObjectMapper mapper, Class<?> type) {
+                Set<Member> members = new HashSet<>();
+                List<BeanPropertyDefinition> definitions;
+                try {
+                    definitions = mapper.getSerializationConfig()
+                            .introspect(mapper.constructType(type))
+                            .findProperties();
+                } catch (RuntimeException unavailable) {
+                    return members;
+                }
+                for (BeanPropertyDefinition definition : definitions) {
+                    if (carriedBy(definition)) {
+                        for (AnnotatedMember member :
+                                Arrays.asList(accessor(definition::getField), accessor(definition::getGetter))) {
+                            if (member != null) {
+                                members.add(member.getMember());
+                            }
+                        }
+                    }
+                }
+                return members;
+            }
+        }
+    }
+
+    /**
      * Turns the alias plans the input-direction resolver left in a finished document into published
      * alias spellings and the rules that state which spellings may appear.
      *
@@ -1245,7 +1698,8 @@ public final class AnnotationJsonSchemaGenerator {
                 InputPropertyDescriber.NULLABLE_MARKER,
                 InputPropertyDescriber.SCOPED_CONSTRAINTS_MARKER,
                 InputPropertyDescriber.RESERVED_NAME_GUARD_MARKER,
-                InputPropertyDescriber.FOLDED_COPY_MARKER);
+                InputPropertyDescriber.FOLDED_COPY_MARKER,
+                NumericDomainKeywordFilter.DECIMAL_STRING_MARKER);
 
         private AliasExpansion() {}
 
@@ -1302,7 +1756,8 @@ public final class AnnotationJsonSchemaGenerator {
          * own private keywords — {@link InputPropertyDescriber#NULLABLE_MARKER}, {@link
          * InputPropertyDescriber#SCOPED_CONSTRAINTS_MARKER}, {@link
          * InputPropertyDescriber#RESERVED_NAME_GUARD_MARKER}, and {@link
-         * InputPropertyDescriber#FOLDED_COPY_MARKER} — are refused the same way, for the same reason; the
+         * InputPropertyDescriber#FOLDED_COPY_MARKER} — and the decimal-string fragment's {@link
+         * NumericDomainKeywordFilter#DECIMAL_STRING_MARKER} are refused the same way, for the same reason; the
          * reserved-name guard keyword would also make the redaction manifest list an assertion the
          * generator did not emit as a reserved-name guard, and the folded-copy keyword would have its
          * schema object replaced by a copy of a published member's schema, or fail generation. Literal

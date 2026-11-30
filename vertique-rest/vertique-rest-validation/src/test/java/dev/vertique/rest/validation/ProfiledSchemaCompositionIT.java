@@ -4,11 +4,6 @@
 package dev.vertique.rest.validation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
@@ -25,7 +20,6 @@ import dev.vertique.core.json.JsonSchemaFragment;
 import dev.vertique.core.json.JsonSchemaTypeOverride;
 import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.VertxJsonSupport;
-import dev.vertique.rest.core.RestConfigurationException;
 import dev.vertique.rest.test.RestTestContributions;
 import dev.vertique.rest.test.RestTestMount;
 import dev.vertique.rest.test.RestTestMounts;
@@ -47,12 +41,9 @@ import jakarta.ws.rs.core.MediaType;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -70,19 +61,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * <p>Three compositions are covered:
  *
  * <ul>
- *   <li><strong>Narrowing.</strong> Swagger property metadata on an overridden property tightens the
- *       profile fragment rather than replacing it, so both bounds apply.</li>
- *   <li><strong>Redirect.</strong> {@code @Schema(implementation = String.class)} over a type the
- *       effective profile overrides is a misconfiguration that fails the mount, while the same
- *       redirect over a type the effective profile does not override still applies.</li>
+ *   <li><strong>Bounds.</strong> Swagger property metadata on a strict {@code BigDecimal} bounds the
+ *       number the profile writes and reads.</li>
+ *   <li><strong>Redirect.</strong> {@code @Schema(implementation = String.class)} over a
+ *       {@code BigDecimal} applies under every built-in profile, since none overrides the type.</li>
  *   <li><strong>Custom profile.</strong> An application profile contributed through the fixture's
  *       {@code RestTestContributions.jsonProfileCodecs} builder carries its own override into the
  *       gate with no schema registry, extra binding, or configuration key.</li>
  * </ul>
- *
- * <p>The strict fragment's own bounds are never restated here: the forbidden-disclosure assertions
- * read them through the public path
- * {@code registry.profile(JsonProfileId.of("vertique-strict")).jsonSchemaTypeOverrides().get(0).fragment().canonicalJson()}.
  *
  * <p>Requests are issued through a {@link WebClient} rather than a raw {@code HttpClient}: a raw
  * {@code HttpClientResponse} discards body buffers that arrive before a body handler is attached, so
@@ -102,12 +88,6 @@ public class ProfiledSchemaCompositionIT {
 
     /** The {@code money} profile's id, selected by {@link MoneyResource} and registered below. */
     private static final String MONEY_PROFILE_ID = "money";
-
-    /**
-     * A grammar-valid decimal that satisfies the property's own {@code pattern} but is one character
-     * past the property's {@code maxLength} of 20, so only the narrowed bound can reject it.
-     */
-    private static final String OVER_NARROWED_LENGTH_DECIMAL = "1".repeat(18) + ".50";
 
     // --- Fixture state ---
 
@@ -150,80 +130,66 @@ public class ProfiledSchemaCompositionIT {
     // --- property metadata narrows the profile fragment ---
 
     /**
-     * Swagger property metadata on a {@code BigDecimal} the {@code vertique-strict}
-     * profile overrides narrows the profile fragment: the accepted value must satisfy the profile's
-     * string form <em>and</em> the property's own {@code pattern} and {@code maxLength}.
+     * Swagger property metadata on a {@code BigDecimal} under {@code vertique-strict}, which declares no
+     * schema override, applies to the number the profile writes and reads: the accepted value must be a
+     * JSON number inside the property's own {@code minimum} and {@code maximum}.
      *
      * @throws Exception when a round trip fails or times out
      */
     @Test
-    @DisplayName("Property pattern and maxLength narrow the strict profile fragment rather than replacing it")
-    void propertyMetadataNarrowsTheStrictFragment() throws Exception {
+    @DisplayName("Property minimum and maximum bound the number of a strict BigDecimal")
+    void propertyMetadataBoundsTheStrictNumber() throws Exception {
         NarrowedResource resource = new NarrowedResource();
         int port = start(gateMount(RestTestContributions.none()), Set.of(resource));
 
         assertEquals(
                 200,
-                post(port, "/narrowed/payment", "{\"amount\":\"1.50\"}").statusCode(),
-                "a value satisfying both the profile fragment and the property metadata must be accepted");
+                post(port, "/narrowed/payment", "{\"amount\":1.50}").statusCode(),
+                "a number inside the property's bounds must be accepted");
         assertEquals(1, resource.invocations.get(), "the accepted body must reach the resource exactly once");
 
         assertEquals(
                 400,
-                post(port, "/narrowed/payment", "{\"amount\":\"1.5\"}").statusCode(),
-                "one decimal place must be rejected by the property's own pattern, which the fragment does not "
-                        + "impose");
+                post(port, "/narrowed/payment", "{\"amount\":150}").statusCode(),
+                "a number above the property's maximum of 100 must be rejected");
         assertEquals(
                 400,
-                post(port, "/narrowed/payment", "{\"amount\":\"" + OVER_NARROWED_LENGTH_DECIMAL + "\"}")
-                        .statusCode(),
-                "a 21-character value must be rejected by the property's maxLength of 20, which is tighter than "
-                        + "the fragment's own bound");
+                post(port, "/narrowed/payment", "{\"amount\":\"1.50\"}").statusCode(),
+                "a quoted amount must be rejected: the strict profile's BigDecimal wire shape is a number");
 
         assertEquals(1, resource.invocations.get(), "no rejected body may reach the resource");
     }
 
     /**
-     * {@code @Schema(implementation = String.class)} over a {@code BigDecimal}
-     * fails the mount under {@code vertique-strict}, whose profile overrides {@code BigDecimal}: the
-     * redirect would silently drop the override's bounds, so it is a configuration error rather than a
-     * quietly weaker schema. Under the {@code vertique} floor, which declares no {@code BigDecimal}
-     * override, the same redirect still applies and the property validates as a string.
-     *
-     * <p>The failing half is asserted through {@code RestTestMounts.router}, which builds the router
-     * and never binds a server, so "fails before any server binds" is structural rather than timed.
+     * {@code @Schema(implementation = String.class)} over a {@code BigDecimal} is not a configuration
+     * error under any built-in profile, since none declares a {@code BigDecimal} override: the redirect
+     * applies under {@code vertique-strict} as under {@code vertique}, and the property validates as a
+     * string, so a JSON number is rejected by the gate on both routes.
      *
      * @throws Exception when a round trip fails or times out
      */
     @Test
-    @DisplayName("An implementation redirect fails the strict mount and still applies on the vertique floor")
-    void implementationRedirectFailsOnStrictAndAppliesOnVertique() throws Exception {
-        ValidationMountComponent component = component(new JsonObject(), RestTestContributions.none());
-        String strictFragmentJson = strictBigDecimalFragmentJson(component);
-        String strictPatternText = new JsonObject(strictFragmentJson).getString("pattern");
-
-        Throwable failure = assertMountFails(
-                component.testMount(),
-                new StrictRedirectResource(),
-                RestConfigurationException.class,
-                List.of(strictFragmentJson, strictPatternText));
-        assertTrue(
-                String.valueOf(failure.getMessage()).contains("amount"),
-                "the diagnostic must name the offending property; was: " + failure.getMessage());
-
+    @DisplayName("An implementation redirect mounts and applies under strict as under the vertique floor")
+    void implementationRedirectAppliesOnStrictAndOnVertique() throws Exception {
+        StrictRedirectResource strictResource = new StrictRedirectResource();
         VertiqueRedirectResource vertiqueResource = new VertiqueRedirectResource();
-        int port = start(gateMount(RestTestContributions.none()), Set.of(vertiqueResource));
+        int port = start(gateMount(RestTestContributions.none()), Set.of(strictResource, vertiqueResource));
 
         assertEquals(
                 200,
                 post(port, "/vertique-redirect/payment", "{\"amount\":\"1.50\"}")
                         .statusCode(),
-                "the redirect must still apply on a profile with no BigDecimal override: the property is a string");
+                "the redirect must apply on the vertique floor: the property is a string");
         assertEquals(
                 400,
                 post(port, "/vertique-redirect/payment", "{\"amount\":1.5}").statusCode(),
                 "the redirected property must be validated as a string, so a JSON number is rejected");
+        assertEquals(
+                400,
+                post(port, "/strict-redirect/payment", "{\"amount\":1.5}").statusCode(),
+                "the redirect must apply under strict too: the gate validates the property as a string");
         assertEquals(1, vertiqueResource.invocations.get(), "only the accepted body may reach the resource");
+        assertEquals(0, strictResource.invocations.get(), "a rejected body must not reach the strict resource");
     }
 
     // --- a custom application profile ---
@@ -282,25 +248,13 @@ public class ProfiledSchemaCompositionIT {
                 List.of(JsonSchemaTypeOverride.input(Money.class, JsonSchemaFragment.parse("{\"type\":\"string\"}"))));
     }
 
-    /**
-     * Reads the {@code vertique-strict} profile's declared {@code BigDecimal} fragment through its
-     * public path, so this test never restates the fragment's bounds.
-     *
-     * @param component the assembled mount graph whose registry hands out the built-in profiles
-     * @return the strict {@code BigDecimal} fragment's canonical JSON
-     */
-    private static String strictBigDecimalFragmentJson(ValidationMountComponent component) {
-        JsonProfileCodec strict = component.jsonProfileRegistry().profile(JsonProfileId.of("vertique-strict"));
-        return strict.jsonSchemaTypeOverrides().get(0).fragment().canonicalJson();
-    }
-
     // --- Body and resource fixtures ---
 
     /** The narrowed body: the profile's overridden type plus the property's own tighter metadata. */
     public static class NarrowedPayment {
 
-        /** A strict decimal further narrowed to exactly two decimal places and 20 characters. */
-        @Schema(pattern = "^[0-9]+\\.[0-9]{2}$", maxLength = 20)
+        /** A strict decimal further bounded to the range 0 to 100. */
+        @Schema(minimum = "0", maximum = "100")
         public BigDecimal amount;
     }
 
@@ -375,13 +329,16 @@ public class ProfiledSchemaCompositionIT {
         }
     }
 
-    /** Strict-profiled resource whose decimal property carries the forbidden redirect. */
+    /** Strict-profiled resource whose decimal property carries the redirect. */
     @Path("/strict-redirect")
     @JsonProfile("vertique-strict")
     public static class StrictRedirectResource {
 
+        /** Counts terminal invocations. */
+        public final AtomicInteger invocations = new AtomicInteger();
+
         /**
-         * Never runs: the mount that carries this resource must fail at router construction.
+         * Echoes the bound amount.
          *
          * @param payment the request body bean
          * @return the echoed amount
@@ -392,6 +349,7 @@ public class ProfiledSchemaCompositionIT {
         @Produces(MediaType.TEXT_PLAIN)
         @Operation(operationId = "strictRedirectPaymentEcho")
         public String echo(RedirectPayment payment) {
+            invocations.incrementAndGet();
             return "amount=" + payment.amount;
         }
     }
@@ -466,86 +424,6 @@ public class ProfiledSchemaCompositionIT {
      */
     private RestTestMount gateMount(RestTestContributions contributions) {
         return MountFixtures.mount(vertx, new JsonObject(), contributions);
-    }
-
-    /**
-     * Asserts that building a router over {@code resource} fails with {@code type} and that no
-     * throwable in the failure's cause or suppressed chain discloses any of
-     * {@code forbiddenSubstrings}.
-     *
-     * <p>Uses {@code RestTestMounts.router}, which creates the router without binding a server, so a
-     * mount that fails here provably failed before any server bound.
-     *
-     * @param mount               the mount handle
-     * @param resource            the single JAX-RS resource to mount
-     * @param type                the expected failure type
-     * @param forbiddenSubstrings text that must not appear in any message in the chain
-     * @return the failure, for further case-specific assertions
-     * @throws Exception when the router build neither succeeds nor fails within the budget
-     */
-    private Throwable assertMountFails(
-            RestTestMount mount, Object resource, Class<? extends Throwable> type, List<String> forbiddenSubstrings)
-            throws Exception {
-        Throwable failure = awaitFailure(mount, Set.of(resource));
-        assertInstanceOf(type, failure, "the mount must fail with " + type.getSimpleName());
-        for (Throwable link : chainOf(failure)) {
-            String message = String.valueOf(link.getMessage());
-            for (String forbidden : forbiddenSubstrings) {
-                assertFalse(
-                        message.contains(forbidden),
-                        "no message in the failure chain may disclose '" + forbidden + "'; "
-                                + link.getClass().getName() + " said: " + message);
-            }
-        }
-        return failure;
-    }
-
-    /**
-     * Builds a router over the given resources and returns the failure it completed with.
-     *
-     * @param mount     the mount handle
-     * @param resources the JAX-RS resources to mount
-     * @return the failure the router build produced
-     * @throws Exception when the build neither succeeds nor fails within the budget
-     */
-    private Throwable awaitFailure(RestTestMount mount, Set<Object> resources) throws Exception {
-        try {
-            RestTestMounts.router(vertx, mount, resources)
-                    .toCompletionStage()
-                    .toCompletableFuture()
-                    .get(ASYNC_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        } catch (ExecutionException failed) {
-            Throwable cause = failed.getCause();
-            assertNotNull(cause, "a failed router build must carry a cause");
-            return cause;
-        }
-        return fail("the router build must not succeed");
-    }
-
-    /**
-     * Collects a throwable and every throwable reachable through its cause and suppressed chains.
-     *
-     * @param root the failure to walk
-     * @return every throwable in the chain, root first
-     */
-    private static List<Throwable> chainOf(Throwable root) {
-        List<Throwable> chain = new ArrayList<>();
-        Deque<Throwable> pending = new ArrayDeque<>();
-        pending.add(root);
-        while (!pending.isEmpty()) {
-            Throwable current = pending.removeFirst();
-            if (current == null || chain.contains(current)) {
-                continue;
-            }
-            chain.add(current);
-            if (current.getCause() != null) {
-                pending.add(current.getCause());
-            }
-            for (Throwable suppressed : current.getSuppressed()) {
-                pending.add(suppressed);
-            }
-        }
-        return chain;
     }
 
     /**

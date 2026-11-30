@@ -97,9 +97,9 @@ import org.junit.jupiter.api.function.Executable;
  * synthesized through the route's <em>effective</em> JSON mapper profile, and that the
  * property-model decisions the gate already makes under the built-in profiles are preserved.
  *
- * <p><strong>Profiled synthesis is a behavior change.</strong> {@code {"amount":"1.50"}} is accepted
- * on a {@code vertique-strict} route, where a generator that ignored the profile would still say
- * {@code "type":"number"} for a {@code BigDecimal} and answer 400.
+ * <p><strong>Profiled synthesis.</strong> {@code {"amount":1.50}} is accepted on a
+ * {@code vertique-strict} route, whose profile declares no schema override, so a {@code BigDecimal}
+ * is described as {@code "type":"number"} and a quoted amount answers 400.
  *
  * <p><strong>Property-model decisions are a behavior-preservation proof.</strong> They hold whether or
  * not the generator is profiled, so they record "what did the binder alone decide?" on their own. The
@@ -145,14 +145,6 @@ public class ProfiledSchemaSynthesisIT {
     private static final Duration START_TIMEOUT = Duration.ofSeconds(20);
 
     private static final String LOOPBACK = "127.0.0.1";
-
-    /**
-     * A grammar-valid plain decimal one character past the strict deserializer's 100-character bound
-     * ({@code BigDecimalStrictStringDeserializer.MAX_LENGTH}, which is package-private in
-     * {@code dev.vertique.json} and therefore not readable from here; the bound itself is pinned to
-     * that constant by {@code VertiqueStrictProfileOverrideTest}).
-     */
-    private static final String OVER_LENGTH_DECIMAL = "1".repeat(99) + ".5";
 
     // --- Fixture state ---
 
@@ -206,56 +198,49 @@ public class ProfiledSchemaSynthesisIT {
     // --- the strict decimal body form ---
 
     /**
-     * A {@code vertique-strict} route under {@code web-validation} accepts the
-     * decimal <em>string</em> its profile actually parses and rejects every other form before the
+     * A {@code vertique-strict} route under {@code web-validation} accepts the decimal <em>number</em>
+     * its profile actually parses and rejects every quoted form and an oversized exponent before the
      * resource runs.
      *
-     * <p>Each rejected form is rejected for its own reason: a JSON number contradicts the profile
-     * fragment's {@code "type":"string"}; the exponent, the comma, and the trailing line terminators
-     * contradict its anchored plain-decimal grammar (Java's {@code Matcher.matches} requires a full
-     * match, so a trailing {@code \n} does not satisfy the trailing {@code $}); the 101-character
-     * literal exceeds its {@code maxLength}. The single invocation counter carries the
-     * "rejected before invocation" half for all six.
+     * <p>The profile declares no schema override, so the body schema describes a {@code BigDecimal} as a
+     * number: each quoted form contradicts that {@code "type":"number"}, and the oversized exponent is
+     * a number the profile's own bounded reader refuses. The single invocation counter carries the
+     * "rejected before invocation" half for all of them.
      *
      * @throws Exception when a round trip fails or times out
      */
     @Test
-    @DisplayName("A vertique-strict body accepts its decimal string form and rejects the other six before invocation")
-    void strictProfileAcceptsDecimalStringAndRejectsOtherForms() throws Exception {
+    @DisplayName("A vertique-strict body accepts its decimal number form and rejects quoted forms before invocation")
+    void strictProfileAcceptsDecimalNumberAndRejectsOtherForms() throws Exception {
         PaymentResource resource = new PaymentResource();
         int port = start(gateMount(), Set.of(resource));
 
         assertEquals(
                 200,
-                post(port, "/strict/payment", "{\"amount\":\"1.50\"}").statusCode(),
-                "the strict profile's own wire form — a plain decimal string — must be accepted");
+                post(port, "/strict/payment", "{\"amount\":1.50}").statusCode(),
+                "the strict profile's own wire form — a plain decimal number — must be accepted");
         assertEquals(1, resource.invocations.get(), "the accepted body must reach the resource exactly once");
 
         assertEquals(
                 400,
-                post(port, "/strict/payment", "{\"amount\":1.5}").statusCode(),
-                "a JSON number must be rejected: the strict profile's BigDecimal wire shape is a string");
+                post(port, "/strict/payment", "{\"amount\":\"1.50\"}").statusCode(),
+                "a JSON string must be rejected: the strict profile's BigDecimal wire shape is a number");
         assertEquals(
                 400,
                 post(port, "/strict/payment", "{\"amount\":\"1e3\"}").statusCode(),
-                "an exponent string must be rejected by the anchored plain-decimal grammar");
-        assertEquals(
-                400,
-                post(port, "/strict/payment", "{\"amount\":\"" + OVER_LENGTH_DECIMAL + "\"}")
-                        .statusCode(),
-                "a 101-character grammar-valid decimal string must be rejected by the fragment's maxLength");
+                "a quoted exponent form must be rejected as a string");
         assertEquals(
                 400,
                 post(port, "/strict/payment", "{\"amount\":\"1,5\"}").statusCode(),
-                "a comma-separated string must be rejected by the anchored plain-decimal grammar");
+                "a comma-separated string must be rejected as a string");
         assertEquals(
                 400,
                 post(port, "/strict/payment", "{\"amount\":\"1.50\\n\"}").statusCode(),
                 "a string with a trailing line feed must be rejected, not silently trimmed");
         assertEquals(
                 400,
-                post(port, "/strict/payment", "{\"amount\":\"1.50\\r\\n\"}").statusCode(),
-                "a string with a trailing CRLF must be rejected, not silently trimmed");
+                post(port, "/strict/payment", "{\"amount\":1e-1001}").statusCode(),
+                "a number whose scale magnitude is over 1,000 must be refused by the profile's bounded reader");
 
         assertEquals(1, resource.invocations.get(), "no rejected body may reach the resource");
     }

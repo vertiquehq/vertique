@@ -8,28 +8,24 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
-import com.fasterxml.jackson.databind.ObjectWriter;
 
 /**
  * The generator-owned <em>neutral</em> Jackson facilities.
  *
- * <p>Every schema document this package emits, and every profile fragment it re-reads, goes through
+ * <p>Every profile fragment this package re-reads goes through
  * the plain {@link ObjectMapper} held here — never through a profile's payload mapper. A payload
  * mapper may carry registered tree-node serializers, custom character escapes, or other
  * serialization features that would alter or invalidate the schema document's bytes; the profile
  * mapper's only role is driving Victools' Jackson property discovery.
  *
  * <p>The mapper is configured with defaults only, is never mutated after class initialization, and
- * is therefore safe to share: Jackson's {@link ObjectMapper} and {@link ObjectWriter} are
+ * is therefore safe to share: Jackson's {@link ObjectMapper} is
  * thread-safe once configuration is complete.
  */
 final class NeutralJson {
 
-    /** The plain, never-mutated mapper backing every read and write in this package. */
+    /** The plain, never-mutated mapper backing every read in this package. */
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
-    /** The compact writer every canonical document is emitted through. */
-    private static final ObjectWriter WRITER = MAPPER.writer();
 
     /**
      * A reader derived from the neutral mapper that also refuses any token after the first JSON value
@@ -40,17 +36,6 @@ final class NeutralJson {
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
     private NeutralJson() {}
-
-    /**
-     * Serializes a node as compact JSON through the neutral writer.
-     *
-     * @param node the node to serialize
-     * @return the compact JSON text
-     * @throws JsonProcessingException if Jackson cannot serialize the node
-     */
-    static String writeCompact(JsonNode node) throws JsonProcessingException {
-        return WRITER.writeValueAsString(node);
-    }
 
     /**
      * Reads JSON text into a fresh, unshared tree through the neutral mapper.

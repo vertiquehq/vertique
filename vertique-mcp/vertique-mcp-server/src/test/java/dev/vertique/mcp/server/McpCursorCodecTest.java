@@ -98,7 +98,7 @@ class McpCursorCodecTest {
         assertEncodedBoundary(65, 87);
         assertEncodedBoundary(2_048, 2_731);
 
-        CountingObjectMapper counting = new CountingObjectMapper();
+        CountingCursorParser counting = new CountingCursorParser();
         McpCursorCodec withinBound = new McpCursorCodec(2_048, counting);
         assertThat(withinBound
                         .decode(buildToken(McpCursorCodec.PROTOCOL_VERSION, REGISTRY_DIGEST, ANCHOR), REGISTRY_DIGEST)
@@ -113,7 +113,7 @@ class McpCursorCodecTest {
         assertThat(atEncodedBound).hasSize(expectedMaxEncodedChars);
         assertThat(overLongToken.length()).isGreaterThan(expectedMaxEncodedChars);
 
-        CountingObjectMapper counting = new CountingObjectMapper();
+        CountingCursorParser counting = new CountingCursorParser();
         AtomicInteger decodeCount = new AtomicInteger();
         McpCursorCodec bounded = new McpCursorCodec(maxDecodedBytes, counting, token -> {
             decodeCount.incrementAndGet();
@@ -159,14 +159,14 @@ class McpCursorCodecTest {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(json.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Counts {@link #readTree(byte[])} invocations to prove the byte cap precedes JSON parsing. */
-    private static final class CountingObjectMapper extends ObjectMapper {
+    /** Counts {@link #parse(byte[])} invocations to prove the byte cap precedes JSON parsing. */
+    private static final class CountingCursorParser implements McpCursorCodec.CursorParser {
         private final AtomicInteger count = new AtomicInteger();
 
         @Override
-        public JsonNode readTree(byte[] content) throws IOException {
+        public Object parse(byte[] content) {
             count.incrementAndGet();
-            return super.readTree(content);
+            return McpCursorCodec.OUTPUT_PARSER.parse(content);
         }
 
         int readTreeCount() {

@@ -6,7 +6,6 @@ package dev.vertique.rest.validation;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -77,8 +76,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  *
  * <p>It additionally carries the profiled-synthesis proof family: that the single two-argument
  * generation seam is invoked once per body under every profile, that the generated corpora are
- * pinned, that the {@code vertique-strict} override lands on the right positions with the right
- * bounds, and that at most one generator is built per profile instance, including under
+ * pinned, that the {@code vertique-strict} profile, which declares no override, describes a
+ * {@code BigDecimal} as a number at every position, and that at most one generator is built per profile instance, including under
  * concurrent router builds.
  *
  * <p><strong>The corpus proofs pin bytes; they do not discriminate.</strong> The documents
@@ -823,34 +822,21 @@ class AnnotationSchemaSourceTest {
     }
 
     /**
-     * Reads the {@code vertique-strict} profile's declared {@code BigDecimal} fragment through its
-     * public override list. The bound and the grammar are package-private constants in
-     * {@code dev.vertique.json} that {@code VertiqueStrictProfileOverrideTest} already pins; this
-     * module reads them through the public path and never restates them as literals.
+     * Asserts that the node at {@code pointer} is a plain number schema: the {@code vertique-strict}
+     * profile declares no override, so a {@code BigDecimal} carries no string {@code type},
+     * {@code format}, {@code maxLength} or {@code pattern}.
      */
-    private static JsonNode strictBigDecimalFragment(JsonProfileCodec strict) {
-        String canonical = strict.jsonSchemaTypeOverrides().get(0).fragment().canonicalJson();
-        try {
-            return DOCUMENT_READER.readTree(canonical);
-        } catch (JsonProcessingException unreadable) {
-            throw new IllegalStateException("the strict BigDecimal fragment is not readable JSON", unreadable);
-        }
-    }
-
-    /**
-     * Asserts that the node at {@code pointer} carries the strict fragment's own {@code type},
-     * {@code format}, {@code maxLength}, and {@code pattern}. Every expected value comes from the
-     * fragment, so a change to the deserializer's bound or grammar moves both sides of the assertion
-     * together instead of breaking it.
-     */
-    private static void assertFragmentAt(JsonNode document, String pointer, JsonNode fragment, String position) {
+    private static void assertNumberAt(JsonNode document, String pointer, String position) {
         JsonNode node = document.at(pointer);
         assertFalse(node.isMissingNode(), "the " + position + " position " + pointer + " must exist in the document");
-        for (String member : List.of("type", "format", "maxLength", "pattern")) {
-            assertEquals(
-                    fragment.get(member),
-                    node.get(member),
-                    "the " + position + " position " + pointer + " must carry the strict fragment's " + member);
+        assertEquals(
+                "number",
+                node.path("type").textValue(),
+                "the " + position + " position " + pointer + " must be a number schema");
+        for (String member : List.of("format", "maxLength", "pattern")) {
+            assertFalse(
+                    node.has(member),
+                    "the " + position + " position " + pointer + " must carry no " + member + " member");
         }
     }
 
@@ -951,64 +937,54 @@ class AnnotationSchemaSourceTest {
     // --- override positions, fragment bounds, and multi-profile isolation ---
 
     @Test
-    @DisplayName("The strict override applies at root, nested, and element positions but not at a map key")
-    void strictOverrideAppliesToRootNestedAndElementButNotMapKey() {
+    @DisplayName("The strict profile describes a BigDecimal as a number at root, nested, and element positions")
+    void strictBigDecimalIsANumberAtRootNestedAndElementPositions() {
         JsonProfileCodec strict = profileOf(builtInRegistry(), "vertique-strict");
-        JsonNode fragment = strictBigDecimalFragment(strict);
         CapturingSource source = new CapturingSource();
 
         // No definitions block or $ref appears anywhere in this corpus — nested objects are inlined —
         // so these are direct property pointers rather than resolved references.
-        assertFragmentAt(source.documentFor(fixture("RootDecimalDto"), strict), "/properties/amount", fragment, "root");
-        assertFragmentAt(
+        assertNumberAt(source.documentFor(fixture("RootDecimalDto"), strict), "/properties/amount", "root");
+        assertNumberAt(
                 source.documentFor(fixture("NestedDecimalDto"), strict),
                 "/properties/nested/properties/amount",
-                fragment,
                 "nested");
-        assertFragmentAt(
-                source.documentFor(fixture("DecimalListDto"), strict),
-                "/properties/amounts/items",
-                fragment,
-                "element");
+        assertNumberAt(source.documentFor(fixture("DecimalListDto"), strict), "/properties/amounts/items", "element");
 
-        // The map-key half of the override positions. A Map<BigDecimal, String> property emits no constraint member
-        // at all — no propertyNames, under strict and non-strict alike — so the only assertion that can
-        // be made is that the fragment is absent from the whole document. A pointer into a
-        // propertyNames member would assert against a node that exists under no profile, and would
-        // pass even if the override had leaked into the key position under a different keyword.
+        // A Map<BigDecimal, String> property emits no constraint member for its key, under any profile.
         JsonNode mapKeyDocument = source.documentFor(fixture("DecimalMapKeyDto"), strict);
-        JsonNode mapProperty = mapKeyDocument.at("/properties/labels");
         assertEquals(
                 "object",
-                mapProperty.path("type").textValue(),
-                "the map property must still be present as an object, so the negative below is not vacuous");
+                mapKeyDocument.at("/properties/labels").path("type").textValue(),
+                "the map property must still be present as an object");
         assertFalse(
-                containsPattern(mapKeyDocument, fragment.get("pattern").textValue()),
-                "the strict fragment's pattern must appear nowhere in the map-key document");
+                mapKeyDocument.at("/properties/labels").has("propertyNames"),
+                "the map key position must carry no propertyNames member");
     }
 
     @Test
-    @DisplayName("The strict value position's bounds are read from the profile's declared fragment")
-    void strictFragmentBoundsEqualTheDeserializerConstants() {
-        JsonProfileCodec strict = profileOf(builtInRegistry(), "vertique-strict");
-        JsonNode fragment = strictBigDecimalFragment(strict);
+    @DisplayName("The strict value position is the same number schema as under system and vertique")
+    void strictValuePositionEqualsTheOtherProfiles() {
+        DefaultJsonProfileRegistry registry = builtInRegistry();
+        CapturingSource source = new CapturingSource();
 
-        JsonNode amount = new CapturingSource()
-                .documentFor(fixture("RootDecimalDto"), strict)
+        JsonNode strict = source.documentFor(fixture("RootDecimalDto"), profileOf(registry, "vertique-strict"))
                 .at("/properties/amount");
 
         assertEquals(
-                fragment.get("maxLength"),
-                amount.get("maxLength"),
-                "the synthesized maxLength must be the profile's declared bound, not a REST-side literal");
+                source.documentFor(fixture("RootDecimalDto"), profileOf(registry, "vertique"))
+                        .at("/properties/amount"),
+                strict,
+                "the strict value position must equal the vertique one");
         assertEquals(
-                fragment.get("pattern"),
-                amount.get("pattern"),
-                "the synthesized pattern must be the profile's declared grammar, not a REST-side literal");
+                source.documentFor(fixture("RootDecimalDto"), profileOf(registry, "system"))
+                        .at("/properties/amount"),
+                strict,
+                "the strict value position must equal the system one");
     }
 
     @Test
-    @DisplayName("Three profiles yield three independent documents for one body type")
+    @DisplayName("Three profiles yield three independent document instances for one body type")
     void threeProfilesYieldThreeIndependentDocuments() {
         DefaultJsonProfileRegistry registry = builtInRegistry();
         AnnotationSchemaSource source = new AnnotationSchemaSource();
@@ -1018,9 +994,8 @@ class AnnotationSchemaSourceTest {
         JsonObject vertique = decimalProperty(source, descriptor, profileOf(registry, "vertique"));
         JsonObject strict = decimalProperty(source, descriptor, profileOf(registry, "vertique-strict"));
 
-        assertNotEquals(system, strict, "the strict document must differ from the system document at the BigDecimal");
-        assertNotEquals(
-                vertique, strict, "the strict document must differ from the vertique document at the BigDecimal");
+        assertEquals(system, strict, "no profile declares an override, so the BigDecimal schema is the same");
+        assertEquals(vertique, strict, "no profile declares an override, so the BigDecimal schema is the same");
 
         // A shared cache across profiles would hand the second and third call the first
         // call's document; a per-operation cache would hand the second call the first call's instance.

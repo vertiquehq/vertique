@@ -71,6 +71,15 @@ SPDX-License-Identifier: EUPL-1.2
             <scope>test</scope>
         </dependency>
 
+        <!-- Test only: the real @DecimalString annotation for the compile-testing run that proves the
+             processor against it; the processor itself recognises the annotation by name and has no
+             main-scope dependency on this module. -->
+        <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-json</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

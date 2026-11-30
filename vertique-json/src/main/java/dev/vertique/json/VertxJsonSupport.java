@@ -64,7 +64,7 @@ public final class VertxJsonSupport {
      * Binds a {@link JsonObject} from the current value by reading a {@code Map<String, Object>}
      * through the active context, exactly the target type Vert.x's own deserializer reads.
      */
-    private static final class ObjectDeserializer extends JsonDeserializer<JsonObject> {
+    static final class ObjectDeserializer extends JsonDeserializer<JsonObject> {
 
         @Override
         public JsonObject deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
@@ -78,7 +78,7 @@ public final class VertxJsonSupport {
      * Binds a {@link JsonArray} from the current value by reading a {@code List} through the active
      * context, exactly the target type Vert.x's own deserializer reads.
      */
-    private static final class ArrayDeserializer extends JsonDeserializer<JsonArray> {
+    static final class ArrayDeserializer extends JsonDeserializer<JsonArray> {
 
         @Override
         public JsonArray deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {

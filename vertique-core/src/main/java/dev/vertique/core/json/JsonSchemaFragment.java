@@ -3,13 +3,6 @@
 
 package dev.vertique.core.json;
 
-import io.vertx.core.json.DecodeException;
-import io.vertx.core.json.EncodeException;
-import io.vertx.core.json.JsonArray;
-import io.vertx.core.json.JsonObject;
-import io.vertx.core.json.jackson.JacksonCodec;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -46,14 +39,6 @@ public final class JsonSchemaFragment {
     private static final Set<String> REJECTED_KEYWORDS =
             Set.of("$schema", "$id", "$anchor", "$dynamicAnchor", "$ref", "$dynamicRef", "$defs");
 
-    /**
-     * The fragment-local codec: Vert.x's streaming codec, used only to read and to re-serialize fragment
-     * text, never application payloads. It reads floating-point numbers as doubles, keeps the last of
-     * repeated keys, accepts JSON comments and applies the operator's {@code vertx.jackson.defaultRead*}
-     * limits; it needs no data-binding library.
-     */
-    private static final JacksonCodec CODEC = new JacksonCodec();
-
     private final String canonicalJson;
 
     private JsonSchemaFragment(String canonicalJson) {
@@ -85,18 +70,18 @@ public final class JsonSchemaFragment {
         }
         Object root;
         try {
-            root = CODEC.fromString(schemaJson);
-        } catch (DecodeException e) {
+            root = CanonicalJson.read(schemaJson);
+        } catch (IllegalArgumentException e) {
             // The parser's message quotes the source, so neither it nor the cause may be propagated.
             throw new IllegalArgumentException("JSON schema fragment must be well-formed JSON");
         }
-        if (!(root instanceof JsonObject)) {
+        if (!(root instanceof Map)) {
             throw new IllegalArgumentException("JSON schema fragment must be a JSON object");
         }
-        Object canonical = canonicalize(root);
+        rejectKeywords(root);
         try {
-            return new JsonSchemaFragment(CODEC.toString(canonical, false));
-        } catch (EncodeException e) {
+            return new JsonSchemaFragment(CanonicalJson.write(root));
+        } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("JSON schema fragment could not be canonicalized");
         }
     }
@@ -133,46 +118,25 @@ public final class JsonSchemaFragment {
     }
 
     /**
-     * Recursively rejects the dialect keywords and copies the node into canonical key order.
+     * Recursively rejects the dialect keywords at any depth.
      *
-     * <p>Scalars are immutable and are therefore shared rather than copied; the structure this builds is
-     * discarded by {@link #parse(String)} once it has been serialized.
-     *
-     * @param node the node to canonicalize
-     * @return a canonically ordered copy of {@code node}
+     * @param node the node to scan
      * @throws IllegalArgumentException if any object key is a rejected dialect keyword
      */
-    private static Object canonicalize(Object node) {
-        if (node instanceof JsonObject object) {
-            return canonicalize(object.getMap());
-        }
-        if (node instanceof JsonArray array) {
-            return canonicalize(array.getList());
-        }
+    private static void rejectKeywords(Object node) {
         if (node instanceof Map<?, ?> object) {
-            List<String> keys = new ArrayList<>();
-            for (Object rawKey : object.keySet()) {
-                String key = (String) rawKey;
+            for (Map.Entry<?, ?> member : object.entrySet()) {
+                String key = (String) member.getKey();
                 if (REJECTED_KEYWORDS.contains(key)) {
                     throw new IllegalArgumentException(
                             "JSON schema fragment must not contain the reserved keyword " + key);
                 }
-                keys.add(key);
+                rejectKeywords(member.getValue());
             }
-            keys.sort(String::compareTo);
-            Map<String, Object> canonical = new LinkedHashMap<>();
-            for (String key : keys) {
-                canonical.put(key, canonicalize(object.get(key)));
-            }
-            return canonical;
-        }
-        if (node instanceof List<?> array) {
-            List<Object> canonical = new ArrayList<>(array.size());
+        } else if (node instanceof List<?> array) {
             for (Object element : array) {
-                canonical.add(canonicalize(element));
+                rejectKeywords(element);
             }
-            return canonical;
         }
-        return node;
     }
 }

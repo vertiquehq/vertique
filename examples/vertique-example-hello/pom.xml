@@ -40,8 +40,8 @@ SPDX-License-Identifier: EUPL-1.2
         </dependency>
         <!--
           Opt-in openapi-contract strategy: this example validates requests against the generated
-          openapi.json so the vertique-strict decimal-string wire form is accepted on the way in
-          (the web-validation strategy synthesizes schemas from the Java types and is profile-agnostic).
+          openapi.json, the same document its tests validate against, so the contract the clients read
+          is the contract the server enforces.
         -->
         <dependency>
             <groupId>dev.vertique</groupId>

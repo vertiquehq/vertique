@@ -343,8 +343,8 @@ public final class CorpusBodies {
     }
 
     /**
-     * Nullable members, one a decimal: a string on the wire under {@code vertique-strict}, a number under
-     * the default profile.
+     * Nullable members, one a decimal: a number on the wire under {@code vertique-strict} and under the default
+     * profile.
      */
     public static final class Amounts {
 

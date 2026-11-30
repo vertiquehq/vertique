@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.mcp.lifecycle.McpErrorType;
+import dev.vertique.mcp.lifecycle.McpOutcome;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -17,8 +19,11 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.HttpRequest;
 import io.vertx.ext.web.client.HttpResponse;
 import io.vertx.ext.web.client.WebClient;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -173,26 +178,67 @@ class McpGeneratedGenericStructuredOutputIT {
     }
 
     @Test
-    @DisplayName("generated profile writers reject every non-finite nested output before observation")
-    void shouldRejectEveryNonFiniteNestedValueThroughTheGeneratedProfileWriter() throws Exception {
+    @DisplayName(
+            "a profile that writes non-finite numbers as strings lets every untyped nested one through as a string")
+    void shouldSendEveryNonFiniteNestedValueAsAStringThroughTheGeneratedProfileWriter() throws Exception {
+        // Given generated tools returning a non-finite number in the untyped (Object) member of a nested
+        // element, under an application profile that writes non-finite numbers as JSON strings
         fixture = McpGeneratedGenericStructuredOutputITFixture.start(vertx);
         server = fixture.server();
         rawClient = vertx.createHttpClient();
         client = WebClient.wrap(rawClient);
+        List<String> toolNames = McpGeneratedGenericStructuredOutputITFixture.NON_FINITE_TOOL_NAMES;
+        List<String> spelled = List.of("NaN", "Infinity", "-Infinity", "NaN", "Infinity", "-Infinity");
+        JsonNode outputSchema =
+                new ObjectMapper().readTree(fixture.validInvoker().descriptor().outputSchema());
+        assertThat(outputSchema.at("/items/properties/value").has("type"))
+                .as("the member is untyped in the output schema, so the string is valid")
+                .isFalse();
 
-        for (String toolName : McpGeneratedGenericStructuredOutputITFixture.NON_FINITE_TOOL_NAMES) {
-            HttpResponse<Buffer> response = await(post(toolName).sendBuffer(callBody(toolName)));
-
-            assertThat(response.statusCode()).as(toolName).isEqualTo(500);
-            assertThat(response.bodyAsString())
-                    .as("a non-finite spelling from %s must never reach the wire", toolName)
-                    .doesNotContain("NaN")
-                    .doesNotContain("Infinity");
+        // When each tool is called
+        List<HttpResponse<Buffer>> responses = new ArrayList<>();
+        for (String toolName : toolNames) {
+            responses.add(await(post(toolName).sendBuffer(callBody(toolName))));
         }
-        fixture.listener().await(McpGeneratedGenericStructuredOutputITFixture.NON_FINITE_TOOL_NAMES.size());
-        assertThat(fixture.outputObservationCount())
-                .as("no non-finite value may reach the request view's tool output")
-                .isZero();
+
+        // Then each call succeeds, carrying the non-finite number as a JSON string, on the wire and in the
+        // request view's tool output, and settles as a success
+        SoftAssertions softly = new SoftAssertions();
+        for (int i = 0; i < toolNames.size(); i++) {
+            String toolName = toolNames.get(i);
+            HttpResponse<Buffer> response = responses.get(i);
+            softly.assertThat(response.statusCode()).as(toolName).isEqualTo(200);
+            JsonObject result = sseResult(response.bodyAsString());
+            softly.assertThat(result.getBoolean("isError")).as(toolName).isFalse();
+            Object value =
+                    result.getJsonArray("structuredContent").getJsonObject(0).getValue("value");
+            softly.assertThat(value)
+                    .as("%s: a String, not a bare non-finite token", toolName)
+                    .isInstanceOf(String.class)
+                    .isEqualTo(spelled.get(i));
+        }
+        List<McpRecordingCompletedListener.Completion> completions =
+                fixture.listener().await(toolNames.size());
+        for (int i = 0; i < toolNames.size(); i++) {
+            McpRecordingCompletedListener.Completion completion = completions.get(i);
+            softly.assertThat(completion.event().terminal().outcome())
+                    .as(toolNames.get(i))
+                    .isEqualTo(McpOutcome.SUCCESS);
+            softly.assertThat(completion.event().terminal().errorType())
+                    .as(toolNames.get(i))
+                    .isEqualTo(McpErrorType.NONE);
+            softly.assertThat(completion.structuredOutput())
+                    .as(toolNames.get(i))
+                    .get()
+                    .asInstanceOf(InstanceOfAssertFactories.LIST)
+                    .singleElement()
+                    .asInstanceOf(InstanceOfAssertFactories.MAP)
+                    .containsEntry("value", spelled.get(i));
+        }
+        softly.assertThat(fixture.outputObservationCount())
+                .as("every call's string-bearing output reaches the request view")
+                .isEqualTo(toolNames.size());
+        softly.assertAll();
     }
 
     // --- Wire helpers ---

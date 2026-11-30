@@ -3,13 +3,11 @@
 
 package dev.vertique.mcp.server;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.vertique.core.json.JsonCodecException;
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.mcp.tool.McpToolDescriptor;
+import io.vertx.core.json.JsonObject;
 import jakarta.annotation.Nullable;
-import java.io.IOException;
 import java.util.Base64;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -41,6 +39,9 @@ import java.util.regex.Pattern;
  *       registry order on resume.
  * </ul>
  *
+ * <p>The canonical cursor document is encoded by {@link McpResponseWriter#cursorDocument}, which owns
+ * every byte MCP writes; this class adds the base64url layer and owns the decode side.
+ *
  * <p>{@link #decode} bounds the encoded token before Base64 decoding and decoded bytes before JSON
  * parsing. It accepts an anchor only when it satisfies one of the two forms above. For the name form it
  * deliberately does not require that name to be in the current registry: membership validation would
@@ -62,7 +63,13 @@ final class McpCursorCodec {
     private static final String FIELD_PROTOCOL_VERSION = "protocolVersion";
     private static final String FIELD_REGISTRY_DIGEST = "registryDigest";
     private static final String FIELD_LAST_SCANNED_TOOL_NAME = "lastScannedToolName";
-    private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper();
+
+    /**
+     * The production parser: the fixed output setup, which reads a top-level object as a {@link
+     * JsonObject} and fails with a {@link JsonCodecException} on malformed input.
+     */
+    static final CursorParser OUTPUT_PARSER =
+            json -> ProtocolJsonProfiles.output().decode(json, Object.class);
 
     /** Prefix marking the opaque scan-position anchor form; never a valid tool-name character. */
     private static final String POSITION_ANCHOR_PREFIX = "#";
@@ -72,33 +79,33 @@ final class McpCursorCodec {
 
     private final int maxDecodedBytes;
     private final long maxEncodedChars;
-    private final ObjectMapper mapper;
+    private final CursorParser parser;
     private final Base64UrlDecoder decoder;
 
-    /** Creates the production codec with the frozen byte bound and a plain Jackson mapper. */
+    /** Creates the production codec with the frozen byte bound and the fixed output setup's parser. */
     McpCursorCodec() {
-        this(MAX_DECODED_BYTES, DEFAULT_MAPPER);
+        this(MAX_DECODED_BYTES, OUTPUT_PARSER);
     }
 
     /**
-     * Test-only seam: lets a proof substitute a smaller bound and/or an instrumented mapper to prove
+     * Test-only seam: lets a proof substitute a smaller bound and/or an instrumented parser to prove
      * the byte-length bound is enforced before JSON parsing.
      *
      * @param maxDecodedBytes the decoded-byte cap to enforce before parsing
-     * @param mapper the mapper used for canonical encoding and bounded-tree parsing
+     * @param parser the parser used for the decoded cursor document
      */
-    McpCursorCodec(int maxDecodedBytes, ObjectMapper mapper) {
-        this(maxDecodedBytes, mapper, Base64.getUrlDecoder()::decode);
+    McpCursorCodec(int maxDecodedBytes, CursorParser parser) {
+        this(maxDecodedBytes, parser, Base64.getUrlDecoder()::decode);
     }
 
     /** Test-only seam: permits proving that the encoded-length guard runs before Base64 decoding. */
-    McpCursorCodec(int maxDecodedBytes, ObjectMapper mapper, Base64UrlDecoder decoder) {
+    McpCursorCodec(int maxDecodedBytes, CursorParser parser, Base64UrlDecoder decoder) {
         if (maxDecodedBytes < 1) {
             throw new IllegalArgumentException("maxDecodedBytes must be positive");
         }
         this.maxDecodedBytes = maxDecodedBytes;
         this.maxEncodedChars = maxUnpaddedBase64UrlChars(maxDecodedBytes);
-        this.mapper = Objects.requireNonNull(mapper, "mapper");
+        this.parser = Objects.requireNonNull(parser, "parser");
         this.decoder = Objects.requireNonNull(decoder, "decoder");
     }
 
@@ -114,7 +121,7 @@ final class McpCursorCodec {
     String encode(String lastScannedToolName, String registryDigest) {
         requireValidAnchor(lastScannedToolName);
         requireValidDigest(registryDigest);
-        return serializeCanonicalNode(canonicalNode(lastScannedToolName, registryDigest), "cursor encoding failed");
+        return canonicalToken(lastScannedToolName, registryDigest);
     }
 
     /**
@@ -135,7 +142,7 @@ final class McpCursorCodec {
         }
         requireValidDigest(registryDigest);
         String anchor = POSITION_ANCHOR_PREFIX + nextUnexaminedIndex;
-        return serializeCanonicalNode(canonicalNode(anchor, registryDigest), "cursor encoding failed");
+        return canonicalToken(anchor, registryDigest);
     }
 
     /**
@@ -160,13 +167,13 @@ final class McpCursorCodec {
         if (decodedBytes.length > maxDecodedBytes) {
             return Decoded.invalid();
         }
-        JsonNode node;
+        Object parsed;
         try {
-            node = mapper.readTree(decodedBytes);
-        } catch (IOException malformed) {
+            parsed = parser.parse(decodedBytes);
+        } catch (JsonCodecException malformed) {
             return Decoded.invalid();
         }
-        if (node == null || !node.isObject() || node.size() != 3) {
+        if (!(parsed instanceof JsonObject node) || node.size() != 3) {
             return Decoded.invalid();
         }
         String version = textField(node, FIELD_PROTOCOL_VERSION);
@@ -182,28 +189,14 @@ final class McpCursorCodec {
         return Decoded.ok(lastScannedToolName);
     }
 
-    /** Builds the exactly ordered canonical JSON node. */
-    private ObjectNode canonicalNode(String lastScannedToolName, String registryDigest) {
-        ObjectNode node = mapper.createObjectNode();
-        node.put(FIELD_PROTOCOL_VERSION, PROTOCOL_VERSION);
-        node.put(FIELD_REGISTRY_DIGEST, registryDigest);
-        node.put(FIELD_LAST_SCANNED_TOOL_NAME, lastScannedToolName);
-        return node;
-    }
-
-    /** Re-encodes a validated node to compare its original wire representation with the canonical one. */
-    private String canonicalToken(String lastScannedToolName, String registryDigest) {
-        return serializeCanonicalNode(
-                canonicalNode(lastScannedToolName, registryDigest), "cursor canonicalization failed");
-    }
-
-    /** Serializes one canonical node as the cursor's unpadded base64url token. */
-    private String serializeCanonicalNode(ObjectNode node, String failureMessage) {
-        try {
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(mapper.writeValueAsBytes(node));
-        } catch (JsonProcessingException impossible) {
-            throw new IllegalStateException(failureMessage, impossible);
-        }
+    /**
+     * Encodes the canonical cursor document as the cursor's unpadded base64url token; {@link #decode}
+     * re-encodes a validated cursor this way to compare its original wire representation with the
+     * canonical one.
+     */
+    private static String canonicalToken(String lastScannedToolName, String registryDigest) {
+        byte[] document = McpResponseWriter.cursorDocument(PROTOCOL_VERSION, registryDigest, lastScannedToolName);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(document);
     }
 
     /** Reports whether {@code cursor} uses the one unpadded base64url spelling. */
@@ -269,9 +262,8 @@ final class McpCursorCodec {
     }
 
     @Nullable
-    private static String textField(JsonNode node, String field) {
-        JsonNode value = node.get(field);
-        return value != null && value.isTextual() ? value.asText() : null;
+    private static String textField(JsonObject node, String field) {
+        return node.getValue(field) instanceof String value ? value : null;
     }
 
     /**
@@ -324,6 +316,20 @@ final class McpCursorCodec {
             }
             return Integer.parseInt(anchor.substring(POSITION_ANCHOR_PREFIX.length()));
         }
+    }
+
+    /** Parses one decoded cursor document after its byte length is accepted. */
+    @FunctionalInterface
+    interface CursorParser {
+        /**
+         * Parses {@code json}.
+         *
+         * @param json the decoded cursor bytes
+         * @return the parsed value: a {@link JsonObject} for a top-level object
+         * @throws JsonCodecException when {@code json} is not well-formed JSON
+         */
+        @Nullable
+        Object parse(byte[] json);
     }
 
     /** Decodes one unpadded base64url token after its encoded length and alphabet are accepted. */

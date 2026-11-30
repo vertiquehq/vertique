@@ -36,7 +36,7 @@ wire-name projection every Jackson-bound transport hands to input processing, an
 ## When To Use It
 
 Install `dev.vertique:vertique-json` when the application needs a JSON wire shape other than Vert.x's
-stock mapper — ISO-8601 `java.time`, JDK8 `Optional` support, or a strict decimal/string posture — or
+stock mapper — ISO-8601 `java.time`, JDK8 `Optional` support, or a strict input and exact-decimal posture — or
 when it needs to contribute its own named mapper profile.
 
 Most applications never add the dependency directly. The boundary modules
@@ -62,10 +62,11 @@ Three profiles are always registered:
 |---|---|---|
 | `system` | `JacksonDefaults.applySystem(DatabindCodec.mapper().copy())` | The baseline every other profile layers on. Byte-identical to the raw Vert.x mapper for every type that mapper already handled, **except `java.util.Date`/`Calendar`** (epoch millis → ISO-8601); `Optional` and `java.time` start working. Inherits Vert.x's `ALLOW_COMMENTS` and its `vertx.jackson.defaultRead*` stream-read limits. No inclusion, number, or enum opinion. The shared mapper itself is never exposed or mutated |
 | `vertique` | `JacksonDefaults.applySystem(new ObjectMapper())` then `JacksonDefaults.applyOpinionated(mapper)` — i.e. `JacksonDefaults.apply(new ObjectMapper())` | The baseline recipe plus the opinions (see below); `BigDecimal` and `String` stay stock. Seeded from a **fresh** mapper, so unlike `system` it does **not** accept JSON comments |
-| `vertique-strict` | `vertique` plus the strict overlay | `BigDecimal` on the wire as a bounded JSON string; no scalar→`String` coercion |
+| `vertique-strict` | `vertique` plus the strict overlay | Decimals as exact, bounded plain JSON numbers (typed and untyped); every JSON value binds only to a target of its own JSON type; finite numbers only, both ways; repeated keys rejected; no schema override |
 
 All three ids are **reserved**: an application profile that claims one fails startup. So does the
-retired `vertx` id.
+retired `vertx` id, and so does any id starting with the reserved `vertique-protocol-` prefix, which
+the framework's fixed protocol setups use (see Framework seams).
 
 Each profile's mapper (read with `Jackson2JsonProfileCodec.objectMapper(profile)`) is **one stable instance** — the same reference on every call.
 
@@ -290,30 +291,82 @@ Empty-optional **omission** is narrowed to bean and record *properties*:
 
 ## The `vertique-strict` Profile
 
-`vertique-strict` is the `vertique` defaults plus a strict decimal and string wire posture. Select it
-the same way — `@JsonProfile("vertique-strict")`, a per-binding value, or `json.jsonProfile`.
+`vertique-strict` is the `vertique` defaults plus strict input rules and exact, bounded decimal numbers.
+Select it the same way — `@JsonProfile("vertique-strict")`, a per-binding value, or `json.jsonProfile`.
 
 **Wire contract.**
 
 | Target | Written as | Read from |
 |---|---|---|
-| Typed `BigDecimal` property | Quoted JSON string via `toPlainString()`, never scientific notation | JSON string only — a bare JSON number raises `MismatchedInputException` |
-| `Map<BigDecimal, ?>` key | The same bounded plain form (`"0.0000001"`, not `"1E-7"`) | The same bounded grammar, so the profile always reads back its own output |
+| Typed `BigDecimal` property | Plain JSON number with its scale (`12.50`, `0.1000`; `1E+3` writes `1000`), never scientific notation | JSON number only — a JSON string raises `MismatchedInputException` |
+| Untyped decimal (`Object`, `Serializable`, `Comparable`, `Map<String, Object>`, `List<Object>`, `JsonObject`, `JsonArray`) | Plain JSON number | JSON number, bound as an exact `BigDecimal` with the scale of its text (`0.1000` keeps scale 4) |
+| JSON tree (`JsonNode`, `ObjectNode`, `ArrayNode`) | Plain JSON number | JSON number as a decimal node; trailing zeros are kept |
+| `Number`, `BigInteger` property | JSON number | JSON number only — a JSON string raises `MismatchedInputException` |
+| `Map<BigDecimal, ?>` key | The bounded plain form of at most 100 characters (`"0.0000001"`, not `"1E-7"`) | The same bounded grammar (`-?[0-9]+(\.[0-9]+)?`), so the profile always reads back its own keys |
 | `String` property | Unchanged | `VALUE_STRING` only — a JSON number or boolean fails instead of becoming `"42"` / `"true"` |
-| Untyped decimal (`Object`, `Map<String, Object>`, `JsonObject`) | JSON number | JSON number, bound as `double` |
+| Integer position (`int`, `long`, `short`, `byte`, their wrappers, `BigInteger`, `int[]`, `long[]`, `short[]`, `OptionalInt`, `OptionalLong`, `AtomicInteger`, `AtomicLong`) | JSON number | JSON number only; an integral float such as `1.0` binds, a non-zero fraction (`1.5`) or a value outside the target's range is refused |
+| `double`, `float`, their wrappers, `double[]`, `float[]`, `OptionalDouble` | Finite JSON number; NaN and infinities fail to write | Finite JSON number only; `"NaN"`, `"Infinity"`, `"-Infinity"` and a number not finite in the target (`1e400` into `double`, `1e39` into `float`) are refused |
+| `boolean`, `Boolean`, `boolean[]` | JSON boolean | `true` or `false` only |
+| `char`, `Character` | One-character JSON string | One-character JSON string only |
+| Enum | Name as a JSON string | JSON string only — a number (ordinal) is refused |
+| Date-time (`Instant`, `LocalDate`, `LocalDateTime`, `LocalTime`, `OffsetDateTime`, `OffsetTime`, `ZonedDateTime`, `java.util.Date`) | ISO-8601 JSON string | JSON string; a number or boolean is refused. `Duration` and `Period` keep their numeric form |
 
-The accepted decimal grammar is bounded on **both** sides: plain decimals matching
-`-?[0-9]+(\.[0-9]+)?`, at most **100 characters**. Exponent forms (`"1e5"`), a leading `+`, `".5"`,
-and `"1."` are rejected on read; a value whose plain form would exceed the bound is rejected with a
-`JsonMappingException` before serialization, however that value was constructed. Because the paired
-serializer never emits exponent notation, the bound costs no round-trip fidelity.
+Decimals are exact in every target: `USE_BIG_DECIMAL_FOR_FLOATS` stays enabled and
+`JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES` is disabled, so a decimal relayed through an untyped
+target or a tree keeps its digits and its scale. Numerical equality always survives a round trip; a
+negative-scale value (`1E+3`) is written in expanded plain form and re-reads with scale 0.
 
-Numerical equality always survives a round trip. **Scale** is preserved exactly for a non-negative
-scale (`"1.50"` re-reads with scale 2). A **negative**-scale value — including a negative-scale zero
-— is written in expanded plain form (`new BigDecimal("1E+2")` writes `"100"`) and re-reads with scale
-0.
+**One decimal bound: 1,000.** On read, a numeric token longer than 1,000 characters is refused (the
+profile keeps the operator's `vertx.jackson.defaultRead*` limits and lowers `maxNumberLength` to at
+most 1,000), and a decimal whose scale magnitude exceeds 1,000 (`1e-1001`, `1e1001`) is refused on every
+target that can hold one, chosen by what the target can hold: `BigDecimal`, `BigInteger`, `Number`,
+`Object`, `Serializable`, `Comparable`, the JSON tree types, `JsonObject` and `JsonArray`, also inside an
+`Optional`, an array, a collection or a map, and at any depth. Values inside the bound are accepted:
+`1e-999` into a decimal target, and the integral `12e999` into any target including `BigInteger`. On
+write, a `BigDecimal` whose scale magnitude exceeds 1,000, or whose plain form would exceed 1,000
+characters, is refused with a `JsonMappingException` before its plain form is built, so the profile
+reads back every decimal it writes. The read side checks no plain-form length, so a value such as
+`1e-999` is accepted on read but refused on write. Read rejections are `StreamConstraintsException`, or
+`MismatchedInputException` for a wrong token.
 
-Clients of a `vertique-strict` endpoint must expect decimals as JSON **strings**, not numbers.
+Untyped targets are read through a JSON tree and converted with an explicit stack, so an untyped read
+does not recurse with nesting depth; the tree and Vert.x JSON targets are checked by an iterative walk.
+
+**A JSON value binds only to a target of its own JSON type.** Scalar coercion is off
+(`MapperFeature.ALLOW_COERCION_OF_SCALARS` disabled, `DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS`
+enabled). These forms are refused, in a property, an array or collection element, a map value, an
+optional and an atomic number:
+
+- a JSON string into a number or boolean target — `"5"`, `"true"`, `""`;
+- a JSON boolean into a number, string (`String` or `CharSequence`), character or date-time target;
+- a JSON number into a boolean, enum, string, character or date-time target — including an enum ordinal and
+  an epoch number into an `Instant` or `Date`;
+- a JSON number with a non-zero fraction, or outside the target's range, into an integer target — `1.5`,
+  `3000000000` into `int`, `40000` into `short`, `128` into `byte` (exact conversion, so `byte` takes
+  -128 to 127 only);
+- an explicit `null` into a primitive (`int`, `long`, `short`, `byte`, `double`, `float`, `boolean`, `char`)
+  or into a primitive array element.
+
+A document that omits a primitive property still binds it to its default (`0`, `false`), and a `null`
+into a wrapper, a `String`, an enum or a date-time target still binds `null`. A JSON string still binds
+into a string (`String` or `CharSequence`), enum (by name), character, date-time, UUID or other text-shaped target, and a property
+carrying [`@DecimalString`](#decimalstring) still reads its decimal from a JSON string. Every refusal is
+a `MismatchedInputException` whose message names the JSON token kind and the target type, never the
+value, and carries no cause; this applies as well to a string a date-time or enum target does not accept.
+
+**Finite numbers only, in both directions.** On read, the floating-point targets above take a finite JSON
+number only, and the tree, untyped and `JsonObject`/`JsonArray` reads refuse a non-finite node; bare
+`NaN` and `Infinity` tokens are parse errors. On write, every generator of this profile refuses a
+non-finite `double` or `float` from any position — a field, an array (including `double[]`), a
+collection, a map, an untyped value, a tree node, a `JsonObject` or `JsonArray` — with a
+`JsonProcessingException` whose message names the rule and not the value. Installed as the process
+codec, this makes `Json.encode` and `JsonObject#encode` of a NaN fail with an `EncodeException`.
+
+**Keeping decimals as strings.** Clients of a `vertique-strict` endpoint receive decimals as JSON
+numbers and must send numbers. A property that must keep the bounded string form carries
+[`@DecimalString`](#decimalstring): it wins over this profile's type-level `BigDecimal` serdes, so it is
+written and read as a plain-decimal string of at most 100 characters while its unannotated siblings are
+numbers.
 
 **A repeated identical key is a parse error.** This profile's mapper enables
 `JsonParser.Feature.STRICT_DUPLICATE_DETECTION`; `system` and `vertique` are unchanged and keep the
@@ -336,59 +389,40 @@ spellings is rejected by the gate, while under `system` and `vertique` it is acc
 flag or configuration key selects that; a mapper is strict or it is not. The binder itself accepts
 several spellings under every profile, because two different key names are not a repeated key.
 
-**Declared JSON Schema override.** `vertique-strict` declares exactly one entry from
-`JsonProfileCodec#jsonSchemaTypeOverrides()`: a `BigDecimal` override applying to both the input and
-output construction directions, whose fragment is
-
-```json
-{"format":"decimal","maxLength":100,"pattern":"^-?[0-9]+(\\.[0-9]+)?$","type":"string"}
-```
-
-The fragment is built from the same `BigDecimalStrictStringDeserializer` grammar constants the
-deserializer itself enforces — the bound and the pattern are never duplicated as a second literal —
-so a schema generator consuming this profile's overrides cannot drift from the wire grammar above.
-The `system` and `vertique` built-in profiles declare no overrides.
+**No schema override.** `vertique-strict` declares no entry from
+`JsonProfileCodec#jsonSchemaTypeOverrides()`, like the `system` and `vertique` built-in profiles, so a
+`BigDecimal` is described as a JSON number.
 
 ### Invariants & Gotchas
 
-**Untyped decimals deliberately stay JSON numbers.** `USE_BIG_DECIMAL_FOR_FLOATS` is disabled on this
-profile so documents the application merely relays keep their wire shape — number in, number out. Were
-it enabled, an untyped decimal would bind to `BigDecimal` and be re-serialized as a string, silently
-restringing pass-through payloads. The cost is a precision boundary: untyped decimals bind as
-`double`, so a value beyond IEEE-754 double precision loses digits when relayed. Declare the property
-as `BigDecimal` whenever arbitrary precision matters.
+**Untyped decimals are exact.** A decimal read into `Object`, `Map<String, Object>`, `JsonObject` or a
+tree binds as `BigDecimal` and is written back as the same plain number, so relayed documents keep both
+their wire shape and their precision. Code that casts an untyped decimal to `Double` must read it as
+`Number` or `BigDecimal` instead.
+
+**Tree nodes write through the generator.** The mapper enables plain `BigDecimal` output on its
+generator, so a decimal node is written in plain form like a typed value, and the generator holds it
+to the same write bound: a scale magnitude of at most 1,000 and a plain form of at most 1,000
+characters. A refusal names the bound with the offending scale and the computed plain length, never the value.
+
+**Coercion-dependent clients break.** A client that sent quoted numbers, quoted booleans, enum ordinals,
+epoch numbers for date-times, fractional values for integers or `null` for primitives to a
+`vertique-strict` endpoint now receives a 400 (REST) or an invalid-arguments tool error result (MCP). A service that
+holds a NaN or an infinity in a response body now fails to write it; replace it with `null` or a
+domain value before writing.
 
 **Rejection messages never echo the submitted value.** Every bound violation this profile raises —
-value or key, read or write — names only the bound and the offending length, scale, or precision. The
-one boundary outside the profile's control is Jackson's own `WRAP_EXCEPTIONS` reference-chain
-wrapping, which appends a rejected map key's `toString()` form to the mapping exception's message. In
-this framework that message reaches logs only; the REST response body is replaced with a fixed
-fallback.
+value or key, read or write — names only the bound (and, for a map key, the offending length, scale, or
+precision). The one boundary outside the profile's control is Jackson's own `WRAP_EXCEPTIONS`
+reference-chain wrapping, which appends a rejected map key's `toString()` form to the mapping
+exception's message. In this framework that message reaches logs only; the REST response body is
+replaced with a fixed fallback.
 
 **Request-body validation follows this profile's wire shape.** The default `web-validation`
-strategy synthesizes every route's request-body schema through that route's effective JSON profile,
-so this profile's input type overrides are in the schema the gate enforces. On a route whose
-effective profile is `vertique-strict`, a `BigDecimal` property is typed as a **string** carrying
-this profile's decimal grammar and length bound: the strict string form is accepted, while a JSON
-number, an exponent form, an over-length value, and a grammar-invalid value are all rejected with a
-400 by the gate, before the resource runs and before this profile's deserializer sees them. Routes
-on a profile that declares no `BigDecimal` override keep the JSON-number shape. Selecting the
-profile is the whole configuration — no annotation, schema registry, extra binding, or change of
-validation strategy is involved. This applies to **request bodies** only: response serialization is
-unaffected, and a `BigDecimal` bound as a query, path, header, or cookie **parameter** is typed as a
-string already.
-
-**Remove `@Schema(implementation = String.class)` when you adopt this profile.** That per-property
-redirect was the way to make the older, profile-agnostic gate accept a decimal string. It is now
-rejected: on a route whose effective profile declares an override for the property's declared type,
-a non-default `@Schema(implementation = ...)` fails router construction, naming the operation and
-the property, and the mount is never installed. The trigger is configuration-only —
-`json.jsonProfile: vertique-strict`, or a `@JsonProfile` selection of this profile, on an
-application whose DTOs still carry the redirect. Delete the annotation; the profile supplies the
-string form together with the grammar and length bound the annotation never carried. On a route
-whose effective profile declares no override for that type, the redirect applies exactly as before.
-Because the schema source runs for every operation whatever validation strategy is selected, this
-failure is not confined to `web-validation`.
+strategy synthesizes every route's request-body schema through that route's effective JSON profile.
+Because this profile declares no override, a `BigDecimal` property on a `vertique-strict` route is typed
+as a JSON number, exactly as under the other built-in profiles, and a `@Schema(implementation = ...)`
+redirect applies as on any route whose profile declares no override for the type.
 
 The build-time spec generator in `dev.vertique:vertique-rest-openapi-plugin` is a different
 generator with different annotation support; the runtime body-schema synthesizer described here is
@@ -433,7 +467,9 @@ accept. Subclass it and implement `protected ObjectMapper mapper()`, or use `Jac
   a subclass whose `mapper()` builds a new mapper per call still behaves as one profile.
 - `encode`, `encodeToString`, `encodeTo`, `encodeToBytes`, `decode`, `convert` and `unwrap` are `final`.
   `decode` rejects content after the value whatever the mapper's own setting, and for an `Object` target
-  returns a top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream.
+  returns a top-level `JsonObject` or `JsonArray`. `encodeTo` never closes or flushes the caller's stream, and an unchecked exception that stream throws propagates
+  as the same instance, unwrapped, at any output size (so a byte cap reaches its caller); every other encoding
+  failure is a `JsonCodecException`.
 - The byte forms (`encodeToBytes`, `decode(byte[], Type)`) serve a caller that holds a `byte[]`: they
   produce or parse the array in place, and never modify the caller's array. The `Buffer` forms stream
   through the public `Buffer` API: `decode(Buffer, Type)` reads the buffer in chunks and `encode` writes
@@ -480,15 +516,16 @@ through this helper or `JacksonDefaults.applySystem`, keeps Vert.x's deserialize
 ### Opt-in serdes
 
 Three public serdes are available for an application-owned profile mapper. **None** is registered by
-`JacksonDefaults` or the `vertique` profile. All three are already active on `vertique-strict` — use
-them standalone when only one is wanted, or when they must sit on a mapper carrying other
-customizations.
+`JacksonDefaults` or the `vertique` profile. `vertique-strict` registers `StrictStringDeserializer` among
+its own strict serdes and writes and reads `BigDecimal` as a plain number. Use `@DecimalString` to give one
+property the string form, or register the pair on an application-owned mapper to give every `BigDecimal`
+that form.
 
 | Class | Behavior |
 |---|---|
 | `BigDecimalAsStringSerializer` | Writes `BigDecimal` as a quoted JSON string via `toPlainString()`, bounded to 100 characters; rejects an over-length value with a value-free `JsonMappingException` |
 | `BigDecimalStrictStringDeserializer` | Accepts only a JSON string matching `-?[0-9]+(\.[0-9]+)?` of at most 100 characters; every other input raises `MismatchedInputException` without echoing the value (a wrong token names its type, a rejected string only its length) |
-| `StrictStringDeserializer` | Rejects scalar→`String` coercion: only `VALUE_STRING` is accepted |
+| `StrictStringDeserializer` | Rejects scalar→`String` (and `CharSequence`) coercion: only `VALUE_STRING` is accepted |
 
 The two `BigDecimal` serdes are a **matched pair** — activating either alone produces an asymmetric
 wire shape. The 100-character bound is deliberate: Jackson's `StreamReadConstraints` number limits do
@@ -503,6 +540,30 @@ strict.addDeserializer(BigDecimal.class, new BigDecimalStrictStringDeserializer(
 strict.addDeserializer(String.class, new StrictStringDeserializer());
 mapper.registerModule(strict);
 ```
+
+### `@DecimalString`
+
+`dev.vertique.json.DecimalString` marks a property whose `BigDecimal` values travel as bounded
+plain-decimal strings: at most `DecimalString.MAX_LENGTH` (100) characters matching
+`DecimalString.PLAIN_DECIMAL` (`-?[0-9]+(\.[0-9]+)?`); `ANCHORED_PLAIN_DECIMAL_PATTERN` is the same
+grammar anchored for a schema `pattern`. It is an ordinary Jackson annotation: it works on any Jackson 2
+mapper, nothing is registered, and Jackson's property-over-type precedence makes it win over a profile's
+type-level `BigDecimal` serdes (`vertique-strict` included). Reading accepts only JSON strings; writing
+refuses an over-length value before building any string.
+
+- **Supported shapes.** `BigDecimal`, and one container level around it: `Optional<BigDecimal>`,
+  `BigDecimal[]`, a `List`, `Set` or `Collection` of `BigDecimal` (subtypes such as `ArrayList`,
+  `SortedSet` included), and a `Map` of any key type with `BigDecimal` values.
+- **Not on an any-getter or any-setter.** `@JsonAnyGetter` and `@JsonAnySetter` members have no property of
+  their own to render as a string, so the annotation on one fails when the mapper builds the serializer or
+  deserializer, with the same bounded message naming the member.
+- **Map keys are untouched.** They use Jackson's key handling, so a `BigDecimal` key keeps the mapper's key
+  form.
+- **Empty, null and absent values** follow Jackson's standard behaviour for the container.
+- **Anything else fails.** A raw container, wildcard or type-variable element, a user subclass of a
+  container, a nested container (`List<List<BigDecimal>>`, `BigDecimal[][]`, `Map<String, List<BigDecimal>>`),
+  a `Map` with non-`BigDecimal` values or a type holding no `BigDecimal` fails when the mapper builds the
+  property's serializer or deserializer, with a bounded message that names the property and quotes no value.
 
 ### Keyed-collection support (`dev.vertique.json.keyed`)
 
@@ -548,6 +609,10 @@ this module never sees the processing engine.
 ```java
 // The mapper that materializes the body decides the projection.
 JacksonFieldNameResolver resolver = JacksonFieldNameResolver.forMapper(mapper);
+
+// A resolved profile works as well: forProfile(profile) is the projection forMapper returns for that
+// profile's Jackson 2 mapper (it fails with a JsonProfileConfigurationException when there is none).
+JacksonFieldNameResolver.forProfile(profile);
 
 // forRoute(null) means "no profile selected": the process codec's mapper, Jackson2JsonProfileCodec.objectMapper(VertiqueJson.codec()).
 JacksonFieldNameResolver unprofiledRoute = JacksonFieldNameResolver.forRoute(null);
@@ -621,7 +686,8 @@ abstract class PaymentsModule {
 ```
 
 The profile must be a `Jackson2JsonProfileCodec` (built by `Jackson2JsonProfiles.of` or a subclass), its
-id must not be `system`, `vertique`, `vertique-strict`, or the retired `vertx`, and its mapper must not
+id must not be `system`, `vertique`, `vertique-strict`, the retired `vertx`, or start with
+`vertique-protocol-`, and its mapper must not
 have Jackson default typing active — the registry rejects each of these at construction, naming the id.
 
 Select it anywhere a profile id is accepted — `@JsonProfile("strict-payments")`, a per-binding config
@@ -639,7 +705,7 @@ All profile validation happens eagerly, when the registry is first constructed. 
 
 | Check | Failure |
 |---|---|
-| Reserved id | An application profile claiming `system`, `vertique`, or `vertique-strict` is rejected. |
+| Reserved id | An application profile claiming `system`, `vertique`, or `vertique-strict`, or an id starting with `vertique-protocol-`, is rejected. |
 | Retired id | An application profile claiming `vertx` is rejected with a message naming the rename to `system`; so is a configured `vertx` id at any tier. |
 | Default typing | An application profile whose mapper has `activateDefaultTyping(...)` active is rejected — every profile binds untrusted input. Annotation-driven `@JsonTypeInfo` stays allowed. |
 | Uniqueness | Two application profiles sharing an id are rejected. |
@@ -700,6 +766,14 @@ cache stores resolve mappers through the registry, and the JAX-RS module compose
 default-profile validator on top of the validator here. Their Javadoc marks them INTERNAL and they
 sit outside this module's compatibility promise.
 
+Two more types are INTERNAL and public only for sibling framework modules: `ProtocolJsonProfiles` and
+`JsonReadLimits`. `ProtocolJsonProfiles` returns three fixed JSON setups for protocol endpoints
+(`request(JsonReadLimits)`, `output()`, `result(JsonReadLimits)`) under the reserved ids
+`vertique-protocol-request`, `vertique-protocol-output` and `vertique-protocol-result`. They register
+nothing, no registry lists them and no process codec reaches them. `JsonReadLimits` carries the six read
+limits (nesting depth, number length, string length, name length, document length, token count), each
+required to be positive. Both sit outside this module's compatibility promise.
+
 One more type is INTERNAL and sits outside this module's compatibility promise; it is public only
 because sibling framework modules (`vertique-rest-jaxrs`, `vertique-workflow-engine`) use it.
 `PropertyPath` and `InputFieldNameResolver`, which it reads, stay in `vertique-core`.
@@ -708,11 +782,19 @@ because sibling framework modules (`vertique-rest-jaxrs`, `vertique-workflow-eng
 |---|---|
 | `JakartaPathPointers` | INTERNAL, in `dev.vertique.json`, may change without a deprecation cycle; not an application extension point. `static Resolver resolver(ObjectMapper mapper, @Nullable InputFieldNameResolver names)` opens a resolution session for one batch of violations (not thread-safe; its per-class lookups live only as long as the session); `Resolver.toPointer(PropertyPath path, @Nullable Type rootType, @Nullable Object document)` returns the RFC 6901 pointer of the deepest verified position, `""` for the root. A segment is emitted only when it is verified, otherwise the pointer stops at the deepest verified ancestor (shorter, never different): a property is named by its primary wire name from the mapper's deserialization introspection, and an unknown member or a member below a scalar, `Object` or unknown type ends the pointer; list and array positions are emitted per level (`/lists/0/1`, `/2/name` for a root list); a map entry, set member, or a position on anything but a list or array ends the pointer at that property, so no key text is ever emitted; `Optional` and other reference types are transparent; a recorded owner class is used only under flat type information on the declared type or on the holding property (`@JsonTypeInfo` with `PROPERTY`, `EXISTING_PROPERTY` or `EXTERNAL_PROPERTY` inclusion, or `Id.DEDUCTION`), when it is assignable to the declared base and the projection lists it among the base's subtypes or cannot enumerate them — an assignable runtime class the projection does not list (or a failed subtype lookup) stops the pointer at the property holding the value, because such a subtype may rename even inherited members; flat type information with no recorded runtime class (always the case for a path string, and so for the path-string entry point below) stops the pointer at the holding property too, since the mapper may have bound any subtype; a recorded class outside the declared hierarchy, or a type without type information, keeps the declared type's names; a value under `WRAPPER_OBJECT` or `WRAPPER_ARRAY` type information, `@JsonIdentityInfo`, a mapper-wide default typer, or (when the mapper enables `UNWRAP_SINGLE_VALUE_ARRAYS`) any bean below the root — and the root bean itself unless a document is checked to hold an object there — stops the pointer at the property holding it (`""` at the root), and a list of such values at the list (`/pets`); names are escaped `~` → `~0` then `/` → `~1` with no percent-encoding, so an empty wire name gives `/`. A property is emitted only when the mapper writes it through a setter or a creator parameter (record components included), or through a field when the document holds a declared spelling of it; a read-only, getter-only or ignored property, a name the class (`@JsonIgnoreProperties`, detected through the annotation introspector and config overrides) or the holding property ignores, a member whose type the mapper ignores (`@JsonIgnoreType` or an ignored-type config override), a `@JsonBackReference` member, the `@JsonAnySetter` member and a `@JsonUnwrapped` member stop the pointer at their bean. A bean bound outside its reported properties — a class-level custom deserializer or converter, a builder (Lombok `@Jacksonized` included), a delegating creator, `@JsonFormat(shape = ARRAY)` on the class or in a config override — stops the pointer at the property holding it (`""` at the root), as does a bean with a single-argument constructor or factory that is not its properties creator unless the document holds an object there (so single-component records resolve). A property bound through `@JsonDeserialize(using / contentUsing / converter / contentConverter / as / contentAs)` or `@JsonFormat(shape = ARRAY)` is emitted and ends the pointer; `JsonNode`, `Map` and `Object` properties are never descended. A list or array that skips null elements (`contentNulls = SKIP` from the default setter info, a config override or `@JsonSetter`) or accepts a single value as an array (`ACCEPT_SINGLE_VALUE_AS_ARRAY` on the mapper, in a config override of the sequence type or of `Collection`, or in the property's `@JsonFormat`) gets no index, and neither does a list or array whose own type carries a class-level custom deserializer or converter, which may rebuild the elements in another order: `{"items":[null,{"name":""}]}` gives `/items`. The checks use public Jackson introspection only and are memoized per session; a deserializer installed by a registered Jackson module is not detected. The class-level check is the one `JacksonFieldNameResolver` uses for `boundJavaNames` (one package-private rule shared by both). Without `names` (mapper-only) the document is ignored, so field-only properties and beans with a scalar creator stop the pointer; with the route's projection a property must also be among its bound Java names and must not be one the projection promotes members out of; a failing projection stops the pointer and is remembered for the session. With the projection and a `document` (the bound body as `JsonObject`, `JsonArray`, `Map`, `List` or scalar) every step is checked against it: a member is looked up only inside an object the document holds there (a position holding `null`, a scalar or an array stops the pointer at that position: `{"owner":null}` → `/owner`); exactly one document key that is a declared spelling of the property (primary name or alias, case-folded when the mapper folds case) and maps back to it is emitted as sent (`/zip`, `/ZipCode`), two or more stop at the parent, and no other key — a Java name on a renaming route, a map key, an undeclared member — is ever emitted; when the bean matches member names with a case rule other than the mapper's (`@JsonFormat(with/without = ACCEPT_CASE_INSENSITIVE_PROPERTIES)` on its class, in its config override or on the holding property), or the mapper matches case-insensitively and its locale lower-cases a key or declared spelling differently from `Locale.ROOT`, membership cannot be verified and the pointer stops at the parent whether the member is present or omitted; a list position past the end of the document's array stops at the list. "Verified" means the mapper reads the member: through a setter or a creator parameter, or through a field when its declared spelling is present. An omitted member is named, by its primary wire name, only as the last segment of the path, inside an object the document holds, and only when its own binding member is a setter, creator parameter or record component (`{"items":[{},{}]}` → `/items/1/name`; on a SNAKE_CASE route `{"zipCode":""}` → `/zip_code` for a setter-bound `zipCode`), so hidden bound required members are named on omission; an omitted member that only a field writes (a public field, a field behind a renamed setter or creator parameter) and an omitted intermediate member or position stop at the parent. At most `MAX_SEGMENTS` (256) segments; per session, each owner class is introspected and asked of the projection once and each visited document object's keys are indexed once, and a property's matching keys in one object are computed once, stopping at the second match; list positions are read directly, never by walking the array; iterative; never throws (a failure yields the pointer verified so far). `static String toPointer(String jakartaPath, @Nullable Type rootType, ObjectMapper mapper)` parses the property-path string (a numeric bracket is a position, any other bracket an opaque marker, a negative or overflowing position or an unclosable bracket ends the parse, a container-element node contributes only its position) and resolves it in mapper-only mode without a document. `static String loggablePath(@Nullable String)` renders a path string for logs through the same parser, stopping at the first bracket of any kind, which renders `[]` (`byKey[ZZKEY].name` and `byKey[0].ZZKEY].name` → `byKey[]`; `items[0].name` → `items[]`: without the validated type a position cannot be told from a key shaped like one, so this fallback never renders positions); `loggablePath(@Nullable PropertyPath)` renders positions and continues past opaque segments (`byKey[].name`, `lists[0][1]`); both remove ISO control characters, U+2028/U+2029 and Unicode format characters (bidirectional overrides, zero-width characters) and cut to 512 characters |
 
+The four `DecimalString` serdes are INTERNAL too, public only so sibling framework modules can reference
+them; applications use `@DecimalString` and never name them.
+
+| Type | Shape |
+|---|---|
+| `DecimalStringSerializer`, `DecimalStringDeserializer` | INTERNAL routers named by `@DecimalString`, `public final` with public no-arg constructors; `createContextual` returns the value serde for a `BigDecimal` property and otherwise Jackson's standard serde for the property's type, which applies the value serde to each element; an unsupported property type, or an any-getter or any-setter member, fails with a bounded message naming the property |
+| `DecimalStringValueSerializer`, `DecimalStringValueDeserializer` | INTERNAL value serdes, `public final` with public no-arg constructors; they delegate the bounded plain form and the string-only grammar and bound to `BigDecimalAsStringSerializer` and `BigDecimalStrictStringDeserializer` |
+
 An application reaches the registry through `dev.vertique.core.json.JsonProfileRegistry`,
 which `vertique-core` owns and documents. What this module promises an application is the three
 profile ids and their recipes, the two configuration keys, `JacksonDefaults` and the factories
-beside it, the opt-in serdes, the projection contract above, and the `JsonProfileCodec` extension
-point.
+beside it, the opt-in serdes, `@DecimalString` and its constants, the projection contract above, and
+the `JsonProfileCodec` extension point.
 
 ---
 

@@ -31,9 +31,9 @@ normalization, output-schema validation, and write placement described in
 Configuration is disabled by default. When enabled, `serverName` and `serverVersion` are required,
 the mount is one literal path ending in `/*`, and every configured value is validated for range and
 consistency at startup, before the router is mounted — so an out-of-range value fails composition
-rather than a live request. JSON-RPC envelope parsing is bounded by Jackson's own frozen
-`StreamReadConstraints` inside the private
-[Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec) — MCP owns JSON-RPC envelope
+rather than a live request. JSON-RPC request parsing uses the framework's strict JSON rule set with
+MCP's own fixed read limits inside the private request reader (see
+[Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec)) — MCP owns JSON-RPC envelope
 semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no per-constraint
 generic JSON configuration keys for it. Request body size is enforced from `http.maxBodySize`, which
 also bounds the maximum decodable envelope document length. A configured `jsonProfile` is validated during composition even
@@ -145,8 +145,8 @@ ingress body-size and maximum-decodable-document limit, while `mcp.outputMaxByte
 response/output byte limit.
 
 **Both token budgets are actively enforced.** `McpRequestDispatcher` passes the validated scalar
-`config.ingressMaxTokens()` to `McpProtocolCodec`, which passes that same scalar to
-`McpEnvelopeJsonCodec` as Jackson's `maxTokenCount`; it is neither derived from `http.maxBodySize`
+`config.ingressMaxTokens()` to `McpProtocolCodec`, which builds its request reader's read limits
+with that same scalar as the token-count limit; it is neither derived from `http.maxBodySize`
 nor replaced by a fixed internal ingress limit. Token exhaustion is a malformed JSON-RPC frame:
 HTTP `400` with JSON-RPC code `-32700`, before dispatch. Independently, the dispatcher applies
 `config.outputMaxTokens()` to the reparse of bytes already bounded by `mcp.outputMaxBytes`; there is
@@ -159,7 +159,7 @@ shipped in any release; supplying any of them is silently ignored exactly like a
 key (see the forward-compatibility note above), not rejected. Where their underlying concern still
 matters, it moved elsewhere rather than surviving as an MCP setting: whole-request liveness is
 `http.idleTimeoutSeconds` / `http.readIdleTimeoutSeconds` / `http.writeIdleTimeoutSeconds`; JSON-shape
-limits are Jackson's own frozen `StreamReadConstraints` inside the private envelope codec (see
+limits are the fixed read limits of the private request reader (see
 [Bounded JSON-RPC envelope codec](#bounded-json-rpc-envelope-codec)); and the `toolsListDeadlineMs`
 concern is owned jointly by per-decision authorization timeouts and the shared HTTP liveness
 settings, with no direct replacement MCP setting.
@@ -416,7 +416,10 @@ described above, plus the opt-in [request deadline](#request-deadline).
 The response write is bounded by `mcp.outputMaxBytes`: serialization streams through a byte-counting
 writer that stops the moment the running count would exceed the cap, so an over-cap response is
 classified as a bounded internal error and never emitted — the full over-cap byte array is never
-materialized. Discovery and `tools/list` responses are far below the default cap; a `tools/call`
+materialized. The cap holds at any response size, however far past it the response would run, and an
+over-cap response degrades to the same bounded error every time. Every response is written by one
+fixed, framework-owned output setup (plain decimals, non-finite numbers as bare tokens, insertion order,
+compact output) that no application profile or process codec changes. Discovery and `tools/list` responses are far below the default cap; a `tools/call`
 structured result is bounded the same way — see [Bounded output pipeline](#bounded-output-pipeline)
 for the full output-stage order this cap is one part of. For SSE tool calls, the coordinator accounts
 for every progress and terminal frame against the same request-scoped byte budget.
@@ -426,7 +429,7 @@ an official-params or unknown-or-unauthorized `-32602`, an interceptor rejection
 (`-32700`/`-32600`/`-32601`), and every internal-error fallback — serializes through this exact same
 capped mechanism, never a separate unrestricted encode measured only after the fact. The one
 unbounded element any of these shapes can carry is the echoed request `id` (bounded only by the
-envelope codec's own frozen `maxStringLength`,
+request reader's fixed string-length limit,
 far above this cap's floor): when even the id-bearing shape would exceed `mcp.outputMaxBytes`, the
 response degrades to the minimal id-less generic internal-error shape instead — itself encoded through
 the same capped writer — so a client that sent an oversized id receives a bounded response with a
@@ -435,50 +438,53 @@ the same capped writer — so a client that sent an oversized id receives a boun
 ## Bounded JSON-RPC envelope codec
 
 Wire decoding is framework-owned and trusts no application mapper. A package-private
-`McpEnvelopeJsonCodec`, built on Jackson's own `StreamReadConstraints`, decodes exactly one complete
-JSON value and rejects — with a classified, bounded outcome and **no partial value** — any frame that
-carries:
+`McpRequestReader` decodes each request body once with the framework's strict JSON rule set — the
+same rules as the built-in `vertique-strict` profile, built from that recipe for MCP alone at startup,
+never registered and never reachable through an installed or configured application profile or the
+process JSON codec. It decodes exactly one complete JSON value and rejects — with a classified,
+bounded outcome and **no partial value** — any frame that carries:
 
-- **duplicate object keys** (`StreamReadFeature.STRICT_DUPLICATE_DETECTION`), or **trailing tokens**
-  after one complete top-level value (`DeserializationFeature.FAIL_ON_TRAILING_TOKENS`);
-- nesting deeper than 1,000 levels (`maxNestingDepth`), a numeric token longer than 1,000 characters
-  (`maxNumberLength`), a string longer than 20,000,000 characters (`maxStringLength`), or a property
-  name longer than 50,000 characters (`maxNameLength`) — Jackson's own default values, restated
-  explicitly so the codec never silently inherits a changed upstream default;
-- a document larger than the effective `http.maxBodySize` in bytes (`maxDocumentLength`) — the one
-  Jackson default (unlimited) this codec narrows, read from the shared `HttpConfig` rather than a
-  separate MCP configuration key;
-- more than the configured `mcp.ingressMaxTokens` JSON tokens (`maxTokenCount`). This is independent
-  of the `http.maxBodySize` document-length limit: byte length and parser-token count bound different
-  properties, and either may reject first. The dispatcher-to-protocol-to-envelope scalar seam preserves
+- **duplicate object keys**, or **trailing tokens** after one complete top-level value;
+- a decimal whose scale magnitude exceeds 1,000 (for example `1e-1001` or `1e1001`), at any position
+  in the body;
+- nesting deeper than 1,000 levels, a numeric token longer than 1,000 characters, a string longer than
+  20,000,000 characters, or a property name longer than 50,000 characters — fixed values, not
+  configuration keys;
+- a document larger than the effective `http.maxBodySize` in bytes, read from the shared `HttpConfig`
+  rather than a separate MCP configuration key;
+- more than the configured `mcp.ingressMaxTokens` JSON tokens. This is independent of the
+  `http.maxBodySize` document-length limit: byte length and parser-token count bound different
+  properties, and either may reject first. The dispatcher-to-protocol-to-reader scalar seam preserves
   the configured token value unchanged, so there is no byte-derived ratio or fixed ingress fallback;
-- invalid UTF-8.
+- invalid UTF-8, including a non-shortest ("overlong") encoding, checked with the JDK's strict decoder
+  before the JSON is read.
 
-The generic limits above are not consumer-visible configuration keys: the four generic JSON-limit
-properties and the handcrafted strict JSON reader that used to enforce them were removed in favor
-of Jackson's own bounded read constraints. MCP owns JSON-RPC
-envelope semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no
-public parser API. Tool argument and result values continue to use the existing
-`JsonProfileCodec`/`JsonProfileRegistry` contract, unaffected by this codec.
+Every one of these, and any other failure while decoding — an exponent that overflows, or a stack
+overflow — is JSON-RPC `-32700` *Parse error* with HTTP 400 and a `null` id, carrying no detail from
+the body. A body that decodes to an array, a scalar or `null` is `-32600` *Invalid Request* with a
+`null` id.
 
-Numeric values keep their exact lexical precision: a 64-bit-overflowing integer such as
-`9007199254740993` and a decimal such as `0.10000000000000001` survive decode and canonical
-re-encode without lossy `double` rounding, so downstream schema validation sees exactly what the
-client sent. Canonical encoding is a compact, insertion-order-preserving re-encode; an
-already-compact frame round-trips byte-for-byte. A decimal whose scale magnitude is far beyond any
-legitimate value — the vector that would otherwise drive an out-of-memory plain-form encode — is
-rejected against a fixed internal hardening bound (a
-decimal whose scale magnitude exceeds 9,999) rather than materialized into a value the encoder could
-later choke on.
+The generic limits above are not consumer-visible configuration keys. MCP owns JSON-RPC envelope
+semantics, not a second general-purpose JSON resource-limit subsystem, and exposes no public parser
+API. MCP holds no Jackson envelope codec of its own: the strict rule set and the conversion to plain
+values live in `vertique-json`. Tool argument binding continues to use the resolved
+`JsonProfileCodec`, unaffected by the reader.
 
-Over that codec, `McpProtocolCodec` validates the final-2026 JSON-RPC request envelope — `jsonrpc`
+The decoded envelope is a Vert.x `JsonObject` whose nested objects are `Map` and arrays `List`.
+Numeric values keep their exact lexical value: an integer is an `Integer`, `Long` or `BigInteger`
+(so a 64-bit-overflowing id such as `123456789012345678901234567890` is echoed exactly), and a
+decimal is the `BigDecimal` of its text with its scale (`1e-5` keeps scale 5, `0.1000` keeps scale 4),
+whatever the process JSON codec would do with floats. A tool receives these exact values in its
+`arguments` map, and the official params schema validates the same values.
+
+Over that reader, `McpProtocolCodec` validates the final-2026 JSON-RPC request envelope — `jsonrpc`
 must be `"2.0"`, `method` must name one of the bounded supported set (`server/discover`,
 `tools/list`, `tools/call`), the request `id` must be present and a string or integer (all three
 supported methods are requests, never notifications), and `params` must be present and an object
 (the vendored final-2026 request schema marks it required for every supported method) — and
 classifies failures deterministically to the standard JSON-RPC codes with the standard messages and
-no `data`: `-32700` *Parse error* (malformed JSON, or an envelope-codec rejection such as a duplicate
-key or trailing token; null id), `-32600` *Invalid Request* (bad envelope — wrong version, a missing
+no `data`: `-32700` *Parse error* (malformed JSON, or a request-reader rejection such as a duplicate
+key, a trailing token or an over-scaled decimal; null id), `-32600` *Invalid Request* (bad envelope — wrong version, a missing
 or non-string/non-integer id, a missing method, or a missing or non-object `params`; original usable
 id when the id itself is a trustworthy string or integer, else null), and `-32601` *Method not
 found* (unknown method; original usable id). Unknown-or-unauthorized tool classification (`-32602`)
@@ -678,7 +684,7 @@ zero-interceptor composition is valid and always permits.
 Once a `tools/call` invocation has passed schema validation (stage 1) and the generated invoker's
 `prepare(...)` has returned — meaning stages 2–4 of the [Request-time input
 pipeline](#request-time-input-pipeline), including Bean Validation, already succeeded —
-`McpRequestDispatcher` runs the ordered, fail-closed post-validation `McpToolInterceptor` stage
+`McpRequestDispatcher`'s `tools/call` handler runs the ordered, fail-closed post-validation `McpToolInterceptor` stage
 strictly before the generated invocation (`McpPreparedToolCall#invoke()`) ever
 runs. This is the second and final live interceptor stage; the pre-dispatch
 [Request interceptor stage](#request-interceptor-stage) above already ran, earlier, before any tool
@@ -811,7 +817,7 @@ complete response over it once its canonical text duplicate is counted.
 
 **The `mcp.outputMaxBytes` cap independently bounds both output representations.** Normalization
 serializes a handler's raw structured value exactly once through the generated invoker's effective-
-profile `McpStructuredOutputWriter` into the same byte-counting sink (`CappedOutputStream`, via
+profile `McpStructuredOutputWriter` — the tool profile's `encodeTo`, and nothing else — into the same byte-counting sink (`CappedOutputStream`, via
 `encodeCapped`) every terminal writer uses, aborting the moment the running byte count would exceed
 the cap — before a full `Map`/`List` tree is ever built. The resulting bounded byte array, never the
 raw value again, is then parsed back into that canonical tree. Hand-written framework fixtures use
@@ -823,17 +829,31 @@ earlier, because a probe-then-convert shape would serialize the handler's raw va
 message is bounded the same way, by the same mechanism, when the normalized value is re-embedded into
 the full envelope.
 
-**The reparse has independent configured byte and token bounds.** `mcp.outputMaxBytes` stops the sole
-raw-value serialization as bytes are produced and also becomes the decoder's document-length limit.
-`mcp.outputMaxTokens` independently becomes that decoder's parser-token limit; it is not derived from
-the byte cap, and no additional fixed node limit is layered beside it. Token exhaustion emits a
+**The reparse has independent configured byte and token bounds.** The bytes are re-read by a fixed,
+framework-owned result reader from `vertique-json` (decimals as exact `BigDecimal`), never by the tool's
+profile or the process codec, and handed on as plain `Map`, `List` or scalar values, never as Vert.x
+`JsonObject`/`JsonArray`. `mcp.outputMaxBytes` stops the sole
+raw-value serialization as bytes are produced and also becomes the reader's document-length limit.
+`mcp.outputMaxTokens` independently becomes that reader's parser-token limit; it is not derived from
+the byte cap, and no additional fixed node limit is layered beside it. The reader's other limits are
+the JSON parser's defaults: nesting depth 1,000, numbers up to 1,000 characters, strings up to
+20,000,000 characters and field names up to 50,000 characters. Token exhaustion emits a
 bounded JSON-RPC `-32603` response, no partial success and no `toolOutput` in the completion view,
 while the terminal event is classified exactly as `McpErrorType.SERIALIZATION`.
 
 Finite JSON numbers retain their canonical representation through the reparse: scale-sensitive
-`BigDecimal` values and large finite decimals reach the wire unchanged. Java `Float`/`Double` NaN and
-infinity values are rejected during the sole serialization pass rather than being converted into
-quoted strings.
+`BigDecimal` values and large finite decimals reach the wire unchanged.
+
+**Non-finite numbers in a result follow the tool's profile.** A Java `Float`/`Double` NaN or infinity
+is written exactly as the tool's effective profile writes it:
+
+- `vertique-strict` refuses to write it, so the result answers the bounded serialization failure
+  (HTTP 500, JSON-RPC `-32603`, `McpErrorType.SERIALIZATION`) with no value detail;
+- `vertique` and `system` write it as a JSON string (`"NaN"`, `"Infinity"`, `"-Infinity"`). In an
+  untyped position the call succeeds and carries that string; in a field the output schema declares a
+  `number`, the string fails output-schema validation (`McpErrorType.OUTPUT_VALIDATION`, `-32603`);
+- an application-supplied profile follows its own setting the same way: if it writes the value as a
+  string, the string goes through; if it refuses, the result answers the serialization failure.
 
 The completion view's `toolOutput()` is armed only after the terminal envelope has been successfully
 encoded and becomes visible only once the write has won logical settlement — never before. A
@@ -850,7 +870,8 @@ appears as a `toolOutput()`: it is rejected before the output is armed and befor
 byte is produced, settling as a bounded internal error (`McpErrorType.OUTPUT_VALIDATION`, JSON-RPC
 `-32603`) through the same non-leaking degrade-to-id-less shape used elsewhere for a serialization or
 handler failure — carrying no schema keyword, property, or value detail. Serialization and reparse
-failures — byte or token exhaustion, a cyclic or non-finite value, or normalization recursion — use
+failures — byte or token exhaustion, a cyclic value, a non-finite number the profile refuses, normalization recursion, or a
+decimal the fixed output writer refuses (a scale beyond its plain form) — use
 the bounded internal wire response and terminal type `McpErrorType.SERIALIZATION`. Output-schema
 failure remains `McpErrorType.OUTPUT_VALIDATION`; a failure of any other downstream step after
 normalization remains `McpErrorType.INTERNAL`. Every path settles rather than stranding the request with no response,
@@ -879,10 +900,12 @@ method directly.
 `McpToolRuntimeFactory` is the single construction path for a generated tool's descriptor and
 profile binding. It is a generated-runtime contract: application code neither calls nor implements
 it, and `McpToolRuntime` has no public constructor. Per tool it resolves the effective profile and
-returns an immutable binding that privately retains the exact stable mapper. Generated invokers
-publish that binding only as an `McpStructuredOutputWriter`, allowing the dispatcher to stream a
-structured value into its own capped destination without exposing or mutating the mapper. No profile
-lookup happens on the request path.
+returns an immutable binding that privately retains that profile. The tool runtime runs on the
+profile's own operations only: arguments are materialized with the profile's `convert`, wire names are
+projected from the profile, and a structured result is written with the profile's `encodeTo`.
+Generated invokers publish that binding only as an `McpStructuredOutputWriter`, allowing the
+dispatcher to stream a structured value into its own capped destination without exposing or mutating
+the profile. No profile lookup happens on the request path.
 
 ### Immutable registry and startup validation
 
@@ -950,9 +973,9 @@ shares as its installed codec. This tail is scoped to the fallback only — it n
 `json.jsonProfile`; an application that sets `json.jsonProfile`, including to `system`, always gets
 its own configured profile.
 
-The resolved profile governs argument-object *binding* only (a `convertValue` over the already
-decoded argument tree); it never governs envelope byte-level parsing, which the MCP envelope codec
-performs with its own fixed factory, without comment leniency, regardless of the selected profile.
+The resolved profile governs argument-object *binding* (the profile's `convert` over the already
+decoded argument tree) and the writing of structured results; it never governs envelope byte-level parsing, which the MCP request reader
+performs with its own fixed strict setup, without comment leniency, regardless of the selected profile.
 
 ### JSON mapper safety is the profile's responsibility
 
@@ -1083,7 +1106,7 @@ call. Its startup purpose remains the fail-fast guarantee above regardless of wh
 registered tool set declares, and it freezes the `McpPreparedToolCall` boundary
 ([Zero-argument tool calls](#zero-argument-tool-calls) describes the interface): the prepared call a
 generated invoker's `prepare(...)` returns exposes exactly `normalizedArguments()` and `invoke()` —
-the descriptor, cancellation signal, effective mapper, and generated input carrier are closure-captured
+the descriptor, cancellation signal, effective profile, and generated input carrier are closure-captured
 implementation detail, never a getter or any other public member.
 
 ### Optional Bean Validation `Validator` binding
@@ -1247,8 +1270,10 @@ as the first step after admission, before the generated invoker's `prepare(...)`
 independently of how invocation later resolves. A missing required client capability answers a JSON
 HTTP `400` with JSON-RPC `-32021`, and a rate-limit rejection answers a JSON HTTP `429` or `503`;
 both are written as JSON before SSE is selected, so the earlier stage wins. A synchronous
-`prepare`/`invoke` throw and a failed invocation future both settle through the bounded pre-encoded
-internal-error fallback, still SSE-framed: once SSE is selected the response never falls back to JSON. No response byte is
+`prepare` throw settles through the bounded pre-encoded internal-error fallback; a synchronous
+`invoke` throw and a failed invocation future are first translated (see
+[Tool failure translation](#tool-failure-translation)) and otherwise settle through the same fallback,
+still SSE-framed: once SSE is selected the response never falls back to JSON. No response byte is
 written until the complete SSE message — one `event: message` / `data:` block carrying the full
 JSON-RPC response — is ready; header mutation alone reaches no byte onto the wire because Vert.x
 defers sending them until the first `write`/`end`, and this dispatcher's only write is that one
@@ -1274,7 +1299,7 @@ post-validation tool-interceptor stage is described in
 Every parameterized `tools/call` runs a fixed, fail-closed order before the
 application handler ever runs:
 
-1. **Schema validation.** `McpRequestDispatcher` validates `arguments` against the compiled `Validator`
+1. **Schema validation.** `McpRequestDispatcher`'s `tools/call` handler validates `arguments` against the compiled `Validator`
    `McpSchemaRegistry` ([Tool runtime](#tool-runtime)) already compiled for this tool at composition —
    no schema is generated, hardened, or compiled on the request path. A rejection here means the
    generated invoker's `prepare(...)` is never called. This stage is also the legitimate request-time
@@ -1284,8 +1309,10 @@ application handler ever runs:
    `InputLocation.PAYLOAD` — never `InputLocation.BODY`, at every traversal depth. A custom
    `Canonicalizer`/`Sanitizer`/`CharacterPolicy` that branches on `InputLocation.BODY` silently covers
    nothing on MCP; there is no BODY compatibility mode.
-3. **Materialization** through the effective JSON profile mapper — the same mapper
-   [Tool runtime](#tool-runtime) resolved for this tool's schema.
+3. **Materialization** through the effective JSON profile's `convert` — the same profile
+   [Tool runtime](#tool-runtime) resolved for this tool's schema. A conversion the profile refuses
+   (for example an integer beyond the parameter's `int` range) answers the stage 3 invalid-arguments
+   text.
 4. **Bean Validation** on the materialized carrier.
 
 **Known limit — no pattern-input bound.** The `Validator` this stage runs is compiled straight
@@ -1602,11 +1629,75 @@ The bounded handler-failure mapping is:
 | `ResilienceUnavailableException` | `503`, `Cache-Control: no-store` | `-32603`, `Service unavailable` | `FAILED` / `INTERNAL` |
 | `ResiliencePolicyException` or any other cause | existing `500` fallback | existing `-32603`, `Internal error` | existing `FAILED` / `INTERNAL` |
 
+An invocation failure is first translated through the application's `McpExceptionMapper`, and an
+`McpToolErrorException` nearer than any of these causes answers a tool error instead; see
+[Tool failure translation](#tool-failure-translation).
+
 The cause walk is bounded to eight hops and guarded against cycles. Once SSE
 headers are committed, HTTP status and headers cannot change; only the bounded
 JSON-RPC error payload can carry the selected classification. Operation keys,
 policy names, exception text, and resilience-specific protocol codes never cross
 the MCP boundary.
+
+## Tool failure translation
+
+An application translates a failed tool invocation the way REST, services and database access
+translate failures: through a mapper filled by ordered customizers. `McpServerModule` declares
+`Set<McpExceptionMapperCustomizer>` with `@Multibinds` and assembles one `McpExceptionMapper` at
+startup, applying the customizers in `OrderedExtension.comparator()` order. A customizer that throws
+fails startup. `vertique-mcp-core`'s module documentation describes the types.
+
+```java
+@Provides @IntoSet
+static McpExceptionMapperCustomizer outOfStock() {
+    return mapper -> mapper.on(OutOfStockException.class, e -> new McpToolErrorException("Out of stock"));
+}
+```
+
+**What is translated.** Only a failed invocation: `McpPreparedToolCall#invoke()` throwing anything (a
+`RuntimeException`, an `Error`, a checked exception thrown without a declaration), or the future it returned
+failing. The translator for the failure's own class or
+its nearest registered superclass runs once, with the tool name as context; causes are never matched.
+A `VirtualMachineError`, such as a `StackOverflowError` the handler throws, is caught and answered as
+the internal error, but never translated and never answered as a tool error.
+A translator that throws or returns `null` leaves the failure untranslated, and the server logs only
+the translator's class name.
+
+**Translators build fixed text and must not block.** They run on the request's event loop. The message
+of an `McpToolErrorException`, and every content item and structured value of an error result it
+carries, reach the AI client verbatim, so build them from fixed text or values that are safe to show,
+never from `getMessage()`.
+
+**How it is answered.** The translated failure, or the failure itself when no translator matches, is
+classified by the bounded cause walk (the failure and at most eight causes, stopping at a cycle): the
+nearest recognized exception decides. For an invocation failure `McpToolErrorException` is recognized
+beside the rate-limit and resilience exceptions of the
+[handler-failure mapping](#opt-in-aop-resilience-for-mcp-tools); a tool may also throw it directly.
+
+| Failure | Translated | Answer | Terminal |
+| --- | --- | --- | --- |
+| Invocation failure whose nearest recognized exception is `McpToolErrorException` | yes | HTTP `200` SSE, its error result exactly as if the handler had returned it | `TOOL_ERROR` / `HANDLER`, result type `COMPLETE` |
+| Invocation failure whose nearest recognized exception is a rate-limit or resilience exception | yes | the handler-failure mapping | per that mapping |
+| Invocation failure with no recognized exception within the walk | yes | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| `VirtualMachineError` from the invocation | no | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| Preparation failure other than an input rejection | no | the handler-failure mapping; an `McpToolErrorException` here is internal | per that mapping |
+| `null` future or `null` result | no | `500`, `-32603` `Internal error` | `FAILED` / `INTERNAL` |
+| Normalization failure, including structured output over `mcp.outputMaxBytes` | no | `500`, `-32603` `Internal error` | `FAILED` / `SERIALIZATION` |
+| Structured output that fails the output schema | no | `500`, `-32603` `Internal error` | `FAILED` / `OUTPUT_VALIDATION` |
+| Failure after normalization, including one while settling a translated result | no | the handler-failure mapping (an output-writer refusal or cap trip is `SERIALIZATION`); an `McpToolErrorException` here is internal | per that mapping |
+
+A translated error result takes the handler-result path exactly. A message form answers
+`McpToolResult.error(message)`; a result form answers the result it was built from, with its content
+items and structured content intact. Its structured content is normalized and validated against the
+tool's output schema like a returned result's, so a mismatch fails `OUTPUT_VALIDATION`, and a result
+over the output cap answers the `SERIALIZATION` fallback. Settling it is never translated again.
+
+**Observability.** An answered translation produces one `TOOL_ERROR` terminal event with error type
+`HANDLER`, and every observer that derives an outcome or an audit reason from the terminal event, such
+as the OpenTelemetry `vertique.mcp.outcome` attribute, follows it. So a rate-limit or resilience
+failure that an application translates to `McpToolErrorException` no longer produces `RATE_LIMIT`,
+`TIMEOUT` or `INTERNAL`, and its answer carries no `Retry-After` or `Cache-Control` header. Protocol errors are never translated: they stay
+framework-owned.
 
 ---
 
@@ -1615,7 +1706,8 @@ the MCP boundary.
 ### `McpServerModule`
 
 Dagger `@Module` that composes the optional MCP HTTP server: multibinds for lifecycle observers,
-completion listeners, request/tool interceptors, and generated tool invokers; optional `Validator`
+completion listeners, request/tool interceptors, tool-failure translation customizers, and generated
+tool invokers; the `McpExceptionMapper` assembled from those customizers; optional `Validator`
 and `ActionRegistry`; compose validators; tool registry; router mount and related wiring. Install it
 explicitly — MCP is never auto-mounted.
 
@@ -1647,6 +1739,8 @@ Enum for `mcp.bodyTracePolicy`: `IGNORE` (default) or `LINK`. Controls whether b
 | `Set<McpRequestInterceptor>` | `@Multibinds` | Ordered pre-dispatch rejective interceptors |
 | `Set<McpToolInterceptor>` | `@Multibinds` | Ordered post-validation rejective interceptors |
 | `Set<McpToolInvoker>` | `@Multibinds` | Generated (or hand-written) tool invokers |
+| `Set<McpExceptionMapperCustomizer>` | `@Multibinds` | Ordered tool-failure translation contributions |
+| `McpExceptionMapper` | `@Provides @Singleton` | Tool-failure mapper assembled once at startup from the customizers |
 | `Validator` | `@BindsOptionalOf` | Optional Bean Validation for generated `prepare` |
 | `ActionRegistry` | `@BindsOptionalOf` | Optional action catalogue for typed-policy tools |
 | `RateLimiters` | `@BindsOptionalOf` | Shared rate-limit runtime; required only when a policy is configured |
@@ -1655,7 +1749,8 @@ Enum for `mcp.bodyTracePolicy`: `IGNORE` (default) or `LINK`. Controls whether b
 | `ComposeValidator` | `@IntoSet` (several) | Profile default + input-processing composition guards |
 | `RouterMount` / auth wiring | `@Provides` / `@IntoSet` | HTTP mount and optional scheme identity path |
 
-Applications contribute observers, listeners, and interceptors into the multibinds above. Generated
+Applications contribute observers, listeners, interceptors, and exception-mapper customizers into the
+multibinds above. Generated
 tools arrive through `GeneratedMcpToolsModule` from `vertique-codegen-mcp`.
 
 ---
@@ -1700,8 +1795,8 @@ An enabled mount also requires `http.idleTimeoutSeconds` or `http.readIdleTimeou
 | `vertique-mcp-core` | Tool/lifecycle/interceptor contracts |
 | `vertique-core` | Correlation, JSON profiles, compose validation, extension ordering |
 | `vertique-sanitization` | Required `InputObjectProcessor` for tool argument pipelines |
-| `vertique-json` / `vertique-json-schema` | Profile mappers and tool schema generation |
-| `jackson-databind` | `ObjectMapper`, `JsonNode` and the `node` tree types, `ObjectWriter`, and `DeserializationFeature` for tool arguments and results |
+| `vertique-json` / `vertique-json-schema` | JSON profiles, the fixed protocol request, output and result setups, and tool schema generation |
+| `jackson-databind` | Configuration binding: the configuration classes' Jackson annotations and the builder annotations Lombok's `@Jacksonized` emits; tool arguments, results and protocol messages go only through `vertique-json`'s profiles |
 | `vertique-rest-core` | HTTP config, router mounts, route auth handler SPI |
 | `vertique-rest-security` | Identity resolution middleware for optional schemes |
 | `vertique-rate-limit-core` | Shared limiter runtime and subject resolution for configured admission |

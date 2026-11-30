@@ -12,7 +12,7 @@ import io.vertx.core.Future;
 import jakarta.ws.rs.core.Response;
 
 /**
- * Responses whose output types the {@code vertique-strict} profile's output generator refuses,
+ * Responses whose output types the decimal-override test profile's output generator refuses,
  * beside a control it generates; assembled under that profile.
  *
  * <p>{@link #getBad()} returns {@code Future<BadView>} without a declared response, so {@code

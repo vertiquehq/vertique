@@ -9,10 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
+import dev.vertique.core.json.JsonSchemaFragment;
+import dev.vertique.core.json.JsonSchemaTypeOverride;
 import dev.vertique.json.DefaultJsonProfileRegistry;
+import dev.vertique.json.Jackson2JsonProfiles;
+import dev.vertique.json.VertxJsonSupport;
 import dev.vertique.json.schema.AnnotationJsonSchemaGenerator;
 import dev.vertique.rest.core.response.ResponseProducerBinding;
 import dev.vertique.rest.jaxrs.publication.MountPublication;
@@ -34,6 +39,7 @@ import java.io.UncheckedIOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -94,8 +100,12 @@ public final class ResponseDocuments {
     /** The built-in profile id every operation uses unless it names another. */
     public static final String DEFAULT_PROFILE = "vertique";
 
-    /** The built-in profile id that declares a JSON Schema type override for {@code BigDecimal}. */
-    public static final String STRICT_PROFILE = "vertique-strict";
+    /**
+     * The id of the test profile that declares a JSON Schema type override for {@code BigDecimal};
+     * {@link #registry(JsonProfileCodec...)} always holds it, because no built-in profile declares an
+     * override.
+     */
+    public static final String OVERRIDE_PROFILE = "decimal-override";
 
     /** The reference prefix of a component schema. */
     public static final String SCHEMA_REF_PREFIX = "#/components/schemas/";
@@ -202,14 +212,28 @@ public final class ResponseDocuments {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Returns a new registry holding the built-in profiles ({@value #DEFAULT_PROFILE} and {@value
-     * #STRICT_PROFILE} among them) and the given application profiles.
+     * Returns a new registry holding the built-in profiles ({@value #DEFAULT_PROFILE} among them), the
+     * {@value #OVERRIDE_PROFILE} test profile and the given application profiles.
      *
      * @param applicationProfiles the application profiles, for example a snake-case test profile
      * @return the registry
      */
     public static JsonProfileRegistry registry(JsonProfileCodec... applicationProfiles) {
-        return new DefaultJsonProfileRegistry(Set.of(applicationProfiles));
+        Set<JsonProfileCodec> all = new LinkedHashSet<>(List.of(applicationProfiles));
+        all.add(overrideProfile());
+        return new DefaultJsonProfileRegistry(all);
+    }
+
+    private static JsonProfileCodec overrideProfile() {
+        ObjectMapper mapper =
+                JsonMapper.builder().addModule(VertxJsonSupport.module()).build();
+        JsonSchemaFragment fragment =
+                JsonSchemaFragment.parse("{\"type\":\"string\",\"format\":\"decimal\",\"maxLength\":100,"
+                        + "\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\"}");
+        return Jackson2JsonProfiles.of(
+                JsonProfileId.of(OVERRIDE_PROFILE),
+                mapper,
+                List.of(JsonSchemaTypeOverride.both(BigDecimal.class, fragment)));
     }
 
     /**
@@ -655,7 +679,7 @@ public final class ResponseDocuments {
         /**
          * Returns a copy under the given profile instead.
          *
-         * @param id the profile id, for example {@value ResponseDocuments#STRICT_PROFILE}
+         * @param id the profile id, for example {@value ResponseDocuments#OVERRIDE_PROFILE}
          * @return the copy
          */
         public ResponseOperation withProfile(String id) {

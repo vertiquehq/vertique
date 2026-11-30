@@ -3,12 +3,12 @@
 
 package dev.vertique.mcp.server.runtime;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Applies MCP's protocol-owned hardening pass to a {@code vertique-json-schema} canonical schema document.
@@ -38,10 +38,10 @@ import java.util.Objects;
  *       keyed on {@link McpToolParameterMetadata#externalName()}.
  * </ol>
  *
- * <p>The supplied document is mutated in place: the caller owns a private tree parsed by
- * {@link McpCanonicalJsonWriter#read(String)} from the schema generator's own output, so no caller-visible alias
- * is affected. This is not a re-serialization step — {@link McpCanonicalJsonWriter} owns MCP's own
- * canonical re-encoding afterward.
+ * <p>The supplied document is mutated in place: the caller owns a private tree read by
+ * {@code CanonicalJson.read} from the schema generator's own output, so no caller-visible alias
+ * is affected. This is not a re-serialization step — {@code CanonicalJson.write} owns the canonical
+ * re-encoding afterward.
  */
 final class McpSchemaHardener {
 
@@ -54,22 +54,23 @@ final class McpSchemaHardener {
      * Hardens one canonical schema document: closes the argument-object boundary and attaches the
      * declared parameter descriptions to the root carrier's properties.
      *
-     * @param canonicalDocument the parsed canonical schema document; must be a JSON object,
-     *     and is mutated in place
+     * @param canonicalDocument the document as read by {@code CanonicalJson.read}; must be a
+     *     {@code Map}, and is mutated in place
      * @param parameters the position-stable declared-parameter metadata whose descriptions apply to
      *     root-carrier properties only
-     * @return the same node, hardened
+     * @return the same map, hardened
      * @throws NullPointerException if either argument is {@code null}
      * @throws IllegalArgumentException if {@code canonicalDocument} is not a JSON object
      */
-    static ObjectNode harden(JsonNode canonicalDocument, List<McpToolParameterMetadata> parameters) {
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> harden(Object canonicalDocument, List<McpToolParameterMetadata> parameters) {
         Objects.requireNonNull(canonicalDocument, "canonicalDocument");
         Objects.requireNonNull(parameters, "parameters");
-        if (!canonicalDocument.isObject()) {
+        if (!(canonicalDocument instanceof Map<?, ?>)) {
             throw new IllegalArgumentException("the canonical schema document must be a JSON object");
         }
-        ObjectNode root = (ObjectNode) canonicalDocument;
-        closeRecursively(root, true, new IdentityHashMap<>());
+        Map<String, Object> root = (Map<String, Object>) canonicalDocument;
+        closeRecursively(root, true, Collections.newSetFromMap(new IdentityHashMap<>()));
         applyParameterDescriptions(root, parameters);
         return root;
     }
@@ -81,65 +82,52 @@ final class McpSchemaHardener {
      * @param isRoot whether {@code node} is the document root
      * @param visited the identity-keyed visited set guarding against a structural cycle
      */
-    private static void closeRecursively(ObjectNode node, boolean isRoot, Map<JsonNode, Boolean> visited) {
-        if (visited.put(node, Boolean.TRUE) != null) {
-            // Defensive cycle guard: a tree parsed from the schema generator's own document text cannot
+    private static void closeRecursively(Map<String, Object> node, boolean isRoot, Set<Object> visited) {
+        if (!visited.add(node)) {
+            // Defensive cycle guard: a tree read from the schema generator's own document text cannot
             // structurally cycle (no dereferencing happens here), but the walk stays terminating.
             return;
         }
         if (isRoot) {
             close(node);
-        } else if (hasNonEmptyProperties(node) && !node.has("$ref") && !node.has("additionalProperties")) {
+        } else if (hasNonEmptyProperties(node)
+                && !node.containsKey("$ref")
+                && !node.containsKey("additionalProperties")) {
             close(node);
         }
-        descendInto(node, "properties", visited, McpSchemaHardener::propertyValues);
-        descendIntoSingle(node, "items", visited);
-        descendIntoSingle(node, "additionalProperties", visited);
-        descendInto(node, "prefixItems", visited, McpSchemaHardener::arrayElements);
+        descendInto(node.get("properties"), visited);
+        descendIntoSingle(node.get("items"), visited);
+        descendIntoSingle(node.get("additionalProperties"), visited);
+        descendInto(node.get("prefixItems"), visited);
         for (String keyword : SUBSCHEMA_ARRAY_KEYWORDS) {
-            descendInto(node, keyword, visited, McpSchemaHardener::arrayElements);
+            descendInto(node.get(keyword), visited);
         }
-        descendInto(node, "$defs", visited, McpSchemaHardener::propertyValues);
+        descendInto(node.get("$defs"), visited);
     }
 
-    private static void close(ObjectNode node) {
-        node.put("additionalProperties", false);
+    private static void close(Map<String, Object> node) {
+        node.put("additionalProperties", Boolean.FALSE);
     }
 
-    private static boolean hasNonEmptyProperties(ObjectNode node) {
-        JsonNode properties = node.get("properties");
-        return properties != null && properties.isObject() && !properties.isEmpty();
+    private static boolean hasNonEmptyProperties(Map<String, Object> node) {
+        return node.get("properties") instanceof Map<?, ?> properties && !properties.isEmpty();
     }
 
-    private static void descendIntoSingle(ObjectNode node, String keyword, Map<JsonNode, Boolean> visited) {
-        JsonNode child = node.get(keyword);
-        if (child != null && child.isObject()) {
-            closeRecursively((ObjectNode) child, false, visited);
-        }
-    }
-
-    private static void descendInto(
-            ObjectNode node,
-            String keyword,
-            Map<JsonNode, Boolean> visited,
-            java.util.function.Function<JsonNode, Iterable<JsonNode>> childrenOf) {
-        JsonNode holder = node.get(keyword);
-        if (holder == null) {
-            return;
-        }
-        for (JsonNode child : childrenOf.apply(holder)) {
-            if (child.isObject()) {
-                closeRecursively((ObjectNode) child, false, visited);
-            }
+    @SuppressWarnings("unchecked")
+    private static void descendIntoSingle(Object child, Set<Object> visited) {
+        if (child instanceof Map<?, ?> schema) {
+            closeRecursively((Map<String, Object>) schema, false, visited);
         }
     }
 
-    private static Iterable<JsonNode> propertyValues(JsonNode holder) {
-        return holder.isObject() ? holder : List.of();
-    }
-
-    private static Iterable<JsonNode> arrayElements(JsonNode holder) {
-        return holder.isArray() ? holder : List.of();
+    /** Descends each member of an object holder or each element of an array holder; scalars are skipped. */
+    private static void descendInto(Object holder, Set<Object> visited) {
+        Iterable<?> children = holder instanceof Map<?, ?> object
+                ? object.values()
+                : holder instanceof List<?> array ? array : List.of();
+        for (Object child : children) {
+            descendIntoSingle(child, visited);
+        }
     }
 
     /**
@@ -149,17 +137,16 @@ final class McpSchemaHardener {
      * @param root the document root
      * @param parameters the declared-parameter metadata
      */
-    private static void applyParameterDescriptions(ObjectNode root, List<McpToolParameterMetadata> parameters) {
-        JsonNode properties = root.get("properties");
-        if (properties == null || !properties.isObject()) {
+    @SuppressWarnings("unchecked")
+    private static void applyParameterDescriptions(
+            Map<String, Object> root, List<McpToolParameterMetadata> parameters) {
+        if (!(root.get("properties") instanceof Map<?, ?> properties)) {
             return;
         }
         for (McpToolParameterMetadata parameter : parameters) {
-            JsonNode propertySchema = properties.get(parameter.externalName());
-            if (propertySchema != null
-                    && propertySchema.isObject()
+            if (properties.get(parameter.externalName()) instanceof Map<?, ?> propertySchema
                     && !parameter.description().isBlank()) {
-                ((ObjectNode) propertySchema).put("description", parameter.description());
+                ((Map<String, Object>) propertySchema).put("description", parameter.description());
             }
         }
     }

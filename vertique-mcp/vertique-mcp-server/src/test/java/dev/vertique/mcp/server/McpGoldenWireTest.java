@@ -6,6 +6,7 @@ package dev.vertique.mcp.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.rest.core.config.HttpConfig;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonObject;
@@ -19,10 +20,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * Pins the bounded Jackson envelope codec against the final-2026 golden wire fixtures.
+ * Pins the strict request reader against the final-2026 golden wire fixtures.
  *
- * <p>Every valid frame must round-trip byte-identically through the {@link McpEnvelopeJsonCodec}
- * decode and a canonical encode, and every invalid frame must yield the exact pinned final-spec
+ * <p>Every valid frame must round-trip byte-identically through the {@link McpRequestReader}
+ * read and a canonical encode, and every invalid frame must yield the exact pinned final-spec
  * JSON-RPC error code and message. A one-byte mutation of a valid frame must flip it into a bounded
  * rejection, proving the fixtures are load-bearing rather than incidental. The codec must preserve
  * every wire byte the protocol pins; a mismatch here is a regression.
@@ -33,8 +34,8 @@ class McpGoldenWireTest {
     @DisplayName("valid frames round-trip byte-identically and invalid frames yield the pinned errors")
     void shouldMatchPinnedFinal2026WireFixtures() {
         HttpConfig httpConfig = HttpConfig.builder().build();
-        McpEnvelopeJsonCodec envelopeCodec =
-                new McpEnvelopeJsonCodec(httpConfig, McpServerConfig.defaults().ingressMaxTokens());
+        McpRequestReader envelopeCodec = new McpRequestReader(ProtocolJsonProfiles.request(McpRequestReader.limits(
+                httpConfig.maxBodySize(), McpServerConfig.defaults().ingressMaxTokens())));
         McpProtocolCodec codec =
                 new McpProtocolCodec(httpConfig, McpServerConfig.defaults().ingressMaxTokens());
         List<byte[]> validFrames = McpGoldenWireTestFixture.loadValidFrames();
@@ -42,11 +43,11 @@ class McpGoldenWireTest {
 
         for (byte[] frame : validFrames) {
             String rendered = new String(frame, StandardCharsets.UTF_8);
-            McpEnvelopeJsonCodec.Result parsed = envelopeCodec.decode(frame);
-            assertThat(parsed.isRejected())
+            McpProtocolCodec.Decoded parsed = envelopeCodec.read(frame);
+            assertThat(isRejected(parsed))
                     .as("valid frame decodes without rejection: %s", rendered)
                     .isFalse();
-            byte[] canonical = McpCodecErrorBytes.encode(parsed.value());
+            byte[] canonical = McpCodecErrorBytes.encode(parsed.envelope());
             assertThat(canonical)
                     .as("valid frame round-trips byte-identically: %s", rendered)
                     .isEqualTo(frame);
@@ -90,18 +91,23 @@ class McpGoldenWireTest {
 
         byte[] pinnedError = McpGoldenWireTestFixture.firstErrorResponse(codec, invalidCases);
         byte[] mutatedError = McpGoldenWireTestFixture.flipFirstByte(pinnedError);
-        assertThat(envelopeCodec.decode(mutatedError).isRejected())
+        assertThat(isRejected(envelopeCodec.read(mutatedError)))
                 .as("a one-byte mutation of a pinned canonical error response is no longer a decodable frame")
                 .isTrue();
 
         byte[] valid = validFrames.getFirst();
         byte[] mutant = McpGoldenWireTestFixture.appendTrailingByte(valid);
-        assertThat(envelopeCodec.decode(mutant).isRejected())
+        assertThat(isRejected(envelopeCodec.read(mutant)))
                 .as("one injected trailing byte turns the valid frame into a bounded rejection")
                 .isTrue();
-        assertThat(envelopeCodec.decode(valid).isRejected())
+        assertThat(isRejected(envelopeCodec.read(valid)))
                 .as("removing that byte restores a bounded canonical parse")
                 .isFalse();
+    }
+
+    /** Reports whether the reader refused the bytes as malformed: a parse error, never a decoded value. */
+    private static boolean isRejected(McpProtocolCodec.Decoded decoded) {
+        return decoded.isError() && decoded.error().code() == McpProtocolCodec.PARSE_ERROR;
     }
 
     /** Framework wiring for the golden proof: fixture loading and one-byte mutation, nothing decisive. */

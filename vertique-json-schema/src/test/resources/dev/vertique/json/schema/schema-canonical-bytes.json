@@ -1,0 +1,673 @@
+[ {
+  "subject" : "default/MatrixFixtures$AnimalBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$AnimalBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$AnimalBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$AnimalBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$AnimalBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$Car",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$Car",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$Car",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$Car",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$Car",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$Color",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$Color",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$Color",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$Color",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$Color",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}"
+}, {
+  "subject" : "default/MatrixFixtures$DecimalMinDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.01,\"multipleOf\":0.01,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$DecimalMinDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.01,\"multipleOf\":0.01,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$DecimalMinDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.01,\"multipleOf\":0.01,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$DecimalMinDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$DecimalMinDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$DogSubtype",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"legs\":{\"type\":\"integer\"},\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$DogSubtype",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"legs\":{\"type\":\"integer\"},\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$DogSubtype",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"legs\":{\"type\":\"integer\"},\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$DogSubtype",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"legs\":{\"type\":\"integer\"},\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$DogSubtype",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"legs\":{\"type\":\"integer\"},\"species\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$EnumHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"color\":{\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$EnumHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"color\":{\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$EnumHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"color\":{\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$EnumHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"color\":{\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$EnumHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"color\":{\"enum\":[\"RED\",\"GREEN\",\"BLUE\"],\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$JacksonMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"full_name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$JacksonMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"full_name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$JacksonMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"full_name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$JacksonMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"full_name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$JacksonMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"full_name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$JakartaConstraintsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"^[A-Z]+$\",\"type\":\"string\"},\"quantity\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"required\":{\"type\":\"string\"}},\"required\":[\"required\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$JakartaConstraintsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"^[A-Z]+$\",\"type\":\"string\"},\"quantity\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"required\":{\"type\":\"string\"}},\"required\":[\"required\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$JakartaConstraintsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"^[A-Z]+$\",\"type\":\"string\"},\"quantity\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"required\":{\"type\":\"string\"}},\"required\":[\"required\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$JakartaConstraintsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"^[A-Z]+$\",\"type\":\"string\"},\"quantity\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"required\":{\"type\":\"string\"}},\"required\":[\"required\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$JakartaConstraintsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"^[A-Z]+$\",\"type\":\"string\"},\"quantity\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"required\":{\"type\":\"string\"}},\"required\":[\"required\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$MapHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"counts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$MapHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"counts\":{\"additionalProperties\":{\"type\":\"integer\"},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$MapHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"counts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$MapHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"counts\":{\"additionalProperties\":{\"type\":\"integer\"},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$MapHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"counts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$NestedGenericHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"tags\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$NestedGenericHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"tags\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$NestedGenericHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"tags\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$NestedGenericHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"tags\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$NestedGenericHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"tags\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$OptionalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"nickname\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$OptionalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"nickname\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$OptionalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"nickname\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$OptionalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"nickname\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$OptionalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"nickname\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$OrdinaryPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":8,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$OrdinaryPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":8,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$OrdinaryPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":8,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$OrdinaryPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":8,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$OrdinaryPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":8,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"age\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"age\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"age\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"age\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"age\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$SwaggerMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"minLength\":3,\"type\":\"string\"},\"label\":{\"description\":\"the item label\",\"title\":\"Label\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$SwaggerMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"minLength\":3,\"type\":\"string\"},\"label\":{\"description\":\"the item label\",\"title\":\"Label\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$SwaggerMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"minLength\":3,\"type\":\"string\"},\"label\":{\"description\":\"the item label\",\"title\":\"Label\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$SwaggerMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"minLength\":3,\"type\":\"string\"},\"label\":{\"description\":\"the item label\",\"title\":\"Label\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$SwaggerMetadataDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"minLength\":3,\"type\":\"string\"},\"label\":{\"description\":\"the item label\",\"title\":\"Label\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$TemporalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"bornOn\":{\"format\":\"date\",\"type\":\"string\"},\"createdAt\":{\"format\":\"date-time\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$TemporalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"bornOn\":{\"format\":\"date\",\"type\":\"string\"},\"createdAt\":{\"format\":\"date-time\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$TemporalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"bornOn\":{\"format\":\"date\",\"type\":\"string\"},\"createdAt\":{\"format\":\"date-time\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$TemporalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"bornOn\":{\"format\":\"date\",\"type\":\"string\"},\"createdAt\":{\"format\":\"date-time\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$TemporalHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"bornOn\":{\"format\":\"date\",\"type\":\"string\"},\"createdAt\":{\"format\":\"date-time\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$TreeNode",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"parent\":{\"$ref\":\"#\"},\"value\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$TreeNode",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"parent\":{\"$ref\":\"#\"},\"value\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$TreeNode",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"parent\":{\"$ref\":\"#\"},\"value\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$TreeNode",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"parent\":{\"$ref\":\"#\"},\"value\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$TreeNode",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"parent\":{\"$ref\":\"#\"},\"value\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$Truck",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$Truck",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$Truck",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$Truck",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$Truck",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MatrixFixtures$Vehicle",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$Vehicle",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$Vehicle",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$Vehicle",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$Vehicle",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"kind\":{\"const\":\"car\"},\"plate\":{\"type\":\"string\"},\"seats\":{\"type\":\"integer\"}},\"required\":[\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"truck\"},\"payloadTons\":{\"type\":\"number\"},\"plate\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "default/MatrixFixtures$VisibilityDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"visibleField\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/MatrixFixtures$VisibilityDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"visibleField\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/MatrixFixtures$VisibilityDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"visibleField\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/MatrixFixtures$VisibilityDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"visibleField\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/MatrixFixtures$VisibilityDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"visibleField\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$Address",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$Address",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$Address",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$Address",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$Address",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$AmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$AmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$AmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$AmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$AmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$Animal",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "input-strict/ProofFixtures$Animal",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "output-strict/ProofFixtures$Animal",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$Animal",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$Animal",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"},{\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}]}"
+}, {
+  "subject" : "default/ProofFixtures$Cat",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$Cat",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$Cat",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$Cat",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$Cat",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"kind\":{\"const\":\"cat\"},\"lives\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$ConstrainedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":10,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$ConstrainedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":10,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$ConstrainedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":10,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$ConstrainedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":10,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$ConstrainedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":10,\"minLength\":2,\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$Dog",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$Dog",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$Dog",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$Dog",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$Dog",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"goodBoy\":{\"type\":\"boolean\"},\"kind\":{\"const\":\"dog\"},\"name\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$ItemDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$ItemDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$ItemDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$ItemDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$ItemDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$RefinedAmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"maxLength\":20,\"pattern\":\"^-?[0-9]+\\\\.[0-9]{2}$\",\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$RefinedAmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"maxLength\":20,\"pattern\":\"^-?[0-9]+\\\\.[0-9]{2}$\",\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$RefinedAmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"maxLength\":20,\"pattern\":\"^-?[0-9]+\\\\.[0-9]{2}$\",\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$RefinedAmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"allOf\":[{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},{\"maxLength\":20,\"pattern\":\"^-?[0-9]+\\\\.[0-9]{2}$\"}]}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$RefinedAmountDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"allOf\":[{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},{\"maxLength\":20,\"pattern\":\"^-?[0-9]+\\\\.[0-9]{2}$\"}]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$SentinelDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"currency\":{\"default\":\"eur\",\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$SentinelDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"currency\":{\"default\":\"eur\",\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$SentinelDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"currency\":{\"default\":\"eur\",\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$SentinelDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"currency\":{\"default\":\"eur\",\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$SentinelDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"currency\":{\"default\":\"eur\",\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures$WithNested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"address\":{\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures$WithNested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"address\":{\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures$WithNested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"address\":{\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures$WithNested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"address\":{\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures$WithNested",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"address\":{\"properties\":{\"city\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$AnchorRefDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"label\":{\"$ref\":\"#anchorName\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ArraySchemaContainerImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ArraySchemaItemImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amounts\":{\"items\":{\"type\":\"number\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ArraySchemaWithoutOverrideDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"labels\":{\"items\":{\"properties\":{\"replacementMarker\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ClassLevelRefDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"classLevelRefMarker\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ContainerSubclassImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amounts\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalKeyedMap",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalKeyedMapDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"byAmount\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalList",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"type\":\"number\"},\"type\":\"array\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalSupplier",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalValuedMap",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DecimalValuedMapDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amounts\":{\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$DeeplyNestedImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"deep\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$Generic",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"value\":{}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ImplementationOnGetterDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ImplementationOnMapKeyDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"byAmount\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ImplementationOnNestedOverriddenDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amounts\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ImplementationOnOverriddenDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ImplementationWithoutOverrideDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"label\":{\"properties\":{\"replacementMarker\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$InheritedImplementationBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$InheritedImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$MapSubclassKeyOnlyImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"keys\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$MapSubclassValueImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"rates\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$Money",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"minorUnits\":{\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$MoneyDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"money\":{\"properties\":{\"minorUnits\":{\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$Nest",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"value\":{}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$NestedContainerSubclassImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"batch\":{\"type\":[\"number\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$NestedSupplierImplementorImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amounts\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$NullableInlineOverriddenDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":[\"number\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$NullableOverriddenDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":[\"number\",\"null\"]},\"other\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$NumericRefinementDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"narrowedDecimal\":{\"allOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]},\"narrowedDouble\":{\"allOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]},\"widenedInt\":{\"allOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$OverriddenDecimalDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$Owner",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$ReplacementPojo",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"replacementMarker\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$SimpleDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$SupplierImplementorImplementationDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$TaxedMoney",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"minorUnits\":{\"type\":\"integer\"},\"taxBasisPoints\":{\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$TaxedMoneyDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"money\":{\"properties\":{\"minorUnits\":{\"type\":\"integer\"},\"taxBasisPoints\":{\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/HardeningFixtures$TypeHolder",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"labelled\":{\"default\":\"s3cr3t-fixture-value\",\"type\":\"string\"},\"matrix\":{\"items\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"type\":\"array\"},\"nested\":{\"properties\":{\"value\":{\"type\":\"string\"}},\"type\":\"object\"},\"wildcards\":{\"items\":{},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$AppDefinedSizeCollisionDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"pattern\":\"[A-Z]+\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$AssertTrueDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"flag\":{\"const\":true,\"type\":\"boolean\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$BaseWithConstraint",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"baseField\":{\"type\":\"string\"}},\"required\":[\"baseField\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$ComposedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":20,\"minLength\":2,\"pattern\":\"[A-Za-z0-9]+\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$ConfigureSetterDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"level\":{\"minimum\":1,\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$ContainerDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"scores\":{\"items\":{\"exclusiveMinimum\":0,\"type\":\"integer\"},\"type\":\"array\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$CreatorParamDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amountCents\":{\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$GenericHolderBase",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"value\":{}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$GenericHolderBoundIntDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"boxed\":{\"properties\":{\"value\":{\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$InheritedFieldDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"baseField\":{\"type\":\"string\"},\"subField\":{\"type\":\"string\"}},\"required\":[\"baseField\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$InheritedGetterDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$LombokBuilderDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"name\":{\"maxLength\":9,\"minLength\":2,\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$NoGetterLombokBuilderDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$NonDefaultGroupDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"secret\":{\"type\":\"string\"}},\"required\":[\"secret\"],\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$OptionalSizeDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"field\":{\"maxLength\":3,\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$PutPrefixBuiltDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"name\":{\"maxLength\":6,\"minLength\":2,\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$RecordDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"maxLength\":5,\"minLength\":2,\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$RenamedFieldDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"wire\":{\"maxLength\":5,\"minLength\":2,\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$RenamedGetterDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"displayValue\":{\"maxLength\":9,\"minLength\":1,\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$RenderGapsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"caseInsensitivePattern\":{\"pattern\":\"^abc$\",\"type\":\"string\"},\"exclusiveMax\":{\"exclusiveMaximum\":9.5,\"type\":\"number\"},\"length\":{\"type\":\"string\"},\"range\":{\"maximum\":9223372036854775807,\"minimum\":0,\"type\":\"integer\"},\"url\":{\"pattern\":\"\",\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$StaticFactoryDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$StricterCorrectionDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"rangeBesideStricterMin\":{\"maximum\":9223372036854775807,\"minimum\":15,\"type\":\"integer\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$TwoPatternsDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"code\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$XmlMappedDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/MetadataFixtures$XmlMappedNonDefaultGroupDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"label\":{\"type\":\"string\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "default/ProofFixtures#LIST_OF_ITEM_DTO",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"},\"type\":\"array\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures#LIST_OF_ITEM_DTO",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"},\"type\":\"array\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures#LIST_OF_ITEM_DTO",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"},\"type\":\"array\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures#LIST_OF_ITEM_DTO",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"},\"type\":\"array\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures#LIST_OF_ITEM_DTO",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"properties\":{\"quantity\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\"],\"type\":\"object\"},\"type\":\"array\"}"
+}, {
+  "subject" : "default/ProofFixtures#LIST_OF_BIG_DECIMAL",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"type\":\"number\"},\"type\":\"array\"}"
+}, {
+  "subject" : "input-strict/ProofFixtures#LIST_OF_BIG_DECIMAL",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"type\":\"number\"},\"type\":\"array\"}"
+}, {
+  "subject" : "output-strict/ProofFixtures#LIST_OF_BIG_DECIMAL",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"type\":\"number\"},\"type\":\"array\"}"
+}, {
+  "subject" : "input-decimal/ProofFixtures#LIST_OF_BIG_DECIMAL",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},\"type\":\"array\"}"
+}, {
+  "subject" : "output-decimal/ProofFixtures#LIST_OF_BIG_DECIMAL",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"items\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},\"type\":\"array\"}"
+}, {
+  "subject" : "default/SchemaCanonicalBytesTest$DecimalBoundDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.1000,\"type\":\"number\"},\"ratio\":{\"minimum\":0.1000,\"type\":\"number\"},\"share\":{\"maximum\":99.5000,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-strict/SchemaCanonicalBytesTest$DecimalBoundDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.1000,\"type\":\"number\"},\"ratio\":{\"minimum\":0.1000,\"type\":\"number\"},\"share\":{\"maximum\":99.5000,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-strict/SchemaCanonicalBytesTest$DecimalBoundDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"minimum\":0.1000,\"type\":\"number\"},\"ratio\":{\"minimum\":0.1000,\"type\":\"number\"},\"share\":{\"maximum\":99.5000,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "input-decimal/SchemaCanonicalBytesTest$DecimalBoundDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},\"ratio\":{\"minimum\":0.1000,\"type\":\"number\"},\"share\":{\"maximum\":99.5000,\"type\":\"number\"}},\"type\":\"object\"}"
+}, {
+  "subject" : "output-decimal/SchemaCanonicalBytesTest$DecimalBoundDto",
+  "expected" : "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"maxLength\":100,\"pattern\":\"^-?[0-9]+(\\\\.[0-9]+)?$\",\"type\":\"string\"},\"ratio\":{\"minimum\":0.1000,\"type\":\"number\"},\"share\":{\"maximum\":99.5000,\"type\":\"number\"}},\"type\":\"object\"}"
+} ]

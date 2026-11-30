@@ -49,9 +49,9 @@ public final class McpValueTrees {
     /**
      * Returns a deeply unmodifiable view of {@code value}, walking a {@code Map}/{@code List} nesting
      * with an explicit work stack rather than native call recursion, so an adversarially deep argument
-     * or result tree cannot exhaust the JVM call stack on the caller's thread (mirrors {@code
-     * McpEnvelopeJsonCodec#exceedsDecimalScaleBound}'s explicit-stack precedent for the same class of
-     * untrusted-depth risk). The walk performs a post-order (children before parent) copy: every
+     * or result tree cannot exhaust the JVM call stack on the caller's thread: a request body may nest
+     * 1,000 levels deep, and its decoded {@code arguments} arrive here as the same plain {@code
+     * Map}/{@code List} nesting. The walk performs a post-order (children before parent) copy: every
      * nested container is fully built and wrapped before the container that holds it is finished.
      *
      * @param value the value to wrap; a {@code Map} or {@code List} is deep-copied into an

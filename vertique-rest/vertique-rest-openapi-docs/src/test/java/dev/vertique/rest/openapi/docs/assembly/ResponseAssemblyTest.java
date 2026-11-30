@@ -4,8 +4,8 @@
 package dev.vertique.rest.openapi.docs.assembly;
 
 import static dev.vertique.rest.openapi.docs.ResponseDocuments.DEFAULT_PROFILE;
+import static dev.vertique.rest.openapi.docs.ResponseDocuments.OVERRIDE_PROFILE;
 import static dev.vertique.rest.openapi.docs.ResponseDocuments.SCHEMA_REF_PREFIX;
-import static dev.vertique.rest.openapi.docs.ResponseDocuments.STRICT_PROFILE;
 import static dev.vertique.rest.openapi.docs.ResponseDocuments.assemble;
 import static dev.vertique.rest.openapi.docs.ResponseDocuments.assertValidates;
 import static dev.vertique.rest.openapi.docs.ResponseDocuments.component;
@@ -550,15 +550,16 @@ class ResponseAssemblyTest {
     @Test
     @DisplayName("a generator failure fails publication naming the operation and the status")
     void generatorFailureFailsPublicationNamingTheStatus() {
-        // Given: under the strict profile, BadView, which its output generator refuses, inferred and declared on 409
+        // Given: under the profile declaring a BigDecimal override, BadView, which that profile's output generator
+        // refuses, inferred and declared on 409
         ResponseOperation getBad = ResponseOperation.of("getBad", GeneratorFailureResource.class, "getBad")
-                .withProfile(STRICT_PROFILE);
+                .withProfile(OVERRIDE_PROFILE);
         ResponseOperation getBadExplicit = ResponseOperation.of(
                         "getBadExplicit", GeneratorFailureResource.class, "getBadExplicit")
-                .withProfile(STRICT_PROFILE);
+                .withProfile(OVERRIDE_PROFILE);
         // and the control GoodView, which it generates
         ResponseOperation getGood = ResponseOperation.of("getGood", GeneratorFailureResource.class, "getGood")
-                .withProfile(STRICT_PROFILE);
+                .withProfile(OVERRIDE_PROFILE);
 
         // When: each document is assembled
         RestConfigurationException inferred = assemble(REPORTS, getBad).failure();
@@ -573,7 +574,7 @@ class ResponseAssemblyTest {
                 () -> assertEquals(List.of("200"), responseKeys(responses(good, "getGood"))),
                 () -> assertEquals(
                         Map.of(JSON_MEDIA_TYPE, "getGood.response"), contentRefs(response(good, "getGood", "200"))),
-                () -> assertComponentIsGenerated(good, "getGood.response", STRICT_PROFILE, GoodView.class));
+                () -> assertComponentIsGenerated(good, "getGood.response", OVERRIDE_PROFILE, GoodView.class));
     }
 
     private static void assertGeneratorFailure(RestConfigurationException failure, String operationId, String status) {
@@ -602,9 +603,9 @@ class ResponseAssemblyTest {
     @Test
     @DisplayName("header schemas, array elements, and creator parameters are refused like content schemas")
     void refusalsCoverHeaderAndArrayElementTypes() {
-        // Given: under the strict profile, BadView as the schema of header X-Bad on 200
+        // Given: under the profile declaring a BigDecimal override, BadView as the schema of header X-Bad on 200
         ResponseOperation badHeader = ResponseOperation.of("badHeader", RefusalPositionResource.class, "badHeader")
-                .withProfile(STRICT_PROFILE);
+                .withProfile(OVERRIDE_PROFILE);
         // and ReceiptZx, whose field internalZx carries @Hidden only, as the array element of 206
         ResponseOperation hiddenArrayElement =
                 ResponseOperation.of("hiddenArrayElement", RefusalPositionResource.class, "hiddenArrayElement");

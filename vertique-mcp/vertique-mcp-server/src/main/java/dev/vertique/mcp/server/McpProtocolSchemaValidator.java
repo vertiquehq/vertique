@@ -3,9 +3,7 @@
 
 package dev.vertique.mcp.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.json.JsonMapper;
+import dev.vertique.json.ProtocolJsonProfiles;
 import io.vertx.core.json.JsonObject;
 import io.vertx.json.schema.Draft;
 import io.vertx.json.schema.JsonSchema;
@@ -15,8 +13,11 @@ import io.vertx.json.schema.Validator;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -68,11 +69,6 @@ final class McpProtocolSchemaValidator {
             .setBaseUri("https://vertique.local/")
             .setOutputFormat(OutputFormat.Basic);
 
-    /** Converts a decoded Jackson {@link JsonNode} tree to the plain Java object graph {@link
-     * Validator#validate(Object)} accepts — the same {@code convertValue(..., Object.class)} idiom
-     * {@code McpToolRuntime} already uses for the same purpose. */
-    private static final ObjectMapper CONVERTER = JsonMapper.builder().build();
-
     private final Map<String, Validator> validatorsByMethod;
 
     /**
@@ -103,21 +99,71 @@ final class McpProtocolSchemaValidator {
      *     never calls this with an unsupported method, since an unsupported method is already
      *     classified {@code -32601} before {@link McpProtocolCodec#validateOfficialParams} ever runs)
      */
-    boolean isValid(String method, JsonNode params) {
+    boolean isValid(String method, JsonObject params) {
         Validator validator = validatorsByMethod.get(method);
-        return validator == null
-                || validator
-                        .validate(CONVERTER.convertValue(params, Object.class))
-                        .getValid();
+        return validator == null || validator.validate(plainValues(params)).getValid();
     }
 
+    /**
+     * Copies {@code params} into the plain value tree the validator receives: objects become {@code
+     * LinkedHashMap} in member order, arrays {@code ArrayList}, and every scalar stays the value the request
+     * reader decoded, so a decimal stays its exact {@code BigDecimal} and an integer stays an {@code Integer},
+     * {@code Long} or {@code BigInteger}. The walk uses an explicit stack, so a deeply nested body never deepens
+     * the call stack of the event loop it runs on.
+     *
+     * @param params the request's {@code params} object
+     * @return the copied tree
+     */
+    private static Map<String, Object> plainValues(JsonObject params) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        Deque<Copy> pending = new ArrayDeque<>();
+        pending.push(new Copy(params.getMap(), root));
+        while (!pending.isEmpty()) {
+            Copy copy = pending.pop();
+            if (copy.source() instanceof Map<?, ?> members) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> target = (Map<String, Object>) copy.target();
+                members.forEach((name, value) -> target.put((String) name, copyOf(value, pending)));
+            } else {
+                @SuppressWarnings("unchecked")
+                List<Object> target = (List<Object>) copy.target();
+                for (Object value : (List<?>) copy.source()) {
+                    target.add(copyOf(value, pending));
+                }
+            }
+        }
+        return root;
+    }
+
+    /** Returns an empty container queued for filling for a container value, or the scalar itself. */
+    private static Object copyOf(Object value, Deque<Copy> pending) {
+        if (value instanceof Map<?, ?> members) {
+            Map<String, Object> target = new LinkedHashMap<>(members.size());
+            pending.push(new Copy(members, target));
+            return target;
+        }
+        if (value instanceof List<?> items) {
+            List<Object> target = new ArrayList<>(items.size());
+            pending.push(new Copy(items, target));
+            return target;
+        }
+        return value;
+    }
+
+    /** One container still to copy: a decoded {@code Map} or {@code List} and its empty copy. */
+    private record Copy(Object source, Object target) {}
+
+    /**
+     * Reads the pinned schema through the fixed output setup ({@link ProtocolJsonProfiles#output()}),
+     * never the application's process-wide codec, so the compiled validators do not depend on it.
+     */
     private static JsonObject loadPinnedSchema() {
         try (InputStream schemaStream = McpProtocolSchemaValidator.class.getResourceAsStream(SCHEMA_RESOURCE)) {
             if (schemaStream == null) {
                 throw new IllegalStateException(
                         "pinned official MCP schema resource not found on the " + "classpath: " + SCHEMA_RESOURCE);
             }
-            return new JsonObject(new String(schemaStream.readAllBytes(), StandardCharsets.UTF_8));
+            return ProtocolJsonProfiles.output().decode(schemaStream.readAllBytes(), JsonObject.class);
         } catch (IOException loadFailure) {
             throw new UncheckedIOException(loadFailure);
         }

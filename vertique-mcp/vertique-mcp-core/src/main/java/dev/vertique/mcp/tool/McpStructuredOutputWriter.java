@@ -8,7 +8,7 @@ import java.io.OutputStream;
 
 /**
  * Generated-runtime capability that writes one structured tool result through its effective JSON
- * profile mapper.
+ * profile.
  *
  * <p>The server supplies the bounded destination and retains ownership of byte/token limits,
  * validation, observation, and terminal encoding. Application code neither implements nor calls
@@ -18,11 +18,11 @@ import java.io.OutputStream;
 public interface McpStructuredOutputWriter {
 
     /**
-     * Writes {@code value} to the caller-owned destination through the tool's stable profile mapper.
+     * Writes {@code value} to the caller-owned destination through the tool's effective profile.
      *
      * @param value the raw application structured result
      * @param destination the server-owned bounded destination
-     * @throws IOException if the mapper cannot write to the destination
+     * @throws IOException if the value cannot be written to the destination
      */
     void write(Object value, OutputStream destination) throws IOException;
 }

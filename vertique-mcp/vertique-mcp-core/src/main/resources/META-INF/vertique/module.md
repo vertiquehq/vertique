@@ -94,6 +94,12 @@ an unknown id before the router is mounted.
 Profiles apply only to tool arguments and structured results. Protocol envelopes, the JSON-RPC
 codec, and resource limits are profile-independent.
 
+A structured result is written only by the tool profile's `encodeTo`, so a non-finite `Float` or
+`Double` follows the profile: `vertique` and `system` send it as a JSON string (a field the output
+schema declares a `number` then fails output-schema validation), while `vertique-strict` refuses it and
+the call answers the bounded serialization failure. `vertique-mcp-server`'s `module.md` describes the
+output pipeline.
+
 ## Descriptor and invocation contracts
 
 `McpToolDescriptor` is the immutable published description of one tool: name, optional title,
@@ -113,7 +119,7 @@ boundary — the server validates arguments against the input schema, generated 
 input policies, materializes typed parameters through the effective JSON profile, and performs Bean
 Validation. No prepared call exists for a failed stage. A generated invoker's
 `structuredOutputWriter()` exposes only the ability to stream a structured result through the same
-stable profile mapper into a server-owned destination; it does not expose the mapper or own output
+effective profile into a server-owned destination; it does not expose the profile or own output
 limits, validation, observation, or terminal encoding.
 
 `McpToolInvoker#accessPolicy()` is the typed-policy hook. It returns
@@ -146,6 +152,44 @@ the deeply immutable, null-preserving `normalizedArguments` map every generated 
 returns — unlike `Map.copyOf`, an explicit `null` value never throws, and every nested `Map`/`List`
 is unmodifiable too, not just the root. `McpRequestView#toolInput()` reports that tree. Application
 code neither calls nor throws any of these three types itself.
+
+## Tool failure translation
+
+`McpExceptionMapper` translates a failed tool invocation before the server classifies it, the same way
+REST, services and database access translate failures through core's `FailureMapper`. Applications fill
+it by contributing `McpExceptionMapperCustomizer` with `@Provides @IntoSet`; `vertique-mcp-server`
+applies every customizer once at startup, and a customizer that throws fails startup.
+
+```java
+@Provides @IntoSet
+static McpExceptionMapperCustomizer outOfStock() {
+    return mapper -> mapper.on(OutOfStockException.class, e -> new McpToolErrorException("Out of stock"));
+}
+```
+
+- **Matching.** A translator matches the failure's own class or its nearest registered superclass, never
+  one of its causes: translate the exception the tool throws. Interfaces are not matched.
+- **Ordering.** Customizers apply in `OrderedExtension` order (phase, then `priority()`, then
+  `orderKey()`). A later registration for the same class replaces an earlier one, so the customizer that
+  sorts later wins, and within one customizer the last `on` call for a class wins.
+- **Context.** A `ContextAwareFailureTranslator` receives the tool name, never the failure's message.
+- **Translators build fixed text and must not block.** They run on the event loop. Never build the message
+  from `getMessage()`: the message of an `McpToolErrorException` and everything in its error result reach
+  the AI client verbatim.
+- **A failing translator.** One that throws or returns `null` leaves the failure untranslated; the server
+  logs the translator's class name only.
+
+`McpToolErrorException` answers the call with a tool error result (`isError: true`), exactly as if the
+handler had returned it. Its message forms, `(String)` and `(String, Throwable)`, answer a text-only
+result carrying the message and reject a `null` or blank message. Its result forms, `(McpToolResult<?>)`
+and `(McpToolResult<?>, Throwable)`, answer the given error result with its content items and structured
+content intact, and reject a `null` result or one whose `isError()` is false. `errorResult()` returns the
+result it answers with. The cause is never written to the wire. A tool may also throw it directly, without
+a translator.
+
+Translation runs only when the invocation throws or its future fails, and never for a
+`VirtualMachineError`. How each failure is answered is described in `vertique-mcp-server`'s module
+documentation under Tool failure translation.
 
 ## Lifecycle facts
 
@@ -310,6 +354,7 @@ already threads through the per-request `McpRequestObservation` sessions this mo
 | `McpCancellationSignal`, `McpProgressReporter` | Cooperative cancellation and request-scoped progress |
 | `McpToolDescriptor`, `McpToolAnnotations`, `McpToolAccess`, `McpAccessMode` | Immutable published tool metadata and access record |
 | `McpRequestInterceptor`, `McpToolInterceptor`, `McpRequestContext`, `McpToolInvocationContext` | Fail-closed pre-dispatch and post-validation interceptor SPIs |
+| `McpExceptionMapper`, `McpExceptionMapperCustomizer`, `McpToolErrorException` | Tool failure translation and the tool error it answers with |
 | `McpRequestLifecycleObserver`, `McpRequestObservation`, `McpRequestCompletedListener` | Neutral observation SPIs |
 | `McpRequestTerminalEvent`, `McpRequestCompletedEvent`, outcome / method / error enums | Immutable lifecycle facts |
 | `McpRequestView`, `McpToolOutput` | Read-only completion view of a request's bytes and normalized tool values |
@@ -334,7 +379,8 @@ arbitrary application packages) and sibling framework modules can reach them:
 ## Module Dagger Bindings
 
 None. This artifact ships no Dagger `@Module`. Applications install `McpServerModule` from
-`vertique-mcp-server` and contribute interceptor / observer multibindings there.
+`vertique-mcp-server` and contribute interceptor, observer and `McpExceptionMapperCustomizer`
+multibindings there.
 
 ---
 

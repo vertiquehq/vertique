@@ -45,8 +45,7 @@ import org.junit.jupiter.api.Test;
  *   <li><strong>Typed extras</strong> — {@code additionalProperties} describes the any-setter's value type:
  *       the map value type of a field-level any-setter, the second parameter of a method-level one,
  *       and the profile's own rendering of that type, so a {@code LocalDate} keeps {@code format:
- *       date} and a {@code BigDecimal} under {@code vertique-strict} carries the strict decimal
- *       fragment.
+ *       date} and a {@code BigDecimal} under {@code vertique-strict} is a plain number.
  *   <li><strong>Unconstrained values</strong> — an unconstrained value type ({@code Object}, {@code JsonNode}) is
  *       the empty schema; a class-level Swagger {@code additionalProperties = TRUE} does not suppress
  *       the typed description, while {@code FALSE}, declared or inherited, does.
@@ -284,27 +283,19 @@ class AnySetterDescriptionTest {
     }
 
     @Test
-    @DisplayName("A BigDecimal extras value carries the vertique-strict decimal fragment")
-    void bigDecimalValueCarriesTheStrictFragment() {
+    @DisplayName("A BigDecimal extras value is a plain number under vertique-strict")
+    void bigDecimalValueIsANumberUnderStrict() {
         JsonNode document = inputDocument(AnySetterOverDecimals.class, "vertique-strict");
 
         JsonNode extras = extras(document, document, "AnySetterOverDecimals");
         assertEquals(
-                "string",
+                "number",
                 extras.path("type").asText(null),
-                "under vertique-strict a BigDecimal extras value is a string, as the profile's override"
-                        + " declares for every BigDecimal position; document: " + document);
-        assertEquals(
-                "decimal",
-                extras.path("format").asText(null),
-                "the strict decimal fragment's format must reach the extras position; document: " + document);
+                "under vertique-strict a BigDecimal extras value is a number, as the profile declares no"
+                        + " override; document: " + document);
         assertTrue(
-                extras.path("maxLength").isInt(),
-                "the strict decimal fragment's maxLength must reach the extras position; document: " + document);
-        assertTrue(
-                extras.path("pattern").isTextual(),
-                "the strict decimal fragment's anchored plain-decimal pattern must reach the extras position;"
-                        + " document: " + document);
+                !extras.has("format") && !extras.has("maxLength") && !extras.has("pattern"),
+                "no string-form constraint may reach the extras position; document: " + document);
     }
 
     // --- Unconstrained values and the Swagger annotations ---

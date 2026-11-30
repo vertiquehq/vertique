@@ -1,0 +1,129 @@
+[ {
+  "name" : "expD-key-order",
+  "input" : "{\"b\":1,\"a\":[3,2]}",
+  "expected" : "{\"a\":[3,2],\"b\":1}"
+}, {
+  "name" : "expD-exponent-1.0E-5",
+  "input" : "{\"x\":1.0E-5}",
+  "expected" : "{\"x\":1.0E-5}"
+}, {
+  "name" : "expD-trailing-zeros-0.1000",
+  "input" : "{\"x\":0.1000}",
+  "expected" : "{\"x\":0.1}"
+}, {
+  "name" : "expD-negative-zero",
+  "input" : "{\"x\":-0.0}",
+  "expected" : "{\"x\":-0.0}"
+}, {
+  "name" : "expD-overflow-1e400",
+  "input" : "{\"x\":1e400}",
+  "expected" : "{\"x\":\"Infinity\"}"
+}, {
+  "name" : "expD-30-digit-integer",
+  "input" : "{\"x\":123456789012345678901234567890}",
+  "expected" : "{\"x\":123456789012345678901234567890}"
+}, {
+  "name" : "expD-long-max",
+  "input" : "{\"x\":9223372036854775807}",
+  "expected" : "{\"x\":9223372036854775807}"
+}, {
+  "name" : "expD-1.5e300",
+  "input" : "{\"x\":1.5e300}",
+  "expected" : "{\"x\":1.5E300}"
+}, {
+  "name" : "expD-unicode",
+  "input" : "{\"x\":\"é 😀\"}",
+  "expected" : "{\"x\":\"é 😀\"}"
+}, {
+  "name" : "expD-escapes",
+  "input" : "{\"x\":\"a\\\"b\\\\c\\n\"}",
+  "expected" : "{\"x\":\"a\\\"b\\\\c\\n\"}"
+}, {
+  "name" : "expD-null-and-true",
+  "input" : "{\"x\":null,\"y\":true}",
+  "expected" : "{\"x\":null,\"y\":true}"
+}, {
+  "name" : "expD-decimal-bounds",
+  "input" : "{\"minimum\":0.01,\"maximum\":99999999999999999999.5}",
+  "expected" : "{\"maximum\":1.0E20,\"minimum\":0.01}"
+}, {
+  "name" : "corpus-integer-bounds",
+  "input" : "{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647}",
+  "expected" : "{\"maximum\":2147483647,\"minimum\":0,\"type\":\"integer\"}"
+}, {
+  "name" : "corpus-long-bounds",
+  "input" : "{\"maximum\":9223372036854775807,\"minimum\":-9223372036854775808}",
+  "expected" : "{\"maximum\":9223372036854775807,\"minimum\":-9223372036854775808}"
+}, {
+  "name" : "corpus-30-digit-maximum",
+  "input" : "{\"maximum\":123456789012345678901234567890}",
+  "expected" : "{\"maximum\":123456789012345678901234567890}"
+}, {
+  "name" : "corpus-multiple-of",
+  "input" : "{\"multipleOf\":0.1,\"maximum\":2.5}",
+  "expected" : "{\"maximum\":2.5,\"multipleOf\":0.1}"
+}, {
+  "name" : "corpus-exponents",
+  "input" : "{\"maximum\":1e10,\"minimum\":1E-5,\"x\":1.5e+3}",
+  "expected" : "{\"maximum\":1.0E10,\"minimum\":1.0E-5,\"x\":1500.0}"
+}, {
+  "name" : "corpus-overflow",
+  "input" : "{\"maximum\":1e400}",
+  "expected" : "{\"maximum\":\"Infinity\"}"
+}, {
+  "name" : "corpus-underflow",
+  "input" : "{\"minimum\":1e-400}",
+  "expected" : "{\"minimum\":0.0}"
+}, {
+  "name" : "corpus-negative-zero",
+  "input" : "{\"minimum\":-0.0,\"maximum\":-0}",
+  "expected" : "{\"maximum\":0,\"minimum\":-0.0}"
+}, {
+  "name" : "corpus-double-edge",
+  "input" : "{\"maximum\":0.30000000000000004,\"minimum\":1.2345678901234567}",
+  "expected" : "{\"maximum\":0.30000000000000004,\"minimum\":1.2345678901234567}"
+}, {
+  "name" : "corpus-long-decimal",
+  "input" : "{\"maximum\":3.14159265358979323846264338327950288419716939937510}",
+  "expected" : "{\"maximum\":3.141592653589793}"
+}, {
+  "name" : "corpus-nesting",
+  "input" : "{\"properties\":{\"z\":{\"type\":\"string\"},\"a\":{\"items\":[{\"b\":1,\"a\":2},[3,{\"y\":1,\"x\":2}]]}}}",
+  "expected" : "{\"properties\":{\"a\":{\"items\":[{\"a\":2,\"b\":1},[3,{\"x\":2,\"y\":1}]]},\"z\":{\"type\":\"string\"}}}"
+}, {
+  "name" : "corpus-unicode-escapes",
+  "input" : "{\"title\":\"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\\\ \\n\",\"description\":\"\\u0000\"}",
+  "expected" : "{\"description\":\"\\u0000\",\"title\":\"café 😀 \\\"q\\\" \\\\ \\n\"}"
+}, {
+  "name" : "corpus-duplicate-keys",
+  "input" : "{\"type\":\"string\",\"type\":\"integer\"}",
+  "expected" : "{\"type\":\"integer\"}"
+}, {
+  "name" : "corpus-enum-scalars",
+  "input" : "{\"enum\":[true,false,null,\"\",[],{}]}",
+  "expected" : "{\"enum\":[true,false,null,\"\",[],{}]}"
+}, {
+  "name" : "corpus-comment-leading",
+  "input" : "{/*c*/\"type\":\"string\"}",
+  "expected" : "{\"type\":\"string\"}"
+}, {
+  "name" : "corpus-comment-trailing",
+  "input" : "{\"type\":\"string\"} // trailing comment",
+  "expected" : "{\"type\":\"string\"}"
+}, {
+  "name" : "fragment-nested-sort",
+  "input" : "{\"b\":1,\"a\":{\"d\":[3,1,2],\"c\":0}}",
+  "expected" : "{\"a\":{\"c\":0,\"d\":[3,1,2]},\"b\":1}"
+}, {
+  "name" : "fragment-spaced",
+  "input" : "{\n  \"type\" : \"string\",\n  \"maxLength\" : 100\n}",
+  "expected" : "{\"maxLength\":100,\"type\":\"string\"}"
+}, {
+  "name" : "fragment-integer-minimum",
+  "input" : "{\"type\":\"integer\",\"minimum\":0}",
+  "expected" : "{\"minimum\":0,\"type\":\"integer\"}"
+}, {
+  "name" : "fragment-array-and-flag",
+  "input" : "{\"b\":[1,2],\"a\":{\"z\":true}}",
+  "expected" : "{\"a\":{\"z\":true},\"b\":[1,2]}"
+} ]

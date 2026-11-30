@@ -47,7 +47,8 @@ import java.util.stream.Collectors;
  *       the probe runs: the retired {@code vertx} id is rejected naming the rename to {@code system}
  *       (it is a <em>retired reserved</em> id and cannot be re-registered); an id equal to one of the
  *       reserved built-in ids ({@link SystemJsonProfileCodec#ID},
- *       {@link VertiqueJsonProfileCodec#ID}, {@link VertiqueStrictJsonProfileCodec#ID}) is rejected;
+ *       {@link VertiqueJsonProfileCodec#ID}, {@link VertiqueStrictJsonProfileCodec#ID}) or starting with the reserved
+ *       {@code vertique-protocol-} prefix is rejected;
  *       a mapper with Jackson <em>default typing</em> active is
  *       rejected (every profile role binds untrusted input); a duplicate application id is rejected;
  * only then is the mapper run through the structural round-trip probe.
@@ -79,10 +80,10 @@ public final class DefaultJsonProfileRegistry implements JsonProfileRegistry {
      *     reserved {@code system}, {@code vertique} and {@code vertique-strict} profiles are never
      *     expected here and are seeded separately
      * @throws JsonProfileConfigurationException if an application profile uses the retired
-     *     {@code vertx} id or the reserved {@code system}, {@code vertique} or
-     *     {@code vertique-strict} id, exposes a mapper with Jackson default typing active, two
-     *     application profiles share an id, or any mapper, built-in or not, fails the structural
-     *     round-trip probe
+     *     {@code vertx} id, the reserved {@code system}, {@code vertique} or
+     *     {@code vertique-strict} id, or an id starting with the reserved {@code vertique-protocol-}
+     *     prefix, exposes a mapper with Jackson default typing active, two application profiles share
+     *     an id, or any mapper, built-in or not, fails the structural round-trip probe
      */
     @Inject
     public DefaultJsonProfileRegistry(Set<JsonProfileCodec> applicationProfiles) {
@@ -121,6 +122,10 @@ public final class DefaultJsonProfileRegistry implements JsonProfileRegistry {
                     || VertiqueStrictJsonProfileCodec.ID.equals(id)) {
                 throw new JsonProfileConfigurationException(
                         "application profiles must not override the reserved '" + id.value() + "' profile");
+            }
+            if (id.value().startsWith(ProtocolJsonProfiles.RESERVED_ID_PREFIX)) {
+                throw new JsonProfileConfigurationException("application profile ids must not start with the reserved '"
+                        + ProtocolJsonProfiles.RESERVED_ID_PREFIX + "' prefix");
             }
             if (hasDefaultTypingActive(Jackson2JsonProfileCodec.objectMapper(profile))) {
                 throw new JsonProfileConfigurationException("JSON profile '" + id.value()

@@ -33,7 +33,7 @@ import org.junit.jupiter.api.Test;
  * <p>Proves a DTO carrying every such member kind — {@link JsonObject}, {@link
  * JsonArray}, {@link Buffer}, {@link com.fasterxml.jackson.databind.JsonNode}, {@link Optional},
  * {@link OptionalInt}, {@code java.time} types, {@link BigDecimal} (exercised under {@code
- * vertique-strict}'s own string wire form), {@link UUID}, an enum, a {@link Map}, a {@link List}, and
+ * vertique-strict}'s own plain-number wire form), {@link UUID}, an enum, a {@link Map}, a {@link List}, and
  * an array member — generates without throwing under all three built-in profiles: {@code system},
  * {@code vertique}, and {@code vertique-strict}. Vert.x's module-registered {@code
  * JsonObjectDeserializer} / {@code JsonArrayDeserializer} / {@code BufferDeserializer} do not extend

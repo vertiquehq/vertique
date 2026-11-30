@@ -86,6 +86,16 @@ stage 4 Bean Validation call routes through it: `McpBeanValidation.validate(inpu
 falls back to `vertique-mcp-core`'s zero-config static default when the optional binding is absent —
 so a composition that binds no `Validator` at all sees byte-for-byte unchanged behavior.
 
+### Generated `prepare()` maps conversion failures to invalid arguments
+
+`prepare()`'s stage 3 materializes the generated `Input` carrier through the tool runtime, which
+converts the arguments with the tool's effective JSON profile. A conversion the profile refuses (its
+neutral `dev.vertique.core.json.JsonCodecException`), an `IllegalArgumentException` or a
+`ClassCastException` all become the same `McpInputRejectionException` with the fixed text
+`Invalid tool arguments: materialization failed`, carrying the failure as its cause and no detail of
+the value. The generated source names no Jackson data-binding or streaming type; the only Jackson
+name it carries is the `@JsonProperty` annotation on the carrier's components.
+
 ### Where the generated module lands
 
 The module is emitted into the longest common package prefix of every tool's declaring type.
@@ -144,6 +154,8 @@ For every parameterized tool the processor emits:
 - every Jakarta Bean Validation constraint annotation (recognized by the `@Constraint`
   meta-annotation, so a custom constraint is copied too) and `@Valid` declared directly on the source
   parameter, copied onto the component so stage 4 validates them;
+- `@dev.vertique.json.DecimalString` declared on the source parameter, copied onto that component only,
+  so the decimal travels as a JSON string (see the decimal-string notes below);
 - a position-stable `List<McpToolParameterMetadata>` pairing each component name with its external
   protocol name and description.
 
@@ -229,6 +241,26 @@ would replace the type policy.
 
 ---
 
+### `@DecimalString` on tool parameters
+
+Annotate a tool parameter with `@DecimalString` (from `vertique-json`) to have the generated input
+record carry the annotation on the matching component, so the argument is read as a JSON string rather
+than a JSON number. The processor matches the annotation by name; it adds no dependency on
+`vertique-json`, so the application must have that module on its compile classpath to use the
+annotation.
+
+The supported parameter shapes are `BigDecimal`, and one level of `Optional<BigDecimal>`,
+`BigDecimal[]`, a `List`, `Set` or `Collection` of `BigDecimal`, or a `Map` of any key type with
+`BigDecimal` values. For a collection or map type the content type is read from its resolved
+`Collection<E>` or `Map<K, V>` supertype. Any other shape is a compile error naming the parameter: a
+nested container such as `List<List<BigDecimal>>` or `Optional<List<BigDecimal>>`, a type with no type
+arguments of its own such as a subclass of `ArrayList<BigDecimal>`, and any type holding a content
+other than `BigDecimal`. A parameter the representability checks already reject (a raw, wildcard or
+type-variable type, or a concrete container such as `ArrayList` or `TreeMap`) keeps its own error.
+
+`@DecimalString` on a `@McpTool` method is a compile error naming the method, whatever its result
+type, and on the cancellation-signal parameter is a compile error naming it; to render decimals in a result as strings, annotate the record fields of the result instead.
+
 ## Validation Boundaries
 
 Validation is fail-fast per declaration: the first boundary a tool violates produces exactly one
@@ -241,6 +273,7 @@ targeted diagnostic and no model, so a rejected tool never produces a second, de
 | Protocol metadata | Every parameter other than the cancellation signal carries `@McpToolParam`, and the protocol names within one tool are unique; tool names are unique across the compilation and match `[A-Za-z0-9_.-]{1,128}`; the tool description and each parameter description are non-blank and at most 4,096 characters; a blank title is omitted; each `requiredClientCapabilities` entry matches `[A-Za-z][A-Za-z0-9_-]{0,127}` and is not repeated |
 | Honest type contracts | No raw, wildcard, type-variable, or unresolved type in a parameter or result; no `void` result; no input member without a JSON schema representation; an `Optional` parameter is never `@NotNull` (Jakarta Validation), because requiredness is type-derived |
 | Effective JSON profile | Resolved method-over-type; a blank id is rejected at compile time rather than surfacing as an unresolvable mapper during composition |
+| `@DecimalString` placement | On a tool parameter it requires a supported shape (`BigDecimal`, or one `Optional`, array, `List`, `Set`, `Collection` or `Map` of `BigDecimal`); on a tool method it is always an error |
 | Input-policy conflicts | A `@Canonicalize`/`@Sanitize` declaration and its `@Skip*` counterpart on the same element (method, declaring type, or parameter) is a compile error |
 
 Output-schema synthesis stays a composition-time concern: a result type that is structurally valid

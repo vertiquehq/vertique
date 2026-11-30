@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.vertique.core.json.CanonicalJson;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -51,6 +52,6 @@ class McpSchemaDeterminismTest {
     }
 
     private static String harden(JsonNode document, List<McpToolParameterMetadata> parameters) {
-        return McpCanonicalJsonWriter.writeCanonical(McpSchemaHardener.harden(document, parameters));
+        return CanonicalJson.write(McpSchemaHardener.harden(CanonicalJson.read(document.toString()), parameters));
     }
 }

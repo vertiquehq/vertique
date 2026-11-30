@@ -37,7 +37,7 @@ import org.junit.jupiter.api.Test;
 /**
  * Thin end-to-end proof of {@link AnnotationJsonSchemaGenerator}'s three construction modes: the
  * REST-compatible default mode, and the profile-aware input and output modes applying the real
- * built-in {@code vertique-strict} profile's {@code BigDecimal} schema override.
+ * decimal-override test profile's {@code BigDecimal} schema override.
  *
  * <p>Composition is asserted <em>semantically</em>, never by literal shape: Victools' retained
  * {@code ALLOF_CLEANUP_AT_THE_END} normalization may legally flatten an {@code allOf} wrapper, so the
@@ -51,7 +51,7 @@ class AnnotationJsonSchemaGeneratorProofTest {
     /** The swagger-2 sentinel emitted for an unset {@code @Schema} default value. */
     private static final String DEFAULT_SENTINEL = "##default";
 
-    /** The anchored plain-decimal pattern the {@code vertique-strict} profile fragment declares. */
+    /** The anchored plain-decimal pattern the decimal-override profile fragment declares. */
     private static final String PROFILE_PATTERN = "^-?[0-9]+(\\.[0-9]+)?$";
 
     /** The narrower two-fraction-digit pattern {@code RefinedAmountDto} declares on its property. */
@@ -83,10 +83,28 @@ class AnnotationJsonSchemaGeneratorProofTest {
     }
 
     @Test
-    @DisplayName("Input mode applies the vertique-strict BigDecimal fragment to the property")
+    @DisplayName("The vertique-strict profile describes a BigDecimal property as a plain number")
+    void strictProfileDescribesBigDecimalAsNumber() {
+        // Given: the real built-in vertique-strict profile, which declares no override.
+        JsonProfileCodec strict = new dev.vertique.json.DefaultJsonProfileRegistry(java.util.Set.of())
+                .profile(dev.vertique.core.json.JsonProfileId.of("vertique-strict"));
+
+        // When: an input-mode generator produces the document for a BigDecimal-bearing POJO.
+        JsonNode document = assertCanonicalForm(
+                AnnotationJsonSchemaGenerator.forInputProfile(strict).generateCanonical(ProofFixtures.AmountDto.class));
+
+        // Then: the property is a number with no string-form constraint.
+        List<JsonNode> applicable = propertyClosure(document, "amount");
+        assertTextValues(applicable, "type", List.of("number"));
+        assertTrue(textValues(applicable, "format").isEmpty(), "no decimal format may be declared");
+        assertTrue(textValues(applicable, "pattern").isEmpty(), "no decimal pattern may be declared");
+    }
+
+    @Test
+    @DisplayName("Input mode applies the profile BigDecimal fragment to the property")
     void inputProfileAppliesStrictBigDecimalFragment() {
-        // Given: the real built-in vertique-strict profile.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        // Given: the decimal-override profile.
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
 
         // When: an input-mode generator produces the document for a BigDecimal-bearing POJO.
         String canonical =
@@ -112,8 +130,8 @@ class AnnotationJsonSchemaGeneratorProofTest {
     @Test
     @DisplayName("Output mode applies the same symmetric BOTH override byte-for-byte")
     void outputProfileAppliesStrictBigDecimalFragment() {
-        // Given: the real built-in vertique-strict profile, whose only override is BOTH-directional.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        // Given: the decimal-override profile, whose only override is BOTH-directional.
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
 
         // When: both directions generate the same type.
         String input =
@@ -129,8 +147,8 @@ class AnnotationJsonSchemaGeneratorProofTest {
     @Test
     @DisplayName("A property refinement conjoins with the profile fragment without overwriting it")
     void propertyRefinementConjoinsWithoutOverwrite() {
-        // Given: the strict profile and a property additionally narrowed by Swagger metadata.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        // Given: the decimal-override profile and a property additionally narrowed by Swagger metadata.
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
 
         // When: the input-mode generator produces the document.
         String canonical = AnnotationJsonSchemaGenerator.forInputProfile(strict)
@@ -160,8 +178,8 @@ class AnnotationJsonSchemaGeneratorProofTest {
     @Test
     @DisplayName("A resolved List<BigDecimal> element receives the profile fragment")
     void listOfBigDecimalElementReceivesFragment() {
-        // Given: the strict profile and a resolved List<BigDecimal>.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        // Given: the decimal-override profile and a resolved List<BigDecimal>.
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
 
         // When: the input-mode generator produces the document.
         String canonical = AnnotationJsonSchemaGenerator.forInputProfile(strict)
@@ -192,7 +210,7 @@ class AnnotationJsonSchemaGeneratorProofTest {
     @DisplayName("Independent instances and repeated calls produce byte-identical documents")
     void determinismAcrossIndependentInstances() {
         // Given: two independent generators per mode, built from equal inputs.
-        JsonProfileCodec strict = HardeningFixtures.strictProfile();
+        JsonProfileCodec strict = HardeningFixtures.decimalOverrideProfile();
         AnnotationJsonSchemaGenerator defaultOne = AnnotationJsonSchemaGenerator.withVictoolsDefaults();
         AnnotationJsonSchemaGenerator defaultTwo = AnnotationJsonSchemaGenerator.withVictoolsDefaults();
         AnnotationJsonSchemaGenerator inputOne = AnnotationJsonSchemaGenerator.forInputProfile(strict);

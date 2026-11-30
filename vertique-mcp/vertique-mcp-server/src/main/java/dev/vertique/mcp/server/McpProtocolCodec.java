@@ -3,14 +3,15 @@
 
 package dev.vertique.mcp.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.vertique.core.correlation.TraceReference;
+import dev.vertique.json.ProtocolJsonProfiles;
 import dev.vertique.rest.core.config.HttpConfig;
 import io.vertx.core.MultiMap;
+import io.vertx.core.json.JsonObject;
 import jakarta.annotation.Nullable;
+import java.math.BigInteger;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -31,7 +32,9 @@ import lombok.extern.slf4j.Slf4j;
  * unsupported-version rejection ({@code -32022}), the supported and requested versions; no other
  * error this codec produces has {@code data}.
  *
- * <p>Envelope validation trusts only the framework-owned {@link McpEnvelopeJsonCodec}; the supported
+ * <p>Envelope validation trusts only the framework-owned {@link McpRequestReader}, which reads the body with
+ * the strict rule set and MCP's own limits into a {@link JsonObject} whose nested values are plain {@code
+ * Map}, {@code List} and scalar values; the supported
  * request methods are the bounded set {@code server/discover}, {@code tools/list}, and
  * {@code tools/call}. Tool-level authorization ({@code -32602}) belongs to a later HTTP slice and is
  * deliberately absent here. Official per-method {@code params} validation is {@link
@@ -68,8 +71,8 @@ final class McpProtocolCodec {
      */
     static final int UNSUPPORTED_PROTOCOL_VERSION = -32022;
 
-    private static final String MSG_PARSE_ERROR = "Parse error";
-    private static final String MSG_INVALID_REQUEST = "Invalid Request";
+    static final String MSG_PARSE_ERROR = "Parse error";
+    static final String MSG_INVALID_REQUEST = "Invalid Request";
     private static final String MSG_METHOD_NOT_FOUND = "Method not found";
     private static final String MSG_INVALID_PARAMS = "Invalid params";
 
@@ -82,9 +85,6 @@ final class McpProtocolCodec {
     private static final String MSG_NEGOTIATION_MISMATCH = "Header/body mismatch";
 
     private static final String MSG_UNSUPPORTED_PROTOCOL_VERSION = "Unsupported protocol version";
-
-    /** The {@code error.data} member carrying a {@link NegotiationReason} constant. */
-    private static final String DATA_REASON = "reason";
 
     // --- Protocol negotiation ---
 
@@ -155,18 +155,20 @@ final class McpProtocolCodec {
 
     private static final String JSONRPC_VERSION = "2.0";
 
-    private final McpEnvelopeJsonCodec envelopeCodec;
+    private final McpRequestReader requestReader;
     private final McpProtocolSchemaValidator schemaValidator;
 
     /**
-     * Creates a codec with independent ingress byte and parser-token bounds.
+     * Creates a codec with independent ingress byte and parser-token bounds. The request reader's fixed setup
+     * is built here, once, from the strict rule set with MCP's limits.
      *
      * @param httpConfig the shared HTTP configuration whose {@link HttpConfig#maxBodySize()} bounds
-     *     the envelope codec's maximum decodable document length
+     *     the request reader's maximum document length
      * @param ingressMaxTokens the configured parser-token budget for an ingress envelope
      */
     McpProtocolCodec(HttpConfig httpConfig, int ingressMaxTokens) {
-        this.envelopeCodec = new McpEnvelopeJsonCodec(httpConfig, ingressMaxTokens);
+        this.requestReader = new McpRequestReader(
+                ProtocolJsonProfiles.request(McpRequestReader.limits(httpConfig.maxBodySize(), ingressMaxTokens)));
         this.schemaValidator = new McpProtocolSchemaValidator();
     }
 
@@ -179,10 +181,8 @@ final class McpProtocolCodec {
      *     utf8} a second time just to recover the id to echo
      */
     Decoded decodeEnvelope(byte[] utf8) {
-        Analysis analysis = analyze(utf8);
-        return analysis.error() != null
-                ? Decoded.failed(analysis.id(), analysis.error())
-                : Decoded.ok(analysis.envelope());
+        Decoded read = requestReader.read(utf8);
+        return read.isError() ? read : classify(read.envelope());
     }
 
     /**
@@ -198,10 +198,9 @@ final class McpProtocolCodec {
      * @return a successful result when {@code params} satisfies the pinned schema, otherwise the
      *     bounded {@code -32602} error
      */
-    ParamsValidationResult validateOfficialParams(JsonNode envelope) {
-        String method = envelope.get("method").asText();
-        JsonNode params = envelope.get("params");
-        return schemaValidator.isValid(method, params)
+    ParamsValidationResult validateOfficialParams(JsonObject envelope) {
+        String method = envelope.getString("method");
+        return schemaValidator.isValid(method, new JsonObject(paramsOf(envelope)))
                 ? ParamsValidationResult.ok()
                 : ParamsValidationResult.failed(invalidParamsError());
     }
@@ -273,52 +272,47 @@ final class McpProtocolCodec {
      * @return the negotiated protocol version when every check passes, or a bounded classified error
      *     when any check fails; never both
      */
-    NegotiationResult validateNegotiation(JsonNode envelope, MultiMap headers) {
-        String method = envelope.get("method").asText();
-        JsonNode params = envelope.get("params");
-        JsonNode meta = params.get(META_FIELD);
-        if (meta == null || !meta.isObject()) {
+    NegotiationResult validateNegotiation(JsonObject envelope, MultiMap headers) {
+        String method = envelope.getString("method");
+        Map<String, Object> params = paramsOf(envelope);
+        if (!(params.get(META_FIELD) instanceof Map<?, ?> meta)) {
             return NegotiationResult.failed(negotiationError(NegotiationReason.META_SHAPE));
         }
-        JsonNode protocolVersionNode = meta.get(META_PROTOCOL_VERSION);
-        if (protocolVersionNode == null
-                || !protocolVersionNode.isTextual()
-                || protocolVersionNode.asText().isBlank()
-                || protocolVersionNode.asText().length() > MAX_PROTOCOL_VERSION_CHARS
-                || protocolVersionNode.asText().chars().anyMatch(Character::isISOControl)) {
+        if (!(meta.get(META_PROTOCOL_VERSION) instanceof String protocolVersion)
+                || protocolVersion.isBlank()
+                || protocolVersion.length() > MAX_PROTOCOL_VERSION_CHARS
+                || protocolVersion.chars().anyMatch(Character::isISOControl)) {
             return NegotiationResult.failed(negotiationError(NegotiationReason.META_SHAPE));
         }
-        if (!SUPPORTED_PROTOCOL_VERSIONS.contains(protocolVersionNode.asText())) {
+        if (!SUPPORTED_PROTOCOL_VERSIONS.contains(protocolVersion)) {
             // An MCP-Protocol-Version header that is absent or disagrees with the body is a header fault
             // whatever version the body names; only a header and body that agree on an unsupported version
             // are reported as one. No other header is checked here: Mcp-Method and Mcp-Name are compared
             // only after the checks below.
             NegotiationReason versionHeaderRejection =
-                    headerRejection(headers, HEADER_PROTOCOL_VERSION, protocolVersionNode.asText());
+                    headerRejection(headers, HEADER_PROTOCOL_VERSION, protocolVersion);
             if (versionHeaderRejection != null) {
                 return NegotiationResult.failed(negotiationError(versionHeaderRejection));
             }
-            return NegotiationResult.failed(unsupportedProtocolVersionError(protocolVersionNode.asText()));
+            return NegotiationResult.failed(unsupportedProtocolVersionError(protocolVersion));
         }
-        JsonNode clientCapabilities = meta.get(META_CLIENT_CAPABILITIES);
-        if (clientCapabilities == null || !clientCapabilities.isObject()) {
+        if (!(meta.get(META_CLIENT_CAPABILITIES) instanceof Map<?, ?>)) {
             return NegotiationResult.failed(negotiationError(NegotiationReason.META_SHAPE));
         }
         if ("tools/call".equals(method)) {
             for (String reserved : RESERVED_TOOLS_CALL_PARAM_FIELDS) {
-                if (params.has(reserved)) {
+                // A reserved member written as an explicit null is present too.
+                if (params.containsKey(reserved)) {
                     return NegotiationResult.failed(negotiationError(NegotiationReason.RESERVED_FIELD));
                 }
             }
         }
-        String protocolVersion = protocolVersionNode.asText();
         NegotiationReason headerRejection = headerRejection(headers, HEADER_PROTOCOL_VERSION, protocolVersion);
         if (headerRejection == null) {
             headerRejection = headerRejection(headers, HEADER_METHOD, method);
         }
         if (headerRejection == null && "tools/call".equals(method)) {
-            headerRejection =
-                    headerRejection(headers, HEADER_NAME, params.get("name").asText());
+            headerRejection = headerRejection(headers, HEADER_NAME, textOf(params.get("name")));
         }
         if (headerRejection != null) {
             return NegotiationResult.failed(negotiationError(headerRejection));
@@ -326,9 +320,40 @@ final class McpProtocolCodec {
         return NegotiationResult.ok(protocolVersion);
     }
 
-    /** Returns the validated request's client-capability object for server-side tool admission. */
-    static JsonNode clientCapabilitiesOf(JsonNode envelope) {
-        return envelope.path("params").path(META_FIELD).path(META_CLIENT_CAPABILITIES);
+    /**
+     * Returns the validated request's client-capability object for server-side tool admission.
+     *
+     * @param envelope a successfully decoded envelope
+     * @return the capability members, or an empty map when {@code _meta} or the capability object is absent or
+     *     not an object
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> clientCapabilitiesOf(JsonObject envelope) {
+        if (paramsOf(envelope).get(META_FIELD) instanceof Map<?, ?> meta
+                && meta.get(META_CLIENT_CAPABILITIES) instanceof Map<?, ?> capabilities) {
+            return (Map<String, Object>) capabilities;
+        }
+        return Map.of();
+    }
+
+    /**
+     * Returns a successfully decoded envelope's {@code params} object, which envelope validation guarantees is
+     * an object.
+     *
+     * @param envelope a successfully decoded envelope
+     * @return the {@code params} members
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> paramsOf(JsonObject envelope) {
+        return (Map<String, Object>) envelope.getMap().get("params");
+    }
+
+    /**
+     * Returns the text a header is compared with: a string as written, and any other decoded scalar in its JSON
+     * text form. A container compares as empty text, so it never equals a header value.
+     */
+    private static String textOf(@Nullable Object value) {
+        return value instanceof Map<?, ?> || value instanceof List<?> ? "" : String.valueOf(value);
     }
 
     /**
@@ -364,20 +389,17 @@ final class McpProtocolCodec {
      * @return the normalized W3C trace reference, or {@code null} when none is present or valid
      */
     @Nullable
-    TraceReference extractBodyTraceContext(JsonNode envelope) {
-        JsonNode params = envelope.get("params");
-        if (params == null || !params.isObject()) {
+    TraceReference extractBodyTraceContext(JsonObject envelope) {
+        if (!(envelope.getMap().get("params") instanceof Map<?, ?> params)) {
             return null;
         }
-        JsonNode meta = params.get(META_FIELD);
-        if (meta == null || !meta.isObject()) {
+        if (!(params.get(META_FIELD) instanceof Map<?, ?> meta)) {
             return null;
         }
-        JsonNode traceparentNode = meta.get(META_TRACEPARENT);
-        if (traceparentNode == null || !traceparentNode.isTextual()) {
+        if (!(meta.get(META_TRACEPARENT) instanceof String traceparent)) {
             return null;
         }
-        Matcher matcher = TRACEPARENT_PATTERN.matcher(traceparentNode.asText());
+        Matcher matcher = TRACEPARENT_PATTERN.matcher(traceparent);
         if (!matcher.matches()) {
             log.debug("Ignoring malformed body _meta.traceparent syntax");
             return null;
@@ -389,8 +411,7 @@ final class McpProtocolCodec {
             return null;
         }
         boolean sampled = (Integer.parseInt(matcher.group(3), 16) & 0x1) == 1;
-        JsonNode traceStateNode = meta.get(META_TRACESTATE);
-        String traceState = traceStateNode != null && traceStateNode.isTextual() ? traceStateNode.asText() : null;
+        String traceState = meta.get(META_TRACESTATE) instanceof String text ? text : null;
         try {
             return new TraceReference(traceId, spanId, TRACE_REFERENCE_SOURCE, sampled, traceState);
         } catch (IllegalArgumentException rejected) {
@@ -433,9 +454,8 @@ final class McpProtocolCodec {
      */
     private static CodecError negotiationError(NegotiationReason reason) {
         logRejection(reason);
-        ObjectNode data = JsonNodeFactory.instance.objectNode();
-        data.put(DATA_REASON, reason.name());
-        return new CodecError(NEGOTIATION_MISMATCH, MSG_NEGOTIATION_MISMATCH, data);
+        return new CodecError(
+                NEGOTIATION_MISMATCH, MSG_NEGOTIATION_MISMATCH, McpResponseWriter.negotiationErrorData(reason.name()));
     }
 
     private static void logRejection(NegotiationReason reason) {
@@ -443,10 +463,8 @@ final class McpProtocolCodec {
     }
 
     private static CodecError unsupportedProtocolVersionError(String requested) {
-        ObjectNode data = JsonNodeFactory.instance.objectNode();
-        data.putArray("supported").add(McpCursorCodec.PROTOCOL_VERSION);
-        data.put("requested", requested);
-        data.put(DATA_REASON, NegotiationReason.UNSUPPORTED_VERSION.name());
+        JsonObject data = McpResponseWriter.unsupportedVersionErrorData(
+                McpCursorCodec.PROTOCOL_VERSION, requested, NegotiationReason.UNSUPPORTED_VERSION.name());
         logRejection(NegotiationReason.UNSUPPORTED_VERSION);
         return new CodecError(UNSUPPORTED_PROTOCOL_VERSION, MSG_UNSUPPORTED_PROTOCOL_VERSION, data);
     }
@@ -545,38 +563,29 @@ final class McpProtocolCodec {
     // --- Envelope analysis ---
 
     /**
-     * Strictly decodes and classifies one request frame against the final-2026 envelope rules.
+     * Classifies one decoded request object against the final-2026 envelope rules.
      *
-     * @param utf8 the raw UTF-8 request bytes
-     * @return the parsed envelope with its usable id, or a bounded classified error
+     * @param request the request object the reader decoded
+     * @return the validated envelope, or a bounded classified error carrying the usable request id
      */
-    private Analysis analyze(byte[] utf8) {
-        McpEnvelopeJsonCodec.Result parsed = envelopeCodec.decode(utf8);
-        if (parsed.isRejected()) {
-            return new Analysis(null, null, new CodecError(PARSE_ERROR, MSG_PARSE_ERROR, null));
-        }
-        JsonNode node = parsed.value();
-        if (node == null || !node.isObject()) {
-            return new Analysis(node, null, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
-        }
-        JsonNode rawId = node.get("id");
-        JsonNode id = usableId(rawId);
-        JsonNode version = node.get("jsonrpc");
-        if (version == null || !version.isTextual() || !JSONRPC_VERSION.equals(version.asText())) {
-            return new Analysis(node, id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
+    private static Decoded classify(JsonObject request) {
+        Map<String, Object> members = request.getMap();
+        Object rawId = members.get("id");
+        Object id = usableId(rawId);
+        if (!JSONRPC_VERSION.equals(members.get("jsonrpc"))) {
+            return Decoded.failed(id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
         }
         // The final-2026 request schema requires a string or integer id on every supported method —
         // all three are requests, none a notification — so an absent, null, fractional, or structured
         // id is an invalid request. The usable id is null because no trustworthy value can be echoed.
-        if (rawId == null || !(rawId.isTextual() || rawId.isIntegralNumber())) {
-            return new Analysis(node, null, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
+        if (id == null) {
+            return Decoded.failed(null, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
         }
-        JsonNode method = node.get("method");
-        if (method == null || !method.isTextual()) {
-            return new Analysis(node, id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
+        if (!(members.get("method") instanceof String method)) {
+            return Decoded.failed(id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
         }
-        if (!SUPPORTED_METHODS.contains(method.asText())) {
-            return new Analysis(node, id, new CodecError(METHOD_NOT_FOUND, MSG_METHOD_NOT_FOUND, null));
+        if (!SUPPORTED_METHODS.contains(method)) {
+            return Decoded.failed(id, new CodecError(METHOD_NOT_FOUND, MSG_METHOD_NOT_FOUND, null));
         }
         // Every supported final-2026 request method (CallToolRequest, DiscoverRequest, ListToolsRequest)
         // lists params in its schema-required set: the mandatory request _meta — protocol version and
@@ -584,52 +593,38 @@ final class McpProtocolCodec {
         // invalid request. Only structural presence and shape are validated here; params content stays a
         // later slice's concern. This check runs after the supported-method check so an unknown method
         // with an absent params still classifies as -32601, not -32600.
-        JsonNode params = node.get("params");
-        if (params == null || !params.isObject()) {
-            return new Analysis(node, id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
+        if (!(members.get("params") instanceof Map<?, ?>)) {
+            return Decoded.failed(id, new CodecError(INVALID_REQUEST, MSG_INVALID_REQUEST, null));
         }
-        return new Analysis(node, id, null);
+        return Decoded.ok(request);
     }
 
     /**
-     * Returns the id node when it is a trustworthy echo (integral number or string), else {@code null}.
+     * Returns the id when it is a trustworthy echo (a string or an integer), else {@code null}.
      *
-     * @param id the raw id node, or {@code null} when absent
-     * @return the usable id node, or {@code null}
+     * @param id the raw decoded id, or {@code null} when absent
+     * @return the usable id, or {@code null}
      */
     @Nullable
-    private static JsonNode usableId(@Nullable JsonNode id) {
-        if (id != null && (id.isTextual() || id.isIntegralNumber())) {
-            return id;
-        }
-        return null;
+    private static Object usableId(@Nullable Object id) {
+        return id instanceof String || id instanceof Integer || id instanceof Long || id instanceof BigInteger
+                ? id
+                : null;
     }
-
-    /**
-     * The result of analyzing a request frame: the parsed envelope, its usable id, and any error.
-     *
-     * @param envelope the parsed JSON envelope, or {@code null} when the frame did not parse
-     * @param id the original usable request id, or {@code null} when none is trustworthy
-     * @param error the bounded classified error, or {@code null} when the envelope is valid
-     */
-    private record Analysis(
-            @Nullable JsonNode envelope,
-            @Nullable JsonNode id,
-            @Nullable CodecError error) {}
 
     /**
      * The outcome of an envelope decode: either a validated {@code envelope} or a bounded
      * {@code error} carrying the original usable request id, never both.
      *
      * @param envelope the validated JSON-RPC envelope, or {@code null} on failure
-     * @param id the original usable request id an error response should echo, or {@code null} when
-     *     none is trustworthy; always {@code null} on a successful decode (the envelope itself carries
-     *     the id there)
+     * @param id the original usable request id an error response should echo — a {@code String},
+     *     {@code Integer}, {@code Long} or {@code BigInteger} — or {@code null} when none is trustworthy;
+     *     always {@code null} on a successful decode (the envelope itself carries the id there)
      * @param error the bounded classified error, or {@code null} on success
      */
     record Decoded(
-            @Nullable JsonNode envelope,
-            @Nullable JsonNode id,
+            @Nullable JsonObject envelope,
+            @Nullable Object id,
             @Nullable CodecError error) {
 
         /**
@@ -647,7 +642,7 @@ final class McpProtocolCodec {
          * @param envelope the validated JSON-RPC envelope
          * @return a successful decode
          */
-        static Decoded ok(JsonNode envelope) {
+        static Decoded ok(JsonObject envelope) {
             return new Decoded(envelope, null, null);
         }
 
@@ -659,7 +654,7 @@ final class McpProtocolCodec {
          * @param error the bounded error
          * @return a failed decode carrying no envelope
          */
-        static Decoded failed(@Nullable JsonNode id, CodecError error) {
+        static Decoded failed(@Nullable Object id, CodecError error) {
             return new Decoded(null, id, error);
         }
     }
@@ -670,7 +665,8 @@ final class McpProtocolCodec {
      *
      * @param code the final-spec JSON-RPC error code
      * @param message a short, non-leaking description
-     * @param data optional bounded, non-leaking error data, or {@code null}
+     * @param data optional bounded, non-leaking error data built by {@link McpResponseWriter}, or {@code
+     *     null}
      */
-    record CodecError(int code, String message, @Nullable JsonNode data) {}
+    record CodecError(int code, String message, @Nullable JsonObject data) {}
 }

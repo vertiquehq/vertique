@@ -22,10 +22,9 @@
  *       {@code VertiqueJsonProfileCodec} owns an independent mapper carrying the framework's
  *       opinionated defaults on top of that recipe (its {@code NON_NULL}
  *       inclusion is accepted by the probe because the probe payload carries no null-valued field).
- *       {@code VertiqueStrictJsonProfileCodec} owns a further independent mapper layering the
- *       strict-decimal / strict-string serdes on those defaults, with
- *       {@code USE_BIG_DECIMAL_FOR_FLOATS} disabled so untyped decimals keep the JSON-number wire
- *       shape.
+ *       {@code VertiqueStrictJsonProfileCodec} owns a further independent mapper layering strict input
+ *       rules on those defaults, with decimals read and written as exact, bounded plain JSON numbers in
+ *       typed, untyped and tree targets alike.
  *   <li><strong>Baseline and opinionated Jackson recipes &amp; opt-in serdes</strong> —
  *       {@code JacksonDefaults} splits its configuration into {@code applySystem} (the baseline: type
  *       support and the Vert.x stream-read limits, no opinions) and {@code applyOpinionated} (the
