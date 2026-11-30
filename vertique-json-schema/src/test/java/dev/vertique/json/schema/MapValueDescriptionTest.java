@@ -696,6 +696,19 @@ class MapValueDescriptionTest {
                 property(document, "constrainedPlainByTier"),
                 property(document, "constrainedByTier"),
                 "a type-use constraint on an EnumMap value must render as on a Map value; document: " + document);
+        JsonNode item = resolve(document, property(document, "items").path("items"));
+        assertEquals(
+                resolve(document, property(document, "plainItems").path("items")),
+                item,
+                "an EnumMap collection item must render as a Map item; document: " + document);
+        assertEquals(
+                "{\"additionalProperties\":{\"type\":\"integer\"},\"type\":\"object\"}",
+                item.toString(),
+                "an EnumMap collection item must be described as a map, not {}; document: " + document);
+        assertEquals(
+                resolve(document, property(document, "plainNested").path("additionalProperties")),
+                resolve(document, property(document, "nested").path("additionalProperties")),
+                "an EnumMap map value must render as a Map value; document: " + document);
     }
 
     // --- Optional/nullability helpers, mirroring OptionalExtrasAndMapValueNullTest ---
@@ -1158,5 +1171,17 @@ class MapValueDescriptionTest {
 
         /** The equivalent constrained Map. */
         public Map<Tier, @Size(max = 3) String> constrainedPlainByTier;
+
+        /** EnumMaps as collection items. */
+        public List<EnumMap<Tier, Integer>> items;
+
+        /** The equivalent Map items. */
+        public List<Map<Tier, Integer>> plainItems;
+
+        /** An EnumMap as a map value. */
+        public Map<String, EnumMap<Tier, Integer>> nested;
+
+        /** The equivalent nested Map. */
+        public Map<String, Map<Tier, Integer>> plainNested;
     }
 }
