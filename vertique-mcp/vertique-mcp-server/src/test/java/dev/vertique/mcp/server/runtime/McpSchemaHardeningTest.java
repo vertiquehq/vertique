@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.CanonicalJson;
 import java.util.List;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
@@ -23,7 +25,7 @@ import org.junit.jupiter.params.provider.MethodSource;
  * {@code AnnotationJsonSchemaGenerator.generateCanonical(Type)} produces (proven against real
  * generator output by the differential corpus in {@link McpSchemaHardeningDifferentialTest} and end
  * to end by {@code McpCanonicalSchemaConsumptionIT}) — through {@link McpSchemaHardener#harden} and
- * {@link McpCanonicalJsonWriter#writeCanonical}, and compares the full result against a pinned
+ * {@link CanonicalJson#write(Object)}, and compares the full result against a pinned
  * expectation.
  *
  * <p>The nested-object fixture's adjacent-object marker is the {@code address} property's
@@ -62,7 +64,7 @@ class McpSchemaHardeningTest {
     @Test
     @DisplayName("rejects a canonical document whose root is not a JSON object")
     void shouldRejectNonObjectCanonicalDocument() {
-        JsonNode arrayRoot = McpCanonicalJsonWriter.read("[]");
+        Object arrayRoot = CanonicalJson.read("[]");
 
         assertThatThrownBy(() -> McpSchemaHardener.harden(arrayRoot, List.of()))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -134,7 +136,7 @@ class McpSchemaHardeningTest {
                 .as("the root and each anyOf branch must be closed individually, with branch order preserved")
                 .isEqualTo(McpSchemaHardeningTestFixture.POLYMORPHIC_TOOL_HARDENED);
 
-        JsonNode reparsed = McpCanonicalJsonWriter.read(hardened);
+        JsonNode reparsed = new ObjectMapper().valueToTree(CanonicalJson.read(hardened));
         assertThat(reparsed.at("/properties/pet/anyOf"))
                 .as("hardening must not add, remove, or reorder anyOf branches")
                 .hasSize(2);
@@ -221,8 +223,7 @@ class McpSchemaHardeningTest {
     // --- Shared action: harden + canonicalize, exactly once ---
 
     private static String harden(String canonicalDocument, List<McpToolParameterMetadata> parameters) {
-        return McpCanonicalJsonWriter.writeCanonical(
-                McpSchemaHardener.harden(McpCanonicalJsonWriter.read(canonicalDocument), parameters));
+        return CanonicalJson.write(McpSchemaHardener.harden(CanonicalJson.read(canonicalDocument), parameters));
     }
 
     /** One named row of the contract matrix. */

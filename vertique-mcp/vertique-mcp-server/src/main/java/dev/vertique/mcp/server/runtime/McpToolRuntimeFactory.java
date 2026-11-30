@@ -4,6 +4,7 @@
 package dev.vertique.mcp.server.runtime;
 
 import dev.vertique.core.exception.ConfigurationException;
+import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.core.json.JsonProfileRegistry;
@@ -53,7 +54,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link AnnotationJsonSchemaGenerator#withVictoolsDefaults()}, and never a directly configured
  * Victools instance. The generated input schema is then hardened at the protocol argument-object
  * boundary by {@link McpSchemaHardener} and re-serialized deterministically by
- * {@link McpCanonicalJsonWriter}; a declared structured-output schema is published exactly as
+ * {@link CanonicalJson#write(Object)}; a declared structured-output schema is published exactly as
  * {@code vertique-json-schema} generates it, since output is server-produced and carries no argument-object boundary to
  * close. None of this happens on the request path: it runs exactly once per tool, here, during
  * composition.
@@ -151,9 +152,8 @@ public final class McpToolRuntimeFactory {
 
         JsonProfileCodec profile = profileResolver.resolve(declaredJsonProfile);
 
-        String hardenedInputSchema = McpCanonicalJsonWriter.writeCanonical(McpSchemaHardener.harden(
-                McpCanonicalJsonWriter.read(inputGeneratorFor(profile).generateCanonical(inputCarrierType)),
-                parameterMetadata));
+        String hardenedInputSchema = CanonicalJson.write(McpSchemaHardener.harden(
+                CanonicalJson.read(inputGeneratorFor(profile).generateCanonical(inputCarrierType)), parameterMetadata));
 
         String outputSchema = structuredOutputType == null
                 ? null

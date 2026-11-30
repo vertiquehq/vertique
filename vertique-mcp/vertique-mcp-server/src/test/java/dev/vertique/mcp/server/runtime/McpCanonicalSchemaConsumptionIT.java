@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.mcp.tool.McpAccessMode;
 import dev.vertique.mcp.tool.McpToolAccess;
 import dev.vertique.mcp.tool.McpToolAnnotations;
@@ -22,7 +24,7 @@ import org.junit.jupiter.api.Timeout;
  * End-to-end consumption of the schema generator's {@code generateCanonical(Type)} through
  * {@link McpToolRuntimeFactory#create}, distinct from {@link McpSchemaHardeningTest} (which exercises
  * {@link McpSchemaHardener} directly against hand-authored fixtures pinned to the real generator's
- * shape) and {@link McpSchemaHardeningDifferentialTest} (which proves {@link McpCanonicalJsonWriter}
+ * shape) and {@link McpSchemaHardeningDifferentialTest} (which proves {@link CanonicalJson}
  * alone against committed generator-produced bytes).
  *
  * <p>Given a real generated-shaped input carrier — a nested-object parameter and a resolved-map
@@ -67,7 +69,7 @@ class McpCanonicalSchemaConsumptionIT {
 
         // --- Then: the input schema is hardened — root and the nested "addr" object are closed, and
         // the resolved-map "counts" property now describes its Integer value ---
-        JsonNode inputSchema = McpCanonicalJsonWriter.read(descriptor.inputSchema());
+        JsonNode inputSchema = new ObjectMapper().valueToTree(CanonicalJson.read(descriptor.inputSchema()));
         assertThat(inputSchema.get("additionalProperties").asBoolean())
                 .as("the root carrier object must be closed")
                 .isFalse();
@@ -87,7 +89,7 @@ class McpCanonicalSchemaConsumptionIT {
         assertThat(descriptor.outputSchema())
                 .as("a declared structured-output type must publish a schema")
                 .isNotNull();
-        JsonNode outputSchema = McpCanonicalJsonWriter.read(descriptor.outputSchema());
+        JsonNode outputSchema = new ObjectMapper().valueToTree(CanonicalJson.read(descriptor.outputSchema()));
         assertThat(outputSchema.has("additionalProperties"))
                 .as("output is server-produced and carries no argument-object boundary to close")
                 .isFalse();

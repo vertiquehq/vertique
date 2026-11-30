@@ -9,6 +9,7 @@ import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.core.json.JsonProfileCodec;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.json.DefaultJsonProfileRegistry;
@@ -192,8 +193,7 @@ class McpHardenedAnnotationShapesTest {
         JsonProfileCodec profile = new DefaultJsonProfileRegistry(Set.of()).profile(PROFILE_ID);
         String generated =
                 AnnotationJsonSchemaGenerator.forInputProfile(profile).generateCanonical(type);
-        return McpCanonicalJsonWriter.writeCanonical(
-                McpSchemaHardener.harden(McpCanonicalJsonWriter.read(generated), List.of()));
+        return CanonicalJson.write(McpSchemaHardener.harden(CanonicalJson.read(generated), List.of()));
     }
 
     /** Reads one pinned golden document from the test classpath. */

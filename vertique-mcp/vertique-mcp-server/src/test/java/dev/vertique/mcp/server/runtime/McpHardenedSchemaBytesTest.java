@@ -5,8 +5,7 @@ package dev.vertique.mcp.server.runtime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.mcp.tool.McpAccessMode;
 import dev.vertique.mcp.tool.McpToolAccess;
 import dev.vertique.mcp.tool.McpToolAnnotations;
@@ -32,7 +31,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * Pins the hardened schema text MCP publishes: every input document of the hardening tests, every
  * annotation shape, the seeded determinism documents and the schemas of the canonical schema
- * consumption fixture, each after {@link McpSchemaHardener} and written by {@link McpCanonicalJsonWriter}.
+ * consumption fixture, each after {@link McpSchemaHardener} and written by {@code CanonicalJson.write}.
  * The expected bytes were captured before the canonical writer was consolidated and must never be
  * re-baselined; a difference is a defect in the writer or the hardener.
  *
@@ -74,13 +73,11 @@ class McpHardenedSchemaBytesTest {
     /** Every subject the corpus must hold, with the supplier of today's hardened text. */
     static Map<String, Supplier<String>> subjects() {
         Map<String, Supplier<String>> subjects = new LinkedHashMap<>();
-        FIXTURE_DOCUMENTS.forEach((name, parameters) -> subjects.put(
-                "fixture/" + name,
-                () -> harden(McpCanonicalJsonWriter.read(fixtureDocument(name)).deepCopy(), parameters)));
+        FIXTURE_DOCUMENTS.forEach((name, parameters) ->
+                subjects.put("fixture/" + name, () -> harden(CanonicalJson.read(fixtureDocument(name)), parameters)));
         McpSchemaHardeningDifferentialTestFixture.readCorpus()
                 .forEach(entry -> subjects.put(
-                        "differential/" + entry.name(),
-                        () -> harden(McpCanonicalJsonWriter.read(entry.input()), List.of())));
+                        "differential/" + entry.name(), () -> harden(CanonicalJson.read(entry.input()), List.of())));
         McpHardenedAnnotationShapesTest.annotationShapes()
                 .forEach(shape -> subjects.put(
                         "shape/" + shape.name(),
@@ -88,7 +85,10 @@ class McpHardenedSchemaBytesTest {
         McpSchemaDeterminismTestFixture.readSeeds()
                 .forEach(seed -> subjects.put(
                         "determinism/seed-" + seed,
-                        () -> harden(McpSchemaDeterminismTestFixture.orderedDocument(seed), DETERMINISM_PARAMETERS)));
+                        () -> harden(
+                                CanonicalJson.read(McpSchemaDeterminismTestFixture.orderedDocument(seed)
+                                        .toString()),
+                                DETERMINISM_PARAMETERS)));
         subjects.put("consumption/input", () -> consumptionDescriptor().inputSchema());
         subjects.put("consumption/output", () -> consumptionDescriptor().outputSchema());
         return subjects;
@@ -104,9 +104,8 @@ class McpHardenedSchemaBytesTest {
         }
     }
 
-    private static String harden(JsonNode document, List<McpToolParameterMetadata> parameters) {
-        ObjectNode hardened = McpSchemaHardener.harden(document, parameters);
-        return McpCanonicalJsonWriter.writeCanonical(hardened);
+    private static String harden(Object document, List<McpToolParameterMetadata> parameters) {
+        return CanonicalJson.write(McpSchemaHardener.harden(document, parameters));
     }
 
     private static McpToolDescriptor consumptionDescriptor() {

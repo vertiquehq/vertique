@@ -5,7 +5,7 @@ package dev.vertique.mcp.server.runtime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import dev.vertique.core.json.CanonicalJson;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -17,7 +17,7 @@ import org.junit.jupiter.api.Test;
  * <strong>input/expected-bytes pair</strong> whose {@code expected} value was produced by the schema
  * generator's own {@code generateCanonical(Type)} inside {@code vertique-json-schema}'s own test sources, for a
  * record, a nested-object, a map-valued, and a polymorphic type — copied here as a fixture. This
- * test invokes only {@link McpCanonicalJsonWriter}; the generator's package-private
+ * test invokes only {@link CanonicalJson}; the generator's package-private
  * {@code SchemaCanonicalizer} is never called, referenced, or reflected into from this module.
  *
  * <p>Since every entry's {@code input} is already a generator-produced canonical document, round-tripping it
@@ -38,8 +38,8 @@ class McpSchemaHardeningDifferentialTest {
         assertThat(corpus).as("the committed corpus must not be empty").isNotEmpty();
 
         for (McpSchemaHardeningDifferentialTestFixture.CorpusEntry entry : corpus) {
-            JsonNode parsedInput = McpCanonicalJsonWriter.read(entry.input());
-            String actualBytes = McpCanonicalJsonWriter.writeCanonical(parsedInput);
+            Object parsedInput = CanonicalJson.read(entry.input());
+            String actualBytes = CanonicalJson.write(parsedInput);
 
             assertThat(actualBytes)
                     .as("corpus entry '%s' must reproduce its committed expected bytes exactly", entry.name())

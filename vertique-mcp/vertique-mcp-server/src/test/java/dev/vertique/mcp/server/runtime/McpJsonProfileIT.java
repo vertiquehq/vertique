@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.json.CanonicalJson;
 import dev.vertique.core.json.JsonProfileId;
 import dev.vertique.mcp.tool.McpAccessMode;
 import dev.vertique.mcp.tool.McpToolAccess;
@@ -69,14 +71,16 @@ class McpJsonProfileIT {
                 .descriptor();
 
         // --- Then: the default profile's schema represents BigDecimal as a JSON number ---
-        JsonNode defaultSchema = McpCanonicalJsonWriter.read(defaultProfileDescriptor.inputSchema());
+        JsonNode defaultSchema =
+                new ObjectMapper().valueToTree(CanonicalJson.read(defaultProfileDescriptor.inputSchema()));
         assertThat(defaultSchema.at("/properties/amount/type").asText())
                 .as("the default profile declares no override, so BigDecimal is a number")
                 .isEqualTo("number");
 
         // --- Then (decisive): the declared override profile's schema represents the exact same Java
         // property as a JSON string instead ---
-        JsonNode overrideSchema = McpCanonicalJsonWriter.read(overrideProfileDescriptor.inputSchema());
+        JsonNode overrideSchema =
+                new ObjectMapper().valueToTree(CanonicalJson.read(overrideProfileDescriptor.inputSchema()));
         assertThat(overrideSchema.at("/properties/amount/type").asText())
                 .as("the declared profile's BigDecimal override must republish amount as a string")
                 .isEqualTo("string");
