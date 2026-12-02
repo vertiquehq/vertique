@@ -20,9 +20,12 @@ import dev.vertique.codegen.support.GeneratedMarker;
 import dev.vertique.core.input.InputLocation;
 import dev.vertique.sanitization.Canonicalize;
 import dev.vertique.sanitization.Sanitize;
+import dev.vertique.sanitization.SkipCanonicalization;
+import dev.vertique.sanitization.SkipSanitization;
 import dev.vertique.sanitization.processing.EffectiveInputPolicies;
 import dev.vertique.sanitization.processing.InputObjectProcessor;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -109,11 +112,12 @@ import javax.lang.model.type.TypeMirror;
  * ({@code argument0}, {@code argument1}, ...) so it can never collide regardless of the declared
  * protocol names, and carries {@code @JsonProperty(protocolName)} plus the parameter's resolved
  * final REST-effective {@code @Canonicalize}/{@code @Sanitize} base chain (never {@code @Skip*}),
- * resolved at compile time by {@link McpInputPolicyResolver}. It also carries any Jakarta Bean
- * Validation constraint annotation ({@code @NotNull}, {@code @Size}, {@code @Pattern}, ...) and
- * {@code @Valid} declared directly on the tool parameter. Constraints are copied verbatim and
- * {@code @Valid} is preserved so stage 4 ({@link #prepare} below) can enforce direct constraints
- * and cascaded validation against the materialized carrier. A parameterized tool also emits a
+ * resolved at compile time by {@link McpInputPolicyResolver}. It also carries every other annotation
+ * declared on the tool parameter, copied verbatim: Jackson annotations such as {@code @JsonFormat}
+ * or {@code @JsonAlias} so materialization (stage 3) binds what the method declares, and Bean
+ * Validation constraints and {@code @Valid} so stage 4 ({@link #prepare} below) enforces them.
+ * Only {@code @McpToolParam}, the parameter's own {@code @JsonProperty} and the input-policy
+ * annotations (including composed ones) are left out. A parameterized tool also emits a
  * position-stable {@code List<McpToolParameterMetadata>}
  * pairing each component name with its external protocol name and description, and the effective
  * {@code @JsonProfile} id — resolved method-over-type — is emitted as a typed {@code JsonProfileId}
@@ -162,8 +166,7 @@ final class McpToolInvokerEmitter {
     private static final ClassName JAKARTA_SINGLETON = ClassName.get("jakarta.inject", "Singleton");
     private static final ClassName JSON_PROFILE_ID = ClassName.get("dev.vertique.core.json", "JsonProfileId");
     private static final ClassName JSON_CODEC_EXCEPTION = ClassName.get("dev.vertique.core.json", "JsonCodecException");
-    private static final ClassName JSON_PROPERTY = ClassName.get("com.fasterxml.jackson.annotation", "JsonProperty");
-    private static final ClassName DECIMAL_STRING = ClassName.get("dev.vertique.json", "DecimalString");
+    private static final ClassName JSON_PROPERTY = ClassName.bestGuess(McpToolProcessor.JSON_PROPERTY);
     private static final ClassName CANONICALIZE = ClassName.get(Canonicalize.class);
     private static final ClassName SANITIZE = ClassName.get(Sanitize.class);
     private static final ClassName INPUT_LOCATION = ClassName.get(InputLocation.class);
@@ -193,10 +196,21 @@ final class McpToolInvokerEmitter {
     private static final TypeName ARGUMENT_MAP =
             ParameterizedTypeName.get(ClassName.get(Map.class), ClassName.get(String.class), ClassName.OBJECT);
 
-    /** The fully-qualified name of the meta-annotation marking a Jakarta Bean Validation constraint. */
-    private static final String JAKARTA_CONSTRAINT_FQN = "jakarta.validation.Constraint";
-    /** The fully-qualified name of Jakarta Bean Validation's cascade marker. */
-    private static final String JAKARTA_VALID_FQN = "jakarta.validation.Valid";
+    /**
+     * The input-policy annotations the generator resolves into one chain per component; neither they nor an annotation
+     * composed from them is copied from a tool parameter.
+     */
+    private static final Set<String> INPUT_POLICY_ANNOTATIONS = Set.of(
+            Canonicalize.class.getName(),
+            Sanitize.class.getName(),
+            SkipCanonicalization.class.getName(),
+            SkipSanitization.class.getName());
+
+    /** The meta-annotation marking a Jakarta Bean Validation constraint. */
+    private static final String JAKARTA_CONSTRAINT = "jakarta.validation.Constraint";
+
+    /** Package prefix of the JDK meta-annotations the composed-policy walk never descends. */
+    private static final String JDK_META_ANNOTATION_PREFIX = "java.lang.annotation.";
 
     private static final String INPUT_TYPE = "Input";
     private static final String PREPARED_CALL_TYPE = "PreparedCall";
@@ -711,10 +725,7 @@ final class McpToolInvokerEmitter {
                             .build());
             addPolicyAnnotation(component, CANONICALIZE, parameter.canonicalizers());
             addPolicyAnnotation(component, SANITIZE, parameter.sanitizers());
-            addValidationAnnotations(component, parameter);
-            if (AnnotationMirrors.isPresent(parameter.element(), DecimalStringShapes.DECIMAL_STRING)) {
-                component.addAnnotation(DECIMAL_STRING);
-            }
+            copyParameterAnnotations(component, parameter);
             components.addParameter(component.build());
         });
 
@@ -723,9 +734,9 @@ final class McpToolInvokerEmitter {
                 .addJavadoc(
                         "The typed input carrier for {@code $L}: one component per input-schema member, named with a\n"
                                 + "collision-safe positional Java identifier ({@code argument0}, {@code argument1}, ...)\n"
-                                + "while {@code @JsonProperty} preserves the declared protocol name on the wire, and any\n"
-                                + "Jakarta Bean Validation metadata declared on the source parameter is carried through\n"
-                                + "for stage 4 of the fixed request-time input pipeline.\n",
+                                + "while {@code @JsonProperty} preserves the declared protocol name on the wire. Each\n"
+                                + "component carries the annotations declared on its source parameter, so argument\n"
+                                + "binding and Bean Validation see what the tool method declares.\n",
                         model.toolName())
                 .addModifiers(Modifier.PRIVATE)
                 .recordConstructor(components.build())
@@ -748,25 +759,57 @@ final class McpToolInvokerEmitter {
     }
 
     /**
-     * Copies Jakarta Bean Validation metadata declared directly on the source tool parameter onto the
-     * generated carrier component. Constraint annotations are recognized the same way Jakarta
-     * Validation itself does — by the {@code @jakarta.validation.Constraint} meta-annotation, not a
-     * hardcoded {@code jakarta.validation.constraints.*} allowlist — so a custom application
-     * constraint is copied too. {@code @Valid} is copied separately because it is the cascade marker,
-     * not a constraint declaration. Without preserving both forms, stage 4
-     * ({@code McpBeanValidation#validate}) would not see the source parameter's direct constraints or
-     * nested-object cascade semantics, since the generated {@code Input} record is otherwise unrelated
-     * to the source method parameter.
+     * Copies every annotation declared on the source tool parameter onto its carrier component, in declaration order
+     * and with its members verbatim. Jackson and the schema generator see only the generated {@code Input} record, so
+     * an annotation left behind on the parameter would silently not apply. Excluded are:
+     *
+     * <ul>
+     *   <li>{@code @McpToolParam}: tool metadata, already turned into the protocol name and description;</li>
+     *   <li>{@code @JsonProperty}: written by the generator from the protocol name (a parameter-level one naming a
+     *       different wire name is rejected by the processor before emission);</li>
+     *   <li>{@code @Canonicalize}, {@code @Sanitize}, {@code @SkipCanonicalization}, {@code @SkipSanitization} and any
+     *       annotation composed from them: resolved across method, type and parameter into the one chain
+     *       {@link #addPolicyAnnotation} writes. A composed one that is also a Bean Validation constraint is still
+     *       copied, as it always was, so stage 4 enforces its constraints. A non-empty resolved chain shadows its
+     *       policy part, because the runtime prefers a direct annotation over a composed one.</li>
+     * </ul>
+     *
+     * <p>The component type is emitted without type-use annotations, so an annotation that targets both parameters and
+     * type uses is copied here exactly once.
      */
-    private void addValidationAnnotations(ParameterSpec.Builder component, McpToolParameterModel parameter) {
+    private void copyParameterAnnotations(ParameterSpec.Builder component, McpToolParameterModel parameter) {
         for (AnnotationMirror mirror : parameter.element().getAnnotationMirrors()) {
             TypeElement annotationType =
                     (TypeElement) mirror.getAnnotationType().asElement();
-            if (AnnotationMirrors.isPresent(annotationType, JAKARTA_CONSTRAINT_FQN)
-                    || annotationType.getQualifiedName().contentEquals(JAKARTA_VALID_FQN)) {
+            String name = annotationType.getQualifiedName().toString();
+            if (!name.equals(McpToolProcessor.MCP_TOOL_PARAM)
+                    && !name.equals(McpToolProcessor.JSON_PROPERTY)
+                    && (!isInputPolicy(annotationType, new HashSet<>())
+                            || AnnotationMirrors.isPresent(annotationType, JAKARTA_CONSTRAINT))) {
                 component.addAnnotation(AnnotationSpec.get(mirror));
             }
         }
+    }
+
+    /**
+     * Returns {@code true} when {@code annotationType} is one of the input-policy annotations or is meta-annotated with
+     * one at any depth, walking meta-annotations the way the policy resolver does: JDK meta-annotations are skipped and
+     * each annotation type is visited once, so a self-referential annotation terminates.
+     */
+    private static boolean isInputPolicy(TypeElement annotationType, Set<String> visited) {
+        String name = annotationType.getQualifiedName().toString();
+        if (INPUT_POLICY_ANNOTATIONS.contains(name)) {
+            return true;
+        }
+        if (name.startsWith(JDK_META_ANNOTATION_PREFIX) || !visited.add(name)) {
+            return false;
+        }
+        for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
+            if (isInputPolicy((TypeElement) meta.getAnnotationType().asElement(), visited)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // --- OptionalProbe canary ---
