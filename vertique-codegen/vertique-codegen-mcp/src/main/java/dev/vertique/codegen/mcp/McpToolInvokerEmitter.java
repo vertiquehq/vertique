@@ -4,6 +4,7 @@
 package dev.vertique.codegen.mcp;
 
 import com.palantir.javapoet.AnnotationSpec;
+import com.palantir.javapoet.ArrayTypeName;
 import com.palantir.javapoet.ClassName;
 import com.palantir.javapoet.CodeBlock;
 import com.palantir.javapoet.FieldSpec;
@@ -25,6 +26,7 @@ import dev.vertique.sanitization.SkipSanitization;
 import dev.vertique.sanitization.processing.EffectiveInputPolicies;
 import dev.vertique.sanitization.processing.InputObjectProcessor;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -115,7 +117,9 @@ import javax.lang.model.type.TypeMirror;
  * resolved at compile time by {@link McpInputPolicyResolver}. It also carries every other annotation
  * declared on the tool parameter, copied verbatim: Jackson annotations such as {@code @JsonFormat}
  * or {@code @JsonAlias} so materialization (stage 3) binds what the method declares, and Bean
- * Validation constraints and {@code @Valid} so stage 4 ({@link #prepare} below) enforces them.
+ * Validation constraints and {@code @Valid} so stage 4 ({@link #prepare} below) enforces them. The component type
+ * keeps the type-use annotations of the parameter type, so a container-element constraint such as
+ * {@code List<@NotBlank String>} reaches the input schema and stage 4 too.
  * Only {@code @McpToolParam}, the parameter's own {@code @JsonProperty} and the input-policy
  * annotations (including composed ones) are left out. A parameterized tool also emits a
  * position-stable {@code List<McpToolParameterMetadata>}
@@ -718,8 +722,7 @@ final class McpToolInvokerEmitter {
     private TypeSpec inputCarrier(McpToolModel model, ClassName inputType) {
         MethodSpec.Builder components = MethodSpec.constructorBuilder();
         model.schemaParameters().forEach(parameter -> {
-            ParameterSpec.Builder component = ParameterSpec.builder(
-                            TypeName.get(parameter.type()), parameter.componentName())
+            ParameterSpec.Builder component = ParameterSpec.builder(componentType(parameter), parameter.componentName())
                     .addAnnotation(AnnotationSpec.builder(JSON_PROPERTY)
                             .addMember("value", "$S", parameter.protocolName())
                             .build());
@@ -774,8 +777,8 @@ final class McpToolInvokerEmitter {
      *       policy part, because the runtime prefers a direct annotation over a composed one.</li>
      * </ul>
      *
-     * <p>The component type is emitted without type-use annotations, so an annotation that targets both parameters and
-     * type uses is copied here exactly once.
+     * <p>An annotation that targets both parameters and type uses is copied here, from the declaration, and
+     * {@link #componentType} leaves it off the type, so it appears exactly once.
      */
     private void copyParameterAnnotations(ParameterSpec.Builder component, McpToolParameterModel parameter) {
         for (AnnotationMirror mirror : parameter.element().getAnnotationMirrors()) {
@@ -789,6 +792,65 @@ final class McpToolInvokerEmitter {
                 component.addAnnotation(AnnotationSpec.get(mirror));
             }
         }
+    }
+
+    /**
+     * Returns the carrier component type of {@code parameter} with the type-use annotations of its declared type, which
+     * {@code TypeName.get(TypeMirror)} drops: on type arguments ({@code List<@NotBlank String>}), array types
+     * ({@code String @A []}), the outer type of an inner class, and the type itself. So Bean Validation and the schema
+     * generator see the same container-element constraints on the record component as on the parameter. Wildcard and
+     * type-variable types never get here: the validator rejects them.
+     *
+     * <p>javac places a declaration annotation that also targets type uses on the declaration and on the type the
+     * declaration names: the parameter type, for an array its innermost element type, and for an inner class of a
+     * parameterized type that outer type. There it is left off the type, because {@link #copyParameterAnnotations}
+     * copies it from the declaration, where validators and Jackson read it.
+     */
+    private static TypeName componentType(McpToolParameterModel parameter) {
+        Set<String> declarationAnnotations = new HashSet<>();
+        parameter.element().getAnnotationMirrors().forEach(mirror -> declarationAnnotations.add(qualifiedName(mirror)));
+        return annotatedType(parameter.type(), declarationAnnotations);
+    }
+
+    /**
+     * Returns {@code type} as a type name carrying its type-use annotations at every position, except those named in
+     * {@code omitted} at the position a declaration annotation lands on.
+     */
+    private static TypeName annotatedType(TypeMirror type, Set<String> omitted) {
+        TypeName name;
+        Set<String> omittedHere = omitted;
+        if (type instanceof ArrayType array) {
+            name = ArrayTypeName.of(annotatedType(array.getComponentType(), omitted));
+            omittedHere = Set.of();
+        } else if (type instanceof DeclaredType declared) {
+            List<TypeName> arguments = declared.getTypeArguments().stream()
+                    .map(argument -> annotatedType(argument, Set.of()))
+                    .toList();
+            if (declared.getEnclosingType() instanceof DeclaredType outer
+                    && !outer.getTypeArguments().isEmpty()) {
+                name = ((ParameterizedTypeName) annotatedType(outer, omitted))
+                        .nestedClass(declared.asElement().getSimpleName().toString(), arguments);
+                omittedHere = Set.of();
+            } else {
+                ClassName raw = ClassName.get((TypeElement) declared.asElement());
+                name = arguments.isEmpty() ? raw : ParameterizedTypeName.get(raw, arguments.toArray(TypeName[]::new));
+            }
+        } else {
+            name = TypeName.get(type).withoutAnnotations();
+        }
+        List<AnnotationSpec> annotations = new ArrayList<>();
+        for (AnnotationMirror mirror : type.getAnnotationMirrors()) {
+            if (!omittedHere.contains(qualifiedName(mirror))) {
+                annotations.add(AnnotationSpec.get(mirror));
+            }
+        }
+        return annotations.isEmpty() ? name : name.annotated(annotations);
+    }
+
+    private static String qualifiedName(AnnotationMirror mirror) {
+        return ((TypeElement) mirror.getAnnotationType().asElement())
+                .getQualifiedName()
+                .toString();
     }
 
     /**
