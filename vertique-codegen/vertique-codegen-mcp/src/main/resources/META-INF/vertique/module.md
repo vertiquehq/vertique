@@ -152,8 +152,9 @@ For every parameterized tool the processor emits:
   adapter — route-level chains for the tool method over its declaring type, then each parameter's own
   override;
 - every other annotation declared on the source parameter, copied verbatim (members included) in
-  declaration order, so argument binding, the input schema and stage 4 see what the tool method
-  declares (see the copy rule below);
+  declaration order, and the type-use annotations of the parameter type on the component type, so
+  argument binding, the input schema and stage 4 see what the tool method declares (see the copy rule
+  below);
 - a position-stable `List<McpToolParameterMetadata>` pairing each component name with its external
   protocol name and description.
 
@@ -257,10 +258,21 @@ annotations. The exceptions:
   composed from them, are resolved across method, type and parameter into the one chain the component
   carries. A composed annotation that is also a Bean Validation constraint is still copied, so its
   constraints are enforced;
-- type-use annotations the emitted component type already carries. The component type is emitted
-  without type-use annotations, so an annotation that targets both parameters and type uses (such as
-  `@NotBlank`) is copied once, as a declaration annotation. A type-use-only annotation, or one on a
-  type argument (`List<@NotBlank String>`), is not carried onto the component.
+- type-use annotations the emitted component type already carries; see below.
+
+The component type keeps the type-use annotations of the parameter type in the same positions: on
+type arguments (`List<@NotBlank String>`, `Map<String, @Size(max = 40) String>`, `Optional<@Email String>`),
+on array types and their elements, on nested generics, concrete collections and the outer type of an
+inner class, and a type-use-only annotation on the type itself. An annotation that targets both
+parameters and type uses (such as `@NotBlank` on `@NotBlank String`) is copied once, as a declaration
+annotation, so validators and Jackson read it where they always have. Both input checks see the
+carried constraints:
+
+- the published input schema constrains each item where the generator can express it, so
+  `List<@NotBlank String>` publishes `"items": {"type": "string", "minLength": 1}` and an empty item fails
+  schema validation;
+- Bean Validation enforces the rest per item, so a whitespace-only item of `List<@NotBlank String>`, or a
+  future date in `List<@Past LocalDate>`, fails with `constraint validation failed`.
 
 The generated invoker is a separate class in the tool's package, so a type an annotation member names
 (`@JsonDeserialize(using = ...)`, a constraint payload) must be accessible from that package; a

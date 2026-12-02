@@ -23,8 +23,9 @@ import org.junit.jupiter.api.Test;
  * The copy rule for {@code @McpTool} parameter annotations: every annotation declared on a tool parameter is carried
  * onto the matching component of the generated {@code Input} record, except tool metadata ({@code @McpToolParam}), the
  * generator-owned {@code @JsonProperty}, the input-policy annotations the generator resolves into one chain (including
- * composed ones), and type-use annotations the emitted component type already carries (it carries none, so an
- * annotation that is both a declaration and a type-use annotation is copied exactly once).
+ * composed ones), and type-use annotations the emitted component type already carries. The component type carries the
+ * type-use annotations of the parameter type at every position, except one that is also on the declaration, so such an
+ * annotation appears exactly once.
  */
 @DisplayName("MCP tool processor - parameter annotations on the generated input record")
 class McpToolParameterAnnotationCopyTest {
@@ -67,6 +68,48 @@ class McpToolParameterAnnotationCopyTest {
                         @McpToolParam(name = "user", description = "User.") @Username String user,
                         @McpToolParam(name = "code", description = "Code.")
                         @Pattern(regexp = "a.*") @Pattern(regexp = ".*z") String code) {
+                    return Future.succeededFuture("ok");
+                }
+            }
+            """;
+
+    private static final String TYPE_USE_TOOLS = """
+            package com.example.tools;
+
+            import dev.vertique.mcp.annotation.McpTool;
+            import dev.vertique.mcp.annotation.McpToolParam;
+            import io.vertx.core.Future;
+            import jakarta.inject.Inject;
+            import jakarta.validation.constraints.NotBlank;
+            import java.util.ArrayList;
+            import java.util.List;
+            import java.util.Map;
+            import java.util.Optional;
+
+            public class TypeUseTools {
+
+                public static class Holder<T> {
+                    public class Item {
+                        public String name;
+                    }
+                }
+
+                @Inject
+                public TypeUseTools() {}
+
+                @McpTool(name = "typeuse.run", description = "Exercises type-use annotations on parameter types.")
+                public Future<String> run(
+                        @McpToolParam(name = "items", description = "Items.") List<@Tagged String> items,
+                        @McpToolParam(name = "byKey", description = "By key.") Map<String, @Marked String> byKey,
+                        @McpToolParam(name = "maybe", description = "Maybe.") Optional<@Marked String> maybe,
+                        @McpToolParam(name = "codes", description = "Codes.") @Tagged String[] codes,
+                        @McpToolParam(name = "flags", description = "Flags.") String @Marked [] flags,
+                        @McpToolParam(name = "grid", description = "Grid.") List<List<@Marked String>> grid,
+                        @McpToolParam(name = "queue", description = "Queue.") ArrayList<@Marked String> queue,
+                        @McpToolParam(name = "label", description = "Label.") @Marked String label,
+                        @McpToolParam(name = "names", description = "Names.") List<@NotBlank String> names,
+                        @McpToolParam(name = "held", description = "Held.") Holder<@Marked String>.Item held,
+                        @McpToolParam(name = "count", description = "Count.") @Marked int count) {
                     return Future.succeededFuture("ok");
                 }
             }
@@ -133,6 +176,19 @@ class McpToolParameterAnnotationCopyTest {
                     @Retention(RetentionPolicy.RUNTIME)
                     @Target({ElementType.PARAMETER, ElementType.TYPE_USE})
                     public @interface Tagged {}
+                    """),
+            SourceFiles.inline(PACKAGE + ".Marked", """
+                    package com.example.tools;
+
+                    import java.lang.annotation.ElementType;
+                    import java.lang.annotation.Retention;
+                    import java.lang.annotation.RetentionPolicy;
+                    import java.lang.annotation.Target;
+
+                    /** A type-use-only annotation. */
+                    @Retention(RetentionPolicy.RUNTIME)
+                    @Target(ElementType.TYPE_USE)
+                    public @interface Marked {}
                     """),
             SourceFiles.inline(PACKAGE + ".Username", """
                     package com.example.tools;
@@ -225,6 +281,44 @@ class McpToolParameterAnnotationCopyTest {
         // Then compilation succeeds and the annotation appears exactly once on its component
         result.assertSuccess();
         assertThat(occurrences(component(inputRecord(result, "CopyTools"), 7), "@Tagged"))
+                .isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("type-use annotations inside the parameter type are carried onto the component type")
+    void shouldCarryTypeUseAnnotationsInsideTheType() {
+        // Given a tool whose parameter types carry type-use annotations on type arguments, map values, an Optional
+        // value, nested generics, a concrete collection, an array type, the outer type of an inner class, a
+        // primitive and the top-level type
+        // When it is compiled with the processor
+        ProcessorTestHarness.Result result = compile(SourceFiles.inline(PACKAGE + ".TypeUseTools", TYPE_USE_TOOLS));
+
+        // Then each component type carries them in the same positions
+        result.assertSuccess();
+        String input = inputRecord(result, "TypeUseTools");
+        assertThat(component(input, 0)).contains("List<@Tagged String>");
+        assertThat(component(input, 1)).contains("Map<String, @Marked String>");
+        assertThat(component(input, 2)).contains("Optional<@Marked String>");
+        assertThat(component(input, 4)).contains("String @Marked []");
+        assertThat(component(input, 5)).contains("List<List<@Marked String>>");
+        assertThat(component(input, 6)).contains("ArrayList<@Marked String>");
+        assertThat(component(input, 8)).contains("List<@NotBlank String>");
+        assertThat(component(input, 9)).contains("Holder<@Marked String>.Item");
+        assertThat(component(input, 10)).contains("@Marked int");
+        assertThat(occurrences(component(input, 7), "@Marked")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a declaration annotation that javac also places on an array element type appears once")
+    void shouldNotDuplicateADeclarationAnnotationOnAnArrayElement() {
+        // Given a parameter whose declaration annotation also targets type uses, on an array type, where javac places
+        // the type-use copy on the element type rather than on the array
+        // When the tool is compiled with the processor
+        ProcessorTestHarness.Result result = compile(SourceFiles.inline(PACKAGE + ".TypeUseTools", TYPE_USE_TOOLS));
+
+        // Then compilation succeeds and the annotation appears exactly once on its component
+        result.assertSuccess();
+        assertThat(occurrences(component(inputRecord(result, "TypeUseTools"), 3), "@Tagged"))
                 .isEqualTo(1);
     }
 
