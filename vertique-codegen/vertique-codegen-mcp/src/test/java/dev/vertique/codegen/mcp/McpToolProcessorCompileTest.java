@@ -157,6 +157,156 @@ class McpToolProcessorCompileTest {
         }
     }
 
+    // --- Concrete collection and map types ---
+
+    /**
+     * Concrete collection and map types, and the {@code Queue}/{@code Deque} interfaces, that the tool's JSON profile
+     * binds to their declared class. Each is described by its own type arguments, like the interface form.
+     *
+     * @return one declared type per row
+     */
+    static Stream<String> acceptedConcreteContainerTypes() {
+        return Stream.of(
+                "java.util.ArrayList<String>",
+                "java.util.LinkedList<String>",
+                "java.util.ArrayDeque<String>",
+                "java.util.LinkedHashSet<Integer>",
+                "java.util.TreeSet<String>",
+                "java.util.Queue<String>",
+                "java.util.Deque<String>",
+                "java.util.HashMap<String, Integer>",
+                "java.util.TreeMap<String, Integer>",
+                "java.util.LinkedHashMap<String, WeatherReport>",
+                "java.util.concurrent.ConcurrentHashMap<String, Integer>",
+                "java.util.EnumMap<Kind, String>",
+                "java.util.ArrayList<java.util.TreeMap<String, Integer>>");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("acceptedConcreteContainerTypes")
+    @DisplayName("a concrete collection or map parameter compiles and becomes the carrier component's declared type")
+    void shouldAcceptConcreteContainerParameter(String declaredType) {
+        String tools = TOOLS_PACKAGE + ".ConcreteContainerTools";
+        try (McpToolCompilation compilation =
+                McpToolCompilation.of(weatherReport(), kind(), containerParameterTool(declaredType))) {
+            compilation
+                    .result()
+                    .assertSuccess()
+                    .assertGeneratedSourceContains(
+                            tools + "_lookup_McpToolInvoker",
+                            declaredType.replace("java.util.concurrent.", "").replace("java.util.", ""));
+        }
+    }
+
+    /**
+     * Platform collection and map types that stay unrepresentable: a type with no type arguments of its own, an
+     * abstract type with no implementation the JSON profile can construct, and a concrete container whose element
+     * is itself unrepresentable.
+     *
+     * @return one row per declared type and the type the diagnostic names
+     */
+    static Stream<org.junit.jupiter.params.provider.Arguments> rejectedConcreteContainerTypes() {
+        return Stream.of(
+                org.junit.jupiter.params.provider.Arguments.of("java.util.Properties", "java.util.Properties"),
+                org.junit.jupiter.params.provider.Arguments.of(
+                        "java.util.concurrent.BlockingQueue<String>", "java.util.concurrent.BlockingQueue"),
+                org.junit.jupiter.params.provider.Arguments.of("java.util.EnumSet<Kind>", "java.util.EnumSet"),
+                org.junit.jupiter.params.provider.Arguments.of(
+                        "java.util.AbstractList<String>", "java.util.AbstractList"),
+                org.junit.jupiter.params.provider.Arguments.of(
+                        "java.util.ArrayList<java.io.InputStream>", "java.io.InputStream"),
+                org.junit.jupiter.params.provider.Arguments.of(
+                        "java.util.TreeMap<String, java.io.InputStream>", "java.io.InputStream"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rejectedConcreteContainerTypes")
+    @DisplayName("an unrepresentable platform collection or map parameter is rejected, naming the type")
+    void shouldRejectUnrepresentableContainerParameter(String declaredType, String named) {
+        try (McpToolCompilation compilation =
+                McpToolCompilation.of(weatherReport(), kind(), containerParameterTool(declaredType))) {
+            compilation.result().assertFailed();
+            assertEquals(
+                    1,
+                    compilation.errorsNaming(named, "no JSON schema representation"),
+                    declaredType + " must be rejected by the representability check, naming " + named);
+        }
+    }
+
+    @Test
+    @DisplayName("a concrete collection or map result compiles; one holding a platform type is rejected")
+    void shouldApplyTheConcreteContainerRuleToResults() {
+        for (String result : List.of(
+                "java.util.ArrayList<WeatherReport>",
+                "java.util.TreeMap<String, Integer>",
+                "java.util.EnumMap<Kind, WeatherReport>")) {
+            try (McpToolCompilation compilation =
+                    McpToolCompilation.of(weatherReport(), kind(), containerResultTool(result))) {
+                compilation.result().assertSuccess();
+            }
+        }
+        try (McpToolCompilation compilation = McpToolCompilation.of(
+                weatherReport(), kind(), containerResultTool("java.util.ArrayList<java.io.InputStream>"))) {
+            compilation.result().assertFailed();
+            assertEquals(
+                    1,
+                    compilation.errorsNaming("java.io.InputStream", "no JSON schema representation"),
+                    "a concrete container result holding a platform type must still be rejected");
+        }
+    }
+
+    private static JavaFileObject containerParameterTool(String declaredType) {
+        return SourceFiles.inline(TOOLS_PACKAGE + ".ConcreteContainerTools", """
+                package com.example.tools;
+
+                import dev.vertique.mcp.annotation.McpTool;
+                import dev.vertique.mcp.annotation.McpToolParam;
+                import io.vertx.core.Future;
+                import jakarta.inject.Inject;
+
+                public class ConcreteContainerTools {
+
+                    @Inject
+                    public ConcreteContainerTools() {}
+
+                    @McpTool(name = "weather.concrete_container", description = "Look up the current weather.")
+                    public Future<WeatherReport> lookup(
+                            @McpToolParam(name = "values", description = "The values to look up.") %s values) {
+                        return Future.succeededFuture(new WeatherReport("nowhere", 21));
+                    }
+                }
+                """.formatted(declaredType));
+    }
+
+    private static JavaFileObject containerResultTool(String resultType) {
+        return SourceFiles.inline(TOOLS_PACKAGE + ".ConcreteContainerResultTools", """
+                package com.example.tools;
+
+                import dev.vertique.mcp.annotation.McpTool;
+                import io.vertx.core.Future;
+                import jakarta.inject.Inject;
+
+                public class ConcreteContainerResultTools {
+
+                    @Inject
+                    public ConcreteContainerResultTools() {}
+
+                    @McpTool(name = "weather.concrete_result", description = "List the current weather.")
+                    public Future<%s> list() {
+                        return Future.succeededFuture(null);
+                    }
+                }
+                """.formatted(resultType));
+    }
+
+    private static JavaFileObject kind() {
+        return SourceFiles.inline(TOOLS_PACKAGE + ".Kind", """
+                package com.example.tools;
+
+                public enum Kind { SUNNY, RAINY }
+                """);
+    }
+
     @Test
     @DisplayName(
             "a type-use annotated String result is text content and an annotated Optional beside a primitive keeps the probe")

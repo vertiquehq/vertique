@@ -114,18 +114,31 @@ final class McpToolModelValidator {
 
     private static final String NOT_NULL = "jakarta.validation.constraints.NotNull";
 
-    /** Container types whose JSON schema representation is derived from their type arguments. */
+    /**
+     * Container interfaces whose JSON schema representation is derived from their type arguments. Each is one the
+     * tool's JSON profile binds to a default implementation; a concrete collection class is accepted by
+     * {@link #isConcreteContainer(DeclaredType)} instead.
+     */
     private static final Set<String> CONTAINERS = Set.of(
             "java.lang.Iterable",
             "java.util.Collection",
+            "java.util.Deque",
             "java.util.List",
             "java.util.NavigableSet",
             "java.util.Optional",
+            "java.util.Queue",
             "java.util.Set",
             "java.util.SortedSet");
 
-    /** Map types whose JSON schema representation is an object keyed by the first type argument. */
+    /**
+     * Map interfaces whose JSON schema representation is an object keyed by the first type argument. A concrete map
+     * class is accepted by {@link #isConcreteContainer(DeclaredType)} instead.
+     */
     private static final Set<String> MAPS = Set.of("java.util.Map", "java.util.NavigableMap", "java.util.SortedMap");
+
+    private static final String COLLECTION = "java.util.Collection";
+
+    private static final String MAP = "java.util.Map";
 
     /**
      * Package prefixes owned by the platform, the runtime, or a serialization library. A type in one
@@ -759,9 +772,9 @@ final class McpToolModelValidator {
     /**
      * Returns the first type in the given type tree that has no JSON schema representation.
      *
-     * <p>Primitives, the supported scalars, enums, arrays, the supported containers and maps, and
-     * application types all have one. A platform, runtime, or serialization-library type that is not
-     * explicitly supported does not.
+     * <p>Primitives, the supported scalars, enums, arrays, the supported containers and maps, concrete
+     * collection and map classes (see {@link #isConcreteContainer(DeclaredType)}), and application types all
+     * have one. A platform, runtime, or serialization-library type that is not explicitly supported does not.
      *
      * <p>The walk descends into <em>every</em> declared type argument, not only those of the
      * hard-coded container and map families: an application generic is neither, so stopping at it
@@ -805,6 +818,7 @@ final class McpToolModelValidator {
         // not an application DTO and has no representation at all.
         if (!CONTAINERS.contains(fqn)
                 && !MAPS.contains(fqn)
+                && !isConcreteContainer(declared)
                 && PLATFORM_PREFIXES.stream().anyMatch(fqn::startsWith)) {
             return Optional.of(declared);
         }
@@ -815,6 +829,35 @@ final class McpToolModelValidator {
                 .map(argument -> firstUnrepresentable(argument, visited))
                 .flatMap(Optional::stream)
                 .findFirst();
+    }
+
+    /**
+     * Whether a declared type is a concrete collection or map class, such as {@code ArrayList<T>},
+     * {@code TreeMap<K, V>} or {@code EnumMap<K, V>}: a non-abstract class with type arguments of its own that is
+     * assignable to {@code Collection} or {@code Map}. The JSON profile binds such a type to the declared class, so it
+     * is described like the interface it implements, through its type arguments.
+     *
+     * <p>An abstract type ({@code BlockingQueue<T>}, {@code EnumSet<E>}) is excluded: whether the profile can
+     * construct one depends on the type, so only the listed interfaces are accepted. A type with no type arguments of
+     * its own ({@code Properties}) is excluded because its content type is not declared.
+     *
+     * @param declared the declared type to inspect
+     * @return {@code true} when the type is a concrete collection or map class
+     */
+    private boolean isConcreteContainer(DeclaredType declared) {
+        Element element = declared.asElement();
+        if (element.getKind() != ElementKind.CLASS
+                || element.getModifiers().contains(Modifier.ABSTRACT)
+                || declared.getTypeArguments().isEmpty()) {
+            return false;
+        }
+        TypeMirror erasure = ctx.types().erasure(declared);
+        return isAssignableToErasureOf(erasure, COLLECTION) || isAssignableToErasureOf(erasure, MAP);
+    }
+
+    private boolean isAssignableToErasureOf(TypeMirror erasure, String fqn) {
+        TypeElement target = ctx.elements().getTypeElement(fqn);
+        return target != null && ctx.types().isAssignable(erasure, ctx.types().erasure(target.asType()));
     }
 
     private Optional<TypeMirror> firstUnresolved(TypeMirror type) {
