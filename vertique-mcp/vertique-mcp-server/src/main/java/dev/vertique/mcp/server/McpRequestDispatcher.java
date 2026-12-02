@@ -1153,7 +1153,7 @@ final class McpRequestDispatcher {
                 500,
                 INTERNAL_ERROR,
                 security);
-        write(context, 500, fallback, terminal);
+        writeJsonFallback(context, fallback, terminal);
     }
 
     /**
@@ -1186,7 +1186,7 @@ final class McpRequestDispatcher {
                 500,
                 INTERNAL_ERROR,
                 security);
-        write(context, 500, fallback, terminal);
+        writeJsonFallback(context, fallback, terminal);
     }
 
     /**
@@ -2045,6 +2045,22 @@ final class McpRequestDispatcher {
                 null,
                 McpTerminalEvents.rejected(
                         context, method, toolNameFor(context, method), errorType, status, null, security));
+    }
+
+    /**
+     * Writes a bounded internal-error fallback as an HTTP {@code 500} labelled {@code application/json}.
+     * The label replaces any media type a handler set before it failed; once the response head is on the
+     * wire it can no longer change, so it is left as sent.
+     *
+     * @param context the request context
+     * @param body the bounded JSON-RPC error body
+     * @param terminal the terminal event the write publishes
+     */
+    static void writeJsonFallback(RoutingContext context, byte[] body, McpRequestTerminalEvent terminal) {
+        if (!context.response().headWritten()) {
+            context.response().putHeader("content-type", JSON_CONTENT_TYPE);
+        }
+        write(context, 500, body, terminal);
     }
 
     // Package-private (not private) so McpWritePhaseSettlementTest can drive this exact

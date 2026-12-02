@@ -435,6 +435,11 @@ response degrades to the minimal id-less generic internal-error shape instead â€
 the same capped writer â€” so a client that sent an oversized id receives a bounded response with a
 `null` id rather than its own id ever being echoed back in an oversized payload.
 
+Every reply written as one JSON body carries `Content-Type: application/json`, the internal-error
+fallbacks included: a `tools/list` whose policy decision fails, and a `tools/call` or `tools/list`
+whose policy decision throws, answer HTTP `500` with `-32603` and that header. Earlier releases sent
+these fallback replies with no `Content-Type`.
+
 ## Bounded JSON-RPC envelope codec
 
 Wire decoding is framework-owned and trusts no application mapper. A package-private
