@@ -195,6 +195,10 @@ The strategy still passes the framework's `ParamConversionResolver` (`vertique-r
   through the contract-load check with a cause-free `RestConfigurationException` naming the
   application's contract setting (or the mount path) and the reason, never the location or content.
   The load is cached rather than retried, and the framework does not fall back silently.
+- **Event-stream responses are unsupported in a validation contract.** `vertx-openapi` rejects a
+  contract that declares a `text/event-stream` response, so a mount using that contract with
+  `openapi-contract` fails at startup. The default `web-validation` strategy does not load an
+  OpenAPI contract and supports SSE routes; a document that is only generated or served is unaffected.
 - **A malformed `servers` URL fails startup.** `vertx-openapi` loads a contract whose `servers` are
   absolute, relative such as `/api`, or absent, but not one holding a URL that cannot be parsed, and
   startup fails with the reason `a servers url is not a valid URL; use a valid URL or omit servers`.
