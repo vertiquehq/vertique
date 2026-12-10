@@ -35,9 +35,9 @@ public interface OutboxQueryService {
      * order.
      *
      * <p>A listing reads each page from the live table, so an entry that changes state between two pages can
-     * appear on neither or on both. The cursor must come from a page produced for the same query; a cursor from
-     * a different filter or sort is not detected here, and an adapter that hands cursors to untrusted callers
-     * should bind them to the query.
+     * appear on neither or on both. The cursor holds only a position: the query is applied as given, so a caller
+     * pages consistently by sending the same query with each cursor. An adapter that hands cursors to clients
+     * protects them with a {@code CursorCodec}; the query and its {@code visibleTo} come from each request.
      *
      * @param query  the filters and order
      * @param cursor the page to read; {@code PageCursor.first(DEFAULT_PAGE_SIZE)} for the first page, with a page
