@@ -31,8 +31,7 @@ import java.util.UUID;
  * <p>This event carries the reconstructed identity <strong>uncollapsed</strong>. On the deferred
  * path {@code identity().actor()} is the executing service and {@code identity().subject()} is the
  * captured subject-of-record; on the resume path both come from the snapshot's own content. Callers
- * needing "whose authority is in effect" read {@code identity().subject().orElse(identity().actor())}
- * themselves rather than receiving a pre-collapsed principal.
+ * needing the subject of record can use {@code identity().effectivePrincipal()}.
  *
  * @param occurredAt     wall-clock instant when captured authority was activated; never null
  * @param correlation    correlation context for the activation; never null — activation is not

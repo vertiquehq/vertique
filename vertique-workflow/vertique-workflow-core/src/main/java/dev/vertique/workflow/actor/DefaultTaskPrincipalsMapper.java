@@ -47,7 +47,7 @@ public final class DefaultTaskPrincipalsMapper implements TaskPrincipalsMapper {
         Objects.requireNonNull(context, "context");
         SecurityIdentity identity = context.identity();
         PrincipalRef actor = identity.actor();
-        PrincipalRef principal = identity.subject().orElse(actor);
+        PrincipalRef principal = identity.effectivePrincipal();
         if (!principal.id().equals(actor.id()) || principal.type() != actor.type()) {
             // A delegated subject: the claims belong to the actor, so none of them is the subject's.
             return new TaskPrincipals(principal.id(), principal.type(), Set.of(), Set.of());

@@ -6,6 +6,7 @@ package dev.vertique.security;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -60,6 +61,7 @@ class SecurityIdentityTest {
         SecurityIdentity identity =
                 new SecurityIdentity(tppActor, Optional.of(psuSubject), Optional.of(delegation), Optional.of(client));
 
+        assertSame(psuSubject, identity.effectivePrincipal());
         assertEquals(PrincipalType.SERVICE, identity.actor().type());
         assertEquals("tpp-example", identity.actor().id());
 
@@ -72,6 +74,27 @@ class SecurityIdentityTest {
 
         assertTrue(identity.client().isPresent());
         assertEquals("tpp-example-oauth", identity.client().get().clientId());
+    }
+
+    @Test
+    @DisplayName("effectivePrincipal returns the subject even without delegation metadata")
+    void effectivePrincipalPrefersSubjectWithoutDelegation() {
+        SecurityIdentity identity = new SecurityIdentity(
+                SERVICE_PRINCIPAL, Optional.of(USER_PRINCIPAL), Optional.empty(), Optional.empty());
+
+        assertSame(USER_PRINCIPAL, identity.effectivePrincipal());
+        assertSame(SERVICE_PRINCIPAL, identity.actor());
+        assertSame(USER_PRINCIPAL, identity.subject().orElseThrow());
+    }
+
+    @Test
+    @DisplayName("effectivePrincipal returns the actor when the subject is absent")
+    void effectivePrincipalFallsBackToActor() {
+        SecurityIdentity identity = SecurityIdentity.service(SERVICE_PRINCIPAL);
+
+        assertSame(SERVICE_PRINCIPAL, identity.effectivePrincipal());
+        assertSame(SERVICE_PRINCIPAL, identity.actor());
+        assertTrue(identity.subject().isEmpty());
     }
 
     // --- null actor rejection ---
