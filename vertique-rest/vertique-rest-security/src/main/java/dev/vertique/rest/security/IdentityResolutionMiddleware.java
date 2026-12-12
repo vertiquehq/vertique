@@ -26,6 +26,7 @@ import dev.vertique.security.resolver.SecurityIdentityResolutionContext;
 import dev.vertique.security.resolver.SecurityIdentityResolver;
 import dev.vertique.security.runtime.IdentitySnapshotCapture;
 import dev.vertique.security.runtime.events.SecurityEventEmitter;
+import dev.vertique.security.scope.ScopeGrantsResolver;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.ext.auth.User;
@@ -117,6 +118,7 @@ public final class IdentityResolutionMiddleware implements Handler<RoutingContex
     private final SecurityEventEmitter emitter;
     private final SecurityRuntime securityRuntime;
     private final ContextHolder contextHolder;
+    private final Optional<ScopeGrantsResolver> scopeGrantsResolver;
     private final Optional<IdentitySnapshotCapture> identitySnapshotCapture;
     private final Optional<VertxAuthorizationImporter> authorizationImporter;
 
@@ -234,6 +236,27 @@ public final class IdentityResolutionMiddleware implements Handler<RoutingContex
             ContextHolder contextHolder,
             Optional<IdentitySnapshotCapture> identitySnapshotCapture,
             Optional<VertxAuthorizationImporter> authorizationImporter) {
+        this(
+                resolvers,
+                claimMapper,
+                emitter,
+                securityRuntime,
+                contextHolder,
+                identitySnapshotCapture,
+                authorizationImporter,
+                Optional.empty());
+    }
+
+    IdentityResolutionMiddleware(
+            Set<SecurityIdentityResolver> resolvers,
+            Optional<SecurityClaimMapper> claimMapper,
+            SecurityEventEmitter emitter,
+            SecurityRuntime securityRuntime,
+            ContextHolder contextHolder,
+            Optional<IdentitySnapshotCapture> identitySnapshotCapture,
+            Optional<VertxAuthorizationImporter> authorizationImporter,
+            Optional<ScopeGrantsResolver> scopeGrantsResolver) {
+        this.scopeGrantsResolver = Objects.requireNonNull(scopeGrantsResolver, "scopeGrantsResolver");
         Objects.requireNonNull(resolvers, "resolvers");
         Objects.requireNonNull(claimMapper, "claimMapper");
 
@@ -418,8 +441,13 @@ public final class IdentityResolutionMiddleware implements Handler<RoutingContex
             Optional<CorrelationContext> correlation,
             InvocationOrigin invocationOrigin) {
         // 7. Construct the SecurityContext and bind it into the request-scoped context.
-        AuthenticatedSecurityContext securityContext =
-                new AuthenticatedSecurityContext(identity, authentication, authorization, origin);
+        AuthenticatedSecurityContext securityContext = new AuthenticatedSecurityContext(
+                identity,
+                authentication,
+                authorization,
+                origin,
+                contextHolder,
+                REST_ORIGIN.equals(invocationOrigin) ? scopeGrantsResolver : Optional.empty());
         RequestContextLifecycle.Handle lifecycle = RequestContextLifecycle.fromRoutingContext(ctx);
         lifecycle.onClose(securityRuntime.bindCurrent(securityContext));
 

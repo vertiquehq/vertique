@@ -29,6 +29,8 @@ import dev.vertique.security.resolver.SecurityIdentityResolver;
 import dev.vertique.security.runtime.IdentitySnapshotCapture;
 import dev.vertique.security.runtime.events.SecurityEventEmitter;
 import dev.vertique.security.runtime.events.SecurityEventsModule;
+import dev.vertique.security.scope.EffectiveScopeGrants;
+import dev.vertique.security.scope.ScopeGrantsResolver;
 import io.vertx.ext.auth.authorization.AuthorizationProvider;
 import jakarta.inject.Singleton;
 import java.util.Optional;
@@ -84,6 +86,10 @@ import java.util.Set;
  */
 @Module(includes = {SecurityEventsModule.class, ResilienceModule.class})
 public abstract class AuthModule {
+
+    @BindsOptionalOf
+    @EffectiveScopeGrants
+    abstract ScopeGrantsResolver scopeGrantsResolver();
 
     /**
      * Multibinding set for {@link AuthorizationProvider}.
@@ -233,6 +239,7 @@ public abstract class AuthModule {
      * @param authorizer                 the optional action authorizer
      * @param authorizationGateConfig    the optional operator-configured gate deadline
      * @param resilience                 the application's resilience runtime
+     * @param scopeGrantsResolver the optional resolver for live REST requests
      * @return the single identity-pipeline assembly point
      */
     @Provides
@@ -250,7 +257,8 @@ public abstract class AuthModule {
             Set<AuthorizationProvider> authorizationProviders,
             Optional<dev.vertique.security.authz.Authorizer> authorizer,
             Optional<AuthorizationGateConfig> authorizationGateConfig,
-            Resilience resilience) {
+            Resilience resilience,
+            @EffectiveScopeGrants Optional<ScopeGrantsResolver> scopeGrantsResolver) {
         return new IdentityPipelineFactory(
                 identityResolvers,
                 claimMapper,
@@ -264,7 +272,8 @@ public abstract class AuthModule {
                 authorizationProviders,
                 authorizer,
                 authorizationGateConfig,
-                resilience);
+                resilience,
+                scopeGrantsResolver);
     }
 
     /**

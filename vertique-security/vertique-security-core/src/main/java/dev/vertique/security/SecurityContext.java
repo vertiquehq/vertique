@@ -6,6 +6,8 @@ package dev.vertique.security;
 import dev.vertique.core.context.ContextValue;
 import dev.vertique.security.authz.AuthorizationClaims;
 import dev.vertique.security.origin.RequestOrigin;
+import dev.vertique.security.scope.ScopeGrants;
+import io.vertx.core.Future;
 import java.util.Optional;
 
 /**
@@ -63,6 +65,17 @@ public interface SecurityContext extends ContextValue {
      * @return the authorization claims; never {@code null}
      */
     AuthorizationClaims authorization();
+
+    /**
+     * Resolves the scopes visible to this caller after the operation has been authorized.
+     * Live REST requests share the first lookup, including a pending or failed result.
+     * The selected scope is read on first access. Grants are never part of a snapshot.
+     *
+     * @return the request's grants, or a failed future when no live resolver is available
+     */
+    default Future<ScopeGrants> scopeGrants() {
+        return Future.failedFuture(new IllegalStateException("Scope resolution unavailable"));
+    }
 
     /**
      * Returns the network-envelope snapshot captured before authentication ran, or

@@ -986,8 +986,11 @@ Value-type construction violations (bad action grammar, blank required component
 ## Caller scope grants
 
 Use `dev.vertique.security.scope` for live administrative requests. Authorize the operation first.
-Capture the original security context and the optional bound scope in a `ScopeGrantsRequest`. Inject
-`@EffectiveScopeGrants ScopeGrantsResolver` and resolve once per request. Never take grants from a cursor.
+In a REST handler, call `caller.scopeGrants()` on the injected `SecurityContext` after validating the
+request. The first call supplies the live context and optional bound scope to the configured resolver.
+Subsequent calls on that context share its future, including a pending lookup or failure. Standalone
+and reconstructed contexts without live resolution return a failed future. Snapshots carry no grants.
+Never take grants from a cursor.
 An absent selection stays empty. A selected partition confers no permission.
 
 Return native Vert.x futures directly. A resolver or authorizer that calls an external asynchronous library must

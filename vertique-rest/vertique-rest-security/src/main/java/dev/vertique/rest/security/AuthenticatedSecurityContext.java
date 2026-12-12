@@ -3,16 +3,22 @@
 
 package dev.vertique.rest.security;
 
+import dev.vertique.core.context.ContextHolder;
+import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.security.AuthenticationState;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityIdentity;
 import dev.vertique.security.authz.AuthorizationClaims;
 import dev.vertique.security.origin.RequestOrigin;
+import dev.vertique.security.scope.ScopeGrants;
+import dev.vertique.security.scope.ScopeGrantsRequest;
+import dev.vertique.security.scope.ScopeGrantsResolver;
+import io.vertx.core.Future;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Immutable {@link SecurityContext} implementation created by
+ * Request-local {@link SecurityContext} implementation created by
  * {@link IdentityResolutionMiddleware} after resolving identity from accumulated
  * {@link dev.vertique.security.AuthenticationEvidence}.
  *
@@ -33,21 +39,71 @@ import java.util.Optional;
  * @param authorization  the authorization claims; must not be {@code null}
  * @param origin         the optional pre-auth network origin; must not be {@code null} as
  *                       an {@code Optional}
+ * @param lookup optional live request lookup, excluded from identity snapshots
  */
 record AuthenticatedSecurityContext(
         SecurityIdentity identity,
         AuthenticationState authentication,
         AuthorizationClaims authorization,
-        Optional<RequestOrigin> origin)
+        Optional<RequestOrigin> origin,
+        Optional<Lookup> lookup)
         implements SecurityContext {
 
+    AuthenticatedSecurityContext(
+            SecurityIdentity identity,
+            AuthenticationState authentication,
+            AuthorizationClaims authorization,
+            Optional<RequestOrigin> origin) {
+        this(identity, authentication, authorization, origin, Optional.empty());
+    }
+
+    AuthenticatedSecurityContext(
+            SecurityIdentity identity,
+            AuthenticationState authentication,
+            AuthorizationClaims authorization,
+            Optional<RequestOrigin> origin,
+            ContextHolder holder,
+            Optional<ScopeGrantsResolver> resolver) {
+        this(identity, authentication, authorization, origin, resolver.map(r -> new Lookup(holder, r)));
+    }
+
     /**
-     * Compact constructor — validates that all four fields are non-null.
+     * Validates the request facts and optional lookup.
      */
     AuthenticatedSecurityContext {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(authentication, "authentication");
         Objects.requireNonNull(authorization, "authorization");
         Objects.requireNonNull(origin, "origin");
+        Objects.requireNonNull(lookup, "lookup");
+    }
+
+    @Override
+    public Future<ScopeGrants> scopeGrants() {
+        return lookup.isPresent() ? lookup.get().resolve(this) : SecurityContext.super.scopeGrants();
+    }
+
+    private static final class Lookup {
+        private final ContextHolder holder;
+        private final ScopeGrantsResolver resolver;
+        private Future<ScopeGrants> result;
+
+        Lookup(ContextHolder holder, ScopeGrantsResolver resolver) {
+            this.holder = holder;
+            this.resolver = resolver;
+        }
+
+        synchronized Future<ScopeGrants> resolve(SecurityContext caller) {
+            if (result == null) {
+                try {
+                    var scope = holder.current(ScopeContext.class).map(ScopeContext::scopeKey);
+                    result = resolver.resolve(new ScopeGrantsRequest(caller, scope))
+                            .map(grants -> Objects.requireNonNull(grants));
+                } catch (Throwable failure) {
+                    result = Future.failedFuture(failure);
+                }
+            }
+            return result;
+        }
     }
 }

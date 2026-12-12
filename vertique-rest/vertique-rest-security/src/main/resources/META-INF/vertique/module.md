@@ -445,6 +445,18 @@ text. When the `Resilience` runtime has closed at application shutdown, a gate t
 is treated the same way at once. See [Configuration](#configuration) for the operator key and
 default.
 
+### Lazy caller scope grants
+
+After checking the operation and validating inputs, use `caller.scopeGrants()` on the live REST
+`SecurityContext`. The first call reads the current `ScopeContext`, if present, and invokes the
+resolver with the original caller. All readers on that request share the same outcome, including
+failure. Authentication and snapshot capture perform no scope lookup.
+
+`AuthModule` accepts the optional qualified resolver supplied by `SecurityAuthzModule` or
+`ScopeGrantsModule`. With neither binding, the application still starts and the accessor returns
+a failed future. The same applies to non-REST channels and manually assembled contexts without
+a resolver. A scope grant never substitutes for the operation's action check.
+
 ### `IdentityPipelineFactory`
 
 The single assembly point for the identity pipeline: it holds every security collaborator once and
