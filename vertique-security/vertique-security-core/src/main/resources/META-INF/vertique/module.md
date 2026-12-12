@@ -105,6 +105,9 @@ public record SecurityIdentity(
     Optional<ClientRef> client)
 ```
 
+Use `identity.effectivePrincipal()` for the represented subject, falling back to the actor when
+`subject()` is empty. The accessor leaves both fields intact. Use `actor()` for actor authorities.
+
 Typed factory methods, each rejecting a mismatched actor type with `IllegalArgumentException`:
 
 | Factory | Actor type enforced |
@@ -505,7 +508,7 @@ public record CapturedAuthorityActivatedEvent(
 public enum Mode { RESUME, DEFERRED }
 ```
 
-- **`identity`** — the whole reconstructed `SecurityIdentity`. On the deferred path `actor()` is the executing service, `subject()` is the captured subject-of-record, and `delegation()` carries the framework-mediated `DEFERRED_EXECUTION_KIND`; on the resume path actor and subject both come from the snapshot's own content. A consumer needing "whose authority is in effect" collapses it itself with `identity().subject().orElse(identity().actor())`.
+- **`identity`** — the whole reconstructed `SecurityIdentity`. On the deferred path `actor()` is the executing service, `subject()` is the captured subject-of-record, and `delegation()` carries the framework-mediated `DEFERRED_EXECUTION_KIND`; on the resume path actor and subject both come from the snapshot's own content. Use `identity().effectivePrincipal()` for the subject of record.
 - **`authentication`** — the reconstructed `AuthenticationState`. Its `primaryMethod()` is the *original captured* method, never a reconstruction marker; the `CAPTURED-RESUME` / `CAPTURED-DEFERRED` marker lives in `safeAttributes()` under `identity.reconstructed.mode`. It is **credential-free by construction** — `evidence()` is always empty and `tokens()` always `Optional.empty()`, because an `IdentitySnapshot` carries no evidence or token component. Observers are arbitrary application code; a `CapturedAuthorityReconstruction` implementation hand-wired outside `CapturedAuthorityReconstructionModule` is solely responsible for upholding that projection.
 - **`authorization`** — the captured authority actually put into effect: the frozen claim set installed as the reconstructed context's *current* `authorization()`. Without it a record could state that a privileged activation occurred and for whom, but not which privileges it granted.
 - **`mode`** — the typed activation entry point, validated non-null by the compact constructor. Prefer it over the `safeAttributes` marker: `AuthenticationState` copies that map without validating any key, so only the typed component is an enforceable invariant.
@@ -986,6 +989,11 @@ Use `dev.vertique.security.scope` for live administrative requests. Authorize th
 Capture the original security context and the optional bound scope in a `ScopeGrantsRequest`. Inject
 `@EffectiveScopeGrants ScopeGrantsResolver` and resolve once per request. Never take grants from a cursor.
 An absent selection stays empty. A selected partition confers no permission.
+
+Return native Vert.x futures directly. A resolver or authorizer that calls an external asynchronous library must
+resume on the calling Vert.x context on success and failure. For example, capture the context before
+starting the lookup and use `Future.fromCompletionStage(stage, context)` at that boundary. This keeps
+the request identity available to downstream commands.
 
 `ScopeGrants.all()` accepts every valid key. `ScopeGrants.of(Set.of("acme"))` snapshots exact keys.
 `ScopeGrants.none()` grants nothing. A literal `*` has no special meaning. Invalid elements or lookup

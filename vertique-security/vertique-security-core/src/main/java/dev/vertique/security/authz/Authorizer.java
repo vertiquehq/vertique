@@ -19,7 +19,8 @@ import io.vertx.core.Future;
  * <p>The framework default ({@code DefaultAuthorizer}) is a synchronous in-memory function of the
  * actor's roles and the requested action; it always returns an already-completed future.
  * Implementations that consult an asynchronous backend may complete the future later, but must still
- * report failures as a fail-closed deny rather than a failed future.
+ * report failures as a fail-closed deny rather than a failed future. When called on a Vert.x context,
+ * an adapter to an external backend must deliver the decision on that same context.
  */
 public interface Authorizer {
 

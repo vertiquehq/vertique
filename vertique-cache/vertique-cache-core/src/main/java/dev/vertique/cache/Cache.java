@@ -295,7 +295,7 @@ public final class Cache<K, V> {
     private String frameIdentity(SecurityIdentity current) {
         return switch (identity) {
             case ACTOR -> "i2:P" + frame(current.actor());
-            case EFFECTIVE_PRINCIPAL -> "i2:P" + frame(current.subject().orElse(current.actor()));
+            case EFFECTIVE_PRINCIPAL -> "i2:P" + frame(current.effectivePrincipal());
             case ACTOR_AND_SUBJECT ->
                 current.subject()
                         .map(subject -> "i2:S" + frame(current.actor()) + "1" + frame(subject))

@@ -140,8 +140,7 @@ public final class RateLimitAdapterSupport {
             RateLimitSubject subject, SecurityIdentity identity, Optional<RequestOrigin> origin) {
         return switch (subject) {
             case ACTOR -> principalComponents(subject, identity.actor());
-            case EFFECTIVE_PRINCIPAL ->
-                principalComponents(subject, identity.subject().orElse(identity.actor()));
+            case EFFECTIVE_PRINCIPAL -> principalComponents(subject, identity.effectivePrincipal());
             case CLIENT -> {
                 ClientRef client = identity.client()
                         .orElseThrow(() -> new RateLimitRequestException(RateLimitRequestFailure.SUBJECT_UNRESOLVABLE));

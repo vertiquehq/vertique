@@ -55,6 +55,16 @@ public record SecurityIdentity(
         Objects.requireNonNull(client, "client");
     }
 
+    /**
+     * Returns the represented subject when present, otherwise the authenticated actor.
+     * Use {@link #actor()} when checking the actor's own authorities.
+     *
+     * @return the effective principal, never null
+     */
+    public PrincipalRef effectivePrincipal() {
+        return subject.orElse(actor);
+    }
+
     // --- factory methods ---
 
     /**

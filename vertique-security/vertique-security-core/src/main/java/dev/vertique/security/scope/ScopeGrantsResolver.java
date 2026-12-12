@@ -8,7 +8,11 @@ import io.vertx.core.Future;
 /**
  * Resolves scope membership once per live administration request after the operation is authorized.
  * An application binding replaces the default entirely. Bound external lookups and report unavailability
- * with a failed future. Never use a failed lookup as permission to access all scopes.
+ * with a failed future.
+ *
+ * <p>Complete on the calling Vert.x context. When adapting an external asynchronous API, arrange
+ * for both success and failure to return to that context before handing control back to the caller.
+ * Never use a failed lookup as permission to access all scopes.
  */
 @FunctionalInterface
 public interface ScopeGrantsResolver {
