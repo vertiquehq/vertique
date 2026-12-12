@@ -979,3 +979,16 @@ Value-type construction violations (bad action grammar, blank required component
 - `io.vertx:vertx-core` — `Future` (SPI method return types)
 - `com.fasterxml.jackson.core:jackson-databind` — polymorphic `VerificationSource` serialization, plus the `jsr310` datatype module for `Instant` components on the event and snapshot records (the `jdk8` datatype module is a test-scope dependency only)
 - `jakarta.annotation:jakarta.annotation-api` — the `@PermitAll`, `@DenyAll` and `@RolesAllowed` annotations that `AccessPolicy` interfaces carry
+
+## Caller scope grants
+
+Use `dev.vertique.security.scope` for live administrative requests. Authorize the operation first.
+Capture the original security context and the optional bound scope in a `ScopeGrantsRequest`. Inject
+`@EffectiveScopeGrants ScopeGrantsResolver` and resolve once per request. Never take grants from a cursor.
+An absent selection stays empty. A selected partition confers no permission.
+
+`ScopeGrants.all()` accepts every valid key. `ScopeGrants.of(Set.of("acme"))` snapshots exact keys.
+`ScopeGrants.none()` grants nothing. A literal `*` has no special meaning. Invalid elements or lookup
+keys throw `IllegalArgumentException`. A failed lookup must stop the operation.
+
+An entitlement is a thing a user has, such as a license. Entitlements do not grant partitions by default.

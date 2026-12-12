@@ -609,3 +609,17 @@ static ServiceIdentityResolver serviceIdentityResolver() {
 - `com.fasterxml.jackson.datatype:jackson-datatype-jdk8` and `jackson-datatype-jsr310` — the canonical JSON mapper inside `IdentitySnapshotCodec`
 - `org.slf4j:slf4j-api` — WARN/ERROR logging from the emitter and the authorization decorators
 - `dev.vertique:vertique-config-core` — test scope only; not a production dependency
+
+## Resolve administrative scope access
+
+`SecurityAuthzModule` includes `ScopeGrantsModule`. With a custom authorizer and registry include
+`ScopeGrantsModule` directly and collect its action contributor. It registers `security.scope.accessall`
+once. This action grants reach across partitions only. It never grants any operation.
+
+The default resolver skips anonymous actors and returns no scopes for them. For authenticated actors
+it checks the final authorizer decision on the original request, including delegation constraints.
+A permit grants all scopes. Ordinary denial grants only `default` without mappings. A service acting
+for a user retains the service's grants. Subject claims add nothing. Engine failures fail resolution.
+
+To replace this policy bind an unqualified `ScopeGrantsResolver` and inject the qualified resolver
+in consumers. Bound external lookups at the provider. A pending result keeps the request waiting.

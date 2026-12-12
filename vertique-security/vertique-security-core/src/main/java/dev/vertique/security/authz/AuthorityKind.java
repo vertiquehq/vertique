@@ -14,7 +14,7 @@ package dev.vertique.security.authz;
  *   <li>{@link #GROUP} — organizational or directory group membership</li>
  *   <li>{@link #SCOPE} — OAuth 2.0 delegated-access scope (e.g., {@code "read"}, {@code "write"})</li>
  *   <li>{@link #PERMISSION} — fine-grained action right (e.g., {@code "orders:create"})</li>
- *   <li>{@link #ENTITLEMENT} — product/feature entitlement from a licensing or subscription service</li>
+ *   <li>{@link #ENTITLEMENT} — thing the user has, such as a license or application entitlement</li>
  *   <li>{@link #CLAIM} — raw token claim that does not fit a more specific category</li>
  * </ul>
  */
@@ -32,7 +32,7 @@ public enum AuthorityKind {
     /** Fine-grained action permission (e.g., {@code "orders:create"}, {@code "items:read"}). */
     PERMISSION,
 
-    /** Product or feature entitlement from a licensing or subscription system. */
+    /** A thing the user has (SCIM RFC 7643 and RFC 9068), such as a license. */
     ENTITLEMENT,
 
     /** Raw token or identity claim that does not fit a more specific category. */
