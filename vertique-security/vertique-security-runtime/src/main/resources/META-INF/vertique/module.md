@@ -621,8 +621,10 @@ it checks the final authorizer decision on the original request, including deleg
 A permit grants all scopes. Ordinary denial grants only `default` without mappings. A service acting
 for a user retains the service's grants. Subject claims add nothing. Engine failures fail resolution.
 
-To replace this policy bind an unqualified `ScopeGrantsResolver` and inject the qualified resolver
-in consumers. Bound external lookups at the provider. A pending result keeps the request waiting.
+To replace this policy bind an unqualified `ScopeGrantsResolver`. The REST identity pipeline uses
+the qualified resolver when a handler first calls `SecurityContext.scopeGrants()`. A resolver must
+use the inputs on its request directly. Calling `scopeGrants()` from the resolver would recurse.
+Bound external lookups at the provider. A pending result keeps the request waiting.
 
 Optional `ScopeGrantMappings` add valid actor keys to `default` on ordinary denial. Each rule selects
 one authority kind and strips a literal prefix once, or explicitly accepts the whole value. The

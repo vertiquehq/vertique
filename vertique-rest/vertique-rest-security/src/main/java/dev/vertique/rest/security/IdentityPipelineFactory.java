@@ -11,6 +11,7 @@ import dev.vertique.security.authz.Authorizer;
 import dev.vertique.security.resolver.SecurityIdentityResolver;
 import dev.vertique.security.runtime.IdentitySnapshotCapture;
 import dev.vertique.security.runtime.events.SecurityEventEmitter;
+import dev.vertique.security.scope.ScopeGrantsResolver;
 import io.vertx.core.Handler;
 import io.vertx.ext.auth.authorization.AuthorizationProvider;
 import io.vertx.ext.web.RoutingContext;
@@ -49,6 +50,7 @@ public final class IdentityPipelineFactory {
     private final SecurityEventEmitter emitter;
     private final SecurityRuntime securityRuntime;
     private final ContextHolder contextHolder;
+    private final Optional<ScopeGrantsResolver> scopeGrantsResolver;
     private final Optional<IdentitySnapshotCapture> identitySnapshotCapture;
     private final Optional<VertxAuthorizationImporter> authorizationImporter;
     private final Optional<AuthorizationDecisionPoint> authorizationDecisionPoint;
@@ -120,6 +122,39 @@ public final class IdentityPipelineFactory {
             Optional<Authorizer> authorizer,
             Optional<AuthorizationGateConfig> authorizationGateConfig,
             Resilience resilience) {
+        this(
+                identityResolvers,
+                claimMapper,
+                emitter,
+                securityRuntime,
+                contextHolder,
+                identitySnapshotCapture,
+                authorizationImporter,
+                authorizationDecisionPoint,
+                authorizationPolicy,
+                authorizationProviders,
+                authorizer,
+                authorizationGateConfig,
+                resilience,
+                Optional.empty());
+    }
+
+    IdentityPipelineFactory(
+            Set<SecurityIdentityResolver> identityResolvers,
+            Optional<SecurityClaimMapper> claimMapper,
+            SecurityEventEmitter emitter,
+            SecurityRuntime securityRuntime,
+            ContextHolder contextHolder,
+            Optional<IdentitySnapshotCapture> identitySnapshotCapture,
+            Optional<VertxAuthorizationImporter> authorizationImporter,
+            Optional<AuthorizationDecisionPoint> authorizationDecisionPoint,
+            Optional<AuthorizationPolicy> authorizationPolicy,
+            Set<AuthorizationProvider> authorizationProviders,
+            Optional<Authorizer> authorizer,
+            Optional<AuthorizationGateConfig> authorizationGateConfig,
+            Resilience resilience,
+            Optional<ScopeGrantsResolver> scopeGrantsResolver) {
+        this.scopeGrantsResolver = Objects.requireNonNull(scopeGrantsResolver, "scopeGrantsResolver");
         this.identityResolvers = Objects.requireNonNull(identityResolvers, "identityResolvers");
         this.claimMapper = Objects.requireNonNull(claimMapper, "claimMapper");
         this.emitter = Objects.requireNonNull(emitter, "emitter");
@@ -236,6 +271,7 @@ public final class IdentityPipelineFactory {
                         // A transport that does not capture at ingress is assembled with no capture
                         // seam at all, not with a capture it declines to invoke.
                         capture ? identitySnapshotCapture : Optional.<IdentitySnapshotCapture>empty(),
-                        authorizationImporter));
+                        authorizationImporter,
+                        scopeGrantsResolver));
     }
 }
