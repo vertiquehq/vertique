@@ -21,6 +21,7 @@ import dev.vertique.inboxoutbox.query.OutboxQuery;
 import dev.vertique.inboxoutbox.query.OutboxQueryConfig;
 import dev.vertique.inboxoutbox.query.OutboxQueryService;
 import dev.vertique.inboxoutbox.query.OutboxSort;
+import dev.vertique.security.scope.ScopeGrants;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.Pool;
@@ -164,13 +165,9 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
             filter(sql, params, " AND updated_at < $", toOffset(query.updatedBefore()));
         }
 
-        if (query.visibleTo() != null) {
-            if (query.visibleTo().canMatchEntries()) {
-                filter(
-                        sql,
-                        params,
-                        " AND scope_key = ANY($",
-                        query.visibleTo().scopeKeys().toArray(String[]::new));
+        if (query.visibleTo() instanceof ScopeGrants.Only only) {
+            if (!only.scopeKeys().isEmpty()) {
+                filter(sql, params, " AND scope_key = ANY($", only.scopeKeys().toArray(String[]::new));
                 sql.append(')');
             } else {
                 sql.append(" AND FALSE");

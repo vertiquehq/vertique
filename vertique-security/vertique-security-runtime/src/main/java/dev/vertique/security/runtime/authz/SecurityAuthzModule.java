@@ -85,7 +85,7 @@ import java.util.stream.Collectors;
  * <p>Include this module in any Dagger {@code @Component} that wires the authorization engine.
  * Applications that use {@code JwtAuthModule} must also include this module explicitly.
  */
-@Module(includes = ResilienceModule.class)
+@Module(includes = {ResilienceModule.class, ScopeGrantsModule.class})
 public abstract class SecurityAuthzModule {
 
     // --- multibinding declarations ---

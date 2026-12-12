@@ -22,7 +22,6 @@ import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxEntryState;
 import dev.vertique.inboxoutbox.exception.InboxOutboxPersistenceException;
-import dev.vertique.inboxoutbox.query.OutboxCallerScopes;
 import dev.vertique.inboxoutbox.query.OutboxEntryDetail;
 import dev.vertique.inboxoutbox.query.OutboxEntryPayload;
 import dev.vertique.inboxoutbox.query.OutboxEntrySummary;
@@ -30,6 +29,7 @@ import dev.vertique.inboxoutbox.query.OutboxPayloadTooLargeException;
 import dev.vertique.inboxoutbox.query.OutboxQuery;
 import dev.vertique.inboxoutbox.query.OutboxQueryConfig;
 import dev.vertique.inboxoutbox.query.OutboxSort;
+import dev.vertique.security.scope.ScopeGrants;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import java.nio.charset.StandardCharsets;
@@ -38,9 +38,12 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -119,6 +122,74 @@ class PgOutboxQueryServiceIT {
         return OutboxQuery.builder().states(java.util.Set.of(OutboxEntryState.DEAD_LETTER));
     }
 
+    @Test
+    @DisplayName(
+            "Empty grants return nothing, while all and omitted grants preserve order and state without a scope bind")
+    void explicitAndOmittedVisibility() throws Exception {
+        long acme = fixture.seed().scopeKey("acme").insert();
+        fixture.seed().scopeKey("acme").state("PENDING").insert();
+        long beta = fixture.seed().scopeKey("beta").insert();
+        var query = deadLetters().sort(OutboxSort.CREATED_AT_ASC).build();
+
+        assertEquals(
+                List.of(),
+                listIds(query.toBuilder().visibleTo(ScopeGrants.none()).build()));
+        for (var unrestricted :
+                List.of(query.toBuilder().visibleTo(ScopeGrants.all()).build(), query)) {
+            var statement = assertRecordedListing(unrestricted, List.of(acme, beta));
+            String sql = statement.sql().toLowerCase(Locale.ROOT);
+            int where = sql.indexOf(" where ");
+            assertTrue(where > 0, sql);
+            assertFalse(sql.substring(where).contains("scope_key"), sql);
+            assertEquals(0, statement.bindings().getFirst().size());
+        }
+    }
+
+    @Test
+    @DisplayName("One and one thousand keys use the same prepared statement and one text array")
+    void oneScopeArray() throws Exception {
+        long acme = fixture.seed().scopeKey("acme").insert();
+        fixture.seed().scopeKey("excluded").insert();
+        long last = fixture.seed().scopeKey("scope-999").insert();
+        var query = deadLetters().sort(OutboxSort.CREATED_AT_ASC).build();
+        var single = Set.of("acme");
+        var thousand = new HashSet<>(single);
+        for (int i = 1; i < 1000; i++) {
+            thousand.add("scope-" + i);
+        }
+
+        var one = assertRecordedListing(
+                query.toBuilder().visibleTo(ScopeGrants.of(single)).build(), List.of(acme));
+        var many = assertRecordedListing(
+                query.toBuilder().visibleTo(ScopeGrants.of(thousand)).build(), List.of(acme, last));
+
+        assertEquals(one.sql(), many.sql());
+        assertScopeArray(one, single);
+        assertScopeArray(many, thousand);
+    }
+
+    private static RecordingPool.Statement assertRecordedListing(OutboxQuery query, List<Long> expected)
+            throws Exception {
+        recording.clear();
+        assertEquals(expected, idsOf(await(recordedService.list(query, ALL))));
+        assertEquals(1, recording.statements().size());
+        var statement = recording.statements().getFirst();
+        assertEquals(1, statement.bindings().size());
+        return statement;
+    }
+
+    private static void assertScopeArray(RecordingPool.Statement statement, Set<String> expected) {
+        String sql = statement.sql().toLowerCase(Locale.ROOT);
+        int where = sql.indexOf(" where ");
+        int order = sql.indexOf(" order by ");
+        assertTrue(where > 0 && order > where, sql);
+        assertTrue(sql.substring(where, order).contains("scope_key"), sql);
+        var parameters = statement.bindings().getFirst();
+        assertEquals(1, parameters.size());
+        var keys = assertInstanceOf(String[].class, parameters.getValue(0));
+        assertEquals(expected, Set.of(keys));
+    }
+
     // --- Listing: states ---
 
     @Nested
@@ -134,29 +205,10 @@ class PgOutboxQueryServiceIT {
             long standard = fixture.seed().scopeKey("default").insert();
 
             List<Long> ids = listIds(deadLetters()
-                    .visibleTo(OutboxCallerScopes.ofUser(java.util.Set.of("scope-a", "scope-b", "default")))
+                    .visibleTo(ScopeGrants.of(Set.of("scope-a", "scope-b", "default")))
                     .build());
 
             assertEquals(java.util.Set.of(a, b, standard), new java.util.HashSet<>(ids));
-        }
-
-        @Test
-        @DisplayName("scopes that cannot match an entry list nothing, and no scope restriction lists everything")
-        void emptyAndAbsent() throws Exception {
-            long a = fixture.seed().scopeKey("scope-a").insert();
-
-            assertEquals(
-                    List.of(),
-                    listIds(deadLetters()
-                            .visibleTo(OutboxCallerScopes.ofUser(java.util.Set.of()))
-                            .build()));
-            assertEquals(
-                    List.of(),
-                    listIds(deadLetters()
-                            .visibleTo(new OutboxCallerScopes(
-                                    dev.vertique.security.PrincipalType.SERVICE, java.util.Set.of("scope-a")))
-                            .build()));
-            assertEquals(List.of(a), listIds(deadLetters().build()));
         }
 
         @Test
@@ -168,7 +220,7 @@ class PgOutboxQueryServiceIT {
             fixture.seed().scopeKey("scope-a").destination("y").insert();
             OutboxQuery query = deadLetters()
                     .destination("x")
-                    .visibleTo(OutboxCallerScopes.ofUser(java.util.Set.of("scope-a")))
+                    .visibleTo(ScopeGrants.of(Set.of("scope-a")))
                     .sort(OutboxSort.CREATED_AT_ASC)
                     .build();
 

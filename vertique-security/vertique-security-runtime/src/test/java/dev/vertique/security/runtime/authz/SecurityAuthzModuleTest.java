@@ -22,7 +22,6 @@ import dev.vertique.security.PrincipalRef;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityIdentity;
-import dev.vertique.security.authz.ActionDefinition;
 import dev.vertique.security.authz.ActionPattern;
 import dev.vertique.security.authz.ActionRef;
 import dev.vertique.security.authz.ActionRegistry;
@@ -139,13 +138,17 @@ class SecurityAuthzModuleTest {
     }
 
     @Test
-    @DisplayName("ActionRegistry contains exactly the two built-in actions when no external contributors")
-    void builtinContributor_exactlyTwoActions() {
+    @DisplayName("ActionRegistry registers the cross-scope action exactly once alongside built-in actions")
+    void scopeAccessRegisteredOnce() {
         TestComponent component = DaggerSecurityAuthzModuleTest_TestComponent.create();
         ActionRegistry registry = component.actionRegistry();
 
-        Collection<ActionDefinition> actions = registry.actions();
-        assertTrue(actions.size() >= 2, "ActionRegistry must contain at least 2 built-in actions");
+        assertTrue(registry.actions().size() >= 2, "ActionRegistry must contain at least 2 built-in actions");
+        assertEquals(
+                1,
+                registry.actions().stream()
+                        .filter(action -> action.ref().value().equals("security.scope.accessall"))
+                        .count());
     }
 
     // --- startup ordering: registry built before authorizer ---

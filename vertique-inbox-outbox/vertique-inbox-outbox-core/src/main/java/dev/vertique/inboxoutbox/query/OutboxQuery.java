@@ -6,6 +6,7 @@ package dev.vertique.inboxoutbox.query;
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxEntryState;
+import dev.vertique.security.scope.ScopeGrants;
 import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.util.Arrays;
@@ -39,10 +40,8 @@ import lombok.Builder;
  * @param updatedFrom     only entries last changed at or after this instant, or {@code null}
  * @param updatedBefore   only entries last changed before this instant, or {@code null}
  * @param sort            the order; {@code null} reads as {@link OutboxSort#UPDATED_AT_DESC}
- * @param visibleTo       only entries whose scope key is one of these scopes, or {@code null} for every scope.
- *                        Scopes that cannot match an entry (any principal type but {@code USER}, or no scope key)
- *                        match no entry; they never mean "no scope restriction". Build them from the authenticated
- *                        security context, never from request input
+ * @param visibleTo       resolved grants for listing. Empty grants match nothing. Explicit all or an omitted
+ *                        restriction matches every scope. Never derive grants from request parameters.
  */
 @Builder(toBuilder = true)
 public record OutboxQuery(
@@ -57,7 +56,7 @@ public record OutboxQuery(
         @Nullable Instant updatedFrom,
         @Nullable Instant updatedBefore,
         @Nullable OutboxSort sort,
-        @Nullable OutboxCallerScopes visibleTo) {
+        @Nullable ScopeGrants visibleTo) {
 
     /** Longest accepted text filter, in characters; the width of the stored columns. */
     public static final int MAX_TEXT_LENGTH = 255;

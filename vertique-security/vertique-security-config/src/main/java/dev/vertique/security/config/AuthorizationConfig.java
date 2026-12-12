@@ -17,13 +17,14 @@ import java.util.Objects;
  * <p>Deserialized from the {@code "authorization"} section of the application config via
  * {@link dev.vertique.core.config.ConfigParser} in {@link AuthzConfigModule}.
  *
- * <p>The two key sections are:
+ * <p>The configuration sections are:
  * <ul>
  *   <li>{@code rolePolicies} — a map from role name to the list of policy names that role grants.
  *       This is a true user-defined dictionary (R9 compliant): the keys are operator-defined role
  *       names and the values are open lists of policy identifiers.</li>
  *   <li>{@code policies} — the list of {@link PolicyDefinitionConfig}s that define what each
  *       named policy allows.</li>
+ *   <li>{@code scopeGrants} — optional mappings for live scope resolution.</li>
  * </ul>
  *
  * <p>When the section is absent the config defaults to no role mappings and no inline policies
@@ -34,17 +35,29 @@ import java.util.Objects;
  *     {@code null}; defaults to an empty map when absent in config
  * @param policies     the inline policy definitions; never {@code null}; defaults to an empty list
  *     when absent in config
+ * @param scopeGrants optional scope mappings, null when absent
  */
-public record AuthorizationConfig(Map<String, List<String>> rolePolicies, List<PolicyDefinitionConfig> policies) {
+public record AuthorizationConfig(
+        Map<String, List<String>> rolePolicies,
+        List<PolicyDefinitionConfig> policies,
+        @Nullable ScopeGrantsConfig scopeGrants) {
 
     /**
-     * Compact constructor: defensively copies both collections.
+     * Creates a configuration without scope mappings.
+     * @param rolePolicies role to policy names
+     * @param policies inline policies
      *
      * @throws NullPointerException if {@code rolePolicies} or {@code policies} is {@code null}
      */
+    public AuthorizationConfig(Map<String, List<String>> rolePolicies, List<PolicyDefinitionConfig> policies) {
+        this(Objects.requireNonNull(rolePolicies, "rolePolicies"), Objects.requireNonNull(policies, "policies"), null);
+    }
+
+    /** Defaults missing JSON collections before taking defensive copies. */
+    @JsonCreator
     public AuthorizationConfig {
-        Objects.requireNonNull(rolePolicies, "rolePolicies");
-        Objects.requireNonNull(policies, "policies");
+        rolePolicies = rolePolicies == null ? Map.of() : rolePolicies;
+        policies = policies == null ? List.of() : policies;
         // Deep-copy the map so each value list is also immutable.
         Map<String, List<String>> copy = new HashMap<>();
         for (Map.Entry<String, List<String>> entry : rolePolicies.entrySet()) {
@@ -61,12 +74,10 @@ public record AuthorizationConfig(Map<String, List<String>> rolePolicies, List<P
      * @param policies     the inline policies; defaults to empty when {@code null}
      * @return the deserialized authorization config
      */
-    @JsonCreator
     public static AuthorizationConfig fromJson(
             @JsonProperty("rolePolicies") @Nullable Map<String, List<String>> rolePolicies,
             @JsonProperty("policies") @Nullable List<PolicyDefinitionConfig> policies) {
-        return new AuthorizationConfig(
-                rolePolicies != null ? rolePolicies : Map.of(), policies != null ? policies : List.of());
+        return new AuthorizationConfig(rolePolicies, policies, null);
     }
 
     /**

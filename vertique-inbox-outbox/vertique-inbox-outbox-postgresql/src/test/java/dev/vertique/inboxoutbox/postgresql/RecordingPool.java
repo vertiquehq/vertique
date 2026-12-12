@@ -20,8 +20,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 final class RecordingPool {
 
-    /** One prepared statement and the rows the database returned for it, per execution. */
-    record Statement(String sql, List<RowSet<Row>> results) {}
+    /** One prepared statement and the bindings and rows for each execution. */
+    record Statement(String sql, List<Tuple> bindings, List<RowSet<Row>> results) {}
 
     private final List<Statement> statements = new CopyOnWriteArrayList<>();
     private final Pool pool;
@@ -34,7 +34,7 @@ final class RecordingPool {
                     && invocation.getArguments()[0] instanceof String sql) {
                 @SuppressWarnings("unchecked")
                 PreparedQuery<RowSet<Row>> real = (PreparedQuery<RowSet<Row>>) result;
-                Statement statement = new Statement(sql, new CopyOnWriteArrayList<>());
+                Statement statement = new Statement(sql, new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>());
                 statements.add(statement);
                 return recording(real, statement);
             }
@@ -60,8 +60,9 @@ final class RecordingPool {
             Object result = invocation.getMethod().invoke(real, invocation.getArguments());
             if ("execute".equals(invocation.getMethod().getName())
                     && invocation.getArguments().length == 1
-                    && invocation.getArguments()[0] instanceof Tuple
+                    && invocation.getArguments()[0] instanceof Tuple parameters
                     && result instanceof Future<?> future) {
+                statement.bindings().add(parameters);
                 future.onSuccess(rows -> statement.results().add((RowSet<Row>) rows));
             }
             return result;
