@@ -32,7 +32,7 @@ Include `vertique-security-config` when the application defines authorization po
 interface AppComponent { ... }
 ```
 
-`AuthzConfigModule` does not declare the `Authorizer` or `AuthorizationIntrospector` bindings — those remain owned by `SecurityAuthzModule`. This module only feeds config-derived entries into the engine's multibinding sets.
+`AuthzConfigModule` does not declare the `Authorizer` or `AuthorizationIntrospector` bindings — those remain owned by `SecurityAuthzModule`. This module supplies policy entries and typed scope settings.
 
 ---
 
@@ -81,11 +81,12 @@ This two-step ordering ensures cross-source references (a config-backed role map
 
 ### AuthzConfigModule
 
-Abstract Dagger `@Module` that is the primary entry point for this module. Provides three bindings:
+Abstract Dagger `@Module` that is the primary entry point for this module. Provides four bindings:
 
 | Provided binding | Scope | Description |
 |-----------------|-------|-------------|
 | `AuthorizationConfig` | `@Singleton` | Parsed authorization config from the `authorization` section |
+| `ScopeGrantMappings` | `@Singleton` | Validated actor mapping rules |
 | `PolicyDefinitionSource` (`@IntoSet`) | `@Singleton` | Config-backed policy source; not validated here — validation is polymorphic via `SecurityAuthzModule` |
 | `RolePolicyResolver` (`@IntoSet`) | `@Singleton` | Config-backed role resolver; validated against the merged policy catalogue before binding |
 
@@ -100,15 +101,37 @@ Root config record for the `authorization` section.
 ```java
 public record AuthorizationConfig(
     Map<String, List<String>> rolePolicies,  // role → list of policy names
-    List<PolicyDefinitionConfig> policies    // inline policy definitions
+    List<PolicyDefinitionConfig> policies,   // inline policy definitions
+    @Nullable ScopeGrantsConfig scopeGrants
 )
 ```
 
-Both fields are defensively deep-copied at construction (the map values are also immutably copied). `rolePolicies` is a user-defined dictionary: keys are operator-defined role names, values are open lists of policy identifiers.
+The role and policy collections are defensively copied at construction (the map values are also immutably copied). `rolePolicies` is a user-defined dictionary: keys are operator-defined role names, values are open lists of policy identifiers.
 
 `AuthorizationConfig.fromJson(...)` fills defaults for omitted fields (empty map / empty list). `AuthorizationConfig.defaults()` returns the canonical empty config.
 
 ---
+
+### Optional scope mappings
+
+The two-argument constructor and `fromJson` still work. Missing or null scope settings map no claims.
+To opt in, set an exact authority kind and one mode per entry.
+
+```yaml
+authorization:
+  scopeGrants:
+    mappings:
+      - kind: GROUP
+        prefix: "scope:"
+      - kind: ENTITLEMENT
+        unprefixed: true
+```
+
+With a normal denial of `security.scope.accessall`, an authenticated actor holding groups
+`scope:acme` and `admins` and entitlement `beta` gets `default`, `acme` and `beta`. Matching is
+case-sensitive. The prefix is removed once. Invalid keys are skipped without logging their values.
+Unknown kinds, blank prefixes, both modes or neither mode fail configuration loading, including
+with a replacement resolver. The operation must still be authorized independently.
 
 ### PolicyDefinitionConfig
 

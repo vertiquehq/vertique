@@ -9,8 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.vertique.security.SecurityContexts;
+import dev.vertique.security.SecurityIdentity;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -69,6 +72,18 @@ class ScopeGrantsTest {
             assertRejected(() -> ScopeGrants.none().permits(key));
             assertRejected(() -> ScopeGrants.of(Set.of("acme")).permits(key));
         }
+    }
+
+    @Test
+    @DisplayName("A request requires both components and preserves an absent selection")
+    void requestRequiresComponents() {
+        var security = SecurityContexts.unauthenticated(SecurityIdentity.anonymous());
+
+        assertThrows(NullPointerException.class, () -> new ScopeGrantsRequest(null, Optional.empty()));
+        assertThrows(NullPointerException.class, () -> new ScopeGrantsRequest(security, null));
+        assertTrue(new ScopeGrantsRequest(security, Optional.empty())
+                .selectedScope()
+                .isEmpty());
     }
 
     private static void assertRejected(Executable operation) {

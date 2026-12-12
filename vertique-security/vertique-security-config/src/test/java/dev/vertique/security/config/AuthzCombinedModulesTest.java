@@ -7,7 +7,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import dagger.BindsInstance;
 import dagger.Component;
 import dagger.Module;
 import dagger.Provides;
@@ -21,6 +30,7 @@ import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityIdentity;
 import dev.vertique.security.authz.ActionRef;
+import dev.vertique.security.authz.ActionRegistry;
 import dev.vertique.security.authz.AuthorityClaim;
 import dev.vertique.security.authz.AuthorityKind;
 import dev.vertique.security.authz.AuthorizationClaims;
@@ -33,17 +43,26 @@ import dev.vertique.security.authz.PolicyDefinitionSource;
 import dev.vertique.security.authz.PolicyStatement;
 import dev.vertique.security.authz.ResourceRef;
 import dev.vertique.security.origin.RequestOrigin;
+import dev.vertique.security.runtime.authz.ScopeGrantsModule;
 import dev.vertique.security.runtime.authz.SecurityAuthzModule;
+import dev.vertique.security.scope.EffectiveScopeGrants;
+import dev.vertique.security.scope.ScopeGrants;
+import dev.vertique.security.scope.ScopeGrantsRequest;
+import dev.vertique.security.scope.ScopeGrantsResolver;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 /**
  * End-to-end Dagger wiring test for the config-backed authorization path, exercising
@@ -169,6 +188,256 @@ class AuthzCombinedModulesTest {
                         .build()
                         .authorizer(),
                 "a role mapping referencing a policy absent from the merged catalogue must fail fast");
+    }
+
+    private Vertx scopeVertx;
+
+    private Vertx scopeVertx() {
+        if (scopeVertx == null) {
+            scopeVertx = Vertx.vertx();
+        }
+        return scopeVertx;
+    }
+
+    @AfterEach
+    void closeScopeVertx() throws Exception {
+        if (scopeVertx != null) {
+            scopeVertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    @DisplayName("Mappings union exact actor claims by kind, removing a literal prefix once")
+    void mappingUnion() throws Exception {
+        var config = mappingConfig(
+                new JsonObject().put("kind", "GROUP").put("prefix", "scope:"),
+                new JsonObject().put("kind", "ENTITLEMENT").put("unprefixed", true));
+        var graph = scopeGraph(config);
+
+        var grants = resolve(
+                graph,
+                claim(AuthorityKind.GROUP, "scope:acme"),
+                claim(AuthorityKind.GROUP, "admins"),
+                claim(AuthorityKind.ROLE, "scope:gamma"),
+                claim(AuthorityKind.ENTITLEMENT, "acme"),
+                claim(AuthorityKind.ENTITLEMENT, "beta"));
+
+        assertEquals(new ScopeGrants.Only(Set.of("default", "acme", "beta")), grants);
+        var supplied = mock(Authorizer.class);
+        when(supplied.authorize(any(AuthorizationRequest.class)))
+                .thenReturn(Future.succeededFuture(AuthorizationDecision.deny(AuthzReasonCodes.ACTION_NOT_ALLOWED)));
+        var custom = DaggerAuthzCombinedModulesTest_CustomGraph.factory().create(config, supplied);
+        assertEquals(
+                new ScopeGrants.Only(Set.of("default", "acme", "beta")),
+                resolve(custom, claim(AuthorityKind.GROUP, "scope:acme"), claim(AuthorityKind.ENTITLEMENT, "beta")));
+        verify(supplied).authorize(any(AuthorizationRequest.class));
+        assertEquals(
+                1,
+                graph.registry().actions().stream()
+                        .filter(action -> action.ref().value().equals("security.scope.accessall"))
+                        .count());
+        assertEquals(
+                new ScopeGrants.Only(Set.of("default", "scope:Mixed")),
+                resolve(
+                        graph,
+                        claim(AuthorityKind.GROUP, "scope:scope:Mixed"),
+                        claim(AuthorityKind.GROUP, "SCOPE:ignored"),
+                        claim(AuthorityKind.GROUP, " scope:ignored")));
+        for (String json : List.of("{}", "{\"authorization\":{\"scopeGrants\":null}}")) {
+            assertEquals(
+                    new ScopeGrants.Only(Set.of("default")),
+                    resolve(scopeGraph(new JsonObject(json)), claim(AuthorityKind.GROUP, "scope:acme")));
+        }
+    }
+
+    @Test
+    @DisplayName("Invalid remainders produce a skip diagnostic without leaking rejected or valid keys")
+    void invalidRemainderIsSkipped() throws Exception {
+        var graph =
+                scopeGraph(mappingConfig(new JsonObject().put("kind", "GROUP").put("prefix", "scope:")));
+        var logger = (Logger) LoggerFactory.getLogger("dev.vertique.security.runtime.authz");
+        var previous = logger.getLevel();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        logger.setLevel(Level.TRACE);
+        try {
+            var invalid = claim(AuthorityKind.GROUP, "scope: padded");
+            assertEquals(new ScopeGrants.Only(Set.of("default")), resolve(graph, invalid));
+            assertPrivateSkip(logs.list);
+            logs.list.clear();
+
+            var valid = claim(AuthorityKind.GROUP, "scope:private-valid-key");
+            assertEquals(new ScopeGrants.Only(Set.of("default", "private-valid-key")), resolve(graph, invalid, valid));
+            assertPrivateSkip(logs.list);
+        } finally {
+            logger.detachAppender(logs);
+            logger.setLevel(previous);
+            logs.stop();
+        }
+    }
+
+    private static void assertPrivateSkip(List<ILoggingEvent> events) {
+        assertTrue(
+                events.stream().anyMatch(event -> event.getFormattedMessage()
+                        .toLowerCase(java.util.Locale.ROOT)
+                        .contains("skip")),
+                "Expected a diagnostic for the skipped claim");
+        for (var event : events) {
+            var diagnostic = event.getFormattedMessage()
+                    + event.getMDCPropertyMap()
+                    + event.getKeyValuePairs()
+                    + java.util.Arrays.deepToString(event.getArgumentArray());
+            assertFalse(diagnostic.contains("padded"));
+            assertFalse(diagnostic.contains("private-valid-key"));
+            for (var cause = event.getThrowableProxy(); cause != null; cause = cause.getCause()) {
+                assertFalse(String.valueOf(cause.getMessage()).contains("padded"));
+                assertFalse(String.valueOf(cause.getMessage()).contains("private-valid-key"));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Startup rejects missing, blank and conflicting prefix modes independently")
+    void invalidPrefixModes() {
+        for (var entry : invalidModes()) {
+            assertInvalidMapping(entry, false, "authorization.scopeGrants.mappings[0]");
+        }
+    }
+
+    @Test
+    @DisplayName("Startup identifies the unknown authority kind by its indexed configuration path")
+    void invalidAuthorityKind() {
+        assertInvalidMapping(unknownKind(), false, "authorization.scopeGrants.mappings[0].kind");
+    }
+
+    @Test
+    @DisplayName("An application resolver cannot bypass mapping validation at startup")
+    void invalidMappingsWithReplacement() {
+        for (var entry : invalidModes()) {
+            assertInvalidMapping(entry, true, "authorization.scopeGrants.mappings[0]");
+        }
+        assertInvalidMapping(unknownKind(), true, "authorization.scopeGrants.mappings[0].kind");
+    }
+
+    private static List<JsonObject> invalidModes() {
+        return List.of(
+                new JsonObject().put("kind", "GROUP"),
+                new JsonObject().put("kind", "GROUP").put("prefix", "  "),
+                new JsonObject().put("kind", "GROUP").put("prefix", "scope:").put("unprefixed", true));
+    }
+
+    private static JsonObject unknownKind() {
+        return new JsonObject().put("kind", "UNDEFINED").put("unprefixed", true);
+    }
+
+    private void assertInvalidMapping(JsonObject entry, boolean replacement, String path) {
+        var config = mappingConfig(entry);
+        var failure = assertThrows(
+                RuntimeException.class,
+                () -> {
+                    if (replacement) {
+                        DaggerAuthzCombinedModulesTest_ReplacementGraph.factory()
+                                .create(scopeVertx(), config, request -> Future.succeededFuture(ScopeGrants.none()))
+                                .resolver();
+                    } else {
+                        scopeGraph(config).resolver();
+                    }
+                },
+                entry::encode);
+        assertConfigurationPath(failure, path);
+        if (replacement) {
+            var supplied = mock(Authorizer.class);
+            var customFailure = assertThrows(
+                    RuntimeException.class,
+                    () -> DaggerAuthzCombinedModulesTest_CustomReplacementGraph.factory()
+                            .create(config, supplied, request -> Future.succeededFuture(ScopeGrants.none()))
+                            .resolver(),
+                    entry::encode);
+            assertConfigurationPath(customFailure, path);
+        }
+    }
+
+    private static void assertConfigurationPath(RuntimeException failure, String path) {
+        var messages = new StringBuilder();
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            messages.append(cause.getMessage()).append(' ');
+        }
+        assertTrue(messages.toString().contains(path), messages::toString);
+    }
+
+    private ScopeGraph scopeGraph(JsonObject config) {
+        return DaggerAuthzCombinedModulesTest_ScopeGraph.factory().create(scopeVertx(), config);
+    }
+
+    private static JsonObject mappingConfig(JsonObject... entries) {
+        var group = new JsonObject().put("mappings", new JsonArray(List.of(entries)));
+        return new JsonObject().put("authorization", new JsonObject().put("scopeGrants", group));
+    }
+
+    private static AuthorityClaim claim(AuthorityKind kind, String value) {
+        return new AuthorityClaim(kind, value, "", "", "test", Map.of());
+    }
+
+    private static ScopeGrants resolve(ResolverGraph graph, AuthorityClaim... claims) throws Exception {
+        var user = new StubSecurityContext(new AuthorizationClaims(Set.of(claims), Map.of()));
+        return graph.resolver()
+                .resolve(new ScopeGrantsRequest(user, Optional.empty()))
+                .toCompletionStage()
+                .toCompletableFuture()
+                .get(5, TimeUnit.SECONDS);
+    }
+
+    interface ResolverGraph {
+        @EffectiveScopeGrants
+        ScopeGrantsResolver resolver();
+    }
+
+    @Singleton
+    @Component(modules = {AuthzConfigModule.class, ConfigParsingModule.class, ScopeGrantsModule.class})
+    interface CustomGraph extends ResolverGraph {
+        @Component.Factory
+        interface Factory {
+            CustomGraph create(@BindsInstance @VertxConfig JsonObject config, @BindsInstance Authorizer authorizer);
+        }
+    }
+
+    @Singleton
+    @Component(modules = {AuthzConfigModule.class, ConfigParsingModule.class, ScopeGrantsModule.class})
+    interface CustomReplacementGraph extends ResolverGraph {
+        @Component.Factory
+        interface Factory {
+            CustomReplacementGraph create(
+                    @BindsInstance @VertxConfig JsonObject config,
+                    @BindsInstance Authorizer authorizer,
+                    @BindsInstance ScopeGrantsResolver replacement);
+        }
+    }
+
+    @Singleton
+    @Component(modules = {AuthzConfigModule.class, ConfigParsingModule.class, SecurityAuthzModule.class})
+    interface ScopeGraph extends ResolverGraph {
+        ActionRegistry registry();
+
+        @Component.Factory
+        interface Factory {
+            ScopeGraph create(@BindsInstance Vertx vertx, @BindsInstance @VertxConfig JsonObject config);
+        }
+    }
+
+    @Singleton
+    @Component(modules = {AuthzConfigModule.class, ConfigParsingModule.class, SecurityAuthzModule.class})
+    interface ReplacementGraph {
+        @EffectiveScopeGrants
+        ScopeGrantsResolver resolver();
+
+        @Component.Factory
+        interface Factory {
+            ReplacementGraph create(
+                    @BindsInstance Vertx vertx,
+                    @BindsInstance @VertxConfig JsonObject config,
+                    @BindsInstance ScopeGrantsResolver replacement);
+        }
     }
 
     // --- helpers ---

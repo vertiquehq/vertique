@@ -992,3 +992,7 @@ An absent selection stays empty. A selected partition confers no permission.
 keys throw `IllegalArgumentException`. A failed lookup must stop the operation.
 
 An entitlement is a thing a user has, such as a license. Entitlements do not grant partitions by default.
+
+A `ScopeGrantMappings` binding carries an immutable list of `ScopeGrantMapping` rules.
+Each rule selects an `AuthorityKind` with a literal prefix. Use `Optional.empty()` only to map
+whole values deliberately. An empty list maps no authorities.

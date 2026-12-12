@@ -14,7 +14,10 @@ import java.util.Optional;
  * @param selectedScope bound execution scope, empty when absent. Selection itself confers no access.
  */
 public record ScopeGrantsRequest(SecurityContext security, Optional<ScopeKey> selectedScope) {
-    /** Requires both the context and the selection container. */
+    /**
+     * Requires both the context and the selection container.
+     * @throws NullPointerException if either component is null
+     */
     public ScopeGrantsRequest {
         Objects.requireNonNull(security, "security");
         Objects.requireNonNull(selectedScope, "selectedScope");

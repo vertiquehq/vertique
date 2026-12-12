@@ -17,6 +17,7 @@ import dagger.Provides;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.security.AuthenticationState;
 import dev.vertique.security.DefaultAuthMethod;
+import dev.vertique.security.DelegationContext;
 import dev.vertique.security.PrincipalRef;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
@@ -25,6 +26,8 @@ import dev.vertique.security.SecurityIdentity;
 import dev.vertique.security.authz.ActionContributor;
 import dev.vertique.security.authz.ActionRef;
 import dev.vertique.security.authz.ActionRegistry;
+import dev.vertique.security.authz.AuthorityClaim;
+import dev.vertique.security.authz.AuthorityKind;
 import dev.vertique.security.authz.AuthorizationClaims;
 import dev.vertique.security.authz.AuthorizationDecision;
 import dev.vertique.security.authz.AuthorizationRequest;
@@ -32,6 +35,8 @@ import dev.vertique.security.authz.Authorizer;
 import dev.vertique.security.authz.AuthzReasonCodes;
 import dev.vertique.security.authz.ResourceRef;
 import dev.vertique.security.scope.EffectiveScopeGrants;
+import dev.vertique.security.scope.ScopeGrantMapping;
+import dev.vertique.security.scope.ScopeGrantMappings;
 import dev.vertique.security.scope.ScopeGrants;
 import dev.vertique.security.scope.ScopeGrantsRequest;
 import dev.vertique.security.scope.ScopeGrantsResolver;
@@ -139,6 +144,32 @@ class ScopeGrantsModuleTest {
         assertFailed(Future::succeededFuture);
     }
 
+    @Test
+    @DisplayName("A delegated denial maps only the service actor's live authorities without config")
+    void actorMappingsWhenDelegated() throws Exception {
+        var actor = new PrincipalRef(PrincipalType.SERVICE, "worker", Map.of());
+        var subject = new PrincipalRef(PrincipalType.USER, "alice", Map.of("groups", List.of("scope:beta")));
+        var delegation = new DelegationContext("on-behalf-of", "grant", Optional.empty(), Map.of());
+        var identity = new SecurityIdentity(actor, Optional.of(subject), Optional.of(delegation), Optional.empty());
+        var claim = new AuthorityClaim(AuthorityKind.GROUP, "scope:acme", "", "", "test", Map.of());
+        var context = SecurityContexts.assemble(
+                identity, user().authentication(), new AuthorizationClaims(Set.of(claim), Map.of()), Optional.empty());
+        var engine = new RecordingAuthorizer(
+                () -> Future.succeededFuture(AuthorizationDecision.deny(AuthzReasonCodes.ACTION_NOT_ALLOWED)));
+        var source = new ArrayList<>(List.of(new ScopeGrantMapping(AuthorityKind.GROUP, Optional.of("scope:"))));
+        var mappings = new ScopeGrantMappings(source);
+        source.clear();
+        var graph = DaggerScopeGrantsModuleTest_MappedGraph.factory().create(engine, mappings);
+
+        var grants = resolve(graph, new ScopeGrantsRequest(context, Optional.of(new ScopeKey("beta"))));
+
+        assertEquals(new ScopeGrants.Only(Set.of("default", "acme")), grants);
+        assertEquals(1, engine.calls.size());
+        assertSame(context, engine.calls.getFirst().securityContext());
+        assertThrows(
+                UnsupportedOperationException.class, () -> mappings.mappings().clear());
+    }
+
     private static void assertFailed(Supplier<Future<AuthorizationDecision>> decision) {
         var engine = new RecordingAuthorizer(decision);
         var graph = DaggerScopeGrantsModuleTest_CustomGraph.factory().create(engine);
@@ -182,6 +213,15 @@ class ScopeGrantsModuleTest {
         @Override
         public Future<AuthorizationDecision> authorize(SecurityContext ctx, ActionRef action, ResourceRef resource) {
             throw new AssertionError("Expected the request overload");
+        }
+    }
+
+    @Singleton
+    @Component(modules = ScopeGrantsModule.class)
+    interface MappedGraph extends Graph {
+        @Component.Factory
+        interface Factory {
+            MappedGraph create(@BindsInstance Authorizer authorizer, @BindsInstance ScopeGrantMappings mappings);
         }
     }
 

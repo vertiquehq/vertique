@@ -623,3 +623,12 @@ for a user retains the service's grants. Subject claims add nothing. Engine fail
 
 To replace this policy bind an unqualified `ScopeGrantsResolver` and inject the qualified resolver
 in consumers. Bound external lookups at the provider. A pending result keeps the request waiting.
+
+Optional `ScopeGrantMappings` add valid actor keys to `default` on ordinary denial. Each rule selects
+one authority kind and strips a literal prefix once, or explicitly accepts the whole value. The
+configuration module supplies this binding when installed.
+
+With delegation enforcement the scope action uses resource type `scope` and an empty resource ID.
+The in-memory validator matches a nonblank grant reference exactly and cannot grant this action
+for a delegated request. Use an application validator that supports the unbound scope check if
+delegated actors need all partitions. The final decision always applies.

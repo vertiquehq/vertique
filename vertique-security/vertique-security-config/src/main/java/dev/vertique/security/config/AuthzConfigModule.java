@@ -9,13 +9,17 @@ import dagger.multibindings.IntoSet;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.config.JsonConfigPaths;
+import dev.vertique.security.authz.AuthorityKind;
 import dev.vertique.security.authz.PolicyDefinition;
 import dev.vertique.security.authz.PolicyDefinitionSource;
 import dev.vertique.security.authz.RolePolicyResolver;
+import dev.vertique.security.scope.ScopeGrantMapping;
+import dev.vertique.security.scope.ScopeGrantMappings;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -39,7 +43,7 @@ import java.util.stream.Collectors;
  *       programmatically through another source is accepted while an unknown policy still fails fast.</li>
  * </ul>
  *
- * <p>This module contributes only into the multibinding sets; it does <strong>not</strong> declare
+ * <p>This module contributes typed scope settings and policy entries; it does <strong>not</strong> declare
  * the {@code Authorizer}/{@code AuthorizationIntrospector} bindings or the multibinding sets
  * themselves. An application using config-backed authorization includes <em>both</em> this module and
  * {@code SecurityAuthzModule} in its Dagger component: the core
@@ -82,6 +86,19 @@ public abstract class AuthzConfigModule {
     @Singleton
     static AuthorizationConfig authorizationConfig(@VertxConfig JsonObject config, ConfigParser parser) {
         return parser.parse(JsonConfigPaths.navigateObject(config, "authorization"), AuthorizationConfig.class);
+    }
+
+    /** Converts validated settings once without introducing a runtime dependency on configuration. */
+    @Provides
+    @Singleton
+    static ScopeGrantMappings scopeGrantMappings(AuthorizationConfig config) {
+        if (config.scopeGrants() == null) {
+            return new ScopeGrantMappings(List.of());
+        }
+        return new ScopeGrantMappings(config.scopeGrants().mappings().stream()
+                .map(rule ->
+                        new ScopeGrantMapping(AuthorityKind.valueOf(rule.kind()), Optional.ofNullable(rule.prefix())))
+                .toList());
     }
 
     /**

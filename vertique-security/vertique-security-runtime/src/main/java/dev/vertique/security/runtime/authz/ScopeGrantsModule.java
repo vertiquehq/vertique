@@ -10,7 +10,9 @@ import dagger.multibindings.IntoSet;
 import dev.vertique.security.authz.ActionContributor;
 import dev.vertique.security.authz.Authorizer;
 import dev.vertique.security.scope.EffectiveScopeGrants;
+import dev.vertique.security.scope.ScopeGrantMappings;
 import dev.vertique.security.scope.ScopeGrantsResolver;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -25,6 +27,9 @@ public abstract class ScopeGrantsModule {
     @BindsOptionalOf
     abstract ScopeGrantsResolver applicationResolver();
 
+    @BindsOptionalOf
+    abstract ScopeGrantMappings mappings();
+
     @Provides
     @IntoSet
     static ActionContributor scopeActions() {
@@ -33,7 +38,9 @@ public abstract class ScopeGrantsModule {
 
     @Provides
     @EffectiveScopeGrants
-    static ScopeGrantsResolver resolver(Optional<ScopeGrantsResolver> application, Authorizer authorizer) {
-        return application.orElseGet(() -> new DefaultScopeGrantsResolver(authorizer));
+    static ScopeGrantsResolver resolver(
+            Optional<ScopeGrantsResolver> application, Authorizer authorizer, Optional<ScopeGrantMappings> mappings) {
+        return application.orElseGet(() -> new DefaultScopeGrantsResolver(
+                authorizer, mappings.map(ScopeGrantMappings::mappings).orElseGet(List::of)));
     }
 }
