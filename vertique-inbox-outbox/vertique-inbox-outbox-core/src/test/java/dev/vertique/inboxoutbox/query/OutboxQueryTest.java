@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxEntryState;
+import dev.vertique.security.scope.ScopeGrants;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -64,12 +65,12 @@ class OutboxQueryTest {
         @Test
         @DisplayName("is carried as given and survives toBuilder")
         void carried() {
-            OutboxCallerScopes scopes = OutboxCallerScopes.ofUser(Set.of("acme"));
+            for (var scopes : List.of(ScopeGrants.of(Set.of("acme")), ScopeGrants.none(), ScopeGrants.all())) {
+                OutboxQuery query = valid().visibleTo(scopes).build();
 
-            OutboxQuery query = valid().visibleTo(scopes).build();
-
-            assertEquals(scopes, query.visibleTo());
-            assertEquals(scopes, query.toBuilder().destination("d").build().visibleTo());
+                assertEquals(scopes, query.visibleTo());
+                assertEquals(scopes, query.toBuilder().destination("d").build().visibleTo());
+            }
         }
     }
 

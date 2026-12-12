@@ -5,6 +5,7 @@ package dev.vertique.inboxoutbox.query;
 
 import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.query.PagedResult;
+import dev.vertique.security.scope.ScopeGrants;
 import io.vertx.core.Future;
 import java.util.Optional;
 
@@ -15,7 +16,7 @@ import java.util.Optional;
  * <p>The service performs no authorization and takes no caller. It filters on an entry's scope key only when
  * {@link OutboxQuery#visibleTo()} is set, and an implementation of {@code list} must honour it; {@code getById},
  * {@code getPayload} and the operations do not check scope, so an adapter checks an entry with
- * {@link OutboxCallerScopes#permits(String)} before it reads or changes it. Stored
+ * {@link ScopeGrants#permits(String)} before it reads or changes it. Stored
  * carrier, security and context metadata are never returned. Retrying and discarding entries is
  * {@link dev.vertique.inboxoutbox.ops.OutboxOperations}.
  *
