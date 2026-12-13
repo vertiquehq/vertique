@@ -198,6 +198,10 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_instances_business_key_scop
 
 ## Definition Registry And Source Storage
 
+Definition and activation listings compare exact text. A term containing NUL or an unpaired surrogate
+cannot match PostgreSQL text. Such an id returns no definitions. Such a scope matches nothing and
+leaves other scopes in the filter intact.
+
 The definition registry is built and tested against **PostgreSQL 15 or later**. `workflow_definitions` stores CODE metadata and DOCUMENT source text separately
 from compiled plans. DOCUMENT source uses TEXT with kind/nullability constraints and no fixed database
 size cap. The adapter enforces the shared `WorkflowDefinitionsConfig` policy at document boundaries.

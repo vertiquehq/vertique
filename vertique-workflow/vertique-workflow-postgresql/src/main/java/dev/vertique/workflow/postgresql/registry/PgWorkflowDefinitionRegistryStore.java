@@ -406,16 +406,16 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
     public Future<List<WorkflowDefinitionRecord>> list(DefinitionFilter filter) {
         return attempt(() -> {
             Objects.requireNonNull(filter, "filter");
+            if (filter.definitionId() != null && !encodable(filter.definitionId())) {
+                return Future.succeededFuture(List.of());
+            }
             String[] statuses = filter.statuses() == null
                     ? null
                     : filter.statuses().stream().map(Enum::name).toArray(String[]::new);
             Tuple criteria = Tuple.tuple()
                     .addString(filter.definitionId())
                     .addValue(statuses)
-                    .addValue(
-                            filter.scopeKeys() == null
-                                    ? null
-                                    : filter.scopeKeys().toArray(String[]::new));
+                    .addValue(scopeParameters(filter.scopeKeys()));
             return transaction("list", tx -> tx.preparedQuery(sqlList)
                     .execute(criteria)
                     .map(rows -> readable(rows, "definition", PgWorkflowDefinitionRegistryStore::metadata)));
@@ -492,9 +492,7 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
     @Override
     public Future<Void> resetStalePublishing(String definitionId) {
         return attempt(() -> {
-            Objects.requireNonNull(definitionId, "definitionId");
-            // DefinitionKey enforces the id constraints; the scope and version are irrelevant here.
-            new DefinitionKey(WorkflowScopes.DEFAULT, definitionId, 1);
+            DefinitionKey.requireValidDefinitionId(definitionId);
             return mutate(definitionId, (tx, rows) -> tx.preparedQuery(sqlResetStale)
                     .execute(Tuple.of(definitionId, config.publicationClaimTimeoutSeconds()))
                     .mapEmpty());
@@ -754,8 +752,8 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
     @Override
     public Future<Void> removeActivation(String scopeKey, String definitionId) {
         return attempt(() -> {
-            // DefinitionKey enforces the scope and id constraints; the version is irrelevant here.
-            new DefinitionKey(scopeKey, definitionId, 1);
+            ScopeKey.requireValid(Objects.requireNonNull(scopeKey, "scopeKey"));
+            DefinitionKey.requireValidDefinitionId(definitionId);
             return mutate(definitionId, (tx, rows) -> tx.preparedQuery(sqlRemoveActivation)
                     .execute(Tuple.of(scopeKey, definitionId))
                     .mapEmpty());
@@ -794,11 +792,24 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
         });
     }
 
+    // PostgreSQL text cannot represent NUL or isolated surrogates. Such terms can never match.
+    private static boolean encodable(String value) {
+        return value.codePoints()
+                .noneMatch(c -> c == 0 || (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE));
+    }
+
+    private static String[] scopeParameters(@Nullable Set<String> scopeKeys) {
+        return scopeKeys == null
+                ? null
+                : scopeKeys.stream()
+                        .filter(PgWorkflowDefinitionRegistryStore::encodable)
+                        .toArray(String[]::new);
+    }
+
     @Override
     public Future<List<DefinitionActivation>> listActivations(@Nullable Set<String> scopeKeys) {
         return attempt(() -> {
-            if (scopeKeys != null) scopeKeys.forEach(ScopeKey::requireValid);
-            String[] scopes = scopeKeys == null ? null : scopeKeys.toArray(String[]::new);
+            String[] scopes = scopeParameters(scopeKeys);
             return transaction("activations", tx -> tx.preparedQuery(sqlListActivations)
                     .execute(Tuple.tuple().addValue(scopes))
                     .map(rows -> readable(rows, "activation", PgWorkflowDefinitionRegistryStore::activation)));

@@ -109,7 +109,7 @@ public record CorrelatedSignal(
      * @throws IllegalArgumentException if the scope key breaks the scope key rules
      */
     public CorrelatedSignal withScope(String scopeKey) {
-        ScopeKey.requireValid(Objects.requireNonNull(scopeKey, "scopeKey"));
+        Objects.requireNonNull(scopeKey, "scopeKey");
         return new CorrelatedSignal(contract, signalName, key, payload, dedupKey, definitionId, scopeKey, provenance);
     }
 

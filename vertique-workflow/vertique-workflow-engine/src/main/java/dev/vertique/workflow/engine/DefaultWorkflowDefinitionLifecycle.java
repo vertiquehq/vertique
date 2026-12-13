@@ -3,7 +3,6 @@
 
 package dev.vertique.workflow.engine;
 
-import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.config.WorkflowExecutorConfig;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
@@ -172,10 +171,7 @@ final class DefaultWorkflowDefinitionLifecycle implements WorkflowDefinitionLife
         return events.around(
                 events.activation(
                         ActivationOperation.DEACTIVATE_DEFAULT, WorkflowScopes.DEFAULT, definitionId, null, null),
-                actor -> {
-                    new DefinitionKey(WorkflowScopes.DEFAULT, definitionId, 1);
-                    return removeRecord(WorkflowScopes.DEFAULT, definitionId);
-                });
+                actor -> removeRecord(WorkflowScopes.DEFAULT, definitionId));
     }
 
     @Override
@@ -183,7 +179,6 @@ final class DefaultWorkflowDefinitionLifecycle implements WorkflowDefinitionLife
         return events.around(
                 events.activation(ActivationOperation.FOLLOW, scopeKey, definitionId, WorkflowScopes.DEFAULT, null),
                 actor -> {
-                    new DefinitionKey(scopeKey, definitionId, 1);
                     if (WorkflowScopes.DEFAULT.equals(scopeKey))
                         throw new IllegalArgumentException(
                                 "the default scope cannot follow itself; clear its record with deactivateDefault");
@@ -194,7 +189,6 @@ final class DefaultWorkflowDefinitionLifecycle implements WorkflowDefinitionLife
     @Override
     public Future<List<DefinitionActivation>> activations(@Nullable Set<String> scopeKeys) {
         try {
-            if (scopeKeys != null) scopeKeys.forEach(ScopeKey::requireValid);
             return store.listActivations(scopeKeys);
         } catch (RuntimeException e) {
             return Future.failedFuture(e);

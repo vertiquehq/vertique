@@ -885,6 +885,9 @@ positive version; ids and scope keys are nonblank, at most 255 code points and f
 provenance text is bounded (source type 64, URI 2048, revision, author and upload id 255 code points). A
 `DefinitionFilter(definitionId, statuses, scopeKeys)` combines the exact id, statuses and set of
 allowed record scopes. Each null component omits only its own condition. Empty sets match no rows.
+Definition and activation listings use exact comparisons. Filters preserve the supplied text, including
+blank and overlength values. Durable keys and activation writes enforce the identifier rules.
+For a command without a version, use `DefinitionKey.requireValidDefinitionId(id)` to check the id.
 `WorkflowDefinitionRecord` contains immutable metadata and provenance, including the logical contract name and state
 type name of the definition; a CODE record belongs to the default scope. Source text is fetched separately
 as `WorkflowDefinitionDocument`. Source URIs are opaque attribution and are never fetched on restore.

@@ -434,6 +434,12 @@ public class DefinitionOwnershipIT {
                     Map.entry(
                             new DefinitionFilter(null, null, Set.of("tenant-b")), Set.of(tenantB1, tenantB2, tenantB3)),
                     Map.entry(new DefinitionFilter(null, null, Set.of("tenant-c")), Set.of()),
+                    Map.entry(new DefinitionFilter(" ", null, null), Set.of()),
+                    Map.entry(new DefinitionFilter("x".repeat(256), null, null), Set.of()),
+                    Map.entry(
+                            new DefinitionFilter(
+                                    null, null, Set.of(" ", "x".repeat(256), "a\0b", "\uD800", "tenant-a")),
+                            Set.of(tenantA1, tenantA2, tenantA3)),
                     Map.entry(new DefinitionFilter(null, Set.of(), null), Set.of()),
                     Map.entry(new DefinitionFilter(null, Set.of(), Set.of(WorkflowScopes.DEFAULT)), Set.of()),
                     Map.entry(new DefinitionFilter(null, Set.of(), Set.of("tenant-a")), Set.of()),
@@ -538,11 +544,12 @@ public class DefinitionOwnershipIT {
                                     row.getValue().name()))
                             .toArray(org.assertj.core.groups.Tuple[]::new));
 
-            // And invalid scope and key combinations are rejected when the filter or key is constructed
-            assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of(" ")))
-                    .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of("x".repeat(256))))
-                    .isInstanceOf(IllegalArgumentException.class);
+            for (String term : Set.of("a\0b", "\uD800")) {
+                assertThat(await(node.service().list(new DefinitionFilter(term, null, null))))
+                        .isEmpty();
+            }
+
+            // Durable keys still enforce identity constraints.
             assertThatThrownBy(() -> new DefinitionKey(WorkflowScopes.DEFAULT, " ", 1))
                     .isInstanceOf(RuntimeException.class);
             assertThatThrownBy(() -> new DefinitionKey("tenant-a", mixId, 0)).isInstanceOf(RuntimeException.class);

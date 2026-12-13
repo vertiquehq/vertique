@@ -168,13 +168,22 @@ public class ActivationRecordsIT {
             await(scenario.service().activate(DEFAULT, id, DEFAULT, 1));
             scenario.publishOwnGraph(GLOBEX, id, 1);
             List<DefinitionActivation> before = scenario.activations(null, id);
+            assertThat(scenario.activations(" ", id)).isEmpty();
+            assertThat(scenario.activations("x".repeat(256), id)).isEmpty();
             assertThat(before).hasSize(1);
+            assertThat(await(scenario.service().activations(Set.of(DEFAULT, "a\0b", "\uD800"))))
+                    .containsAll(before);
+            assertThat(await(scenario.service().activations(Set.of("a\0b", "\uD800"))))
+                    .isEmpty();
 
             // When each invalid call is made
             Throwable candidate = failure(() -> scenario.service().activate(QA, id, DEFAULT, 2));
             Throwable deprecated = failure(() -> scenario.service().activate(QA, id, DEFAULT, 3));
             Throwable otherScope = failure(() -> scenario.service().activate(ACME, id, GLOBEX, 1));
             Throwable defaultToOther = failure(() -> scenario.service().activate(DEFAULT, id, GLOBEX, 1));
+            assertThat(failure(() -> scenario.service().follow(" ", id))).isInstanceOf(IllegalArgumentException.class);
+            assertThat(failure(() -> scenario.service().deactivateDefault(" ")))
+                    .isInstanceOf(IllegalArgumentException.class);
             Throwable followDefault = failure(() -> scenario.service().follow(DEFAULT, id));
 
             // Then a target that is not available is refused as an invalid transition naming the target key

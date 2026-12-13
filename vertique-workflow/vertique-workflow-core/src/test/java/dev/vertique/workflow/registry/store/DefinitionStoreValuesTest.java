@@ -54,8 +54,12 @@ class DefinitionStoreValuesTest {
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThat(new DefinitionFilter(null, Set.of(), null).statuses()).isEmpty();
         assertThat(new DefinitionFilter(null, null, null).scopeKeys()).isNull();
-        assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of(" "))).isInstanceOf(RuntimeException.class);
-        assertThatThrownBy(() -> new DefinitionFilter(" ", null, null)).isInstanceOf(RuntimeException.class);
+        Set<String> scopes = new HashSet<>(Set.of(" ", "tenant-a"));
+        DefinitionFilter selection = new DefinitionFilter("x".repeat(256), null, scopes);
+        scopes.clear();
+        assertThat(selection.definitionId()).isEqualTo("x".repeat(256));
+        assertThat(selection.scopeKeys()).containsExactlyInAnyOrder(" ", "tenant-a");
+        assertThatThrownBy(() -> selection.scopeKeys().clear()).isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Test

@@ -24,7 +24,18 @@ import java.util.Objects;
 public record DefinitionKey(String scopeKey, String definitionId, long definitionVersion) {
     public DefinitionKey {
         ScopeKey.requireValid(Objects.requireNonNull(scopeKey, "scopeKey"));
-        DefinitionValues.identifier(definitionId, "definitionId", 255);
+        requireValidDefinitionId(definitionId);
         if (definitionVersion <= 0) throw new IllegalArgumentException("definitionVersion must be positive");
+    }
+
+    /**
+     * Checks the id for a command that addresses a definition across versions.
+     *
+     * @param definitionId the durable definition id
+     * @throws NullPointerException if the id is missing
+     * @throws IllegalArgumentException if the id breaks the definition key rules
+     */
+    public static void requireValidDefinitionId(String definitionId) {
+        DefinitionValues.identifier(definitionId, "definitionId", 255);
     }
 }
