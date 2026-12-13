@@ -195,7 +195,7 @@ final class ActivationFixtures {
 
         /** The records of the id that the service lists for the scope, or for every scope when null. */
         List<DefinitionActivation> activations(String scopeKey, String id) {
-            return await(service().activations(scopeKey)).stream()
+            return await(service().activations(scopeKey, null)).stream()
                     .filter(activation -> activation.definitionId().equals(id))
                     .toList();
         }

@@ -77,7 +77,7 @@ class StagedVersionScenarioIT {
 
             // And qa's activation record is listed
             List<DefinitionActivation> qaRecords =
-                    await(second.graph().definitionService().activations(QA));
+                    await(second.graph().definitionService().activations(QA, null));
             assertEquals(1, qaRecords.size());
             DefinitionActivation record = qaRecords.get(0);
             assertEquals(QA, record.scopeKey());

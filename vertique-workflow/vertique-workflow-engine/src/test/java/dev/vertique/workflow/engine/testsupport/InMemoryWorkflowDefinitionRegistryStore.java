@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -258,6 +259,8 @@ public class InMemoryWorkflowDefinitionRegistryStore
     public synchronized Future<List<WorkflowDefinitionRecord>> list(DefinitionFilter filter) {
         Objects.requireNonNull(filter, "filter");
         List<WorkflowDefinitionRecord> selected = rows.values().stream()
+                .filter(row -> filter.scopeKeys() == null
+                        || filter.scopeKeys().contains(row.key().scopeKey()))
                 .filter(row -> filter.scopeKey() == null
                         || filter.scopeKey().equals(row.key().scopeKey()))
                 .filter(row -> filter.definitionId() == null
@@ -433,8 +436,10 @@ public class InMemoryWorkflowDefinitionRegistryStore
     }
 
     @Override
-    public synchronized Future<List<DefinitionActivation>> listActivations(@Nullable String scopeKey) {
+    public synchronized Future<List<DefinitionActivation>> listActivations(
+            @Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
         List<DefinitionActivation> listed = activations.values().stream()
+                .filter(activation -> scopeKeys == null || scopeKeys.contains(activation.scopeKey()))
                 .filter(activation -> scopeKey == null || scopeKey.equals(activation.scopeKey()))
                 .sorted(Comparator.comparing(DefinitionActivation::definitionId)
                         .thenComparing(DefinitionActivation::scopeKey))

@@ -6,6 +6,7 @@ package dev.vertique.workflow.registry.store;
 import io.vertx.core.Future;
 import jakarta.annotation.Nullable;
 import java.util.List;
+import java.util.Set;
 
 /** Durable lifecycle operations, supplied by the workflow engine. */
 public interface WorkflowDefinitionLifecycle {
@@ -107,8 +108,9 @@ public interface WorkflowDefinitionLifecycle {
      * Lists the activation records, ordered by definition id and then scope. With a durable registry the records are
      * read from it; without one they are this node's view.
      *
-     * @param scopeKey the scope whose records to list, or {@code null} for every scope
+     * @param scopeKey the scope whose records to list, or {@code null} to omit the exact match
+     * @param scopeKeys allowed record scopes, empty to match nothing or {@code null} to omit this condition
      * @return a future holding the matching records
      */
-    Future<List<DefinitionActivation>> activations(@Nullable String scopeKey);
+    Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys);
 }

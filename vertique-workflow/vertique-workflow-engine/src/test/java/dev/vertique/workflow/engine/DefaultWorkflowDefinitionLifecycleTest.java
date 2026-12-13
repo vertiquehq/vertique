@@ -1050,7 +1050,7 @@ class DefaultWorkflowDefinitionLifecycleTest {
         }
 
         @Override
-        public Future<List<DefinitionActivation>> listActivations(String scopeKey) {
+        public Future<List<DefinitionActivation>> listActivations(String scopeKey, Set<String> scopeKeys) {
             return Future.succeededFuture(List.of());
         }
 
@@ -1156,7 +1156,7 @@ class DefaultWorkflowDefinitionLifecycleTest {
         }
 
         @Override
-        public Future<List<DefinitionActivation>> listActivations(String scopeKey) {
+        public Future<List<DefinitionActivation>> listActivations(String scopeKey, Set<String> scopeKeys) {
             return Future.succeededFuture(List.of());
         }
 
@@ -1273,7 +1273,7 @@ class DefaultWorkflowDefinitionLifecycleTest {
         }
 
         @Override
-        public Future<List<DefinitionActivation>> listActivations(String scopeKey) {
+        public Future<List<DefinitionActivation>> listActivations(String scopeKey, Set<String> scopeKeys) {
             return Future.succeededFuture(List.of());
         }
 
@@ -1380,7 +1380,7 @@ class DefaultWorkflowDefinitionLifecycleTest {
         }
 
         @Override
-        public Future<List<DefinitionActivation>> listActivations(String scopeKey) {
+        public Future<List<DefinitionActivation>> listActivations(String scopeKey, Set<String> scopeKeys) {
             return Future.succeededFuture(List.of());
         }
 

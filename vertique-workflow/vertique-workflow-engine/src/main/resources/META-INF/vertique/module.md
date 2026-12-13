@@ -908,7 +908,7 @@ transaction (`TransactionalDefinitionReads`) cannot serve a first start, which f
 
 The activation records are rows of the table and the engine keeps no copy of them: the lifecycle writes them
 (`activate`, `deactivateDefault`, `follow`) and every start reads them in its selection read, so a record committed on
-any node is seen by the next start on every node. `activations` reads the store. The bootstrap step reads the default
+any node is seen by the next start on every node. `activations(scopeKey, scopeKeys)` forwards both conditions to the store. Internal version selection and publication omit the set. The bootstrap step reads the default
 scope's records and writes the record of a version it records for the first time; it reads no record of another scope,
 however many there are.
 

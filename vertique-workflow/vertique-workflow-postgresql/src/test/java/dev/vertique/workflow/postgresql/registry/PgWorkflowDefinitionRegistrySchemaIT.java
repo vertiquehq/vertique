@@ -550,7 +550,8 @@ public class PgWorkflowDefinitionRegistrySchemaIT {
         assertEquals(
                 "{\"v\":2}", await(store.findDocument(key(2))).orElseThrow().document());
         assertEquals(
-                2, await(store.list(new DefinitionFilter(null, null, null))).size());
+                2,
+                await(store.list(new DefinitionFilter(null, null, null, null))).size());
 
         assertEquals(
                 ReconcileOutcome.INSERTED,

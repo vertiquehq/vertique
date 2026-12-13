@@ -129,7 +129,7 @@ class DefinitionAsyncFallbackTest {
         ServiceTestHelpers.await(service.publish(key));
         assertThat(component.definitionLifecycle().calls()).containsExactly("publish(" + key + ")");
 
-        DefinitionFilter global = new DefinitionFilter(WorkflowScopes.DEFAULT, null, null);
+        DefinitionFilter global = new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null);
         java.util.List<WorkflowDefinitionRecord> records = ServiceTestHelpers.await(service.list(global));
         assertThat(records).hasSize(1);
         assertThat(records.get(0).key()).isEqualTo(key);
@@ -144,7 +144,7 @@ class DefinitionAsyncFallbackTest {
         assertThat(records).hasSize(1);
         assertThat(ServiceTestHelpers.await(service.list(global))).hasSize(2);
 
-        DefinitionFilter none = new DefinitionFilter(null, null, Set.of());
+        DefinitionFilter none = new DefinitionFilter(null, null, Set.of(), null);
         assertThat(ServiceTestHelpers.await(service.list(none))).isEmpty();
 
         Future<CompiledDefinitionRef> malformed = service.load(
@@ -189,7 +189,7 @@ class DefinitionAsyncFallbackTest {
 
         // Then the Future fails with IllegalArgumentException and nothing was stored or published
         assertThatThrownBy(() -> ServiceTestHelpers.await(loaded)).isInstanceOf(IllegalArgumentException.class);
-        DefinitionFilter all = new DefinitionFilter(null, null, null);
+        DefinitionFilter all = new DefinitionFilter(null, null, null, null);
         assertThat(ServiceTestHelpers.await(service.list(all))).isEmpty();
         assertThat(component.workflowRegistry().codeDefinitions()).isEmpty();
     }
@@ -211,7 +211,7 @@ class DefinitionAsyncFallbackTest {
 
         // Then the Future fails with IllegalArgumentException and nothing was stored or published
         assertThatThrownBy(() -> ServiceTestHelpers.await(loaded)).isInstanceOf(IllegalArgumentException.class);
-        DefinitionFilter all = new DefinitionFilter(null, null, null);
+        DefinitionFilter all = new DefinitionFilter(null, null, null, null);
         assertThat(ServiceTestHelpers.await(service.list(all))).isEmpty();
         assertThat(component.workflowRegistry().codeDefinitions()).isEmpty();
     }
@@ -235,7 +235,7 @@ class DefinitionAsyncFallbackTest {
         // Then it is a candidate that keeps the full uri, and it is listed but not published
         assertThat(loaded.status()).isEqualTo(ActivationStatus.CANDIDATE);
         assertThat(loaded.source().uri()).isEqualTo(atBound);
-        DefinitionFilter all = new DefinitionFilter(null, null, null);
+        DefinitionFilter all = new DefinitionFilter(null, null, null, null);
         assertThat(ServiceTestHelpers.await(service.list(all))).hasSize(1);
         assertThat(component.workflowRegistry().codeDefinitions()).isEmpty();
     }

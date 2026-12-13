@@ -78,13 +78,13 @@ class ScopeKeyRecordsTest {
 
         // Given definition filters that name no scope, no id and no status
         // Then null means all and is accepted
-        DefinitionFilter all = new DefinitionFilter(null, null, null);
+        DefinitionFilter all = new DefinitionFilter(null, null, null, null);
         assertThat(all.scopeKey()).isNull();
         assertThat(all.definitionId()).isNull();
         assertThat(all.statuses()).isNull();
 
         // And a filter keeps the scope, the id and the statuses it was given
-        DefinitionFilter narrowed = new DefinitionFilter("acme", "orders", Set.of(DefinitionStatus.CANDIDATE));
+        DefinitionFilter narrowed = new DefinitionFilter("acme", "orders", Set.of(DefinitionStatus.CANDIDATE), null);
         assertThat(narrowed.scopeKey()).isEqualTo("acme");
         assertThat(narrowed.definitionId()).isEqualTo("orders");
         assertThat(narrowed.statuses()).containsExactly(DefinitionStatus.CANDIDATE);

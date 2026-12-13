@@ -9,6 +9,7 @@ import io.vertx.core.json.JsonObject;
 import jakarta.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /** SQL-free transactional registry. Mutations serialize by definition id and fence publication tokens. */
 public interface WorkflowDefinitionRegistryStore {
@@ -283,10 +284,11 @@ public interface WorkflowDefinitionRegistryStore {
     /**
      * Lists activation records ordered by definition id and then scope key.
      *
-     * @param scopeKey the exact scope whose records to list, or {@code null} for every scope
+     * @param scopeKey the exact scope whose records to list, or {@code null} to omit the exact match
+     * @param scopeKeys allowed record scopes, empty to match nothing or {@code null} to omit this condition
      * @return a future containing the matching records
      */
-    Future<List<DefinitionActivation>> listActivations(@Nullable String scopeKey);
+    Future<List<DefinitionActivation>> listActivations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys);
 
     /**
      * Records that a document definition of a scope other than the default one is failing, or clears the mark, under

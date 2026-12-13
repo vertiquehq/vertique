@@ -140,6 +140,6 @@ class WorkflowDefinitionModuleWiringTest {
     }
 
     private static DefinitionFilter globalFilter() {
-        return new DefinitionFilter(WorkflowScopes.DEFAULT, null, null);
+        return new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null);
     }
 }

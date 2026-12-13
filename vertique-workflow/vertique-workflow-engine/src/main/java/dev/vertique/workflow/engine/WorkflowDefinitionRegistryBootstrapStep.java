@@ -192,8 +192,9 @@ final class WorkflowDefinitionRegistryBootstrapStep implements ApplicationStartu
      * are bounded by the default scope or by a status, not by the number of scopes.
      */
     private Future<List<WorkflowDefinitionRecord>> listBounded() {
-        return store.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
-                .compose(defaults -> store.list(new DefinitionFilter(null, null, Set.of(DefinitionStatus.PUBLISHING)))
+        return store.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
+                .compose(defaults -> store.list(
+                                new DefinitionFilter(null, null, Set.of(DefinitionStatus.PUBLISHING), null))
                         .map(publishing -> mergedByKey(defaults, publishing)));
     }
 

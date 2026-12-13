@@ -42,9 +42,8 @@ import java.util.Set;
  * @param definitionId optional definition id to filter by; {@code null} means no filter
  * @param includeArchived when {@code true}, archived instances (with a non-null {@code archived_at})
  *     are included in the result; defaults to {@code false}
- * @param scopeKey optional start scope to filter by (exact match); {@code null} means no filter and
- *     matches every scope. This is a filter, not an isolation or authorization boundary: a caller
- *     that has not resolved a scope must not pass {@code null} expecting scoping.
+ * @param scopeKey exact start scope, or {@code null} to omit this condition
+ * @param scopeKeys allowed start scopes intersected with {@code scopeKey}, or {@code null} to omit this condition. An empty set matches nothing.
  */
 public record WorkflowInstanceQuery(
         Set<WorkflowStatus> statuses,
@@ -54,11 +53,35 @@ public record WorkflowInstanceQuery(
         @Nullable String subjectVersion,
         @Nullable String definitionId,
         boolean includeArchived,
-        @Nullable String scopeKey) {
+        @Nullable String scopeKey,
+        @Nullable Set<String> scopeKeys) {
 
-    /** Normalizes the statuses: {@code null} becomes empty, and the set is copied unmodifiable. */
+    /** Snapshots each supplied set. */
     public WorkflowInstanceQuery {
         statuses = statuses == null ? Set.of() : Set.copyOf(statuses);
+        scopeKeys = scopeKeys == null ? null : Set.copyOf(scopeKeys);
+    }
+
+    /** Retains the previous constructor without a scope set. */
+    public WorkflowInstanceQuery(
+            Set<WorkflowStatus> statuses,
+            @Nullable String businessKey,
+            @Nullable String subjectType,
+            @Nullable String subjectId,
+            @Nullable String subjectVersion,
+            @Nullable String definitionId,
+            boolean includeArchived,
+            @Nullable String scopeKey) {
+        this(
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                null);
     }
 
     /**
@@ -189,7 +212,8 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey);
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -200,7 +224,15 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withBusinessKey(@Nullable String businessKey) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -211,7 +243,15 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withSubjectType(@Nullable String subjectType) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -222,7 +262,15 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withSubjectId(@Nullable String subjectId) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -244,7 +292,15 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withSubjectVersion(@Nullable String subjectVersion) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -255,7 +311,15 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withDefinitionId(@Nullable String definitionId) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
@@ -266,18 +330,52 @@ public record WorkflowInstanceQuery(
      */
     public WorkflowInstanceQuery withIncludeArchived(boolean includeArchived) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 
     /**
      * Returns a copy of this query with the {@code scopeKey} field replaced.
      *
-     * @param scopeKey the scope key to match exactly; {@code null} removes the filter, which
-     *     matches every scope
+     * @param scopeKey exact start scope, or {@code null} to remove only this condition
      * @return a new {@code WorkflowInstanceQuery} with the updated field and all others preserved
      */
     public WorkflowInstanceQuery withScopeKey(@Nullable String scopeKey) {
         return new WorkflowInstanceQuery(
-                statuses, businessKey, subjectType, subjectId, subjectVersion, definitionId, includeArchived, scopeKey);
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
+    }
+
+    /**
+     * Restricts this selection to the supplied start scopes.
+     *
+     * @param scopeKeys allowed scopes, empty to match nothing or {@code null} to remove this condition
+     * @return a copy with all other criteria preserved
+     */
+    public WorkflowInstanceQuery withScopeKeys(@Nullable Set<String> scopeKeys) {
+        return new WorkflowInstanceQuery(
+                statuses,
+                businessKey,
+                subjectType,
+                subjectId,
+                subjectVersion,
+                definitionId,
+                includeArchived,
+                scopeKey,
+                scopeKeys);
     }
 }

@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -299,8 +300,8 @@ public final class DefaultWorkflowDefinitionService implements WorkflowDefinitio
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey) {
-        return attempt(() -> lifecycle.activations(scopeKey));
+    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
+        return attempt(() -> lifecycle.activations(scopeKey, scopeKeys));
     }
 
     @Override

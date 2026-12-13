@@ -293,11 +293,20 @@ The accessor is `statuses()`; `status()` no longer exists. The seven-argument co
 
 `WorkflowScopes.DEFAULT` (`"default"`) is the reserved default scope. It is a value, not a stored record: it always exists, needs no registration, and every row written without a scope belongs to it.
 
-`WorkflowInstance` ends with two non-null components, `String scopeKey` (the start scope) and `String definitionScopeKey` (the scope of the definition version the instance is pinned to). `TaskRecord` carries a non-null `String scopeKey` followed by a nullable `Boolean requireVersionStability`, a nullable `Long reservationCommandId` and a nullable `String taskType`, `WorkflowInstanceQuery` ends with a nullable `String scopeKey` filter component (after `includeArchived`), and `TaskFilter` carries the same filter component after `includeArchived`, followed by `taskType` and `assignedTo`. The previous constructors of all four records are retained: those of `WorkflowInstance` and `TaskRecord` delegate with `WorkflowScopes.DEFAULT` (and, for `TaskRecord`, a `null` stability flag, reservation and task type), those of `WorkflowInstanceQuery` and `TaskFilter` with `null`, so existing callers keep compiling. `WorkflowInstanceQuery.withScopeKey(...)` and `TaskFilter.withScopeKey(...)` set the filter, and every other `with*` method preserves it. The instance has no scope setter and every instance updater passes both scopes through. Record patterns that deconstruct these four records by component list stop compiling and must add the components.
+`WorkflowInstance` ends with two non-null components, `String scopeKey` (the start scope) and `String definitionScopeKey` (the scope of the definition version the instance is pinned to). `TaskRecord` carries a non-null `String scopeKey` followed by a nullable `Boolean requireVersionStability`, a nullable `Long reservationCommandId` and a nullable `String taskType`. The instance has no scope setter and every instance updater passes both scopes through. Record patterns that deconstruct these records by component list stop compiling and must add the components.
 
 The PostgreSQL store persists the values in `scope_key` and `definition_scope_key` columns that default to `default`, added by `V002__definitions_scopes_recorded_execution_signal_correlation.sql`. Existing rows read the default scope. The filters are exact-match; a task's scope is the start scope of its owning instance row, taken by the PostgreSQL store whatever the `TaskRecord` carries on insert. The engine stamps the start scope of the `StartCommand` on a new instance (the default scope when the command names none) and the scope of the definition version it resolved as the definition scope. A start scope written by another writer stays with the instance for life: tasks created afterwards carry it, and migration and resurrection keep it. A migration to another scope's definition changes only the definition scope.
 
-The values and the filters are information and a filter, not an isolation or authorization boundary: a `null` filter matches every scope, so a caller must not pass an unresolved scope as `null` expecting scoping. Business keys and start idempotency keys are unique per start scope and definition id, whatever the contract of the definition; a start whose business key is already held fails with `WorkflowBusinessKeyConflictException`, a `ConflictException` that names the scope and definition id and not the key. No operation addressed by instance or task id (query, signal, cancel, retry, migrate, task complete or reassign) checks the scope, and timers, branch tokens and definition resolution are global: load the instance and compare its `scopeKey()` with the caller's scope before acting on a caller-supplied id.
+Use `withScopeKey("acme")` for one start scope and `withScopeKeys(Set.of("acme", "beta"))` for a set on
+`WorkflowInstanceQuery` or `TaskFilter`. The two conditions intersect. A null operand omits only that condition.
+An empty scope set matches no rows. Both records copy the supplied set, and unrelated copy methods retain it.
+The new trailing component is `Set<String> scopeKeys`. All previous constructors remain available and omit the set.
+Update record patterns to account for the extra component.
+
+Custom stores must apply both conditions before paging. Resolve access before constructing an administrative
+query. Passing two nulls leaves the query unrestricted by scope.
+
+Business keys and start idempotency keys are unique per start scope and definition id, whatever the contract of the definition; a start whose business key is already held fails with `WorkflowBusinessKeyConflictException`, a `ConflictException` that names the scope and definition id and not the key. No operation addressed by instance or task id (query, signal, cancel, retry, migrate, task complete or reassign) checks the scope, and timers, branch tokens and definition resolution are global: load the instance and compare its `scopeKey()` with the caller's scope before acting on a caller-supplied id.
 
 ### Durable Context on the Instance
 
@@ -877,8 +886,8 @@ static WorkflowDefinitionLifecycleListener registryNotifier(Notifier notifier) {
 A `DefinitionKey` carries a required scope key (`WorkflowScopes.DEFAULT` for the default scope), definition id, and
 positive version; ids and scope keys are nonblank, at most 255 code points and free of control characters (a scope key is also free of format characters and of leading or trailing whitespace), and
 provenance text is bounded (source type 64, URI 2048, revision, author and upload id 255 code points). A
-`DefinitionFilter(scopeKey, definitionId, statuses)` selects by exact scope, id and statuses, and a `null` component
-selects every value; it does not authorize scope access.
+`DefinitionFilter(scopeKey, definitionId, statuses, scopeKeys)` intersects the exact scope, id, statuses and set of
+allowed record scopes. Each null component omits only its own condition. Empty sets match no rows.
 `WorkflowDefinitionRecord` contains immutable metadata and provenance, including the logical contract name and state
 type name of the definition; a CODE record belongs to the default scope. Source text is fetched separately
 as `WorkflowDefinitionDocument`. Source URIs are opaque attribution and are never fetched on restore.
@@ -922,14 +931,14 @@ looks only at its own row.
 targetScopeKey, version, activatedAt)`. A scope with no record follows the default scope; a record names a version of the
 scope itself or of the default scope, and the default scope's record names only the default scope. The constructor rejects
 any other combination with `IllegalArgumentException`, so an invalid argument fails before storage is read. The store adds
-`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKey)` (a `null`
-scope lists every scope, ordered by id and scope). A write runs under the definition id lock and requires the target row to
+`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKey, scopeKeys)`.
+Listings intersect the two scope filters. Results are ordered by id and scope. A write runs under the definition id lock and requires the target row to
 exist and be `AVAILABLE`, otherwise it fails with `INVALID_TRANSITION` naming the target key; activating changes no
 definition row. The lifecycle and the definition service add `activate(scopeKey, definitionId, targetScopeKey, version)`,
 which replaces the scope's record, `deactivateDefault(definitionId)`, which clears the default scope's record (an absent
 record is accepted, no definition row changes, other scopes' records stay), `follow(scopeKey, definitionId)`, which removes a
 non-default scope's record (`follow` on the default scope fails with `IllegalArgumentException`), and
-`activations(scopeKey)`. The records are durable: every operation goes through the registry store, and the engine
+`activations(scopeKey, scopeKeys)`. The filters apply to the scope owning the activation, even when it points at a default version. The records are durable: every operation goes through the registry store, and the engine
 requires one.
 
 **Who made the last change.** A `WorkflowDefinitionRecord` carries `statusChangedBy` and a `DefinitionActivation` carries
@@ -1341,8 +1350,8 @@ Behaviors that are load-bearing for correct use and not obvious from method sign
 - **Listener events are not authorization input.** The `actor` of an event is `null` when no caller could be attributed, and nothing in it says how the caller was verified.
 - **A listener makes a call wait for the instance lock.** With a `WorkflowHistoryListener` bound, even a duplicate signal waits for the instance's execution lock, and a lock timeout fails the call with a retryable `WorkflowPersistenceException`.
 - **Human task DSL guard rails.** A task step's decision list must be non-empty with unique decision names (enforced by the `HumanTaskNode` compact constructor). The optional due-date triplet (`dueDate`, `onDueMutator`, `dueNextStepId`) is all-or-nothing — supplying a partial subset is rejected at construction.
-- **`assignedTo` filter.** `TaskFilter.withAssignedTo(TaskPrincipals)` lists the tasks assigned to the caller's user id, any of its roles or any of its queues, in one query, combined with the other fields. Among the tasks that pass those fields and the archived-instance rule, the query returns exactly those `TaskAssignment.matches` accepts. Principals that cannot match an assignment (any type but `USER`) match no task, never every task. `TaskFilter` gains `assignedTo` as a trailing nullable component and keeps its earlier constructors; record patterns that deconstruct it by component list must add it. A `TaskStore` must honour the component: ignoring it would list every task.
-- **`TaskFilter` single-assignee-kind guard.** At most one of `assigneeUser` / `assigneeRole` / `assigneeQueue` / `assignedTo` may be set, mirroring the single-`assignee_type` storage shape. Use `TaskFilter.empty()` plus `with*` copies to compose filters. The optional `scopeKey` filter is an exact match, not validated, and `null` means every scope. The optional `taskType` filter is an exact match on the task type the step declared; a task created without a type matches no task type.
+- **`assignedTo` filter.** `TaskFilter.withAssignedTo(TaskPrincipals)` lists the tasks assigned to the caller's user id, any of its roles or any of its queues, in one query, combined with the other fields. Among the tasks that pass those fields and the archived-instance rule, the query returns exactly those `TaskAssignment.matches` accepts. Principals that cannot match an assignment (any type but `USER`) match no task, never every task. A `TaskStore` must honour the component: ignoring it would list every task.
+- **`TaskFilter` single-assignee-kind guard.** At most one of `assigneeUser` / `assigneeRole` / `assigneeQueue` / `assignedTo` may be set, mirroring the single-`assignee_type` storage shape. Use `TaskFilter.empty()` plus `with*` copies to compose filters. A null `scopeKey` removes only the exact match. Any `scopeKeys` condition still applies. The optional `taskType` filter is an exact match on the task type the step declared; a task created without a type matches no task type.
 - **Version-stable approvals.** `.requireVersionStability()` on a task captures `subject_version` at task creation; completion fails with `WorkflowStaleSubjectVersionException` when the reviewer's `reviewedSubjectVersion` does not match the snapshot. Creating a stability-required task with a null `subject_version` fails with `WorkflowSubjectVersionUnavailableException`.
 - **Subject resolver precedence.** An explicit `StartCommand.subjectRef` wins; otherwise a definition-level `.subject(...)` resolver is invoked with the initial state. A configured resolver returning `null` is a contract violation (`WorkflowDefinitionException`), not a silent "no subject".
 - **`WorkflowActor` is required on every task mutation command.** `TaskCompletionCommand` and `TaskReassignmentCommand` reject null / blank actor identity through their compact constructors, and the actor they carry is the one recorded for the completion or the reassignment everywhere (task row, history payload, event and history entry); take it from `CurrentWorkflowActor`, never from a request body. Blank `reason` is normalized to `null` before the command is fingerprinted for idempotency.

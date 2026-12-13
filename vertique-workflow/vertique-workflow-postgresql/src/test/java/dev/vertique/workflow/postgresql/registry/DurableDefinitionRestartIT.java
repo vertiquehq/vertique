@@ -85,7 +85,8 @@ public class DurableDefinitionRestartIT {
                     WorkflowDefinitionService service = first.definitionService();
                     return service.load(WorkflowScopes.DEFAULT, yaml, DocumentFormat.YAML, metadata)
                             .compose(compiled -> service.publish(key).map(compiled))
-                            .compose(compiled -> service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                            .compose(compiled -> service.list(
+                                            new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                                     .map(records -> {
                                         assertThat(compiled.planHash()).isNotBlank();
                                         assertThat(first.workflowRegistry().codeDefinitions())
@@ -118,7 +119,7 @@ public class DurableDefinitionRestartIT {
                                 assertThat(secondObservation.events())
                                         .containsExactly("bootstrap-complete", "bootstrap-verticle-deployed");
                                 return second.definitionService()
-                                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                                         .map(records -> {
                                             assertThat(records).singleElement().satisfies(record -> {
                                                 assertThat(record.key()).isEqualTo(key);

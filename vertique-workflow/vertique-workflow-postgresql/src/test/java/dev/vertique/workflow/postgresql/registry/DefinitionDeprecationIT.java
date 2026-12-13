@@ -140,11 +140,11 @@ public class DefinitionDeprecationIT {
             assertThat(fixture.stored(id, otherVersion)).isEqualTo(otherBefore);
 
             // And the service metadata reports the target as DEPRECATED and the other version unchanged
-            List<WorkflowDefinitionRecord> serviceRecords =
-                    await(app.definitionService().list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null)))
-                            .stream()
-                            .filter(record -> record.key().definitionId().equals(id))
-                            .toList();
+            List<WorkflowDefinitionRecord> serviceRecords = await(app.definitionService()
+                            .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null)))
+                    .stream()
+                    .filter(record -> record.key().definitionId().equals(id))
+                    .toList();
             assertThat(serviceRecords)
                     .extracting(record -> record.key().definitionVersion(), WorkflowDefinitionRecord::status)
                     .containsExactlyInAnyOrder(
