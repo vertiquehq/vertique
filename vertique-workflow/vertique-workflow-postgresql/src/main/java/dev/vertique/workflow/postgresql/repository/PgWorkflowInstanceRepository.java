@@ -760,6 +760,12 @@ public final class PgWorkflowInstanceRepository extends PgSqlRepository
             sql.append(" scope_key = $").append(paramValues.size());
             hasWhere = true;
         }
+        if (query.scopeKeys() != null) {
+            sql.append(hasWhere ? " AND" : " WHERE");
+            paramValues.add(query.scopeKeys().toArray(String[]::new));
+            sql.append(" scope_key = ANY($").append(paramValues.size()).append("::varchar[])");
+            hasWhere = true;
+        }
         if (!query.includeArchived()) {
             // Exclude soft-deleted rows by default. Engine reads (findById, findByIdForUpdate)
             // bypass this filter so the engine sees archived rows for auditing and purge validation.

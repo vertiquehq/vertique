@@ -24,6 +24,7 @@ import dev.vertique.workflow.state.WaitType;
 import dev.vertique.workflow.state.WorkflowInstance;
 import dev.vertique.workflow.state.WorkflowStatus;
 import dev.vertique.workflow.subject.WorkflowSubjectRef;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import io.vertx.junit5.VertxExtension;
@@ -35,6 +36,7 @@ import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
@@ -117,6 +119,11 @@ public class PgWorkflowInstanceRepositoryIT {
      * resolution.
      */
     private static WorkflowInstance instanceAt(WorkflowInstanceId id, WorkflowStatus status, Instant timestamp) {
+        return instanceAt(id, status, timestamp, "default");
+    }
+
+    private static WorkflowInstance instanceAt(
+            WorkflowInstanceId id, WorkflowStatus status, Instant timestamp, String scope) {
         return new WorkflowInstance(
                 id,
                 "order-fulfillment",
@@ -135,7 +142,9 @@ public class PgWorkflowInstanceRepositoryIT {
                 null,
                 timestamp,
                 timestamp,
-                null);
+                null,
+                scope,
+                "default");
     }
 
     /** Builds a minimal workflow instance carrying the given non-null durable metadata. */
@@ -1093,5 +1102,59 @@ public class PgWorkflowInstanceRepositoryIT {
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
+    }
+
+    @Test
+    @DisplayName("Instance scopes intersect before live status filtering and one-item pagination")
+    void intersectsScopes(VertxTestContext ctx) {
+        var acme = new WorkflowInstanceId(UUID.randomUUID());
+        var beta = new WorkflowInstanceId(UUID.randomUUID());
+        var shared = new WorkflowInstanceId(UUID.randomUUID());
+        var archived = new WorkflowInstanceId(UUID.randomUUID());
+        var waiting = new WorkflowInstanceId(UUID.randomUUID());
+        var time = Instant.parse("2026-01-01T00:00:00Z");
+        var running = WorkflowStatus.RUNNING;
+        var query = WorkflowInstanceQuery.byStatus(running);
+        var selected = query.withScopeKeys(Set.of("acme", "default"));
+
+        pool.withTransaction(tx -> repository
+                        .insert(instanceAt(acme, running, time.plusSeconds(5), "acme"), tx)
+                        .compose(v -> repository.insert(instanceAt(beta, running, time.plusSeconds(4), "beta"), tx))
+                        .compose(v -> repository.insert(instanceAt(archived, running, time.plusSeconds(3), "acme"), tx))
+                        .compose(v ->
+                                repository.insert(instanceAt(waiting, WorkflowStatus.WAITING, time.plusSeconds(2)), tx))
+                        .compose(v -> repository.insert(instanceAt(shared, running, time), tx))
+                        .compose(
+                                v -> tx.preparedQuery("UPDATE workflow_instances SET archived_at = now() WHERE id = $1")
+                                        .execute(Tuple.of(archived.value()))))
+                .compose(v -> assertPages(query.withScopeKeys(null), acme, beta, shared))
+                .compose(v -> assertPages(query.withScopeKey("beta"), beta))
+                .compose(v -> assertPages(query.withScopeKeys(Set.of())))
+                .compose(v -> assertPages(selected, acme, shared))
+                .compose(v -> assertPages(selected.withScopeKey("acme"), acme))
+                .compose(v -> assertPages(selected.withScopeKey("beta")))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    private Future<Void> assertPages(WorkflowInstanceQuery query, WorkflowInstanceId... expected) {
+        var pages = repository.findFiltered(query, PageCursor.first(1));
+        for (var id : expected) {
+            pages = pages.compose(page -> {
+                assertEquals(1, page.items().size(), query.toString());
+                assertEquals(id, page.items().getFirst().id());
+                if (id.equals(expected[expected.length - 1])) {
+                    return Future.succeededFuture(page);
+                }
+                assertNotNull(page.nextCursorToken());
+                return repository.findFiltered(query, PageCursor.fromToken(page.nextCursorToken()));
+            });
+        }
+        return pages.map(page -> {
+            if (expected.length == 0) {
+                assertTrue(page.items().isEmpty(), query.toString());
+            }
+            assertNull(page.nextCursorToken());
+            return null;
+        });
     }
 }

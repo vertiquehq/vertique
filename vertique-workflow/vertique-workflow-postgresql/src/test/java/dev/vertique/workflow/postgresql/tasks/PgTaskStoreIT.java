@@ -15,6 +15,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.security.PrincipalType;
 import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.postgresql.engine.WorkflowTestTables;
@@ -25,6 +26,7 @@ import dev.vertique.workflow.subject.WorkflowSubjectRef;
 import dev.vertique.workflow.tasks.TaskAssignment;
 import dev.vertique.workflow.tasks.TaskDecisionDescriptor;
 import dev.vertique.workflow.tasks.TaskFilter;
+import dev.vertique.workflow.tasks.TaskPrincipals;
 import dev.vertique.workflow.tasks.TaskReassignmentResult;
 import dev.vertique.workflow.tasks.TaskRecord;
 import dev.vertique.workflow.tasks.TaskStatus;
@@ -127,6 +129,11 @@ public class PgTaskStoreIT {
      * @return a {@link Future} that completes when the row is inserted
      */
     private Future<Void> seedInstance(WorkflowInstanceId workflowId, String subjectType, String subjectId) {
+        return seedInstance(workflowId, subjectType, subjectId, "default");
+    }
+
+    private Future<Void> seedInstance(
+            WorkflowInstanceId workflowId, String subjectType, String subjectId, String scope) {
         WorkflowInstance inst = new WorkflowInstance(
                 workflowId,
                 "task-def",
@@ -145,7 +152,9 @@ public class PgTaskStoreIT {
                 null,
                 Instant.now(),
                 Instant.now(),
-                null);
+                null,
+                scope,
+                "default");
         return pool.withTransaction(tx -> instanceRepo.insert(inst, tx));
     }
 
@@ -162,6 +171,11 @@ public class PgTaskStoreIT {
      * @return a ready-to-insert {@link TaskRecord}
      */
     private static TaskRecord openTask(UUID taskId, WorkflowInstanceId workflowId, TaskAssignment assignment) {
+        return openTask(taskId, workflowId, assignment, Instant.now());
+    }
+
+    private static TaskRecord openTask(
+            UUID taskId, WorkflowInstanceId workflowId, TaskAssignment assignment, Instant updatedAt) {
         List<TaskDecisionDescriptor> decisions = List.of(
                 new TaskDecisionDescriptor("approve", "java.lang.String", "ship"),
                 new TaskDecisionDescriptor("reject", "java.lang.String", "notify"));
@@ -177,7 +191,7 @@ public class PgTaskStoreIT {
                 null, // completedAt
                 null, // cancelledAt
                 null, // expiredAt
-                Instant.now(), // updatedAt
+                updatedAt, // updatedAt
                 null, // decisionName
                 null, // decisionPayloadJson
                 null, // completedBy
@@ -1139,5 +1153,63 @@ public class PgTaskStoreIT {
                     }))
                     .onFailure(ctx::failNow);
         }
+    }
+
+    @Test
+    @DisplayName("Task scopes intersect with assignment and open status before one-item pagination")
+    void intersectsScopes(VertxTestContext ctx) {
+        var acme = UUID.randomUUID();
+        var beta = UUID.randomUUID();
+        var shared = UUID.randomUUID();
+        var completed = UUID.randomUUID();
+        var alice = new TaskPrincipals("alice", PrincipalType.USER, Set.of(), Set.of());
+        var filter = TaskFilter.empty().withAssignedTo(alice).withStatus(TaskStatus.OPEN);
+        var selected = filter.withScopeKeys(Set.of("acme", "default"));
+
+        seedScopedTask(acme, "acme", "alice", 5)
+                .compose(v -> seedScopedTask(beta, "beta", "alice", 4))
+                .compose(v -> seedScopedTask(UUID.randomUUID(), "acme", "bob", 3))
+                .compose(v -> seedScopedTask(completed, "default", "alice", 2))
+                .compose(v -> pool.withTransaction(tx -> store.markCompleted(
+                        completed, "approve", null, Instant.now(), new WorkflowActor.User("alice"), tx)))
+                .compose(v -> seedScopedTask(shared, "default", "alice", 1))
+                .compose(v -> assertPages(filter.withScopeKeys(null), acme, beta, shared))
+                .compose(v -> assertPages(filter.withScopeKey("beta"), beta))
+                .compose(v -> assertPages(filter.withScopeKeys(Set.of())))
+                .compose(v -> assertPages(selected, acme, shared))
+                .compose(v -> assertPages(selected.withScopeKey("acme"), acme))
+                .compose(v -> assertPages(selected.withScopeKey("beta")))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    private Future<Void> seedScopedTask(UUID id, String scope, String user, int seconds) {
+        var workflow = new WorkflowInstanceId(UUID.randomUUID());
+        var updatedAt = Instant.parse("2026-01-01T00:00:00Z").plusSeconds(seconds);
+        var task = openTask(id, workflow, new TaskAssignment.User(user), updatedAt);
+        return seedInstance(workflow, null, null, scope)
+                .compose(v -> pool.withTransaction(tx -> store.insertOpen(task, tx)));
+    }
+
+    private Future<Void> assertPages(TaskFilter filter, UUID... expected) {
+        var pages = pool.withTransaction(tx -> store.findByFilter(filter, PageCursor.first(1), tx));
+        for (var id : expected) {
+            pages = pages.compose(page -> {
+                assertEquals(1, page.items().size(), filter.toString());
+                assertEquals(id, page.items().getFirst().taskId());
+                if (id.equals(expected[expected.length - 1])) {
+                    return Future.succeededFuture(page);
+                }
+                assertNotNull(page.nextCursorToken());
+                return pool.withTransaction(
+                        tx -> store.findByFilter(filter, PageCursor.fromToken(page.nextCursorToken()), tx));
+            });
+        }
+        return pages.map(page -> {
+            if (expected.length == 0) {
+                assertTrue(page.items().isEmpty(), filter.toString());
+            }
+            assertNull(page.nextCursorToken());
+            return null;
+        });
     }
 }
