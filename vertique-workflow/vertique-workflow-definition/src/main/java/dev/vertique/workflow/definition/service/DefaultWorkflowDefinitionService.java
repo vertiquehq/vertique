@@ -300,8 +300,8 @@ public final class DefaultWorkflowDefinitionService implements WorkflowDefinitio
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
-        return attempt(() -> lifecycle.activations(scopeKey, scopeKeys));
+    public Future<List<DefinitionActivation>> activations(@Nullable Set<String> scopeKeys) {
+        return attempt(() -> lifecycle.activations(scopeKeys));
     }
 
     @Override

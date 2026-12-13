@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -195,7 +196,7 @@ final class ActivationFixtures {
 
         /** The records of the id that the service lists for the scope, or for every scope when null. */
         List<DefinitionActivation> activations(String scopeKey, String id) {
-            return await(service().activations(scopeKey, null)).stream()
+            return await(service().activations(scopeKey == null ? null : Set.of(scopeKey))).stream()
                     .filter(activation -> activation.definitionId().equals(id))
                     .toList();
         }

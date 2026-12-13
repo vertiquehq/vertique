@@ -150,7 +150,7 @@ public final class DefinitionPublication {
      */
     public static Future<Optional<WorkflowDefinitionRecord>> defaultCurrentRow(
             WorkflowDefinitionRegistryStore store, String definitionId) {
-        return store.listActivations(WorkflowScopes.DEFAULT, null).compose(activations -> activations.stream()
+        return store.listActivations(Set.of(WorkflowScopes.DEFAULT)).compose(activations -> activations.stream()
                 .filter(activation -> activation.definitionId().equals(definitionId))
                 .findFirst()
                 .map(activation ->

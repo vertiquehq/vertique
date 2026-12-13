@@ -20,6 +20,7 @@ import dev.vertique.workflow.registry.store.DefinitionFilter;
 import dev.vertique.workflow.registry.store.WorkflowScopes;
 import jakarta.inject.Singleton;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -140,6 +141,6 @@ class WorkflowDefinitionModuleWiringTest {
     }
 
     private static DefinitionFilter globalFilter() {
-        return new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null);
+        return new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT));
     }
 }

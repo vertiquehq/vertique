@@ -1228,9 +1228,7 @@ public class PgWorkflowSchemaIT {
         assertEquals(
                 "{\"v\":1}", await(registry.findDocument(first)).orElseThrow().document());
         assertEquals(
-                2,
-                await(registry.list(new DefinitionFilter(null, null, null, null)))
-                        .size());
+                2, await(registry.list(new DefinitionFilter(null, null, null))).size());
         assertEquals("DEPRECATED", mappedValue("workflow_definitions", "definition_version", 1, "status"));
         assertEquals("AVAILABLE", mappedValue("workflow_definitions", "definition_version", 2, "status"));
         assertEquals("{\"v\":2}", mappedValue("workflow_definitions", "definition_version", 2, "document"));

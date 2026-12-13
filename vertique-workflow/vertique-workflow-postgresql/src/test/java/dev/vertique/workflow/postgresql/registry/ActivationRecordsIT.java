@@ -30,6 +30,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.DisplayName;
@@ -270,7 +271,7 @@ public class ActivationRecordsIT {
             // Then qa runs version 1 in its own start scope, the default runs the highest version, and qa owns no row
             assertThat(qa).isEqualTo(new Pin(QA, DEFAULT, id, 1));
             assertThat(defaultScope).isEqualTo(new Pin(DEFAULT, DEFAULT, id, 2));
-            assertThat(await(scenario.service().list(new DefinitionFilter(QA, null, null, null))))
+            assertThat(await(scenario.service().list(new DefinitionFilter(null, null, Set.of(QA)))))
                     .isEmpty();
         }
     }

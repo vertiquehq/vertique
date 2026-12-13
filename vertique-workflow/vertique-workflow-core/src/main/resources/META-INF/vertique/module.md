@@ -297,14 +297,11 @@ The accessor is `statuses()`; `status()` no longer exists. The seven-argument co
 
 The PostgreSQL store persists the values in `scope_key` and `definition_scope_key` columns that default to `default`, added by `V002__definitions_scopes_recorded_execution_signal_correlation.sql`. Existing rows read the default scope. The filters are exact-match; a task's scope is the start scope of its owning instance row, taken by the PostgreSQL store whatever the `TaskRecord` carries on insert. The engine stamps the start scope of the `StartCommand` on a new instance (the default scope when the command names none) and the scope of the definition version it resolved as the definition scope. A start scope written by another writer stays with the instance for life: tasks created afterwards carry it, and migration and resurrection keep it. A migration to another scope's definition changes only the definition scope.
 
-Use `withScopeKey("acme")` for one start scope and `withScopeKeys(Set.of("acme", "beta"))` for a set on
-`WorkflowInstanceQuery` or `TaskFilter`. The two conditions intersect. A null operand omits only that condition.
-An empty scope set matches no rows. Both records copy the supplied set, and unrelated copy methods retain it.
-The new trailing component is `Set<String> scopeKeys`. All previous constructors remain available and omit the set.
-Update record patterns to account for the extra component.
+On `WorkflowInstanceQuery` and `TaskFilter`, `withScopeKey("acme")` is shorthand for
+`withScopeKeys(Set.of("acme"))`. Either setter replaces the entire selection. Passing null clears it.
+An empty set matches no rows. Both records copy the supplied set and retain it across unrelated updates.
 
-Custom stores must apply both conditions before paging. Resolve access before constructing an administrative
-query. Passing two nulls leaves the query unrestricted by scope.
+Resolve access before constructing an administrative query. Custom stores must filter before paging.
 
 Business keys and start idempotency keys are unique per start scope and definition id, whatever the contract of the definition; a start whose business key is already held fails with `WorkflowBusinessKeyConflictException`, a `ConflictException` that names the scope and definition id and not the key. No operation addressed by instance or task id (query, signal, cancel, retry, migrate, task complete or reassign) checks the scope, and timers, branch tokens and definition resolution are global: load the instance and compare its `scopeKey()` with the caller's scope before acting on a caller-supplied id.
 
@@ -886,7 +883,7 @@ static WorkflowDefinitionLifecycleListener registryNotifier(Notifier notifier) {
 A `DefinitionKey` carries a required scope key (`WorkflowScopes.DEFAULT` for the default scope), definition id, and
 positive version; ids and scope keys are nonblank, at most 255 code points and free of control characters (a scope key is also free of format characters and of leading or trailing whitespace), and
 provenance text is bounded (source type 64, URI 2048, revision, author and upload id 255 code points). A
-`DefinitionFilter(scopeKey, definitionId, statuses, scopeKeys)` intersects the exact scope, id, statuses and set of
+`DefinitionFilter(definitionId, statuses, scopeKeys)` combines the exact id, statuses and set of
 allowed record scopes. Each null component omits only its own condition. Empty sets match no rows.
 `WorkflowDefinitionRecord` contains immutable metadata and provenance, including the logical contract name and state
 type name of the definition; a CODE record belongs to the default scope. Source text is fetched separately
@@ -931,14 +928,14 @@ looks only at its own row.
 targetScopeKey, version, activatedAt)`. A scope with no record follows the default scope; a record names a version of the
 scope itself or of the default scope, and the default scope's record names only the default scope. The constructor rejects
 any other combination with `IllegalArgumentException`, so an invalid argument fails before storage is read. The store adds
-`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKey, scopeKeys)`.
+`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKeys)`.
 Listings intersect the two scope filters. Results are ordered by id and scope. A write runs under the definition id lock and requires the target row to
 exist and be `AVAILABLE`, otherwise it fails with `INVALID_TRANSITION` naming the target key; activating changes no
 definition row. The lifecycle and the definition service add `activate(scopeKey, definitionId, targetScopeKey, version)`,
 which replaces the scope's record, `deactivateDefault(definitionId)`, which clears the default scope's record (an absent
 record is accepted, no definition row changes, other scopes' records stay), `follow(scopeKey, definitionId)`, which removes a
 non-default scope's record (`follow` on the default scope fails with `IllegalArgumentException`), and
-`activations(scopeKey, scopeKeys)`. The filters apply to the scope owning the activation, even when it points at a default version. The records are durable: every operation goes through the registry store, and the engine
+`activations(scopeKeys)`. The filter applies to the scope owning the activation, even when it points at a default version. The records are durable: every operation goes through the registry store, and the engine
 requires one.
 
 **Who made the last change.** A `WorkflowDefinitionRecord` carries `statusChangedBy` and a `DefinitionActivation` carries

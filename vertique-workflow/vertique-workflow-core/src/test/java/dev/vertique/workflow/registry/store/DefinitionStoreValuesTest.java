@@ -46,16 +46,16 @@ class DefinitionStoreValuesTest {
     @DisplayName("definition filters treat a missing component as every value and hold immutable status snapshots")
     void validatesAndSnapshotsDefinitionFilter() {
         Set<DefinitionStatus> supplied = new HashSet<>(Set.of(DefinitionStatus.CANDIDATE));
-        DefinitionFilter filter = new DefinitionFilter("tenant-a", "orders", supplied, null);
+        DefinitionFilter filter = new DefinitionFilter("orders", supplied, Set.of("tenant-a"));
         supplied.add(DefinitionStatus.AVAILABLE);
 
         assertThat(filter.statuses()).containsExactly(DefinitionStatus.CANDIDATE);
         assertThatThrownBy(() -> filter.statuses().add(DefinitionStatus.RETIRED))
                 .isInstanceOf(UnsupportedOperationException.class);
-        assertThat(new DefinitionFilter(null, null, Set.of(), null).statuses()).isEmpty();
-        assertThat(new DefinitionFilter(null, null, null, null).scopeKey()).isNull();
-        assertThatThrownBy(() -> new DefinitionFilter(" ", null, null, null)).isInstanceOf(RuntimeException.class);
-        assertThatThrownBy(() -> new DefinitionFilter(null, " ", null, null)).isInstanceOf(RuntimeException.class);
+        assertThat(new DefinitionFilter(null, Set.of(), null).statuses()).isEmpty();
+        assertThat(new DefinitionFilter(null, null, null).scopeKeys()).isNull();
+        assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of(" "))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> new DefinitionFilter(" ", null, null)).isInstanceOf(RuntimeException.class);
     }
 
     @Test

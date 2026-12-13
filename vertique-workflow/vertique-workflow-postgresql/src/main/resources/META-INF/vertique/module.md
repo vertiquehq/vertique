@@ -256,7 +256,7 @@ while nodes running the previous code are still up, and activate it once every n
 
 `insertCandidate`, `upsertDocument` when it inserts a missing row, and `upsertCode` when it inserts a missing row or replaces the plan hash of a row (which can change its contract and state type), also check the versions of the same scope and id from the same locked rows: a version whose contract name or state type name differs from that of another version of the scope and id in status `CANDIDATE`, `PUBLISHING`, `AVAILABLE` or `DEPRECATED` is refused with `WorkflowDefinitionException` naming the scope, id, version and the rule ("every version of a definition in a scope must name the same contract" or "must have the same state type"), before any row is written. `RETIRED` versions and the rows of other scopes take no part, and the rules hold on a node that has loaded none of the other versions. Because a retired version takes no part, `transition(key, RETIRED, AVAILABLE)` applies the same two rules, and the default-scope contract rule when no other version of the scope remains, to the version it reinstates under the id lock, and refuses with the same exceptions when a version of another contract or state type was loaded after the retirement.
 
-Definition metadata listings and `listActivations(scopeKey, scopeKeys)` intersect both optional conditions on
+Definition metadata listings and `listActivations(scopeKeys)` filter by the optional set on
 `scope_key`. An empty set matches nothing. An activation pointing to another scope still belongs to its own scope.
 
 `putActivation`, `removeActivation` and `listActivations` maintain `workflow_definition_activations`. A write runs like every registry mutation, under the id lock at READ COMMITTED: `putActivation` requires the target row `(target_scope_key, id, version)` to exist and be `AVAILABLE` (a refusal is `INVALID_TRANSITION` naming the target key), refuses with `WorkflowDefinitionContractMismatchException` a scope's record that names a default-scope version of another contract than the scope's own rows of the id, and then inserts or replaces the scope's record; `removeActivation` deletes it and accepts an absent record. The default-current guard lives in `transition` and `retire`: in the same transaction and after the lock was granted, a default-scope row is refused with `INVALID_TRANSITION` while the default scope's record of the id names its version, so a concurrent activation and deprecation serialize on the lock and the record never ends on a deprecated target. Rows of other scopes are not guarded. Delete a record with `removeActivation` (or `deactivateDefault` through the lifecycle) before deleting the definition rows it names, and note that tests or tools that delete definition rows directly must remove the id's records first because of the restricting foreign key.
@@ -636,9 +636,9 @@ Set `workflow.executor.enabled=false` for a node that only records. The adapter 
 
 The module exposes query services for workflow instances and branch state. These are read-model APIs for management screens and operational tools.
 
-Instance and task listings intersect the exact `scopeKey` and the `scopeKeys` set on the stored start scope.
-Each null condition is omitted independently. The store binds a non-null set as a single PostgreSQL array
-before ordering and pagination. An empty array matches no rows, even with an explicit key.
+Instance and task listings filter the stored start scope by `scopeKeys`.
+A null set omits the predicate. The store binds a non-null set as a single PostgreSQL array
+before ordering and pagination. An empty array matches no rows.
 
 `PgTaskStore.findByFilter` serves the task inbox. A `TaskFilter.assignedTo` adds one parenthesized
 predicate: `(assignee_type = 'USER' AND

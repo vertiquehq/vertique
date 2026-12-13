@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -188,7 +189,7 @@ class CatalogOnlyDocumentLoadTest {
         assertThat(recorder.requested()).doesNotContain(NeverCatalogued.class.getName());
         assertThat(ServiceTestHelpers.await(component
                         .workflowDefinitionService()
-                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
+                        .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))))
                 .isEmpty();
     }
 

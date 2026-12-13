@@ -392,7 +392,7 @@ public class DefinitionOwnershipIT {
                             tuple("tenant-a", "CANDIDATE", null),
                             tuple("tenant-b", "CANDIDATE", null));
             for (String tenant : new String[] {"tenant-a", "tenant-b"}) {
-                assertThat(await(node.service().list(new DefinitionFilter(tenant, null, null, null))))
+                assertThat(await(node.service().list(new DefinitionFilter(null, null, Set.of(tenant)))))
                         .filteredOn(row -> row.key().definitionId().equals(candidatesId))
                         .singleElement()
                         .satisfies(row -> {
@@ -425,44 +425,44 @@ public class DefinitionOwnershipIT {
             // When every scope is listed with absent, empty and selected status sets
             Map<DefinitionFilter, Set<DefinitionKey>> expectations = Map.ofEntries(
                     Map.entry(
-                            new DefinitionFilter(null, null, null, null),
+                            new DefinitionFilter(null, null, null),
                             Set.of(global1, global2, tenantA1, tenantA2, tenantA3, tenantB1, tenantB2, tenantB3)),
-                    Map.entry(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null), Set.of(global1, global2)),
-                    Map.entry(new DefinitionFilter("tenant-a", null, null, null), Set.of(tenantA1, tenantA2, tenantA3)),
-                    Map.entry(new DefinitionFilter("tenant-b", null, null, null), Set.of(tenantB1, tenantB2, tenantB3)),
-                    Map.entry(new DefinitionFilter("tenant-c", null, null, null), Set.of()),
-                    Map.entry(new DefinitionFilter(null, null, Set.of(), null), Set.of()),
-                    Map.entry(new DefinitionFilter(WorkflowScopes.DEFAULT, null, Set.of(), null), Set.of()),
-                    Map.entry(new DefinitionFilter("tenant-a", null, Set.of(), null), Set.of()),
                     Map.entry(
-                            new DefinitionFilter(null, null, Set.of(DefinitionStatus.CANDIDATE), null),
+                            new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)), Set.of(global1, global2)),
+                    Map.entry(
+                            new DefinitionFilter(null, null, Set.of("tenant-a")), Set.of(tenantA1, tenantA2, tenantA3)),
+                    Map.entry(
+                            new DefinitionFilter(null, null, Set.of("tenant-b")), Set.of(tenantB1, tenantB2, tenantB3)),
+                    Map.entry(new DefinitionFilter(null, null, Set.of("tenant-c")), Set.of()),
+                    Map.entry(new DefinitionFilter(null, Set.of(), null), Set.of()),
+                    Map.entry(new DefinitionFilter(null, Set.of(), Set.of(WorkflowScopes.DEFAULT)), Set.of()),
+                    Map.entry(new DefinitionFilter(null, Set.of(), Set.of("tenant-a")), Set.of()),
+                    Map.entry(
+                            new DefinitionFilter(null, Set.of(DefinitionStatus.CANDIDATE), null),
                             Set.of(global1, tenantA1, tenantB1)),
                     Map.entry(
                             new DefinitionFilter(
-                                    WorkflowScopes.DEFAULT,
                                     null,
                                     Set.of(DefinitionStatus.AVAILABLE, DefinitionStatus.CANDIDATE),
-                                    null),
+                                    Set.of(WorkflowScopes.DEFAULT)),
                             Set.of(global1, global2)),
                     Map.entry(
                             new DefinitionFilter(
-                                    "tenant-a",
                                     null,
                                     Set.of(DefinitionStatus.AVAILABLE, DefinitionStatus.RETIRED),
-                                    null),
+                                    Set.of("tenant-a")),
                             Set.of(tenantA2, tenantA3)),
                     Map.entry(
                             new DefinitionFilter(
-                                    "tenant-b",
                                     null,
                                     Set.of(DefinitionStatus.DEPRECATED, DefinitionStatus.PUBLISHING),
-                                    null),
+                                    Set.of("tenant-b")),
                             Set.of(tenantB2, tenantB3)),
                     Map.entry(
-                            new DefinitionFilter(null, null, Set.of(DefinitionStatus.AVAILABLE), null),
+                            new DefinitionFilter(null, Set.of(DefinitionStatus.AVAILABLE), null),
                             Set.of(global2, tenantA2)),
                     Map.entry(
-                            new DefinitionFilter("tenant-a", null, Set.of(DefinitionStatus.DEPRECATED), null),
+                            new DefinitionFilter(null, Set.of(DefinitionStatus.DEPRECATED), Set.of("tenant-a")),
                             Set.of()));
             int statementsBefore = node.observer().statements().size();
             int queriesBefore = node.observer().queries().size();
@@ -504,13 +504,13 @@ public class DefinitionOwnershipIT {
                         .as("service rows listed for %s", filter)
                         .isEqualTo(listed.get(filter));
             }
-            assertThat(listed.get(new DefinitionFilter("tenant-c", null, null, null)))
+            assertThat(listed.get(new DefinitionFilter(null, null, Set.of("tenant-c"))))
                     .isEmpty();
-            assertThat(listed.get(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null)))
+            assertThat(listed.get(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT))))
                     .allSatisfy(row -> assertThat(row.key().scopeKey()).isEqualTo(WorkflowScopes.DEFAULT));
-            assertThat(listed.get(new DefinitionFilter("tenant-a", null, null, null)))
+            assertThat(listed.get(new DefinitionFilter(null, null, Set.of("tenant-a"))))
                     .allSatisfy(row -> assertThat(row.key().scopeKey()).isEqualTo("tenant-a"));
-            List<WorkflowDefinitionRecord> everything = listed.get(new DefinitionFilter(null, null, null, null));
+            List<WorkflowDefinitionRecord> everything = listed.get(new DefinitionFilter(null, null, null));
             assertThatThrownBy(() -> everything.add(everything.get(0)))
                     .isInstanceOf(UnsupportedOperationException.class);
 
@@ -539,9 +539,9 @@ public class DefinitionOwnershipIT {
                             .toArray(org.assertj.core.groups.Tuple[]::new));
 
             // And invalid scope and key combinations are rejected when the filter or key is constructed
-            assertThatThrownBy(() -> new DefinitionFilter(" ", null, null, null))
+            assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of(" ")))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> new DefinitionFilter("x".repeat(256), null, null, null))
+            assertThatThrownBy(() -> new DefinitionFilter(null, null, Set.of("x".repeat(256))))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new DefinitionKey(WorkflowScopes.DEFAULT, " ", 1))
                     .isInstanceOf(RuntimeException.class);

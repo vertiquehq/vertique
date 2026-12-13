@@ -36,6 +36,7 @@ import io.vertx.sqlclient.Pool;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -86,7 +87,7 @@ public class DurableDefinitionRestartIT {
                     return service.load(WorkflowScopes.DEFAULT, yaml, DocumentFormat.YAML, metadata)
                             .compose(compiled -> service.publish(key).map(compiled))
                             .compose(compiled -> service.list(
-                                            new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
+                                            new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))
                                     .map(records -> {
                                         assertThat(compiled.planHash()).isNotBlank();
                                         assertThat(first.workflowRegistry().codeDefinitions())
@@ -119,7 +120,7 @@ public class DurableDefinitionRestartIT {
                                 assertThat(secondObservation.events())
                                         .containsExactly("bootstrap-complete", "bootstrap-verticle-deployed");
                                 return second.definitionService()
-                                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
+                                        .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))
                                         .map(records -> {
                                             assertThat(records).singleElement().satisfies(record -> {
                                                 assertThat(record.key()).isEqualTo(key);

@@ -18,6 +18,7 @@ import dev.vertique.workflow.registry.store.WorkflowScopes;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -77,7 +78,7 @@ class StagedVersionScenarioIT {
 
             // And qa's activation record is listed
             List<DefinitionActivation> qaRecords =
-                    await(second.graph().definitionService().activations(QA, null));
+                    await(second.graph().definitionService().activations(Set.of(QA)));
             assertEquals(1, qaRecords.size());
             DefinitionActivation record = qaRecords.get(0);
             assertEquals(QA, record.scopeKey());

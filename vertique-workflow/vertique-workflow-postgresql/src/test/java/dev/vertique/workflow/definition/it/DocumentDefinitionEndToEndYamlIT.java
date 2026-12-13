@@ -497,7 +497,7 @@ public class DocumentDefinitionEndToEndYamlIT {
     @DisplayName("planHash is accessible via WorkflowDefinitionService.list() after YAML bootstrap")
     void yamlDefinitionPlanHashIsAccessibleViaService(VertxTestContext ctx) {
         definitionService
-                .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
+                .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))
                 .onComplete(ar -> ctx.verify(() -> {
                     assertTrue(ar.succeeded(), "definition metadata query must succeed: " + ar.cause());
                     List<WorkflowDefinitionRecord> refs = ar.result();

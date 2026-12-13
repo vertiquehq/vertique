@@ -858,7 +858,7 @@ The version that a start without a version runs is selected by activation record
 - **Order.** A start consults the start scope's record and then the default scope's record. A scope with no record follows the default scope. Only the start scope and the default scope are consulted; a start never borrows a version of another scope, and nothing in the start path weights or splits traffic between versions.
 - **No record, no start.** A start without a version fails with `WorkflowNoCurrentVersionException` when neither record exists, including after `deactivateDefault`.
 - **Contract-aware.** A scope's own record applies only to clients of the contract that the scope's own versions implement. A client never starts a definition of another contract.
-- **Operations.** `activate(scopeKey, definitionId, targetScopeKey, version)` replaces the scope's record. The target must be `AVAILABLE` in the target scope, otherwise the call fails with `INVALID_TRANSITION`; a target in the default scope of another contract than the scope's own versions fails with `WorkflowDefinitionContractMismatchException`. `deactivateDefault(definitionId)` clears the default scope's record; an absent record is accepted. `follow(scopeKey, definitionId)` removes a non-default scope's record so that the scope follows the default again, and fails with `IllegalArgumentException` for the default scope. `activations(scopeKey)` lists the records of a scope or, with `null`, of every scope.
+- **Operations.** `activate(scopeKey, definitionId, targetScopeKey, version)` replaces the scope's record. The target must be `AVAILABLE` in the target scope, otherwise the call fails with `INVALID_TRANSITION`; a target in the default scope of another contract than the scope's own versions fails with `WorkflowDefinitionContractMismatchException`. `deactivateDefault(definitionId)` clears the default scope's record; an absent record is accepted. `follow(scopeKey, definitionId)` removes a non-default scope's record so that the scope follows the default again, and fails with `IllegalArgumentException` for the default scope. `activations(scopeKeys)` lists records in the selected scopes or, with `null`, of every scope.
 - **Publishing never activates.** `publish` makes a version available and changes no record.
 - **Visibility.** A node keeps no copy of the records. A first start reads the records of the id together with its rows on the caller's transaction, so freshness depends on the caller's isolation level. Under `READ COMMITTED` (the default) a start sees every activation, deprecation, retirement and publication committed before it, whichever node committed it. Under `REPEATABLE READ` or `SERIALIZABLE` a start sees the caller's snapshot, so an activation change made after the snapshot can be missed and the start can run the version the snapshot names. The engine neither checks nor changes the isolation level. Pin admission stays the fence for status, so a version deprecated or retired between the read and the insert is refused at every level.
 
@@ -957,7 +957,7 @@ Future<Void> activated = definitionService.activate("qa", "order-fulfillment", W
 Future<Void> following = definitionService.follow("qa", "order-fulfillment");
 
 Future<List<WorkflowDefinitionRecord>> live = definitionService.list(new DefinitionFilter(
-        WorkflowScopes.DEFAULT, null, Set.of(DefinitionStatus.AVAILABLE), null));
+        null, Set.of(DefinitionStatus.AVAILABLE), Set.of(WorkflowScopes.DEFAULT)));
 ```
 
 `list` returns immutable metadata rows without source text. `sourceMetadata(key)` returns the source attribution
@@ -1161,7 +1161,7 @@ cycle. Eight old declarations are removed; constructors and all other members st
 
 - **Added.** `deprecate(DefinitionKey)`, `retire(DefinitionKey)` and `reinstate(DefinitionKey)`, all returning `Future<Void>`, and the activation operations
   `activate(String scopeKey, String definitionId, String targetScopeKey, long version)` (the same name as the removed method, with a different meaning:
-  it selects the current version and does not publish), `deactivateDefault(String)`, `follow(String, String)` and `activations(String)`.
+  it selects the current version and does not publish), `deactivateDefault(String)`, `follow(String, String)` and `activations(Set<String>)`.
   `DefaultWorkflowDefinitionService` takes a `WorkflowDefinitionRegistryStore` and a `WorkflowDefinitionLifecycle`, both required: there is no mode without a store, and the activation operations read and write the store's records.
 - **Custom implementations.** A class that implements `WorkflowDefinitionService` must now implement all eleven operations.
   Classes that implement the new `WorkflowDefinitionRegistryStore`, `WorkflowDefinitionLifecycle` or

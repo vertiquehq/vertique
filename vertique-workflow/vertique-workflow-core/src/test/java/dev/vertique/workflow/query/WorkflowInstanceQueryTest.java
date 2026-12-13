@@ -389,11 +389,11 @@ class WorkflowInstanceQueryTest {
         }
 
         @Test
-        @DisplayName("the previous seven-argument constructor takes at most one status")
-        void previousConstructorStillWorks() {
-            WorkflowInstanceQuery running =
-                    new WorkflowInstanceQuery(WorkflowStatus.RUNNING, null, null, null, null, null, false);
-            WorkflowInstanceQuery any = new WorkflowInstanceQuery(null, null, null, null, null, null, false);
+        @DisplayName("the query accepts one status or no status restriction")
+        void singleOrOmittedStatus() {
+            WorkflowInstanceQuery running = new WorkflowInstanceQuery(
+                    Set.of(WorkflowStatus.RUNNING), null, null, null, null, null, false, null);
+            WorkflowInstanceQuery any = new WorkflowInstanceQuery(null, null, null, null, null, null, false, null);
 
             assertThat(running.statuses()).containsExactly(WorkflowStatus.RUNNING);
             assertThat(any.statuses()).isEmpty();

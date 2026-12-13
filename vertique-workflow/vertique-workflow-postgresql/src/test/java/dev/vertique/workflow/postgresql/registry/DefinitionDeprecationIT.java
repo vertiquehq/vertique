@@ -43,6 +43,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -141,7 +142,7 @@ public class DefinitionDeprecationIT {
 
             // And the service metadata reports the target as DEPRECATED and the other version unchanged
             List<WorkflowDefinitionRecord> serviceRecords = await(app.definitionService()
-                            .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null)))
+                            .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT))))
                     .stream()
                     .filter(record -> record.key().definitionId().equals(id))
                     .toList();
