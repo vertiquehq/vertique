@@ -4,6 +4,7 @@
 package dev.vertique.db.query;
 
 import dev.vertique.db.exception.InvalidDataAccessUsageException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -55,7 +56,7 @@ public final class SqlScanner {
         var tokens = new ArrayList<Token>();
         Matcher word = WORD.matcher(sql);
         Matcher dollar = DOLLAR_QUOTE.matcher(sql);
-        int depth = 0;
+        var delimiters = new ArrayDeque<Character>();
         int i = 0;
         while (i < sql.length()) {
             int start = i;
@@ -82,7 +83,7 @@ public final class SqlScanner {
             boolean escaped = (c == 'e' || c == 'E') && sql.startsWith("'", i + 1);
             if (escaped || c == '\'' || c == '"') {
                 i = skipQuoted(sql, escaped ? i + 1 : i, escaped);
-                tokens.add(new Token("", start, depth));
+                tokens.add(new Token("", start, delimiters.size()));
                 continue;
             }
             if (c == '$' && dollar.region(i, sql.length()).lookingAt()) {
@@ -91,28 +92,34 @@ public final class SqlScanner {
                     throw malformed();
                 }
                 i = end + dollar.group().length();
-                tokens.add(new Token("", start, depth));
+                tokens.add(new Token("", start, delimiters.size()));
                 continue;
             }
             if (word.region(i, sql.length()).lookingAt()) {
                 i = word.end();
             } else {
                 i++;
+                // Keep a decimal point attached to a number, distinct from name qualification.
+                if (c >= '0' && c <= '9' && sql.startsWith(".", i)) {
+                    i++;
+                }
                 if (c == '$') {
                     while (i < sql.length() && sql.charAt(i) >= '0' && sql.charAt(i) <= '9') {
                         i++;
                     }
                 }
             }
-            if (c == ')' && --depth < 0) {
-                throw malformed();
+            if (c == ')' || c == ']') {
+                if (delimiters.isEmpty() || delimiters.pop() != c) {
+                    throw malformed();
+                }
             }
-            tokens.add(new Token(sql.substring(start, i), start, depth));
-            if (c == '(') {
-                depth++;
+            tokens.add(new Token(sql.substring(start, i), start, delimiters.size()));
+            if (c == '(' || c == '[') {
+                delimiters.push(c == '(' ? ')' : ']');
             }
         }
-        if (depth != 0) {
+        if (!delimiters.isEmpty()) {
             throw malformed();
         }
         return new Scan(sql, List.copyOf(tokens));

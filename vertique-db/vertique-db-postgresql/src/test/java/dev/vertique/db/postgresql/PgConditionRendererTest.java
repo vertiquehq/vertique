@@ -118,6 +118,8 @@ class PgConditionRendererTest {
                 "SELECT id FROM t UNION ALL SELECT id FROM u",
                 "SELECT id FROM t INTERSECT SELECT id FROM u",
                 "SELECT id FROM t EXCEPT SELECT id FROM u",
+                "SELECT 1.;",
+                "SELECT 1. LIMIT 1",
                 "SELECT id FROM t;",
                 "SELECT id FROM t; SELECT id FROM u",
                 "SELECT id FROM (SELECT id FROM t",
@@ -146,6 +148,95 @@ class PgConditionRendererTest {
             assertThrows(IllegalArgumentException.class, () -> offset.page(0), sql);
         }
         verifyNoInteractions(client);
+    }
+
+    @Test
+    @DisplayName("A CTE that starts with another WITH still rejects a modifying command before client access")
+    void rejectsUpdateAfterNestedWith() {
+        String sql = """
+                WITH changed AS (
+                    WITH ids AS (SELECT 1 AS id)
+                    UPDATE t SET n = 1 FROM ids WHERE t.id = ids.id RETURNING t.id
+                ) SELECT id FROM changed
+                """;
+        var query = repository.query(sql).where(Condition.eq("id", 1));
+
+        assertThrows(InvalidDataAccessUsageException.class, query::rows);
+        verifyNoInteractions(client);
+    }
+
+    @Test
+    @DisplayName("A nested WITH may select rows with a lock inside the CTE")
+    void acceptsLockedSelectAfterNestedWith() {
+        stubSuccessfulRead();
+        String sql = """
+                WITH selected AS (
+                    WITH ids AS (SELECT 1 AS id)
+                    SELECT t.id FROM t JOIN ids ON t.id = ids.id FOR UPDATE OF t
+                ) SELECT id FROM selected""";
+
+        var result = repository.query(sql).where(Condition.eq("id", 1)).rows();
+
+        assertSame(rows, result.result());
+        verify(client).preparedQuery(sql + " WHERE \"id\" = $1");
+    }
+
+    @Test
+    @DisplayName("Keyword labels and qualified names leave the outer filter after FROM on all three builders")
+    void distinguishesKeywordLabelsFromClauses() {
+        var filter = Condition.eq("id", 1);
+        for (String base : List.of(
+                "SELECT id, id AS nowait, id AS where, id AS limit FROM tickets",
+                "SELECT id, id AS where FROM tickets",
+                "SELECT id, id AS limit FROM tickets",
+                "SELECT t.id, t.where FROM (SELECT id, id AS where FROM tickets) t")) {
+            var regular = PgQuery.builder()
+                    .on(client)
+                    .exceptionMapper(repository.exceptionMapper())
+                    .sql(base)
+                    .where(filter)
+                    .build();
+            var keyset = PgPagedQuery.<Integer>builder()
+                    .on(client)
+                    .exceptionMapper(repository.exceptionMapper())
+                    .sql(base)
+                    .where(filter)
+                    .mapping(row -> row.getInteger("id"))
+                    .orderBy("id")
+                    .uniqueKey("id")
+                    .build();
+            var offset = PgOffsetPagedQuery.<Integer>builder()
+                    .on(client)
+                    .exceptionMapper(repository.exceptionMapper())
+                    .sql(base)
+                    .where(filter)
+                    .mapping(row -> row.getInteger("id"))
+                    .orderBy("id")
+                    .build();
+
+            String expected = base + " WHERE \"id\" = $1";
+            assertEquals(expected, regular.sql());
+            assertEquals(expected, keyset.sql());
+            assertEquals(expected, offset.sql());
+        }
+        verifyNoInteractions(client);
+    }
+
+    @Test
+    @DisplayName("An AS label named as does not hide the following outer WHERE")
+    void groupsExistingWhereAfterAsLabel() {
+        var query = PgQuery.builder()
+                .on(client)
+                .exceptionMapper(repository.exceptionMapper())
+                .sql("SELECT 1 AS as WHERE true")
+                .where(Condition.sql("1 = {0}", 1))
+                .build();
+
+        assertTrue(
+                query.sql().matches("SELECT 1 AS as WHERE\\s*\\(\\s*true\\s*\\)\\s+AND\\s+\\(+1 = \\$1\\)+"),
+                query.sql());
+        assertEquals(1, query.params().size());
+        assertEquals(1, query.params().getValue(0));
     }
 
     @Test

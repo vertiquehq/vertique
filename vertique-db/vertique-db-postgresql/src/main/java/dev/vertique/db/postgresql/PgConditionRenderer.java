@@ -59,7 +59,8 @@ final class PgConditionRenderer extends ConditionRenderer {
         if (tokens.isEmpty() || !(is(tokens, 0, "SELECT") || is(tokens, 0, "WITH"))) {
             throw unsupported();
         }
-        boolean selected = false;
+        BitSet awaitingCommand = new BitSet();
+        awaitingCommand.set(0);
         int where = -1;
         BitSet positions = new BitSet();
         for (int i = 0; i < tokens.size(); i++) {
@@ -69,26 +70,37 @@ final class PgConditionRenderer extends ConditionRenderer {
                 positions.set(position(word, arity) - 1);
                 continue;
             }
-            if (word.equals(";") || word.equals("INTO")) {
-                throw unsupported();
-            }
-            if (token.depth() != 0) {
-                // A write in a WITH body is independent of the outer WHERE.
-                if (is(tokens, i - 1, "(")
-                        && switch (word) {
-                            case "INSERT", "UPDATE", "DELETE", "MERGE" -> true;
-                            default -> false;
-                        }) {
-                    throw unsupported();
+            if (word.equals("AS") || word.equals(".")) {
+                // Consume only the name itself. Even AS can be a column label.
+                if (i + 1 < tokens.size() && isName(tokens.get(i + 1).text())) {
+                    i++;
                 }
                 continue;
             }
-            if (!selected) {
+            if (word.equals(";") || word.equals("INTO")) {
+                throw unsupported();
+            }
+            int depth = token.depth();
+            boolean startsBody = is(tokens, i - 1, "(");
+            // A WITH list may itself precede the command in a CTE body.
+            if (startsBody && word.equals("WITH")) {
+                awaitingCommand.set(depth);
+            }
+            if (awaitingCommand.get(depth) || startsBody) {
                 switch (word) {
-                    case "SELECT" -> selected = true;
-                    case "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE" -> throw unsupported();
+                    case "SELECT" -> awaitingCommand.clear(depth);
+                    case "TABLE", "VALUES" -> {
+                        if (depth == 0) {
+                            throw unsupported();
+                        }
+                        awaitingCommand.clear(depth);
+                    }
+                    case "INSERT", "UPDATE", "DELETE", "MERGE" -> throw unsupported();
                     default -> {}
                 }
+                continue;
+            }
+            if (depth != 0) {
                 continue;
             }
             switch (word) {
@@ -98,9 +110,8 @@ final class PgConditionRenderer extends ConditionRenderer {
                     }
                     where = token.start() + word.length();
                 }
-                case "FOR", "NOWAIT" -> throw new IllegalArgumentException("Apply locks through queryClause");
-                case "SKIP" -> {
-                    if (is(tokens, i + 1, "LOCKED")) {
+                case "FOR", "NOWAIT", "SKIP" -> {
+                    if (isLock(tokens, i, paged)) {
                         throw new IllegalArgumentException("Apply locks through queryClause");
                     }
                 }
@@ -118,14 +129,31 @@ final class PgConditionRenderer extends ConditionRenderer {
                 default -> {}
             }
         }
-        if (!selected || positions.cardinality() != arity) {
+        if (awaitingCommand.get(0) || positions.cardinality() != arity) {
             throw unsupported();
         }
         return where;
     }
 
+    private static boolean isName(String token) {
+        return !token.isEmpty() && (Character.isLetter(token.charAt(0)) || token.charAt(0) == '_');
+    }
+
+    private static boolean isLock(List<Token> tokens, int i, boolean paged) {
+        if (is(tokens, i, "SKIP")) {
+            return is(tokens, i + 1, "LOCKED");
+        }
+        if (is(tokens, i, "NOWAIT")) {
+            return !paged && i == tokens.size() - 1;
+        }
+        return is(tokens, i + 1, "UPDATE")
+                || is(tokens, i + 1, "SHARE")
+                || (is(tokens, i + 1, "KEY") && is(tokens, i + 2, "SHARE"))
+                || (is(tokens, i + 1, "NO") && is(tokens, i + 2, "KEY") && is(tokens, i + 3, "UPDATE"));
+    }
+
     private static boolean is(List<Token> tokens, int index, String word) {
-        return index < tokens.size() && tokens.get(index).text().equalsIgnoreCase(word);
+        return index >= 0 && index < tokens.size() && tokens.get(index).text().equalsIgnoreCase(word);
     }
 
     private static int position(String token, int arity) {

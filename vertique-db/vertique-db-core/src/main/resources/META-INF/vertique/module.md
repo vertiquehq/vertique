@@ -195,6 +195,11 @@ The factory rejects invalid slots, unused arguments, omitted nested predicates,
 raw positional parameters, separators and unbalanced delimiters with
 `InvalidDataAccessUsageException`. The database checks expression grammar and types.
 
+Composition errors, their causes, composition logs and the diagnostic strings of
+conditions and identifier tokens exclude supplied SQL, paths and values.
+Execution failures retain the usual database exception translation, which can include
+statement text. Keep values in parameters.
+
 ### `Query<T>`
 
 Fluent builder and executor for non-paginated statements. Configuration methods return the builder;

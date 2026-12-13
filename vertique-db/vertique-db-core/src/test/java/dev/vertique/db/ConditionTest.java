@@ -3,6 +3,7 @@
 
 package dev.vertique.db;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -16,6 +17,8 @@ import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 /** Verifies structural validation when callers create conditions, before any SQL is built. */
@@ -61,6 +64,27 @@ class ConditionTest {
                 assertPrivate(failure, "t..name");
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"items[1", "items]", "(items[1)]", "items[(1])"})
+    @DisplayName("An unmatched or crossed subscript delimiter fails at template construction")
+    void rejectsUnbalancedTemplateDelimiters(String expression) {
+        var failure = assertThrows(
+                InvalidDataAccessUsageException.class,
+                () -> Condition.sql("privateColumn = " + expression + " AND name = {0}", "privateArgument"));
+        assertPrivate(failure, "privateColumn", "privateArgument");
+    }
+
+    @Test
+    @DisplayName("Array casts and subscripts accept nested expressions and ignore protected delimiters")
+    void acceptsArraysAndProtectedBrackets() {
+        assertDoesNotThrow(() -> Condition.sql("name = ANY({0}::varchar[])", (Object) new String[] {"Alice"}));
+        assertDoesNotThrow(() -> Condition.sql("(items[({0} + 1)]) = {1}", 1, "Alice"));
+        assertDoesNotThrow(() -> Condition.sql("""
+                "name]" = '[' AND note = $q$ [( $q$ /* ] */
+                AND items[{0}] = {1} -- [
+                """, 1, "Alice"));
     }
 
     @Test

@@ -138,6 +138,11 @@ Casts, tagged dollar strings and nested block comments are preserved. A trailing
 line comment ends before any generated SQL. Use `(Object) keys` to pass a single
 array to `Condition.sql("scope_key = ANY({0})", (Object) keys)`.
 
+Composition errors, their causes, composition logs and the diagnostic strings of
+conditions and identifier tokens exclude supplied SQL, paths and values.
+Execution failures retain the usual database exception translation, which can include
+statement text. Keep values in parameters.
+
 ### `PgQuery<T>`
 
 PostgreSQL implementation of `Query`. In addition to the base `Query` behavior, `PgQuery` validates at construction time that the base SQL does not contain inline lock clauses (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) — these must be applied via `.queryClause(PgLockMode.xxx)` instead.
