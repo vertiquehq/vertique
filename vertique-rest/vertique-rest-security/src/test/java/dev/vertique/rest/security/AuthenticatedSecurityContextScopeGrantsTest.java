@@ -142,13 +142,26 @@ class AuthenticatedSecurityContextScopeGrantsTest {
     }
 
     @Test
-    @DisplayName("Missing resolver binding fails even with a selected scope")
+    @DisplayName("Without a resolver an authenticated caller receives only default despite selecting acme")
     void missingResolver(Vertx vertx, VertxTestContext ctx) {
         onRequest(vertx, ctx, () -> {
             when(holder.current(ScopeContext.class)).thenReturn(Optional.of(new ScopeContext(new ScopeKey("acme"))));
             var security = context(Optional.empty());
 
-            assertTrue(security.scopeGrants().failed());
+            assertEquals(
+                    ScopeGrants.of(Set.of("default")), security.scopeGrants().result());
+        });
+    }
+
+    @Test
+    @DisplayName("A manually assembled context without a live REST lookup cannot read grants")
+    void detachedContextCannotReadGrants(Vertx vertx, VertxTestContext ctx) {
+        onRequest(vertx, ctx, () -> {
+            var live = context(Optional.empty());
+            var detached = new AuthenticatedSecurityContext(
+                    live.identity(), live.authentication(), live.authorization(), live.origin());
+
+            assertTrue(detached.scopeGrants().failed());
         });
     }
 

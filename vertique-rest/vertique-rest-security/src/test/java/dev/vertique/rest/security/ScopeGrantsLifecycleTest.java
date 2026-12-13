@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 
 import dev.vertique.context.ContextValues;
 import dev.vertique.context.DefaultContextHolder;
+import dev.vertique.core.context.DispatchBoundary;
 import dev.vertique.core.context.ServiceDispatchDecodeContext;
 import dev.vertique.core.context.ServiceDispatchEncodeContext;
 import dev.vertique.core.scope.ScopeContext;
@@ -26,9 +27,11 @@ import dev.vertique.rest.security.dispatch.SecurityContextServiceDispatchEncoder
 import dev.vertique.security.PrincipalRef;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityIdentity;
+import dev.vertique.security.authz.InvocationOrigin;
 import dev.vertique.security.runtime.events.SecurityEventEmitter;
 import dev.vertique.security.scope.ScopeGrants;
 import dev.vertique.security.scope.ScopeGrantsRequest;
+import dev.vertique.security.scope.ScopeGrantsResolver;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -131,6 +134,80 @@ class ScopeGrantsLifecycleTest {
     }
 
     @Test
+    @DisplayName("Default grants stay on the live REST request even when its identity is transferred")
+    void defaultGrantsAreRequestLocal() throws Exception {
+        var lifecycle = on(
+                owner,
+                () -> openRequest(
+                        mock(RoutingContext.class),
+                        Future.succeededFuture(Optional.of(identity)),
+                        Optional.empty(),
+                        IdentityResolutionMiddleware.REST_ORIGIN));
+        var caller = on(owner, runtime::current);
+        var snapshot = on(owner, ContextValues::snapshot);
+        try {
+            assertEquals(identity, caller.identity());
+            Supplier<Future<ScopeGrants>> restoredRead = () -> {
+                try (var binding = ContextValues.bindSnapshot(snapshot)) {
+                    assertSame(caller, runtime.current());
+                    return runtime.current().scopeGrants();
+                }
+            };
+            assertTrue(on(other, restoredRead).failed());
+            assertEquals(
+                    ScopeGrants.of(Set.of("default")),
+                    on(owner, caller::scopeGrants).result());
+            assertTrue(on(other, restoredRead).failed());
+        } finally {
+            on(owner, () -> {
+                lifecycle.completeNow();
+                return null;
+            });
+        }
+        assertTrue(on(owner, caller::scopeGrants).failed());
+    }
+
+    @Test
+    @DisplayName("An exhausted REST identity chain receives no grants without a resolver")
+    void anonymousCallerHasNoDefaultGrant() throws Exception {
+        on(owner, () -> {
+            var lifecycle = openRequest(
+                    mock(RoutingContext.class),
+                    Future.succeededFuture(Optional.empty()),
+                    Optional.empty(),
+                    IdentityResolutionMiddleware.REST_ORIGIN);
+            try {
+                assertEquals(SecurityIdentity.anonymous(), runtime.current().identity());
+                assertEquals(ScopeGrants.none(), runtime.current().scopeGrants().result());
+            } finally {
+                lifecycle.completeNow();
+            }
+            return null;
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Non-REST callers cannot read grants with or without a resolver")
+    void nonRestCallerCannotReadGrants(boolean configured) throws Exception {
+        on(owner, () -> {
+            var lifecycle = openRequest(
+                    mock(RoutingContext.class),
+                    Future.succeededFuture(Optional.of(identity)),
+                    configured ? Optional.of(this::resolve) : Optional.empty(),
+                    InvocationOrigin.of(DispatchBoundary.MCP));
+            try {
+                assertEquals(identity, runtime.current().identity());
+                assertTrue(runtime.current().scopeGrants().failed());
+                assertTrue(requests.isEmpty());
+            } finally {
+                lifecycle.completeNow();
+            }
+            return null;
+        });
+    }
+
+    @Test
     @DisplayName("A retained caller cannot initiate a lookup outside Vert.x")
     void outsideVertxCannotReadGrants() throws Exception {
         var lifecycle = on(owner, this::openRequest);
@@ -199,6 +276,19 @@ class ScopeGrantsLifecycleTest {
 
     private RequestContextLifecycle.Handle openRequest(
             RoutingContext routing, Future<Optional<SecurityIdentity>> resolution) {
+        return openRequest(routing, resolution, Optional.of(this::resolve), IdentityResolutionMiddleware.REST_ORIGIN);
+    }
+
+    private Future<ScopeGrants> resolve(ScopeGrantsRequest request) {
+        requests.add(request);
+        return pending.future();
+    }
+
+    private RequestContextLifecycle.Handle openRequest(
+            RoutingContext routing,
+            Future<Optional<SecurityIdentity>> resolution,
+            Optional<ScopeGrantsResolver> resolver,
+            InvocationOrigin origin) {
         Map<String, Object> data = new HashMap<>();
         when(routing.request()).thenReturn(mock(HttpServerRequest.class));
         when(routing.get(anyString())).thenAnswer(call -> data.get(call.getArgument(0)));
@@ -216,11 +306,12 @@ class ScopeGrantsLifecycleTest {
                 new DefaultContextHolder(),
                 Optional.empty(),
                 Optional.empty(),
-                Optional.of(request -> {
-                    requests.add(request);
-                    return pending.future();
-                }));
-        middleware.handle(routing);
+                resolver);
+        if (IdentityResolutionMiddleware.REST_ORIGIN.equals(origin)) {
+            middleware.handle(routing);
+        } else {
+            middleware.handlerFor(origin).handle(routing);
+        }
         return lifecycle;
     }
 

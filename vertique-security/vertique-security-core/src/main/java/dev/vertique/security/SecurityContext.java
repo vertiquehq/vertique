@@ -69,10 +69,12 @@ public interface SecurityContext extends ContextValue {
     /**
      * Resolves the scopes visible to this caller after the operation has been authorized.
      * Live REST requests share the first lookup, including a pending or failed result.
-     * The selected scope is read on first access. Only the originating Vert.x context can read
-     * grants while the request is live. Transferring identity does not transfer grant access.
+     * Without a configured resolver, authenticated REST actors receive only the default scope
+     * and anonymous actors receive none. A configured resolver's failure never adds grants.
+     * A configured resolver receives the selected scope on first access. Only the originating
+     * Vert.x context can read grants during the request. Transferring identity does not transfer access.
      *
-     * @return the request's grants, or a failed future when no live resolver is available
+     * @return the request's grants, or a failed future outside a live REST request or on resolution failure
      */
     default Future<ScopeGrants> scopeGrants() {
         return Future.failedFuture(new IllegalStateException("Scope resolution unavailable"));
