@@ -5,13 +5,16 @@ package dev.vertique.db.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -19,14 +22,21 @@ import static org.mockito.Mockito.when;
 
 import dev.vertique.db.exception.InvalidDataAccessUsageException;
 import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.PageCursor;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PreparedQuery;
 import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowIterator;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.Tuple;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
+import java.util.logging.StreamHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -245,6 +255,174 @@ class PgConditionRendererTest {
         assertTrue(sql.getValue().contains("\"scope\" = ANY($1::varchar[])"), sql.getValue());
         assertEquals(1, array.size());
         assertArrayEquals(new String[] {"east", "west"}, assertInstanceOf(String[].class, array.getValue(0)));
+    }
+
+    @Test
+    @DisplayName("Reordered and repeated slots snapshot their arguments and bind once per occurrence")
+    void bindsInOccurrenceOrder() {
+        Object[] arguments = {"x", "y"};
+        var reordered = Condition.sql("a = {1} OR b = {0} OR c = {1}", arguments);
+        arguments[1] = "changed";
+
+        var query = PgQuery.builder()
+                .on(client)
+                .exceptionMapper(repository.exceptionMapper())
+                .sql("SELECT id FROM t WHERE tenant = $1")
+                .params(Tuple.of(7))
+                .where(reordered)
+                .build();
+
+        assertTrue(query.sql().contains("a = $2 OR b = $3 OR c = $4"), query.sql());
+        assertFalse(query.sql().contains("x"));
+        assertFalse(query.sql().contains("y"));
+        assertEquals(4, query.params().size());
+        assertEquals(7, query.params().getValue(0));
+        assertEquals("y", query.params().getValue(1));
+        assertEquals("x", query.params().getValue(2));
+        assertEquals("y", query.params().getValue(3));
+
+        String[] tags = {"first", "second"};
+        var array = Condition.sql("tags = {0}", (Object) tags);
+        tags[0] = "changed";
+        var typed = PgQuery.builder()
+                .on(client)
+                .exceptionMapper(repository.exceptionMapper())
+                .sql("SELECT id FROM t")
+                .where(array, Condition.sql("v IS NOT DISTINCT FROM {0}", (Object) null))
+                .build();
+        assertEquals(2, typed.params().size());
+        assertArrayEquals(
+                new String[] {"first", "second"},
+                assertInstanceOf(String[].class, typed.params().getValue(0)));
+        assertNull(typed.params().getValue(1));
+        assertTrue(typed.sql().contains("tags = $1"), typed.sql());
+        assertTrue(typed.sql().contains("v IS NOT DISTINCT FROM $2"), typed.sql());
+    }
+
+    @Test
+    @DisplayName("Only executable slots bind and a trailing line comment cannot swallow the next filter")
+    void preservesProtectedSlots() {
+        String protectedText = """
+                 AND 'it''s {9}' = "{9}""name" AND E'\\'{9}' = $tag$ {9} $tag$
+                 AND $$ {9} $$ <> '$1; {9}' /* {9} /* {9} */ {9} */
+                 -- {9}
+                """.stripTrailing();
+        String template = "jsonb_exists(t.doc, {0}) AND t.doc ? {1}" + protectedText;
+
+        var query = PgQuery.builder()
+                .on(client)
+                .exceptionMapper(repository.exceptionMapper())
+                .sql("SELECT id FROM t")
+                .where(Condition.sql(template, "a", "b"))
+                .where(Condition.eq("id", 7))
+                .build();
+
+        assertTrue(query.sql().contains("jsonb_exists(t.doc, $1) AND t.doc ? $2" + protectedText), query.sql());
+        assertTrue(query.sql().matches("(?s).*-- \\{9\\}\\h*\\R\\s*\\)*\\s*AND\\s+\"id\" = \\$3.*"), query.sql());
+        assertEquals(3, query.params().size());
+        assertEquals("a", query.params().getValue(0));
+        assertEquals("b", query.params().getValue(1));
+        assertEquals(7, query.params().getValue(2));
+    }
+
+    @Test
+    @DisplayName("Each nested occurrence binds independently before the keyset seek")
+    @SuppressWarnings("unchecked")
+    void repeatsNestedSlotsBeforeSeek() {
+        stubSuccessfulRead();
+        when(rows.iterator()).thenReturn(mock(RowIterator.class));
+        var owner = Condition.eq("owner", 9);
+        var repeated = Condition.sql("{0} OR NOT {0}", owner);
+
+        var page = repository
+                .<Integer>pagedQuery("SELECT id FROM t WHERE tenant = $1")
+                .params(Tuple.of(7))
+                .where(repeated)
+                .mapping(row -> row.getInteger(0))
+                .orderBy("id")
+                .uniqueKey("id")
+                .page(PageCursor.of(List.of(23), 1, false));
+
+        assertTrue(page.succeeded());
+        var sql = ArgumentCaptor.forClass(String.class);
+        var params = ArgumentCaptor.forClass(Tuple.class);
+        verify(client).preparedQuery(sql.capture());
+        verify(prepared).execute(params.capture());
+        assertTrue(sql.getValue().contains("(\"owner\" = $2) OR NOT (\"owner\" = $3)"), sql.getValue());
+        assertTrue(sql.getValue().contains(" AND (\"id\") > ($4)"), sql.getValue());
+        assertEquals(4, params.getValue().size());
+        assertEquals(7, params.getValue().getValue(0));
+        assertEquals(9, params.getValue().getValue(1));
+        assertEquals(9, params.getValue().getValue(2));
+        assertEquals(23, params.getValue().getValue(3));
+    }
+
+    @Test
+    @DisplayName("Composed SQL binds caller text and rejection diagnostics omit input markers")
+    void keepsDataOutOfSqlAndDiagnostics() {
+        var logger = Logger.getLogger("dev.vertique.db");
+        var previous = logger.getLevel();
+        var logs = new ByteArrayOutputStream();
+        var handler = new StreamHandler(logs, new SimpleFormatter());
+        handler.setLevel(Level.ALL);
+        logger.addHandler(handler);
+        try {
+            logger.setLevel(Level.ALL);
+            String value = "O'Brien {0}";
+            var identifier = Condition.identifier("t.note");
+            var filter = Condition.sql("{0} = {1}", identifier, value);
+            assertNoInputs(filter.toString());
+            assertNoInputs(identifier.toString());
+
+            var malformed = assertThrows(
+                    InvalidDataAccessUsageException.class, () -> Condition.sql("templateMarker = {0", "valueMarker"));
+            var invalid =
+                    assertThrows(InvalidDataAccessUsageException.class, () -> Condition.identifier("t..pathMarker"));
+            var mismatch = repository
+                    .query("SELECT id FROM baseMarker WHERE id = $2")
+                    .params(Tuple.of("tupleMarker"))
+                    .where(filter);
+            var rejected = assertThrows(InvalidDataAccessUsageException.class, mismatch::rows);
+            for (Throwable failure : List.of(malformed, invalid, rejected)) {
+                for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                    assertNoInputs(cause.toString());
+                }
+            }
+            verifyNoInteractions(client);
+
+            stubSuccessfulRead();
+            assertSame(
+                    rows,
+                    repository.query("SELECT id FROM t").where(filter).rows().result());
+            var sql = ArgumentCaptor.forClass(String.class);
+            var params = ArgumentCaptor.forClass(Tuple.class);
+            verify(client).preparedQuery(sql.capture());
+            verify(prepared).execute(params.capture());
+            assertTrue(
+                    sql.getValue().matches("SELECT id FROM t WHERE \\(*\"t\"\\.\"note\" = \\$1\\)*"), sql.getValue());
+            assertEquals(1, params.getValue().size());
+            assertEquals(value, params.getValue().getValue(0));
+        } finally {
+            logger.removeHandler(handler);
+            logger.setLevel(previous);
+            handler.close();
+        }
+        assertNoInputs(logs.toString());
+    }
+
+    private static void assertNoInputs(String diagnostic) {
+        for (String marker : List.of(
+                "O'Brien",
+                "t.note",
+                "\"note\"",
+                "{0}",
+                "templateMarker",
+                "valueMarker",
+                "pathMarker",
+                "baseMarker",
+                "tupleMarker")) {
+            assertFalse(diagnostic.contains(marker), "Composition diagnostics must not disclose inputs");
+        }
     }
 
     private void stubSuccessfulRead() {

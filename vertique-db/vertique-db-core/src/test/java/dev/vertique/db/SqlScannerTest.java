@@ -53,6 +53,31 @@ class SqlScannerTest {
                 binds.stream().map(SqlScanner.Token::start).toList());
     }
 
+    @Test
+    @DisplayName("Slot delimiters retain executable offsets at every depth and skip protected text")
+    void visitsSlotsAtExecutableDepths() {
+        String expression = """
+                {0} = coalesce(({1}), '{8}', "{7}", $tag$ {6} $tag$, E'\\'{5}') /* {4} */
+                AND jsonb_exists(t.doc, {2}) -- {3}
+                """;
+
+        var braces = SqlScanner.scan(expression).tokens().stream()
+                .filter(token -> token.text().equals("{") || token.text().equals("}"))
+                .toList();
+
+        assertEquals(
+                List.of("{", "}", "{", "}", "{", "}"),
+                braces.stream().map(SqlScanner.Token::text).toList());
+        assertEquals(
+                List.of(0, 0, 2, 2, 1, 1),
+                braces.stream().map(SqlScanner.Token::depth).toList());
+        for (int i = 0; i < 3; i++) {
+            int start = expression.indexOf("{" + i + "}");
+            assertEquals(start, braces.get(2 * i).start());
+            assertEquals(start + 2, braces.get(2 * i + 1).start());
+        }
+    }
+
     @Nested
     @DisplayName("top-level ORDER BY detection")
     class TopLevelOrderBy {

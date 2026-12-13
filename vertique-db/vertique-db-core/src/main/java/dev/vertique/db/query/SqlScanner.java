@@ -31,7 +31,12 @@ public final class SqlScanner {
     private SqlScanner() {}
 
     /** INTERNAL — non-trivia token. Protected text occupies a single opaque token. */
-    public record Token(String text, int start, int depth) {}
+    public record Token(String text, int start, int depth) {
+        @Override
+        public String toString() {
+            return "SqlScanner.Token";
+        }
+    }
 
     /** INTERNAL — preserve input offsets and terminate a final line comment before appending SQL. */
     public record Scan(String sql, List<Token> tokens) {

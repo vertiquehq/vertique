@@ -132,6 +132,12 @@ predicate consumes none. An all-omitted `where` still validates its base SELECT.
 The driver receives numbered placeholders and a fresh tuple for each filtered build.
 Opting in enables quote- and comment-aware validation before execution.
 
+For a PostgreSQL operator use a trusted expression such as
+`Condition.sql("metadata ? {0}", key)`. The question mark stays an operator.
+Casts, tagged dollar strings and nested block comments are preserved. A trailing
+line comment ends before any generated SQL. Use `(Object) keys` to pass a single
+array to `Condition.sql("scope_key = ANY({0})", (Object) keys)`.
+
 ### `PgQuery<T>`
 
 PostgreSQL implementation of `Query`. In addition to the base `Query` behavior, `PgQuery` validates at construction time that the base SQL does not contain inline lock clauses (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) — these must be applied via `.queryClause(PgLockMode.xxx)` instead.

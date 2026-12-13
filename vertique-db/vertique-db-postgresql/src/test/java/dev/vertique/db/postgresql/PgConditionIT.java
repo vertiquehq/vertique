@@ -440,6 +440,73 @@ public class PgConditionIT {
         assertThrows(InvalidDataAccessUsageException.class, () -> Condition.gteIfPresent("t..score", null));
     }
 
+    @Test
+    @DisplayName("An embedded OR remains grouped before the JSON field and both values are bound")
+    void composesTypedJsonPredicate() throws Exception {
+        String base = """
+                SELECT id FROM (VALUES
+                    (1, 7, 1, 0, '{"priority":"high"}'::jsonb),
+                    (2, 7, 0, 2, '{"priority":"high"}'::jsonb),
+                    (3, 7, 1, 0, '{"priority":"low"}'::jsonb),
+                    (4, 7, 0, 0, '{"priority":"high"}'::jsonb),
+                    (5, 8, 1, 0, '{"priority":"high"}'::jsonb)
+                ) AS t(id, tenant, owner, delegate, metadata) WHERE tenant = $1
+                """;
+        var principals = Condition.or(Condition.eq("owner", 1), Condition.eq("delegate", 2));
+        var predicate = Condition.sql(
+                "{0} AND {1} ->> {2} = {3}", principals, Condition.identifier("t.metadata"), "priority", "high");
+        var calls = new ArrayList<Statement>();
+
+        var rows = await(repository
+                .query(base)
+                .on(recordingClient(calls))
+                .params(Tuple.of(7))
+                .where(predicate)
+                .rows());
+
+        assertEquals(List.of(1, 2), sortedIds(rows));
+        assertEquals(1, calls.size());
+        var call = calls.getFirst();
+        assertEquals(List.of(7, 1, 2, "priority", "high"), call.values());
+        assertTrue(call.sql().contains("\"t\".\"metadata\" ->> $4 = $5"), call.sql());
+    }
+
+    @Test
+    @DisplayName("Commented limits and dollar-quoted parentheses do not hide the next page")
+    void pagesAcrossProtectedTemplateText() throws Exception {
+        String sql = "SELECT id FROM (VALUES (1), (2)) AS t(id)";
+        var filter = Condition.sql("id > {0} /* LIMIT */ AND $q$ ( $q$ = $q$ ( $q$", 0);
+        var calls = new ArrayList<Statement>();
+        var client = recordingClient(calls);
+
+        var keyset = await(repository
+                .<Integer>pagedQuery(sql)
+                .on(client)
+                .where(filter)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .uniqueKey("id")
+                .page(PageCursor.of(List.of(1), 1, false)));
+        var offset = await(repository
+                .<Integer>offsetPagedQuery(sql)
+                .on(client)
+                .where(filter)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .page(1, 1));
+
+        assertEquals(List.of(2), keyset.items());
+        assertEquals(List.of(2), offset.items());
+        assertEquals(2L, offset.totalItems());
+        assertEquals(3, calls.size());
+        var seek = calls.getFirst();
+        assertTrue(seek.sql().contains("id > $1 /* LIMIT */ AND $q$ ( $q$ = $q$ ( $q$"), seek.sql());
+        assertTrue(seek.sql().contains(" AND (\"id\") > ($2)"), seek.sql());
+        assertEquals(List.of(0, 1), seek.values());
+        assertEquals(List.of(0), calls.get(1).values());
+        assertEquals(List.of(0), calls.get(2).values());
+    }
+
     private static List<Integer> sortedIds(RowSet<Row> rows) {
         var ids = new ArrayList<Integer>();
         rows.forEach(row -> ids.add(row.getInteger("id")));

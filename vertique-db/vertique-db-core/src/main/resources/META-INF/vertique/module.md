@@ -171,6 +171,30 @@ The builder composes the SELECT at build time, before any client call. Batch exe
 cannot use `where`. An adapter without condition support throws `UnsupportedOperationException`
 on opt-in. Calls without `where` retain their existing behavior.
 
+#### Custom predicates
+
+Use `Condition.sql` for one **trusted, application-owned** predicate. Never pass request
+text as SQL. Choose columns from your own allowed set. `identifier` validates and quotes
+a path, it does not decide which columns a caller may use.
+
+```java
+Condition visible = Condition.or(Condition.eq("owner_id", userId),
+                                 Condition.eq("delegate_id", userId));
+Condition filter = Condition.sql("{0} AND {1} ->> {2} = {3}",
+        visible, Condition.identifier("t.metadata"), "priority", priority);
+```
+
+An identifier inserts a quoted path and a condition inserts a grouped expression.
+All other values bind in occurrence order. Repeating `{0}` twice binds twice.
+Use `(Object) array` or `(Object) null` for one varargs slot.
+
+Use zero-based decimal indices without leading zeroes, and reference every argument.
+Slots inside parentheses are active. Slots inside PostgreSQL quoted strings, escape
+strings, dollar quotes, quoted identifiers and comments are literal text.
+The factory rejects invalid slots, unused arguments, omitted nested predicates,
+raw positional parameters, separators and unbalanced delimiters with
+`InvalidDataAccessUsageException`. The database checks expression grammar and types.
+
 ### `Query<T>`
 
 Fluent builder and executor for non-paginated statements. Configuration methods return the builder;
