@@ -539,12 +539,14 @@ public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlC
         }
         if (filter.scopeKeys() != null) {
             sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(filter.scopeKeys().toArray(String[]::new));
-            sql.append(" ")
-                    .append(colPrefix)
-                    .append("scope_key = ANY($")
-                    .append(paramValues.size())
-                    .append("::varchar[])");
+            sql.append(" ").append(colPrefix).append("scope_key = ");
+            if (filter.scopeKeys().size() == 1) {
+                paramValues.add(filter.scopeKeys().iterator().next());
+                sql.append("$").append(paramValues.size());
+            } else {
+                paramValues.add(filter.scopeKeys().toArray(String[]::new));
+                sql.append("ANY($").append(paramValues.size()).append("::varchar[])");
+            }
             hasWhere = true;
         }
         if (filter.taskType() != null) {
