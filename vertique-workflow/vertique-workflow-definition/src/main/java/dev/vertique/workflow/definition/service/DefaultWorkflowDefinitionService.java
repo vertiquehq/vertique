@@ -4,6 +4,7 @@
 package dev.vertique.workflow.definition.service;
 
 import dev.vertique.core.context.ContextHolder;
+import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.actor.CurrentWorkflowActor;
 import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.actor.WorkflowActorMapper;
@@ -30,7 +31,6 @@ import dev.vertique.workflow.registry.store.WorkflowDefinitionLifecycle;
 import dev.vertique.workflow.registry.store.WorkflowDefinitionRecord;
 import dev.vertique.workflow.registry.store.WorkflowDefinitionRegistryStore;
 import dev.vertique.workflow.registry.store.WorkflowDefinitionsConfig;
-import dev.vertique.workflow.registry.store.WorkflowScopes;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
@@ -172,7 +172,7 @@ public final class DefaultWorkflowDefinitionService implements WorkflowDefinitio
         return attempt(() -> {
             requireExecutorNode("load");
             // The scope is checked before the document is read, so a bad scope costs no parsing work.
-            requireValidScope(scopeKey);
+            ScopeKey.requireValid(Objects.requireNonNull(scopeKey, "scopeKey"));
             Objects.requireNonNull(content, "content");
             Objects.requireNonNull(format, "format");
             Objects.requireNonNull(metadata, "metadata");
@@ -240,15 +240,6 @@ public final class DefaultWorkflowDefinitionService implements WorkflowDefinitio
     /** Refuses an operation that compiles and builds a document on a node that does not run the executor. */
     private void requireExecutorNode(String operation) {
         if (!executorNode) throw new WorkflowNodeRoleException(operation);
-    }
-
-    /**
-     * Applies the scope-key rules of {@link DefinitionKey} to the caller's scope argument. The key rejects a missing
-     * scope with {@link NullPointerException} and any other invalid value with {@link IllegalArgumentException}; its
-     * messages name the field and the limit, never the scope value or any document content.
-     */
-    private static void requireValidScope(String scopeKey) {
-        new DefinitionKey(scopeKey, WorkflowScopes.DEFAULT, 1);
     }
 
     @Override

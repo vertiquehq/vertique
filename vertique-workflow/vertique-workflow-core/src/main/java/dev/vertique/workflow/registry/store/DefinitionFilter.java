@@ -18,11 +18,7 @@ public record DefinitionFilter(
         @Nullable Set<DefinitionStatus> statuses,
         @Nullable Set<String> scopeKeys) {
     public DefinitionFilter {
-        if (definitionId != null) DefinitionValues.text(definitionId, "definitionId", 255, true);
-        if (scopeKeys != null) {
-            scopeKeys = Set.copyOf(scopeKeys);
-            for (String key : scopeKeys) DefinitionValues.text(key, "scopeKey", 255, true);
-        }
+        if (scopeKeys != null) scopeKeys = Set.copyOf(scopeKeys);
         if (statuses != null) statuses = Set.copyOf(statuses);
     }
 }

@@ -53,7 +53,7 @@ public record DefinitionActivation(
 
     public DefinitionActivation {
         ScopeKey.requireValid(Objects.requireNonNull(scopeKey, "scopeKey"));
-        DefinitionValues.identifier(definitionId, "definitionId", 255);
+        DefinitionKey.requireValidDefinitionId(definitionId);
         ScopeKey.requireValid(Objects.requireNonNull(targetScopeKey, "targetScopeKey"));
         if (version <= 0) throw new IllegalArgumentException("version must be positive");
         Objects.requireNonNull(activatedAt, "activatedAt");
