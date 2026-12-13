@@ -441,13 +441,10 @@ public final class IdentityResolutionMiddleware implements Handler<RoutingContex
             Optional<CorrelationContext> correlation,
             InvocationOrigin invocationOrigin) {
         // 7. Construct the SecurityContext and bind it into the request-scoped context.
-        AuthenticatedSecurityContext securityContext = new AuthenticatedSecurityContext(
-                identity,
-                authentication,
-                authorization,
-                origin,
-                contextHolder,
-                REST_ORIGIN.equals(invocationOrigin) ? scopeGrantsResolver : Optional.empty());
+        var securityContext = REST_ORIGIN.equals(invocationOrigin)
+                ? new AuthenticatedSecurityContext(
+                        identity, authentication, authorization, origin, contextHolder, scopeGrantsResolver)
+                : new AuthenticatedSecurityContext(identity, authentication, authorization, origin);
         RequestContextLifecycle.Handle lifecycle = RequestContextLifecycle.fromRoutingContext(ctx);
         // A late identity completion must encounter a closed lifecycle before binding the caller.
         securityContext.registerGrantCleanup(lifecycle);

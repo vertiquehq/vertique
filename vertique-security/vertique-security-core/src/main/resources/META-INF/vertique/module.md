@@ -987,7 +987,9 @@ Value-type construction violations (bad action grammar, blank required component
 
 Use `dev.vertique.security.scope` for live administrative requests. Authorize the operation first.
 In a REST handler, call `caller.scopeGrants()` on the injected `SecurityContext` after validating the
-request. The first call supplies the live context and optional bound scope to the configured resolver.
+request. Without a resolver, authenticated REST actors receive only `default` and anonymous actors
+receive no grants. When configured, the resolver receives the live context and optional bound scope
+on first access. Its result is authoritative, even when empty. Failures never grant `default`.
 Subsequent calls on that context share its future, including a pending lookup or failure. Standalone
 and reconstructed contexts without live resolution return a failed future. Identity snapshots carry no grants.
 Calling the accessor from another execution or after request close returns a failed future,

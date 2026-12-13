@@ -5,8 +5,10 @@ package dev.vertique.rest.security;
 
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.scope.ScopeContext;
+import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.rest.core.middleware.RequestContextLifecycle;
 import dev.vertique.security.AuthenticationState;
+import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityIdentity;
 import dev.vertique.security.authz.AuthorizationClaims;
@@ -19,6 +21,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Request-local {@link SecurityContext} implementation created by
@@ -52,6 +55,8 @@ record AuthenticatedSecurityContext(
         Optional<Lookup> lookup)
         implements SecurityContext {
 
+    private static final ScopeGrants DEFAULT_ONLY = ScopeGrants.of(Set.of(ScopeKey.DEFAULT.value()));
+
     AuthenticatedSecurityContext(
             SecurityIdentity identity,
             AuthenticationState authentication,
@@ -67,7 +72,7 @@ record AuthenticatedSecurityContext(
             Optional<RequestOrigin> origin,
             ContextHolder holder,
             Optional<ScopeGrantsResolver> resolver) {
-        this(identity, authentication, authorization, origin, resolver.map(r -> new Lookup(holder, r)));
+        this(identity, authentication, authorization, origin, Optional.of(new Lookup(holder, resolver)));
     }
 
     /**
@@ -94,10 +99,10 @@ record AuthenticatedSecurityContext(
         // Generic snapshots and service dispatch can carry this identity to another execution.
         private Context owner = Vertx.currentContext();
         private final ContextHolder holder;
-        private final ScopeGrantsResolver resolver;
+        private final Optional<ScopeGrantsResolver> resolver;
         private Future<ScopeGrants> result;
 
-        Lookup(ContextHolder holder, ScopeGrantsResolver resolver) {
+        Lookup(ContextHolder holder, Optional<ScopeGrantsResolver> resolver) {
             this.holder = holder;
             this.resolver = resolver;
         }
@@ -112,15 +117,26 @@ record AuthenticatedSecurityContext(
                 return Future.failedFuture(new IllegalStateException("Scope resolution unavailable"));
             }
             if (result == null) {
-                try {
-                    var scope = holder.current(ScopeContext.class).map(ScopeContext::scopeKey);
-                    result = resolver.resolve(new ScopeGrantsRequest(caller, scope))
-                            .map(grants -> Objects.requireNonNull(grants));
-                } catch (Throwable failure) {
-                    result = Future.failedFuture(failure);
-                }
+                result = resolveOnce(caller);
             }
             return result;
+        }
+
+        private Future<ScopeGrants> resolveOnce(SecurityContext caller) {
+            if (resolver.isEmpty()) {
+                return Future.succeededFuture(
+                        caller.identity().actor().type() == PrincipalType.ANONYMOUS
+                                ? ScopeGrants.none()
+                                : DEFAULT_ONLY);
+            }
+            try {
+                var scope = holder.current(ScopeContext.class).map(ScopeContext::scopeKey);
+                return resolver.get()
+                        .resolve(new ScopeGrantsRequest(caller, scope))
+                        .map(grants -> Objects.requireNonNull(grants));
+            } catch (Throwable failure) {
+                return Future.failedFuture(failure);
+            }
         }
     }
 }

@@ -448,7 +448,10 @@ default.
 ### Lazy caller scope grants
 
 After checking the operation and validating inputs, use `caller.scopeGrants()` on the live REST
-`SecurityContext`. The first call reads the current `ScopeContext`, if present, and invokes the
+`SecurityContext`. Single-scope applications need no resolver. Authenticated actors receive only
+`default` and anonymous actors receive no grants. Binding a named scope does not grant access to it.
+
+With a resolver, the first call reads the current `ScopeContext`, if present, and invokes the
 resolver with the original caller. All readers on that request share the same outcome, including
 failure. Authentication and snapshot capture perform no scope lookup.
 
@@ -458,9 +461,9 @@ identity, but calling `scopeGrants()` there returns a failed future. Request clo
 the cached future and prevents further reads, even on the original execution.
 
 `AuthModule` accepts the optional qualified resolver supplied by `SecurityAuthzModule` or
-`ScopeGrantsModule`. With neither binding, the application still starts and the accessor returns
-a failed future. The same applies to non-REST channels and manually assembled contexts without
-a resolver. A scope grant never substitutes for the operation's action check.
+`ScopeGrantsModule`. Its decisions replace the single-scope behavior. Empty grants stay empty and
+lookup failures remain failures. Non-REST channels and detached contexts without live resolution
+return a failed future. A scope grant never substitutes for the operation's action check.
 
 ### `IdentityPipelineFactory`
 
