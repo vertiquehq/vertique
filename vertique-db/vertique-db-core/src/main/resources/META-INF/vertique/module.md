@@ -140,6 +140,11 @@ return this.<Order>query("SELECT * FROM orders")
         .list();
 ```
 
+An existing WHERE is grouped before adding filters, so an OR cannot bypass them.
+Base parameters come first, followed by conditions in call order and then non-null
+cursor values. Reusing the builder starts from its current SQL and parameters each time.
+Offset data and count use the same filtered statement and values.
+
 The builder composes the SELECT at build time, before any client call. Batch execution
 cannot use `where`. An adapter without condition support throws `UnsupportedOperationException`
 on opt-in. Calls without `where` retain their existing behavior.

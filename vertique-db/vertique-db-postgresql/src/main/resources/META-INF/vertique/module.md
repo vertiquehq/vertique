@@ -113,7 +113,17 @@ public class ItemRepository extends PgSqlRepository {
 
 ### Filtered SELECTs
 
-All three PostgreSQL builders support `where(Condition...)` on a plain SELECT.
+All three PostgreSQL builders support `where(Condition...)` on one SELECT,
+including joins, SELECT CTEs and an optional existing WHERE. Supply each base position
+from `$1` to the tuple size at least once. Repeating a base position is fine.
+Only executable parameters count, including inside subqueries. PostgreSQL standard
+conforming strings are assumed.
+
+Exclude data-changing CTEs, SELECT INTO, statement separators and outer set operations,
+GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT, OFFSET, FETCH or lock clauses.
+These restrictions protect composition. You remain responsible for supplying valid SQL.
+Outer locks and paged ordering, limits or offsets throw `IllegalArgumentException`.
+Other unsupported shapes and mismatched parameters throw `InvalidDataAccessUsageException`.
 Use `queryClause` for row locks and the paged builders for ordering and limits.
 The driver receives numbered placeholders and a fresh tuple for each filtered build.
 Opting in enables quote- and comment-aware validation before execution.

@@ -4,10 +4,18 @@
 package dev.vertique.db.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import dev.vertique.db.SqlRepository;
 import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.OrderKey;
+import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.test.PostgresContainer;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -16,8 +24,15 @@ import io.vertx.junit5.VertxTestContext;
 import io.vertx.pgclient.PgBuilder;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
+import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.Tuple;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -121,6 +136,145 @@ public class PgConditionIT {
         String statement = reads.inside().statement();
         assertTrue(statement.matches("(?is).*\\bWHERE\\b.*\"status\"\\s*=\\s*\\$1\\b.*\\bFOR UPDATE\\s*"), statement);
         assertEquals(List.of(), reads.outside());
+    }
+
+    @Test
+    @DisplayName("An aliased join keeps the CTE predicate separate and groups the outer disjunction")
+    void groupsExistingOrInsideJoinedCte() throws Exception {
+        String sql = """
+                WITH teams AS (
+                    SELECT * FROM (VALUES (1, 'A', 'open'), (2, 'B', 'open'), (3, 'A', 'closed'))
+                        AS v(id, team, status)
+                    WHERE id > 0
+                )
+                SELECT t.id, 'WHERE $6' AS "LIMIT" FROM teams t
+                JOIN (SELECT id FROM tickets WHERE id <= 3) AS visible ON visible.id = t.id
+                /* WHERE $9 */ WHERE team = $1 OR team = $2
+                """;
+        var calls = new ArrayList<Statement>();
+
+        var rows = await(repository
+                .query(sql)
+                .on(recordingClient(calls))
+                .params(Tuple.of("A", "B"))
+                .where(Condition.eq("t.status", "open"))
+                .rows());
+
+        var ids = new ArrayList<Integer>();
+        rows.forEach(row -> ids.add(row.getInteger("id")));
+        assertEquals(List.of(1, 2), ids.stream().sorted().toList());
+        assertEquals(1, calls.size());
+        assertEquals(List.of("A", "B", "open"), calls.getFirst().values());
+        assertTrue(
+                calls.getFirst().sql().contains("\"t\".\"status\" = $3"),
+                calls.getFirst().sql());
+    }
+
+    @Test
+    @DisplayName("Mixed ranks page forward and backward with compact cursor binds after the filter")
+    void seeksMixedRanksBothWays() throws Exception {
+        String sql = """
+                SELECT id, rank FROM (VALUES
+                    (1, 7, 'A', 'open'), (2, 7, 'A', 'open'), (3, NULL, 'A', 'open'), (4, 8, 'A', 'closed')
+                ) AS t(id, rank, team, status) WHERE team = $1
+                """;
+        var calls = new ArrayList<Statement>();
+        var query = repository
+                .<Integer>pagedQuery(sql)
+                .on(recordingClient(calls))
+                .where(Condition.eq("status", "open"))
+                .params(Tuple.of("A"))
+                .mapping(row -> row.getInteger("id"))
+                .orderBy(OrderKey.desc("rank").nullsLast(), OrderKey.asc("id"))
+                .uniqueKey("id")
+                .pageSize(1);
+
+        var first = await(query.page());
+        var second = await(query.page(PageCursor.fromToken(first.nextCursorToken())));
+        var third = await(query.page(PageCursor.fromToken(second.nextCursorToken())));
+        var backToSecond = await(query.page(PageCursor.fromToken(third.previousCursorToken())));
+        var backToFirst = await(query.page(PageCursor.fromToken(backToSecond.previousCursorToken())));
+
+        assertEquals(List.of(1), first.items());
+        assertEquals(List.of(2), second.items());
+        assertEquals(List.of(3), third.items());
+        assertNull(third.nextCursorToken());
+        assertEquals(List.of(2), backToSecond.items());
+        assertEquals(List.of(1), backToFirst.items());
+        assertNull(backToFirst.previousCursorToken());
+        assertEquals(
+                List.of(
+                        List.of("A", "open"),
+                        List.of("A", "open", 7, 1),
+                        List.of("A", "open", 7, 2),
+                        List.of("A", "open", 3),
+                        List.of("A", "open", 7, 2)),
+                calls.stream().map(Statement::values).toList());
+        assertTrue(calls.get(1).sql().contains("\"rank\" < $3"), calls.get(1).sql());
+        assertTrue(calls.get(1).sql().contains("\"id\" > $4"), calls.get(1).sql());
+        assertTrue(calls.get(3).sql().contains("\"id\" < $3"), calls.get(3).sql());
+        assertFalse(calls.get(3).sql().contains("$4"));
+    }
+
+    @Test
+    @DisplayName("Offset count and data use the same filtered SQL and bindings before paging")
+    void sharesCountAndDataBase() throws Exception {
+        String sql = """
+                SELECT id FROM (VALUES
+                    (1, 'A', 'open'), (2, 'B', 'open'), (3, 'A', 'open'),
+                    (4, 'A', 'closed'), (5, 'A', 'open')
+                ) AS t(id, team, status) WHERE team = $1
+                """;
+        var calls = new ArrayList<Statement>();
+
+        var page = await(repository
+                .<Integer>offsetPagedQuery(sql)
+                .on(recordingClient(calls))
+                .params(Tuple.of("A"))
+                .where(Condition.eq("status", "open"))
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .page(1, 2));
+
+        assertEquals(List.of(5), page.items());
+        assertEquals(3L, page.totalItems());
+        assertEquals(2, calls.size());
+        var count = calls.stream()
+                .filter(call -> call.sql().startsWith("SELECT COUNT("))
+                .findFirst()
+                .orElseThrow();
+        var data = calls.stream()
+                .filter(call -> call.sql().contains(" ORDER BY "))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(List.of("A", "open"), data.values());
+        assertEquals(data.values(), count.values());
+        String base = data.sql().substring(0, data.sql().indexOf(" ORDER BY "));
+        assertTrue(base.contains("\"status\" = $2"), base);
+        assertEquals("SELECT COUNT(*) FROM (" + base + ") _cnt", count.sql());
+        assertTrue(data.sql().endsWith("LIMIT 2 OFFSET 2"), data.sql());
+    }
+
+    private record Statement(String sql, List<Object> values) {}
+
+    /** Snapshot each binding at execution and submit that exact SQL and tuple to PostgreSQL. */
+    @SuppressWarnings("unchecked")
+    private static SqlClient recordingClient(List<Statement> calls) {
+        var client = mock(SqlClient.class);
+        when(client.preparedQuery(anyString())).thenAnswer(preparation -> {
+            String sql = preparation.getArgument(0);
+            PreparedQuery<RowSet<Row>> prepared = mock(PreparedQuery.class);
+            when(prepared.execute(any(Tuple.class))).thenAnswer(execution -> {
+                Tuple tuple = execution.getArgument(0);
+                var values = IntStream.range(0, tuple.size())
+                        .mapToObj(tuple::getValue)
+                        .toList();
+                calls.add(new Statement(sql, values));
+                return pool.preparedQuery(sql).execute(tuple);
+            });
+            return prepared;
+        });
+        return client;
     }
 
     private record LockedRow(int id, String statement) {}
