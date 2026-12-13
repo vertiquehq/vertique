@@ -449,6 +449,8 @@ public final class IdentityResolutionMiddleware implements Handler<RoutingContex
                 contextHolder,
                 REST_ORIGIN.equals(invocationOrigin) ? scopeGrantsResolver : Optional.empty());
         RequestContextLifecycle.Handle lifecycle = RequestContextLifecycle.fromRoutingContext(ctx);
+        // A late identity completion must encounter a closed lifecycle before binding the caller.
+        securityContext.registerGrantCleanup(lifecycle);
         lifecycle.onClose(securityRuntime.bindCurrent(securityContext));
 
         // Install the ambient invocation origin for the request lifecycle. The default handle

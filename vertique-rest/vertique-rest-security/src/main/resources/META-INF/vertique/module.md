@@ -452,6 +452,11 @@ After checking the operation and validating inputs, use `caller.scopeGrants()` o
 resolver with the original caller. All readers on that request share the same outcome, including
 failure. Authentication and snapshot capture perform no scope lookup.
 
+Only the originating Vert.x context may start or reuse this lookup while the request is live.
+A service dispatch or a generic context snapshot restored on another execution can carry the
+identity, but calling `scopeGrants()` there returns a failed future. Request close releases
+the cached future and prevents further reads, even on the original execution.
+
 `AuthModule` accepts the optional qualified resolver supplied by `SecurityAuthzModule` or
 `ScopeGrantsModule`. With neither binding, the application still starts and the accessor returns
 a failed future. The same applies to non-REST channels and manually assembled contexts without
