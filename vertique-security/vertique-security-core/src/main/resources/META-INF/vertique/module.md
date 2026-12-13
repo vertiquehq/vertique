@@ -989,7 +989,9 @@ Use `dev.vertique.security.scope` for live administrative requests. Authorize th
 In a REST handler, call `caller.scopeGrants()` on the injected `SecurityContext` after validating the
 request. The first call supplies the live context and optional bound scope to the configured resolver.
 Subsequent calls on that context share its future, including a pending lookup or failure. Standalone
-and reconstructed contexts without live resolution return a failed future. Snapshots carry no grants.
+and reconstructed contexts without live resolution return a failed future. Identity snapshots carry no grants.
+Calling the accessor from another execution or after request close returns a failed future,
+even when the request already resolved grants.
 Never take grants from a cursor.
 An absent selection stays empty. A selected partition confers no permission.
 

@@ -5,6 +5,7 @@ package dev.vertique.rest.security;
 
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.scope.ScopeContext;
+import dev.vertique.rest.core.middleware.RequestContextLifecycle;
 import dev.vertique.security.AuthenticationState;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityIdentity;
@@ -13,7 +14,9 @@ import dev.vertique.security.origin.RequestOrigin;
 import dev.vertique.security.scope.ScopeGrants;
 import dev.vertique.security.scope.ScopeGrantsRequest;
 import dev.vertique.security.scope.ScopeGrantsResolver;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Vertx;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -83,7 +86,13 @@ record AuthenticatedSecurityContext(
         return lookup.isPresent() ? lookup.get().resolve(this) : SecurityContext.super.scopeGrants();
     }
 
+    void registerGrantCleanup(RequestContextLifecycle.Handle lifecycle) {
+        lookup.ifPresent(active -> lifecycle.onCloseRun(active::close));
+    }
+
     private static final class Lookup {
+        // Generic snapshots and service dispatch can carry this identity to another execution.
+        private Context owner = Vertx.currentContext();
         private final ContextHolder holder;
         private final ScopeGrantsResolver resolver;
         private Future<ScopeGrants> result;
@@ -93,7 +102,15 @@ record AuthenticatedSecurityContext(
             this.resolver = resolver;
         }
 
+        synchronized void close() {
+            owner = null;
+            result = null;
+        }
+
         synchronized Future<ScopeGrants> resolve(SecurityContext caller) {
+            if (owner == null || owner != Vertx.currentContext()) {
+                return Future.failedFuture(new IllegalStateException("Scope resolution unavailable"));
+            }
             if (result == null) {
                 try {
                     var scope = holder.current(ScopeContext.class).map(ScopeContext::scopeKey);

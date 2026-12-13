@@ -69,7 +69,8 @@ public interface SecurityContext extends ContextValue {
     /**
      * Resolves the scopes visible to this caller after the operation has been authorized.
      * Live REST requests share the first lookup, including a pending or failed result.
-     * The selected scope is read on first access. Grants are never part of a snapshot.
+     * The selected scope is read on first access. Only the originating Vert.x context can read
+     * grants while the request is live. Transferring identity does not transfer grant access.
      *
      * @return the request's grants, or a failed future when no live resolver is available
      */
