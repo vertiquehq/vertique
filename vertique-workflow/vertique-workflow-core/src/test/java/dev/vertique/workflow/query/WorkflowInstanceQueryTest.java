@@ -284,6 +284,7 @@ class WorkflowInstanceQueryTest {
             assertThat(none.withStatuses(null)).isEqualTo(none);
             assertThat(none.withStatuses(List.of())).isEqualTo(none);
             assertThat(none.withStatus(WorkflowStatus.FAILED).withStatus(null)).isEqualTo(none);
+            assertThat(WorkflowInstanceQuery.byStatus(null)).isEqualTo(none);
             assertThat(WorkflowInstanceQuery.byStatuses(null)).isEqualTo(none);
             assertThat(WorkflowInstanceQuery.byStatuses(Set.of())).isEqualTo(none);
         }

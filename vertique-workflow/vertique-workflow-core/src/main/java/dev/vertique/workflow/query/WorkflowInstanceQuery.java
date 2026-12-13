@@ -74,11 +74,11 @@ public record WorkflowInstanceQuery(
     /**
      * Returns a query that matches instances with the given status (excludes archived).
      *
-     * @param status the status to filter by
+     * @param status the status to filter by, or {@code null} for all statuses
      * @return a query for the given status
      */
-    public static WorkflowInstanceQuery byStatus(WorkflowStatus status) {
-        return new WorkflowInstanceQuery(Set.of(status), null, null, null, null, null, false, null);
+    public static WorkflowInstanceQuery byStatus(@Nullable WorkflowStatus status) {
+        return none().withStatus(status);
     }
 
     /**
