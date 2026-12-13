@@ -25,14 +25,20 @@ public abstract class ConditionRenderer {
     /** INTERNAL — append the vendor placeholder at a one-based position. */
     protected abstract void placeholder(int position);
 
-    /** INTERNAL — render accumulated filters in call order. */
-    protected final void render(List<Condition> conditions) {
-        for (int i = 0; i < conditions.size(); i++) {
-            if (i > 0) {
-                sql.append(" AND ");
+    /** INTERNAL — render a non-null string selection, including an empty one. */
+    protected abstract void membership(String column, String[] values);
+
+    /** INTERNAL — emit the prefix only if a predicate survives omission. */
+    protected final boolean render(List<Condition> conditions, String prefix, String separator) {
+        boolean emitted = false;
+        for (Condition condition : conditions) {
+            if (condition != Condition.omit()) {
+                sql.append(emitted ? separator : prefix);
+                condition.render(this);
+                emitted = true;
             }
-            conditions.get(i).render(this);
         }
+        return emitted;
     }
 
     /** INTERNAL — one build's SQL, values and lexical state. */

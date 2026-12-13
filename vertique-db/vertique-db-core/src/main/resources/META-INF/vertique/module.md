@@ -140,6 +140,28 @@ return this.<Order>query("SELECT * FROM orders")
         .list();
 ```
 
+For optional filters, use the `IfPresent` methods. Each validates its column even
+when its value is absent. Required `eq` and `lt` bind null. Use `isNull` to test for null.
+A null collection omits `inIfPresent`. An empty collection passed to `in` or
+`inIfPresent` matches no rows. Collections and arrays are copied. Other driver
+values must stay stable until execution.
+
+```java
+import static dev.vertique.db.query.Condition.*;
+
+// Inside a repository method
+return this.<Order>pagedQuery("SELECT * FROM orders")
+        .where(inIfPresent("scope_key", scopes),
+               or(eqIfPresent("owner", owner), eqIfPresent("delegate", delegate)),
+               gteIfPresent("created_at", from), ltIfPresent("created_at", until))
+        .mapping(this::mapOrder)
+        .orderBy("id").uniqueKey("id").page();
+```
+
+`and`, `or` and `where` require at least one non-null child and reject null elements.
+Use `omit()` to skip a domain-specific optional filter. An all-omitted group disappears,
+including an OR. For an explicit denial supply a predicate that matches no rows.
+
 An existing WHERE is grouped before adding filters, so an OR cannot bypass them.
 Base parameters come first, followed by conditions in call order and then non-null
 cursor values. Reusing the builder starts from its current SQL and parameters each time.

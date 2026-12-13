@@ -28,18 +28,30 @@ final class PgConditionRenderer extends ConditionRenderer {
             params.addValue(values.getValue(i));
         }
         if (where < 0) {
-            sql.append(scan.sql()).append(" WHERE ");
+            sql.append(scan.sql());
         } else {
             sql.append(scan.sql(), 0, where)
                     .append(" (")
                     .append(scan.sql(), where, scan.sql().length())
-                    .append(") AND (");
+                    .append(')');
         }
-        render(filters);
-        if (where >= 0) {
+        boolean filtered = render(filters, where < 0 ? " WHERE " : " AND (", " AND ");
+        if (where >= 0 && filtered) {
             sql.append(')');
         }
-        return new Result(sql.toString(), params, true, true);
+        return new Result(sql.toString(), params, true, where >= 0 || filtered);
+    }
+
+    @Override
+    protected void membership(String column, String[] values) {
+        sql.append(column).append(" = ");
+        if (values.length == 1) {
+            bind(values[0]);
+        } else {
+            sql.append("ANY(");
+            bind(values);
+            sql.append("::varchar[])");
+        }
     }
 
     /** Return the end of the outer WHERE keyword, or -1. Nested clauses retain their own scope. */

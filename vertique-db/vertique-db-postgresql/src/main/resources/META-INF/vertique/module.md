@@ -125,6 +125,10 @@ These restrictions protect composition. You remain responsible for supplying val
 Outer locks and paged ordering, limits or offsets throw `IllegalArgumentException`.
 Other unsupported shapes and mismatched parameters throw `InvalidDataAccessUsageException`.
 Use `queryClause` for row locks and the paged builders for ordering and limits.
+For string membership the renderer uses `= $n` for one value and
+`= ANY($n::varchar[])` for zero or many. Each consumes one position. An omitted
+predicate consumes none. An all-omitted `where` still validates its base SELECT.
+
 The driver receives numbered placeholders and a fresh tuple for each filtered build.
 Opting in enables quote- and comment-aware validation before execution.
 

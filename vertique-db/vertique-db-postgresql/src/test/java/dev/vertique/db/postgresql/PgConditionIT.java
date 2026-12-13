@@ -3,9 +3,12 @@
 
 package dev.vertique.db.postgresql;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -13,6 +16,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.db.SqlRepository;
+import dev.vertique.db.exception.InvalidDataAccessUsageException;
 import dev.vertique.db.query.Condition;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.PageCursor;
@@ -253,6 +257,193 @@ public class PgConditionIT {
         assertTrue(base.contains("\"status\" = $2"), base);
         assertEquals("SELECT COUNT(*) FROM (" + base + ") _cnt", count.sql());
         assertTrue(data.sql().endsWith("LIMIT 2 OFFSET 2"), data.sql());
+    }
+
+    @Test
+    @DisplayName("Repeated where calls conjoin the team alternatives with the priority bound")
+    void composesAlternativesAndBound() throws Exception {
+        String sql = """
+                SELECT id FROM (VALUES (1, 'A', 1), (2, 'B', 2), (3, 'A', 4), (4, 'C', 1))
+                    AS t(id, team, priority)
+                """;
+        var calls = new ArrayList<Statement>();
+        Condition[] teams = {Condition.eq("team", "A"), Condition.eqIfPresent("team", "B")};
+        var alternatives = Condition.or(teams);
+        teams[0] = Condition.eq("team", "C");
+
+        var rows = await(repository
+                .query(sql)
+                .on(recordingClient(calls))
+                .where(alternatives)
+                .where(Condition.and(Condition.lt("priority", 3), Condition.eqIfPresent("id", null)))
+                .rows());
+
+        assertEquals(List.of(1, 2), sortedIds(rows));
+        assertEquals(1, calls.size());
+        assertEquals(List.of("A", "B", 3), calls.getFirst().values());
+    }
+
+    @Test
+    @DisplayName("A bound SQL null, an absent optional value and IS NULL return distinct rows")
+    void distinguishesNullAndOmission() throws Exception {
+        String sql = "SELECT id FROM (VALUES (1, NULL), (2, 'Bob')) AS t(id, assignee)";
+        var calls = new ArrayList<Statement>();
+        var client = recordingClient(calls);
+
+        var required = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.eq("assignee", null))
+                .rows());
+        var optional = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.eqIfPresent("assignee", null))
+                .rows());
+        var isNull = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.isNull("assignee"))
+                .rows());
+
+        assertEquals(List.of(), sortedIds(required));
+        assertEquals(List.of(1, 2), sortedIds(optional));
+        assertEquals(List.of(1), sortedIds(isNull));
+        assertEquals(3, calls.size());
+        assertEquals(1, calls.getFirst().values().size());
+        assertNull(calls.getFirst().values().getFirst());
+        assertEquals(new Statement(sql, List.of()), calls.get(1));
+        assertTrue(
+                calls.getLast().sql().contains("\"assignee\" IS NULL"),
+                calls.getLast().sql());
+        assertEquals(List.of(), calls.getLast().values());
+    }
+
+    @Test
+    @DisplayName("A missing selection omits the predicate while an empty selection binds an empty varchar array")
+    void emptyMembershipMatchesNothing() throws Exception {
+        String sql = "SELECT id FROM (VALUES (1, 'east'), (2, 'west')) AS t(id, scope)";
+        var calls = new ArrayList<Statement>();
+        var client = recordingClient(calls);
+
+        var absent = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.inIfPresent("scope", null))
+                .rows());
+        var empty = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.inIfPresent("scope", List.of()))
+                .rows());
+
+        assertEquals(List.of(1, 2), sortedIds(absent));
+        assertEquals(List.of(), sortedIds(empty));
+        assertEquals(2, calls.size());
+        assertEquals(new Statement(sql, List.of()), calls.getFirst());
+        var bound = calls.getLast();
+        assertTrue(bound.sql().contains("\"scope\" = ANY($1::varchar[])"), bound.sql());
+        assertEquals(1, bound.values().size());
+        assertArrayEquals(
+                new String[0], assertInstanceOf(String[].class, bound.values().getFirst()));
+    }
+
+    @Test
+    @DisplayName("A seek still constrains both arms of the original OR after the filter group disappears")
+    void groupsOriginalOrOnOmittedSeek() throws Exception {
+        String sql = """
+                SELECT id FROM (VALUES (1, 'A'), (2, 'B'), (3, 'C')) AS t(id, team)
+                WHERE team = $1 OR team = $2
+                """;
+        var calls = new ArrayList<Statement>();
+        var query = repository
+                .<Integer>pagedQuery(sql)
+                .on(recordingClient(calls))
+                .params(Tuple.of("A", "B"))
+                .where(Condition.or(Condition.omit(), Condition.eqIfPresent("id", null)))
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .uniqueKey("id")
+                .pageSize(1);
+
+        var first = await(query.page());
+        var second = await(query.page(PageCursor.fromToken(first.nextCursorToken())));
+
+        assertEquals(List.of(1), first.items());
+        assertEquals(List.of(2), second.items());
+        assertNull(second.nextCursorToken());
+        assertEquals(2, calls.size());
+        assertEquals(List.of("A", "B", 1), calls.getLast().values());
+    }
+
+    @Test
+    @DisplayName("Both pagers terminate a trailing comment even with no remaining predicates")
+    void endsCommentsWhenOmitted() throws Exception {
+        await(pool.query("CREATE TABLE t AS SELECT id FROM (VALUES (1), (2)) AS ids(id)")
+                .execute());
+        String sql = "SELECT id FROM t -- WHERE previous";
+        var calls = new ArrayList<Statement>();
+        var client = recordingClient(calls);
+        var omitted = Condition.omit();
+
+        var keyset = await(repository
+                .<Integer>pagedQuery(sql)
+                .on(client)
+                .where(omitted)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .uniqueKey("id")
+                .page(PageCursor.of(List.of(1), 1, false)));
+        var offset = await(repository
+                .<Integer>offsetPagedQuery(sql)
+                .on(client)
+                .where(omitted)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .page(1, 1));
+
+        assertEquals(List.of(2), keyset.items());
+        assertEquals(List.of(2), offset.items());
+        assertEquals(2L, offset.totalItems());
+        assertEquals(3, calls.size());
+        var seek = calls.getFirst();
+        assertTrue(seek.sql().matches("(?is).*-- WHERE previous\\h*\\R\\s*WHERE\\b.*"), seek.sql());
+        assertEquals(List.of(1), seek.values());
+        assertEquals(List.of(), calls.get(1).values());
+        assertEquals(List.of(), calls.get(2).values());
+    }
+
+    @Test
+    @DisplayName("The optional inclusive lower bound precedes the strict upper bound when present")
+    void includesPresentLowerBound() throws Exception {
+        String sql = "SELECT score AS id FROM (VALUES (9), (10), (11)) AS t(score)";
+        var calls = new ArrayList<Statement>();
+        var client = recordingClient(calls);
+        var upper = Condition.ltIfPresent("score", 11);
+
+        var bounded = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.gteIfPresent("score", 10), upper)
+                .rows());
+        var unbounded = await(repository
+                .query(sql)
+                .on(client)
+                .where(Condition.gteIfPresent("score", null), upper)
+                .rows());
+
+        assertEquals(List.of(10), sortedIds(bounded));
+        assertEquals(List.of(9, 10), sortedIds(unbounded));
+        assertEquals(2, calls.size());
+        assertEquals(List.of(10, 11), calls.getFirst().values());
+        assertEquals(List.of(11), calls.getLast().values());
+        assertThrows(InvalidDataAccessUsageException.class, () -> Condition.gteIfPresent("t..score", null));
+    }
+
+    private static List<Integer> sortedIds(RowSet<Row> rows) {
+        var ids = new ArrayList<Integer>();
+        rows.forEach(row -> ids.add(row.getInteger("id")));
+        return ids.stream().sorted().toList();
     }
 
     private record Statement(String sql, List<Object> values) {}

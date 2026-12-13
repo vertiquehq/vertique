@@ -3,7 +3,9 @@
 
 package dev.vertique.db.postgresql;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -23,6 +25,7 @@ import io.vertx.sqlclient.PreparedQuery;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.Tuple;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -195,6 +198,53 @@ class PgConditionRendererTest {
         assertEquals(7, params.getValue().getInteger(0));
         assertEquals("A", params.getValue().getString(1));
         assertEquals("open", params.getValue().getString(2));
+    }
+
+    @Test
+    @DisplayName("AND and OR containing only absent filters leave the query and bindings untouched")
+    void omitsAbsentGroups() {
+        stubSuccessfulRead();
+        String base = "SELECT id FROM t";
+        var all = Condition.and(Condition.eqIfPresent("team", null), Condition.ltIfPresent("score", null));
+        var any = Condition.or(Condition.gteIfPresent("score", null), Condition.inIfPresent("scope", null));
+
+        var result = repository.query(base).where(all, any).rows();
+
+        assertSame(rows, result.result());
+        verify(client).preparedQuery(base);
+        var params = ArgumentCaptor.forClass(Tuple.class);
+        verify(prepared).execute(params.capture());
+        assertEquals(0, params.getValue().size());
+    }
+
+    @Test
+    @DisplayName("Membership snapshots one scalar or one varchar array in selection order")
+    void snapshotsScalarAndArrayMembership() {
+        stubSuccessfulRead();
+        var selected = new ArrayList<>(List.of("east"));
+        var one = Condition.in("scope", selected);
+        selected.add("west");
+        var several = Condition.in("scope", selected);
+        selected.clear();
+        String base = "SELECT id FROM t";
+
+        assertSame(rows, repository.query(base).where(one).rows().result());
+        assertSame(rows, repository.query(base).where(several).rows().result());
+
+        var sql = ArgumentCaptor.forClass(String.class);
+        var params = ArgumentCaptor.forClass(Tuple.class);
+        verify(client, times(2)).preparedQuery(sql.capture());
+        verify(prepared, times(2)).execute(params.capture());
+        var scalar = params.getAllValues().getFirst();
+        assertTrue(
+                sql.getAllValues().getFirst().contains("\"scope\" = $1"),
+                sql.getAllValues().getFirst());
+        assertEquals(1, scalar.size());
+        assertEquals("east", scalar.getValue(0));
+        var array = params.getAllValues().getLast();
+        assertTrue(sql.getValue().contains("\"scope\" = ANY($1::varchar[])"), sql.getValue());
+        assertEquals(1, array.size());
+        assertArrayEquals(new String[] {"east", "west"}, assertInstanceOf(String[].class, array.getValue(0)));
     }
 
     private void stubSuccessfulRead() {

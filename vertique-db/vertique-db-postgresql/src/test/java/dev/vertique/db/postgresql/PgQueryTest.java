@@ -52,6 +52,9 @@ class PgQueryTest {
     @Mock
     private RowSet<Row> rows;
 
+    @Mock
+    private RowSet<Row> second;
+
     private PgQuery.Builder<Integer> query(String sql) {
         return PgQuery.<Integer>builder()
                 .on(client)
@@ -91,6 +94,24 @@ class PgQueryTest {
         assertSame(translated, query(sql).params(params).rows().cause());
         assertEquals(1, params.size());
         assertEquals(7, params.getInteger(0));
+    }
+
+    @Test
+    @DisplayName("A batch totals all updates while an explicitly omitted filter still rejects batching")
+    void reportsTotalsAndRejectsOmittedBatch() {
+        String sql = "UPDATE t SET archived = true WHERE id = $1";
+        var batch = List.of(Tuple.of(1), Tuple.of(2));
+        var filtered = query(sql).batch(batch).where(Condition.omit());
+
+        assertThrows(InvalidDataAccessUsageException.class, filtered::execute);
+        verifyNoInteractions(client);
+
+        when(client.preparedQuery(sql)).thenReturn(prepared);
+        when(prepared.executeBatch(batch)).thenReturn(Future.succeededFuture(rows));
+        when(rows.rowCount()).thenReturn(1);
+        when(rows.next()).thenReturn(second);
+        when(second.rowCount()).thenReturn(1);
+        assertEquals(2, query(sql).batch(batch).execute().result());
     }
 
     @Test
