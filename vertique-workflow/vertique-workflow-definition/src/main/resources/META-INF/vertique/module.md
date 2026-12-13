@@ -285,7 +285,7 @@ Future<CompiledDefinitionRef> published = service
                 WorkflowScopes.DEFAULT, ref.definitionId(), ref.definitionVersion())).map(ref));
 
 Future<List<WorkflowDefinitionRecord>> definitions = service.list(
-        new DefinitionFilter(WorkflowScopes.DEFAULT, null, null));
+        new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null));
 ```
 
 `load` parses, validates, and compiles a candidate into the named scope without registering it. When a `WorkflowPlanSchemaProducer` is bound (install `WorkflowSchemaModule`), the candidate row is inserted with the signal names its plan declares and its start schema; without one both columns stay null. The candidate row also records who registered it, taken on the calling thread from the current `SecurityContext` through the `WorkflowActorMapper` (the default applies when the application binds none), and `WorkflowDefinitionRecord#statusChangedBy` reads it back; the service reads it through `CurrentWorkflowActor`, an unauthenticated caller is recorded as `WorkflowActor.Anonymous`, a graph that binds no `ContextHolder` records no actor, and a failed mapper does the same and is logged by exception class. A recording-only node (`workflow.executor.enabled=false`), which builds no plan and loads no workflow class, refuses `load`, `publish` and `reinstate` with `WorkflowNodeRoleException`; `deprecate`, `retire`, `activate`, `deactivateDefault`, `follow`, `activations`, `list` and `sourceMetadata` run on every node. The scope argument is the only
@@ -326,8 +326,9 @@ ignores the header: it stays `CANDIDATE` until published and stays inactive unti
 packaged version out across a mixed fleet, ship it with `activateOnDeploy: false` and activate it once every node runs the new
 code. `follow(scopeKey,
 definitionId)` removes a non-default scope's record so it follows the default again, `deactivateDefault(definitionId)` clears
-the default scope's record (an absent record is accepted), and `activations(scopeKey)` lists the records of a scope or, with
-`null`, of every scope. The default scope's current version cannot be deprecated or retired until another version is activated
+the default scope's record (an absent record is accepted), and `activations(scopeKey, scopeKeys)` lists records
+whose owning scope matches both filters. A null value omits just that condition. Pass two nulls for all records,
+or an empty set for none. Definition metadata queries use the same intersection. The default scope's current version cannot be deprecated or retired until another version is activated
 or `deactivateDefault` clears the record; to decommission an id call `deactivateDefault`, `deprecate`, and `retire` once no
 instance is pinned to the version. Like
 `load`, they take any scope, so restrict them to authorized callers. A deactivation is not durable across a release: when a
@@ -364,7 +365,7 @@ same id and version fails startup, so bump the version of a changed document; a 
 
 A listed `WorkflowDefinitionRecord` of a scope row that newly deployed code conflicts with carries `failure()`, a
 `DefinitionFailure` naming the rule (`STATE_TYPE_NOT_EXTENDED` or `NAME_BINDING_UNRESOLVED`); `list(new DefinitionFilter(scope,
-id, null))` shows it in every status, and it is `null` for a row that is not failing. A start that selects a version marked
+id, null, null))` shows it in every status, and it is `null` for a row that is not failing. A start that selects a version marked
 `STATE_TYPE_NOT_EXTENDED` is recorded, and the executor then fails its command and its instance with the reason
 `DEFINITION_FAILING`; a start of a `NAME_BINDING_UNRESOLVED` version stays deferred (see the engine reference).
 

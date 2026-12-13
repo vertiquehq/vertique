@@ -83,7 +83,7 @@ public class DefinitionRowIntegrityIT {
                 PgWorkflowDefinitionRegistryStore store = store(pool);
 
                 // When every definition is listed
-                List<WorkflowDefinitionRecord> listed = await(store.list(new DefinitionFilter(null, null, null)));
+                List<WorkflowDefinitionRecord> listed = await(store.list(new DefinitionFilter(null, null, null, null)));
 
                 // Then the good row is returned, and the bad one is either refused by the table or skipped
                 assertThat(listed)
@@ -112,7 +112,7 @@ public class DefinitionRowIntegrityIT {
                 PgWorkflowDefinitionRegistryStore store = store(pool);
 
                 // When every activation is listed
-                List<DefinitionActivation> listed = await(store.listActivations(null));
+                List<DefinitionActivation> listed = await(store.listActivations(null, null));
 
                 // Then the good record is returned, and the bad one is either refused by the table or skipped
                 assertThat(listed)
@@ -210,7 +210,7 @@ public class DefinitionRowIntegrityIT {
 
                 // When the acme scope is listed
                 List<WorkflowDefinitionRecord> listed =
-                        await(store.list(new DefinitionFilter(ACME, null, Set.of(DefinitionStatus.AVAILABLE))));
+                        await(store.list(new DefinitionFilter(ACME, null, Set.of(DefinitionStatus.AVAILABLE), null)));
 
                 // Then only the acme row is returned
                 assertThat(listed).extracting(record -> record.key().scopeKey()).containsExactly(ACME);

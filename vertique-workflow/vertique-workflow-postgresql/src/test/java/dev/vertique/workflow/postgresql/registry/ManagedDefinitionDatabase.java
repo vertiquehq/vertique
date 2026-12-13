@@ -933,7 +933,7 @@ public final class ManagedDefinitionDatabase {
                         for (Row row : rows) durable.add(metadata(row));
                         return List.copyOf(durable);
                     })
-                    .compose(durable -> service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                    .compose(durable -> service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                             .map(serviceRows -> {
                                 List<WorkflowDefinitionRecord> scopedServiceRows = serviceRows.stream()
                                         .filter(record ->

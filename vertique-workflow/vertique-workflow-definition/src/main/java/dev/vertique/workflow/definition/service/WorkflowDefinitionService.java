@@ -13,6 +13,7 @@ import io.vertx.core.Future;
 import jakarta.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /** Asynchronous management of document candidates and their publication. */
 public interface WorkflowDefinitionService {
@@ -89,10 +90,13 @@ public interface WorkflowDefinitionService {
      */
     Future<Void> follow(String scopeKey, String definitionId);
     /**
-     * Lists the activation records of one scope, or of every scope when {@code scopeKey} is {@code null}, ordered by
-     * definition id and then scope. The records are read from the registry store.
+     * Lists activation records by definition id then scope. Both filters apply to the owning scope.
+     *
+     * @param scopeKey exact scope or {@code null} to omit this condition
+     * @param scopeKeys allowed scopes, empty to match nothing or {@code null} to omit this condition
+     * @return the ordered matching records
      */
-    Future<List<DefinitionActivation>> activations(@Nullable String scopeKey);
+    Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys);
     /** Returns an immutable, source-free metadata snapshot in the selected scope. */
     Future<List<WorkflowDefinitionRecord>> list(DefinitionFilter filter);
     /** Returns the source attribution of a definition without reading its source body. */

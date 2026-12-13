@@ -1086,7 +1086,7 @@ public class FailingScopeRowIT {
     static WorkflowDefinitionRecord listed(Boot node, DefinitionKey key) {
         return await(node.app()
                         .definitionService()
-                        .list(new DefinitionFilter(key.scopeKey(), key.definitionId(), null)))
+                        .list(new DefinitionFilter(key.scopeKey(), key.definitionId(), null, null)))
                 .stream()
                 .filter(record -> record.key().equals(key))
                 .findFirst()

@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
@@ -179,6 +180,7 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
         this.sqlList = "SELECT " + COLUMNS + " FROM " + definitions
                 + " WHERE ($1::varchar IS NULL OR scope_key = $1) AND ($2::varchar IS NULL OR definition_id = $2)"
                 + " AND ($3::varchar[] IS NULL OR status = ANY($3::varchar[]))"
+                + " AND ($4::varchar[] IS NULL OR scope_key = ANY($4::varchar[]))"
                 + " ORDER BY definition_id, scope_key, definition_version";
 
         this.sqlInsert = "INSERT INTO " + definitions
@@ -257,7 +259,9 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
         this.sqlListActivations =
                 "SELECT scope_key, definition_id, target_scope_key, definition_version, activated_at, "
                         + ACTIVATION_ACTOR_COLUMNS + " FROM " + activations
-                        + " WHERE ($1::varchar IS NULL OR scope_key=$1) ORDER BY definition_id, scope_key";
+                        + " WHERE ($1::varchar IS NULL OR scope_key=$1)"
+                        + " AND ($2::varchar[] IS NULL OR scope_key = ANY($2::varchar[]))"
+                        + " ORDER BY definition_id, scope_key";
 
         // Writes the default scope's record of the id to the inserted version unless the record names a higher one.
         this.sqlActivateDefault = "INSERT INTO " + activations
@@ -408,7 +412,11 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
             Tuple criteria = Tuple.tuple()
                     .addString(filter.scopeKey())
                     .addString(filter.definitionId())
-                    .addValue(statuses);
+                    .addValue(statuses)
+                    .addValue(
+                            filter.scopeKeys() == null
+                                    ? null
+                                    : filter.scopeKeys().toArray(String[]::new));
             return transaction("list", tx -> tx.preparedQuery(sqlList)
                     .execute(criteria)
                     .map(rows -> readable(rows, "definition", PgWorkflowDefinitionRegistryStore::metadata)));
@@ -788,11 +796,13 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
     }
 
     @Override
-    public Future<List<DefinitionActivation>> listActivations(@Nullable String scopeKey) {
+    public Future<List<DefinitionActivation>> listActivations(
+            @Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
         return attempt(() -> {
             if (scopeKey != null) new DefinitionKey(scopeKey, WorkflowScopes.DEFAULT, 1);
+            String[] scopes = scopeKeys == null ? null : scopeKeys.toArray(String[]::new);
             return transaction("activations", tx -> tx.preparedQuery(sqlListActivations)
-                    .execute(Tuple.tuple().addValue(scopeKey))
+                    .execute(Tuple.tuple().addValue(scopeKey).addValue(scopes))
                     .map(rows -> readable(rows, "activation", PgWorkflowDefinitionRegistryStore::activation)));
         });
     }

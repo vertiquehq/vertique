@@ -249,7 +249,8 @@ public class DefinitionLastChangeActorIT {
                                 DefinitionStatus.PUBLISHING,
                                 DefinitionStatus.AVAILABLE,
                                 DefinitionStatus.DEPRECATED,
-                                DefinitionStatus.RETIRED))));
+                                DefinitionStatus.RETIRED),
+                        null)));
         return rows.stream()
                 .filter(row -> row.key().equals(key))
                 .findFirst()

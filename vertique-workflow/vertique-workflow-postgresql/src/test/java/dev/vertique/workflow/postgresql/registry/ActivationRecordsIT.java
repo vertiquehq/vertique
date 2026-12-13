@@ -270,7 +270,7 @@ public class ActivationRecordsIT {
             // Then qa runs version 1 in its own start scope, the default runs the highest version, and qa owns no row
             assertThat(qa).isEqualTo(new Pin(QA, DEFAULT, id, 1));
             assertThat(defaultScope).isEqualTo(new Pin(DEFAULT, DEFAULT, id, 2));
-            assertThat(await(scenario.service().list(new DefinitionFilter(QA, null, null))))
+            assertThat(await(scenario.service().list(new DefinitionFilter(QA, null, null, null))))
                     .isEmpty();
         }
     }

@@ -178,7 +178,7 @@ public class DefaultCurrentGuardIT {
             }
 
             // And in both cases the default's record targets version 2 and version 2 is still available
-            List<DefinitionActivation> records = await(activator.service().activations(DEFAULT)).stream()
+            List<DefinitionActivation> records = await(activator.service().activations(DEFAULT, null)).stream()
                     .filter(activation -> activation.definitionId().equals(id))
                     .toList();
             assertThat(records)

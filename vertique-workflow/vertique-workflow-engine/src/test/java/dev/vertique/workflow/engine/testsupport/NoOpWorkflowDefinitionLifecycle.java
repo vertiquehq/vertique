@@ -9,6 +9,7 @@ import dev.vertique.workflow.registry.store.WorkflowDefinitionLifecycle;
 import io.vertx.core.Future;
 import jakarta.annotation.Nullable;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -75,7 +76,7 @@ public class NoOpWorkflowDefinitionLifecycle implements WorkflowDefinitionLifecy
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey) {
+    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
         calls.add("activations(" + scopeKey + ")");
         return Future.succeededFuture(List.of());
     }

@@ -97,19 +97,20 @@ class DefinitionScopeIsolationTest {
                 .contains(TENANT_A_SOURCE);
         assertThat(ServiceTestHelpers.await(service.sourceMetadata(TENANT_B_V1)))
                 .contains(TENANT_B_SOURCE);
-        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))))
+        assertThat(ServiceTestHelpers.await(
+                        service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
                 .extracting(WorkflowDefinitionRecord::key)
                 .containsExactly(GLOBAL_V1);
-        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("tenant-a", null, null))))
+        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("tenant-a", null, null, null))))
                 .singleElement()
                 .satisfies(row -> {
                     assertThat(row.key()).isEqualTo(TENANT_A_V1);
                     assertThat(row.provenance().sourceType()).isEqualTo("tenant-a-source");
                 });
-        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("tenant-b", null, null))))
+        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("tenant-b", null, null, null))))
                 .extracting(WorkflowDefinitionRecord::key)
                 .containsExactly(TENANT_B_V1);
-        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter(null, null, null))))
+        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter(null, null, null, null))))
                 .extracting(WorkflowDefinitionRecord::key)
                 .containsExactlyInAnyOrder(GLOBAL_V1, TENANT_A_V1, TENANT_B_V1);
 

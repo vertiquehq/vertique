@@ -161,7 +161,7 @@ public class DefinitionDocumentPolicyIT {
                             .compose(ignored -> {
                                 int statementStart = observer.statements().size();
                                 return first.definitionService()
-                                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                                         .map(records -> {
                                             assertThat(records)
                                                     .extracting(WorkflowDefinitionRecord::key)
@@ -217,7 +217,7 @@ public class DefinitionDocumentPolicyIT {
                                         return Future.succeededFuture();
                                     }))
                             .compose(ignored -> first.definitionRegistryStore()
-                                    .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                                    .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                                     .map(records -> {
                                         assertThat(records)
                                                 .extracting(WorkflowDefinitionRecord::key)
@@ -258,7 +258,7 @@ public class DefinitionDocumentPolicyIT {
                                                             restoredObserver)
                                                     .compose(ignoredRestore -> restored.definitionService()
                                                             .list(new DefinitionFilter(
-                                                                    WorkflowScopes.DEFAULT, null, null))
+                                                                    WorkflowScopes.DEFAULT, null, null, null))
                                                             .map(records -> {
                                                                 assertThat(records.stream()
                                                                                 .filter(record -> record.key()
@@ -403,7 +403,7 @@ public class DefinitionDocumentPolicyIT {
                 int statementStart = observer.statements().size();
                 return component
                         .definitionService()
-                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                         .map(records -> {
                             assertThat(records.stream()
                                             .filter(record -> record.key().equals(key))
@@ -779,7 +779,7 @@ public class DefinitionDocumentPolicyIT {
                                 return (Void) null;
                             })
                             .compose(ignored -> app.definitionRegistryStore()
-                                    .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))
+                                    .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))
                                     .map(records -> {
                                         assertThat(records)
                                                 .extracting(WorkflowDefinitionRecord::key)

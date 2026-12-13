@@ -886,8 +886,8 @@ static WorkflowDefinitionLifecycleListener registryNotifier(Notifier notifier) {
 A `DefinitionKey` carries a required scope key (`WorkflowScopes.DEFAULT` for the default scope), definition id, and
 positive version; ids and scope keys are nonblank, at most 255 code points and free of control characters (a scope key is also free of format characters and of leading or trailing whitespace), and
 provenance text is bounded (source type 64, URI 2048, revision, author and upload id 255 code points). A
-`DefinitionFilter(scopeKey, definitionId, statuses)` selects by exact scope, id and statuses, and a `null` component
-selects every value; it does not authorize scope access.
+`DefinitionFilter(scopeKey, definitionId, statuses, scopeKeys)` intersects the exact scope, id, statuses and set of
+allowed record scopes. Each null component omits only its own condition. Empty sets match no rows.
 `WorkflowDefinitionRecord` contains immutable metadata and provenance, including the logical contract name and state
 type name of the definition; a CODE record belongs to the default scope. Source text is fetched separately
 as `WorkflowDefinitionDocument`. Source URIs are opaque attribution and are never fetched on restore.
@@ -931,14 +931,14 @@ looks only at its own row.
 targetScopeKey, version, activatedAt)`. A scope with no record follows the default scope; a record names a version of the
 scope itself or of the default scope, and the default scope's record names only the default scope. The constructor rejects
 any other combination with `IllegalArgumentException`, so an invalid argument fails before storage is read. The store adds
-`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKey)` (a `null`
-scope lists every scope, ordered by id and scope). A write runs under the definition id lock and requires the target row to
+`putActivation(DefinitionActivation)`, `removeActivation(scopeKey, definitionId)` and `listActivations(scopeKey, scopeKeys)`.
+Listings intersect the two scope filters. Results are ordered by id and scope. A write runs under the definition id lock and requires the target row to
 exist and be `AVAILABLE`, otherwise it fails with `INVALID_TRANSITION` naming the target key; activating changes no
 definition row. The lifecycle and the definition service add `activate(scopeKey, definitionId, targetScopeKey, version)`,
 which replaces the scope's record, `deactivateDefault(definitionId)`, which clears the default scope's record (an absent
 record is accepted, no definition row changes, other scopes' records stay), `follow(scopeKey, definitionId)`, which removes a
 non-default scope's record (`follow` on the default scope fails with `IllegalArgumentException`), and
-`activations(scopeKey)`. The records are durable: every operation goes through the registry store, and the engine
+`activations(scopeKey, scopeKeys)`. The filters apply to the scope owning the activation, even when it points at a default version. The records are durable: every operation goes through the registry store, and the engine
 requires one.
 
 **Who made the last change.** A `WorkflowDefinitionRecord` carries `statusChangedBy` and a `DefinitionActivation` carries
@@ -1350,7 +1350,7 @@ Behaviors that are load-bearing for correct use and not obvious from method sign
 - **Listener events are not authorization input.** The `actor` of an event is `null` when no caller could be attributed, and nothing in it says how the caller was verified.
 - **A listener makes a call wait for the instance lock.** With a `WorkflowHistoryListener` bound, even a duplicate signal waits for the instance's execution lock, and a lock timeout fails the call with a retryable `WorkflowPersistenceException`.
 - **Human task DSL guard rails.** A task step's decision list must be non-empty with unique decision names (enforced by the `HumanTaskNode` compact constructor). The optional due-date triplet (`dueDate`, `onDueMutator`, `dueNextStepId`) is all-or-nothing — supplying a partial subset is rejected at construction.
-- **`assignedTo` filter.** `TaskFilter.withAssignedTo(TaskPrincipals)` lists the tasks assigned to the caller's user id, any of its roles or any of its queues, in one query, combined with the other fields. Among the tasks that pass those fields and the archived-instance rule, the query returns exactly those `TaskAssignment.matches` accepts. Principals that cannot match an assignment (any type but `USER`) match no task, never every task. `TaskFilter` gains `assignedTo` as a trailing nullable component and keeps its earlier constructors; record patterns that deconstruct it by component list must add it. A `TaskStore` must honour the component: ignoring it would list every task.
+- **`assignedTo` filter.** `TaskFilter.withAssignedTo(TaskPrincipals)` lists the tasks assigned to the caller's user id, any of its roles or any of its queues, in one query, combined with the other fields. Among the tasks that pass those fields and the archived-instance rule, the query returns exactly those `TaskAssignment.matches` accepts. Principals that cannot match an assignment (any type but `USER`) match no task, never every task. A `TaskStore` must honour the component: ignoring it would list every task.
 - **`TaskFilter` single-assignee-kind guard.** At most one of `assigneeUser` / `assigneeRole` / `assigneeQueue` / `assignedTo` may be set, mirroring the single-`assignee_type` storage shape. Use `TaskFilter.empty()` plus `with*` copies to compose filters. A null `scopeKey` removes only the exact match. Any `scopeKeys` condition still applies. The optional `taskType` filter is an exact match on the task type the step declared; a task created without a type matches no task type.
 - **Version-stable approvals.** `.requireVersionStability()` on a task captures `subject_version` at task creation; completion fails with `WorkflowStaleSubjectVersionException` when the reviewer's `reviewedSubjectVersion` does not match the snapshot. Creating a stability-required task with a null `subject_version` fails with `WorkflowSubjectVersionUnavailableException`.
 - **Subject resolver precedence.** An explicit `StartCommand.subjectRef` wins; otherwise a definition-level `.subject(...)` resolver is invoked with the initial state. A configured resolver returning `null` is a contract violation (`WorkflowDefinitionException`), not a silent "no subject".

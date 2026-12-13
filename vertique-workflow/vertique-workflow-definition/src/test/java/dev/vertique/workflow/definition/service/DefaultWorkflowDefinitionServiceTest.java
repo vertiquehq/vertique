@@ -240,7 +240,7 @@ class DefaultWorkflowDefinitionServiceTest {
                     assertThat(mismatch.definitionKey().scopeKey()).isEqualTo("acme");
                     assertThat(mismatch.definitionKey().definitionId()).isEqualTo("lookup-y");
                 });
-        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("acme", null, null))))
+        assertThat(ServiceTestHelpers.await(service.list(new DefinitionFilter("acme", null, null, null))))
                 .isEmpty();
 
         // When: acme loads lookup-y under C
@@ -277,7 +277,7 @@ class DefaultWorkflowDefinitionServiceTest {
     void loadRejectsAnInvalidScopeArgument(String label, String scopeKey, Class<? extends Throwable> expected) {
         // Given: a service with a real registry and a valid document
         byte[] document = yamlFor("svc-scoped-order", 1, SvcScopedOrderContract.class);
-        DefinitionFilter everything = new DefinitionFilter(null, null, null);
+        DefinitionFilter everything = new DefinitionFilter(null, null, null, null);
 
         // When: the document is loaded with an invalid scope key
         // Then: the returned future fails as the key reports it, and the message carries no document content
@@ -312,11 +312,11 @@ class DefaultWorkflowDefinitionServiceTest {
 
         // When: each scope is listed
         List<WorkflowDefinitionRecord> acme =
-                ServiceTestHelpers.await(service.list(new DefinitionFilter("acme", null, null)));
+                ServiceTestHelpers.await(service.list(new DefinitionFilter("acme", null, null, null)));
         List<WorkflowDefinitionRecord> globex =
-                ServiceTestHelpers.await(service.list(new DefinitionFilter("globex", null, null)));
+                ServiceTestHelpers.await(service.list(new DefinitionFilter("globex", null, null, null)));
         List<WorkflowDefinitionRecord> defaults =
-                ServiceTestHelpers.await(service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null)));
+                ServiceTestHelpers.await(service.list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null)));
 
         // Then: every candidate sits in the scope that was named, and the default scope holds none
         assertThat(acme)
@@ -494,6 +494,6 @@ class DefaultWorkflowDefinitionServiceTest {
     }
 
     private DefinitionFilter globalFilter() {
-        return new DefinitionFilter(WorkflowScopes.DEFAULT, null, null);
+        return new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null);
     }
 }

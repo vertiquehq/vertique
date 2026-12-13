@@ -188,7 +188,7 @@ class CatalogOnlyDocumentLoadTest {
         assertThat(recorder.requested()).doesNotContain(NeverCatalogued.class.getName());
         assertThat(ServiceTestHelpers.await(component
                         .workflowDefinitionService()
-                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))))
+                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
                 .isEmpty();
     }
 

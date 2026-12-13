@@ -404,7 +404,7 @@ class TypeCatalogStartupTest {
             assertThat(recorder.requested()).doesNotContain(LegacyPlain.class.getName());
             assertThat(ServiceTestHelpers.await(component
                             .workflowDefinitionService()
-                            .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null))))
+                            .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
                     .isEmpty();
         }
     }

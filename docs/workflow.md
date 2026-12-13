@@ -957,7 +957,7 @@ Future<Void> activated = definitionService.activate("qa", "order-fulfillment", W
 Future<Void> following = definitionService.follow("qa", "order-fulfillment");
 
 Future<List<WorkflowDefinitionRecord>> live = definitionService.list(new DefinitionFilter(
-        WorkflowScopes.DEFAULT, null, Set.of(DefinitionStatus.AVAILABLE)));
+        WorkflowScopes.DEFAULT, null, Set.of(DefinitionStatus.AVAILABLE), null));
 ```
 
 `list` returns immutable metadata rows without source text. `sourceMetadata(key)` returns the source attribution

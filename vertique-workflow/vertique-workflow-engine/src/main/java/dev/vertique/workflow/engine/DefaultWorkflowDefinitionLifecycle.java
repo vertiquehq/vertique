@@ -191,10 +191,10 @@ final class DefaultWorkflowDefinitionLifecycle implements WorkflowDefinitionLife
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey) {
+    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
         try {
             if (scopeKey != null) new DefinitionKey(scopeKey, WorkflowScopes.DEFAULT, 1);
-            return store.listActivations(scopeKey);
+            return store.listActivations(scopeKey, scopeKeys);
         } catch (RuntimeException e) {
             return Future.failedFuture(e);
         }
