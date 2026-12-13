@@ -8,21 +8,38 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import dev.vertique.db.DbExceptionMapper;
 import dev.vertique.db.exception.InvalidDataAccessUsageException;
+import dev.vertique.db.query.Condition;
 import dev.vertique.db.query.OrderKey;
+import io.vertx.core.Future;
+import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowIterator;
+import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.Tuple;
 import java.util.List;
+import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+/** Tests PostgreSQL keyset composition and the base SQL restrictions shared by both pagers. */
 @ExtendWith(MockitoExtension.class)
 class PgPagedQueryTest {
 
@@ -31,6 +48,69 @@ class PgPagedQueryTest {
 
     @Mock
     private DbExceptionMapper exceptionMapper;
+
+    @Test
+    @DisplayName("Only the filtered pagers ignore LIMIT in a trailing comment")
+    void commentedLimitOnBothPagers() {
+        assertPagingClauseHandling(client, exceptionMapper, "SELECT id FROM t -- LIMIT", "SELECT id FROM t LIMIT 1");
+    }
+
+    @SuppressWarnings("unchecked")
+    static void assertPagingClauseHandling(
+            SqlClient client, DbExceptionMapper mapper, String commented, String actual) {
+        var filter = Condition.eq("id", 7);
+        Function<String, PgPagedQuery.Builder<Integer>> keyset = sql -> PgPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(mapper)
+                .sql(sql)
+                .mapping(row -> row.getInteger(0))
+                .orderBy("id")
+                .uniqueKey("id");
+        Function<String, PgOffsetPagedQuery.Builder<Integer>> offset = sql -> PgOffsetPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(mapper)
+                .sql(sql)
+                .mapping(row -> row.getInteger(0))
+                .orderBy("id");
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> keyset.apply(actual).where(filter).page());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> offset.apply(actual).where(filter).page(0));
+        for (String base : List.of(commented, actual)) {
+            assertThrows(
+                    IllegalArgumentException.class, () -> keyset.apply(base).page());
+            assertThrows(
+                    IllegalArgumentException.class, () -> offset.apply(base).page(0));
+        }
+        verifyNoInteractions(client);
+
+        PreparedQuery<RowSet<Row>> prepared = mock(PreparedQuery.class);
+        RowSet<Row> empty = mock(RowSet.class);
+        when(empty.iterator()).thenReturn(mock(RowIterator.class));
+        when(client.preparedQuery(anyString())).thenReturn(prepared);
+        when(prepared.execute(any(Tuple.class))).thenReturn(Future.succeededFuture(empty));
+
+        assertTrue(keyset.apply(commented).where(filter).page().succeeded());
+        assertTrue(offset.apply(commented).where(filter).page(0).succeeded());
+
+        // The keyset, offset data and count statements all need a live predicate after the comment.
+        var statements = ArgumentCaptor.forClass(String.class);
+        var bindings = ArgumentCaptor.forClass(Tuple.class);
+        verify(client, times(3)).preparedQuery(statements.capture());
+        verify(prepared, times(3)).execute(bindings.capture());
+        for (String sql : statements.getAllValues()) {
+            assertTrue(sql.contains(commented), sql);
+            String tail = sql.substring(sql.indexOf(commented) + commented.length());
+            assertTrue(tail.matches("(?is)\\h*\\R\\s*WHERE\\s+\\(*\\s*\"id\"\\s*=\\s*\\$1\\b.*"), sql);
+        }
+        for (Tuple params : bindings.getAllValues()) {
+            assertEquals(1, params.size());
+            assertEquals(7, params.getInteger(0));
+        }
+    }
 
     // --- SQL validation ---
 

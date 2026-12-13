@@ -111,6 +111,13 @@ public class ItemRepository extends PgSqlRepository {
 
 `transaction().execute(...)` and `withConnection` (inherited from `AbstractSqlRepository`) automatically translate exceptions via the `PgDbExceptionMapper`.
 
+### Filtered SELECTs
+
+All three PostgreSQL builders support `where(Condition...)` on a plain SELECT.
+Use `queryClause` for row locks and the paged builders for ordering and limits.
+The driver receives numbered placeholders and a fresh tuple for each filtered build.
+Opting in enables quote- and comment-aware validation before execution.
+
 ### `PgQuery<T>`
 
 PostgreSQL implementation of `Query`. In addition to the base `Query` behavior, `PgQuery` validates at construction time that the base SQL does not contain inline lock clauses (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) — these must be applied via `.queryClause(PgLockMode.xxx)` instead.

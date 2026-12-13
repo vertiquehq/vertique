@@ -3,9 +3,12 @@
 
 package dev.vertique.db.postgresql;
 
+import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.ConditionRenderer;
 import dev.vertique.db.query.OffsetPagedQuery;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.QueryClause;
+import io.vertx.sqlclient.Tuple;
 import java.util.List;
 
 /**
@@ -39,7 +42,9 @@ public final class PgOffsetPagedQuery<T> extends OffsetPagedQuery<T> {
 
     private PgOffsetPagedQuery(Builder<T> builder) {
         super(builder);
-        validateBaseSql(sql());
+        if (!statement.optedIn()) {
+            validateBaseSql(sql());
+        }
     }
 
     /**
@@ -97,6 +102,12 @@ public final class PgOffsetPagedQuery<T> extends OffsetPagedQuery<T> {
 
         /** Creates a new builder. */
         Builder() {}
+
+        /** INTERNAL — compose through the PostgreSQL adapter. */
+        @Override
+        protected ConditionRenderer.Result composeConditions(String base, Tuple values, List<Condition> filters) {
+            return PgSqlComposer.compose(base, values, filters, true);
+        }
 
         /** {@inheritDoc} */
         @Override

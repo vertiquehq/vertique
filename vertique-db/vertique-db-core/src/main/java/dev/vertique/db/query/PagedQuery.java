@@ -88,6 +88,9 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public abstract class PagedQuery<T> {
 
+    /** INTERNAL — lexical state supplied by the adapter for this build. */
+    protected final ConditionRenderer.Result statement;
+
     private final String sql;
     private final SqlClient client;
     private final Tuple params;
@@ -107,9 +110,10 @@ public abstract class PagedQuery<T> {
      * @param builder the builder with all configuration
      */
     protected PagedQuery(Builder<T, ?> builder) {
-        this.sql = Objects.requireNonNull(builder.sql, "sql must not be null");
+        this.statement = builder.statement();
+        this.sql = statement.sql();
         this.client = Objects.requireNonNull(builder.client, "client must not be null");
-        this.params = builder.params != null ? builder.params : Tuple.tuple();
+        this.params = statement.params();
         this.mapper = Objects.requireNonNull(builder.mapper, "mapper must not be null for paged queries");
         this.exceptionMapper = Objects.requireNonNull(builder.exceptionMapper, "exceptionMapper must not be null");
         this.orderKeys =

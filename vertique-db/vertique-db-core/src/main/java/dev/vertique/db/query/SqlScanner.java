@@ -3,6 +3,9 @@
 
 package dev.vertique.db.query;
 
+import dev.vertique.db.exception.InvalidDataAccessUsageException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -26,6 +29,127 @@ import java.util.regex.Pattern;
 public final class SqlScanner {
 
     private SqlScanner() {}
+
+    /** INTERNAL — non-trivia token. Protected text occupies a single opaque token. */
+    public record Token(String text, int start, int depth) {}
+
+    /** INTERNAL — preserve input offsets and terminate a final line comment before appending SQL. */
+    public record Scan(String sql, List<Token> tokens) {
+        @Override
+        public String toString() {
+            return "SqlScanner.Scan";
+        }
+    }
+
+    private static final Pattern WORD = Pattern.compile("[a-zA-Z_\\x80-\\x{10ffff}][a-zA-Z_0-9$\\x80-\\x{10ffff}]*");
+    private static final Pattern DOLLAR_QUOTE =
+            Pattern.compile("\\$(?:[a-zA-Z_\\x80-\\x{10ffff}][a-zA-Z_0-9\\x80-\\x{10ffff}]*)?\\$");
+
+    /** INTERNAL — tokenize executable SQL at every depth, preserving quoted regions and comments. */
+    public static Scan scan(String sql) {
+        var tokens = new ArrayList<Token>();
+        Matcher word = WORD.matcher(sql);
+        Matcher dollar = DOLLAR_QUOTE.matcher(sql);
+        int depth = 0;
+        int i = 0;
+        while (i < sql.length()) {
+            int start = i;
+            char c = sql.charAt(i);
+            if (" \t\n\r\f\u000b".indexOf(c) >= 0) {
+                i++;
+                continue;
+            }
+            if (sql.startsWith("--", i)) {
+                i += 2;
+                while (i < sql.length() && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+                if (i == sql.length()) {
+                    sql += "\n";
+                    break;
+                }
+                continue;
+            }
+            if (sql.startsWith("/*", i)) {
+                i = skipComment(sql, i + 2);
+                continue;
+            }
+            boolean escaped = (c == 'e' || c == 'E') && sql.startsWith("'", i + 1);
+            if (escaped || c == '\'' || c == '"') {
+                i = skipQuoted(sql, escaped ? i + 1 : i, escaped);
+                tokens.add(new Token("", start, depth));
+                continue;
+            }
+            if (c == '$' && dollar.region(i, sql.length()).lookingAt()) {
+                int end = sql.indexOf(dollar.group(), dollar.end());
+                if (end < 0) {
+                    throw malformed();
+                }
+                i = end + dollar.group().length();
+                tokens.add(new Token("", start, depth));
+                continue;
+            }
+            if (word.region(i, sql.length()).lookingAt()) {
+                i = word.end();
+            } else {
+                i++;
+                if (c == '$') {
+                    while (i < sql.length() && sql.charAt(i) >= '0' && sql.charAt(i) <= '9') {
+                        i++;
+                    }
+                }
+            }
+            if (c == ')' && --depth < 0) {
+                throw malformed();
+            }
+            tokens.add(new Token(sql.substring(start, i), start, depth));
+            if (c == '(') {
+                depth++;
+            }
+        }
+        if (depth != 0) {
+            throw malformed();
+        }
+        return new Scan(sql, List.copyOf(tokens));
+    }
+
+    private static int skipComment(String sql, int index) {
+        int depth = 1;
+        while (index < sql.length()) {
+            if (sql.startsWith("/*", index)) {
+                depth++;
+                index += 2;
+            } else if (sql.startsWith("*/", index)) {
+                index += 2;
+                if (--depth == 0) {
+                    return index;
+                }
+            } else {
+                index++;
+            }
+        }
+        throw malformed();
+    }
+
+    private static int skipQuoted(String sql, int index, boolean escaped) {
+        char quote = sql.charAt(index++);
+        while (index < sql.length()) {
+            char next = sql.charAt(index++);
+            if (escaped && next == '\\') {
+                index++;
+            } else if (next == quote) {
+                if (index == sql.length() || sql.charAt(index) != quote) {
+                    return index;
+                }
+                index++;
+            }
+        }
+        throw malformed();
+    }
+
+    private static InvalidDataAccessUsageException malformed() {
+        return new InvalidDataAccessUsageException("Unbalanced SQL expression");
+    }
 
     /**
      * Returns {@code true} if the given SQL contains a match for the pattern at top-level

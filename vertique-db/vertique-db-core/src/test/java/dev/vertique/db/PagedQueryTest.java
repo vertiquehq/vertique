@@ -5,6 +5,7 @@ package dev.vertique.db;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,12 +20,14 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
 import java.util.List;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+/** Verifies keyset builder compatibility, validation, defaults and execution. */
 @ExtendWith(MockitoExtension.class)
 class PagedQueryTest {
 
@@ -33,6 +36,27 @@ class PagedQueryTest {
 
     @Mock
     private DbExceptionMapper exceptionMapper;
+
+    @Test
+    @DisplayName("Keyset setters retain the vendor builder and its original inputs")
+    void preservesVendorBuilderTypes() {
+        String sql = "SELECT id FROM t WHERE status = $1";
+        Tuple params = Tuple.of("OPEN");
+        StubPagedQuery.Builder<Integer> builder = StubPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(exceptionMapper)
+                .sql(sql)
+                .params(params)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .uniqueKey("id");
+
+        StubPagedQuery<Integer> query = builder.build();
+
+        assertEquals(sql, query.sql());
+        assertSame(params, query.params());
+        assertSame(client, query.client());
+    }
 
     // -- Constructor validation --
 

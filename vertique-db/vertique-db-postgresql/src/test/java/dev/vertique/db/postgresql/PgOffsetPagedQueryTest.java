@@ -39,6 +39,13 @@ class PgOffsetPagedQueryTest {
     @Mock
     private DbExceptionMapper exceptionMapper;
 
+    @Test
+    @DisplayName("Only the filtered pagers ignore FOR UPDATE in a trailing comment")
+    void commentedLockOnBothPagers() {
+        PgPagedQueryTest.assertPagingClauseHandling(
+                client, exceptionMapper, "SELECT id FROM t -- FOR UPDATE", "SELECT id FROM t FOR UPDATE");
+    }
+
     // --- SQL validation ---
 
     @Nested

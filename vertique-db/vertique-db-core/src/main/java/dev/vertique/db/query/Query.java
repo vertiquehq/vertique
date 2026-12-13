@@ -16,6 +16,7 @@ import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.SqlResult;
 import io.vertx.sqlclient.Tuple;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -81,6 +82,9 @@ import java.util.stream.Collectors;
  */
 public abstract class Query<T> {
 
+    /** INTERNAL — lexical state supplied by the adapter for this build. */
+    protected final ConditionRenderer.Result statement;
+
     private final String sql;
     private final SqlClient client;
     private final Tuple params;
@@ -95,9 +99,10 @@ public abstract class Query<T> {
      * @param builder the builder with all configuration
      */
     protected Query(Builder<T, ?> builder) {
-        this.sql = Objects.requireNonNull(builder.sql, "sql must not be null");
+        this.statement = builder.statement();
+        this.sql = statement.sql();
         this.client = Objects.requireNonNull(builder.client, "client must not be null");
-        this.params = builder.params != null ? builder.params : Tuple.tuple();
+        this.params = statement.params();
         this.mapper = builder.mapper;
         this.exceptionMapper = Objects.requireNonNull(builder.exceptionMapper, "exceptionMapper must not be null");
         this.queryClause = builder.queryClause;
@@ -417,6 +422,38 @@ public abstract class Query<T> {
         protected List<Tuple> batch;
 
         protected Builder() {}
+
+        private final List<Condition> conditions = new ArrayList<>();
+
+        /**
+         * Appends filters to a SELECT, combining them with AND at build time.
+         * Requires a supporting adapter. Cannot be combined with batch execution.
+         *
+         * @param conditions one or more predicates, in binding order
+         * @return this builder
+         * @throws InvalidDataAccessUsageException for an empty list or a missing condition
+         */
+        public B where(Condition... conditions) {
+            Condition.appendTo(this.conditions, conditions);
+            return self();
+        }
+
+        final ConditionRenderer.Result statement() {
+            String base = Objects.requireNonNull(sql, "sql must not be null");
+            Tuple values = params != null ? params : Tuple.tuple();
+            if (conditions.isEmpty()) {
+                return new ConditionRenderer.Result(base, values, false, false);
+            }
+            if (batch != null) {
+                throw new InvalidDataAccessUsageException("Cannot combine where with batch");
+            }
+            return composeConditions(base, values, conditions);
+        }
+
+        /** INTERNAL — framework adapters opt into condition composition here. */
+        protected ConditionRenderer.Result composeConditions(String base, Tuple values, List<Condition> filters) {
+            throw new UnsupportedOperationException("This database does not support where");
+        }
 
         /** Returns this builder cast to the concrete type. */
         protected abstract B self();

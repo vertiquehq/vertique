@@ -126,6 +126,24 @@ public class ItemRepository extends PgSqlRepository {
 }
 ```
 
+### Filtering repository reads
+
+Use `dev.vertique.db.query.Condition` with `query`, `pagedQuery` or `offsetPagedQuery`.
+Each `where` call adds one or more predicates with AND. Choose the column in application
+code. Dot-separated names are validated and quoted segment by segment, preserving case.
+Values are bound separately, including a null passed to `eq`.
+
+```java
+return this.<Order>query("SELECT * FROM orders")
+        .where(Condition.eq("customer_id", customerId))
+        .mapping(this::mapOrder)
+        .list();
+```
+
+The builder composes the SELECT at build time, before any client call. Batch execution
+cannot use `where`. An adapter without condition support throws `UnsupportedOperationException`
+on opt-in. Calls without `where` retain their existing behavior.
+
 ### `Query<T>`
 
 Fluent builder and executor for non-paginated statements. Configuration methods return the builder;
