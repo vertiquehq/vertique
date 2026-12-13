@@ -24,7 +24,8 @@ final class StartupStatements {
     private static final Pattern SCOPE_EQUALS_PARAMETER = Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*\\$(\\d+)");
     private static final Pattern SCOPE_EQUALS_DEFAULT = Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*'default'");
     private static final Pattern ID_EQUALS_PARAMETER = Pattern.compile("(?<![a-z_])definition_id\\s*=\\s*\\$(\\d+)");
-    private static final Pattern SCOPE_IN_PARAMETER = Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*any\\(\\s*\\$(\\d+)");
+    private static final Pattern SCOPE_IN_PARAMETER =
+            Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*any\\(\\s*\\$(\\d+)");
     private static final Pattern STATUS_IN_PARAMETER = Pattern.compile("(?<![a-z_])status\\s*=\\s*any\\(\\s*\\$(\\d+)");
     private static final Pattern STATUS_IS_PUBLISHING = Pattern.compile("(?<![a-z_])status\\s*=\\s*'publishing'");
 
