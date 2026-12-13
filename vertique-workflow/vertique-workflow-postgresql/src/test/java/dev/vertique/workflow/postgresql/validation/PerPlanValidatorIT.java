@@ -144,7 +144,7 @@ public class PerPlanValidatorIT {
             assertThat(app.workflowRegistry().find(key)).isEmpty();
             assertThat(await(app.definitionRegistryStore().find(key)).map(record -> record.status()))
                     .isNotEqualTo(Optional.of(DefinitionStatus.AVAILABLE));
-            assertThat(await(service.activations(null, null)))
+            assertThat(await(service.activations(null)))
                     .noneMatch(activation -> activation.definitionId().equals("escalate"));
         } finally {
             close(handle, pool, vertx);

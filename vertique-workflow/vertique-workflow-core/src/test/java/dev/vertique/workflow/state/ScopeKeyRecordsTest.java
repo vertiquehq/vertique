@@ -78,14 +78,14 @@ class ScopeKeyRecordsTest {
 
         // Given definition filters that name no scope, no id and no status
         // Then null means all and is accepted
-        DefinitionFilter all = new DefinitionFilter(null, null, null, null);
-        assertThat(all.scopeKey()).isNull();
+        DefinitionFilter all = new DefinitionFilter(null, null, null);
+        assertThat(all.scopeKeys()).isNull();
         assertThat(all.definitionId()).isNull();
         assertThat(all.statuses()).isNull();
 
         // And a filter keeps the scope, the id and the statuses it was given
-        DefinitionFilter narrowed = new DefinitionFilter("acme", "orders", Set.of(DefinitionStatus.CANDIDATE), null);
-        assertThat(narrowed.scopeKey()).isEqualTo("acme");
+        DefinitionFilter narrowed = new DefinitionFilter("orders", Set.of(DefinitionStatus.CANDIDATE), Set.of("acme"));
+        assertThat(narrowed.scopeKeys()).containsExactly("acme");
         assertThat(narrowed.definitionId()).isEqualTo("orders");
         assertThat(narrowed.statuses()).containsExactly(DefinitionStatus.CANDIDATE);
 
@@ -140,100 +140,163 @@ class ScopeKeyRecordsTest {
         assertThat(scopedTask).isNotEqualTo(previousTask);
         assertThat(previousTask).isEqualTo(taskInScope(WorkflowScopes.DEFAULT));
 
-        // Given queries built with the previous 7-argument constructor and with a scope
-        WorkflowInstanceQuery previousQuery =
-                new WorkflowInstanceQuery(WorkflowStatus.RUNNING, "bk", "order", "o-1", "v1", "orders", true);
-        WorkflowInstanceQuery scopedQuery = previousQuery.withScopeKey("acme");
+        // Given queries with and without a scope selection
+        WorkflowInstanceQuery unscopedQuery = new WorkflowInstanceQuery(
+                Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "orders", true, null);
+        WorkflowInstanceQuery scopedQuery = unscopedQuery.withScopeKey("acme");
 
-        // Then the previous constructor and the unconstrained factories carry no scope filter
-        assertThat(previousQuery.scopeKey()).isNull();
-        assertThat(WorkflowInstanceQuery.none().scopeKey()).isNull();
-        assertThat(WorkflowInstanceQuery.byStatus(WorkflowStatus.RUNNING).scopeKey())
+        // Then the unscoped query and the unconstrained factories carry no scope filter
+        assertThat(unscopedQuery.scopeKeys()).isNull();
+        assertThat(WorkflowInstanceQuery.none().scopeKeys()).isNull();
+        assertThat(WorkflowInstanceQuery.byStatus(WorkflowStatus.RUNNING).scopeKeys())
                 .isNull();
-        assertThat(WorkflowInstanceQuery.byDefinitionId("orders").scopeKey()).isNull();
+        assertThat(WorkflowInstanceQuery.byDefinitionId("orders").scopeKeys()).isNull();
         assertThat(WorkflowInstanceQuery.bySubject(new WorkflowSubjectRef("order", "o-1", null))
-                        .scopeKey())
+                        .scopeKeys())
                 .isNull();
-        assertThat(WorkflowInstanceQuery.bySubjectType("order").scopeKey()).isNull();
+        assertThat(WorkflowInstanceQuery.bySubjectType("order").scopeKeys()).isNull();
 
         // And withScopeKey sets only the scope, and equality includes it
-        assertThat(scopedQuery.scopeKey()).isEqualTo("acme");
+        assertThat(scopedQuery.scopeKeys()).containsExactly("acme");
         assertThat(scopedQuery)
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "orders", true, "acme"));
-        assertThat(scopedQuery).isNotEqualTo(previousQuery);
-        assertThat(scopedQuery.withScopeKey(null)).isEqualTo(previousQuery);
-        assertThat(scopedQuery.withScopeKey("globex").scopeKey()).isEqualTo("globex");
+                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "orders", true, Set.of("acme")));
+        assertThat(scopedQuery).isNotEqualTo(unscopedQuery);
+        assertThat(scopedQuery.withScopeKey(null)).isEqualTo(unscopedQuery);
+        assertThat(scopedQuery.withScopeKey("globex").scopeKeys()).containsExactly("globex");
 
         // When every other query setter is applied
         // Then the scope is preserved and the changed field is the only difference
         assertThat(scopedQuery.withStatus(WorkflowStatus.WAITING))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.WAITING), "bk", "order", "o-1", "v1", "orders", true, "acme"));
+                        Set.of(WorkflowStatus.WAITING), "bk", "order", "o-1", "v1", "orders", true, Set.of("acme")));
         assertThat(scopedQuery.withBusinessKey("bk2"))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk2", "order", "o-1", "v1", "orders", true, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk2", "order", "o-1", "v1", "orders", true, Set.of("acme")));
         assertThat(scopedQuery.withSubjectType("invoice"))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "invoice", "o-1", "v1", "orders", true, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk", "invoice", "o-1", "v1", "orders", true, Set.of("acme")));
         assertThat(scopedQuery.withSubjectId("o-2"))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-2", "v1", "orders", true, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-2", "v1", "orders", true, Set.of("acme")));
         assertThat(scopedQuery.withSubjectVersion("v2"))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v2", "orders", true, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v2", "orders", true, Set.of("acme")));
         assertThat(scopedQuery.withDefinitionId("other"))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "other", true, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "other", true, Set.of("acme")));
         assertThat(scopedQuery.withIncludeArchived(false))
                 .isEqualTo(new WorkflowInstanceQuery(
-                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "orders", false, "acme"));
+                        Set.of(WorkflowStatus.RUNNING), "bk", "order", "o-1", "v1", "orders", false, Set.of("acme")));
 
-        // Given task filters built with the previous 9-argument constructor and with a scope
-        TaskFilter previousFilter =
-                new TaskFilter(null, "reviewers", null, ID, TaskStatus.OPEN, T1, "order", "o-1", true);
-        TaskFilter scopedFilter = previousFilter.withScopeKey("acme");
+        // Given task filters with and without a scope selection
+        TaskFilter unscopedFilter = new TaskFilter(
+                null, "reviewers", null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, null, null, null);
+        TaskFilter scopedFilter = unscopedFilter.withScopeKey("acme");
 
-        // Then the previous constructor and the empty filter carry no scope filter
-        assertThat(previousFilter.scopeKey()).isNull();
-        assertThat(TaskFilter.empty().scopeKey()).isNull();
+        // Then the unscoped filter and the empty filter carry no scope filter
+        assertThat(unscopedFilter.scopeKeys()).isNull();
+        assertThat(TaskFilter.empty().scopeKeys()).isNull();
 
         // And withScopeKey sets only the scope, and equality includes it
-        assertThat(scopedFilter.scopeKey()).isEqualTo("acme");
+        assertThat(scopedFilter.scopeKeys()).containsExactly("acme");
         assertThat(scopedFilter)
-                .isEqualTo(
-                        new TaskFilter(null, "reviewers", null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, "acme"));
-        assertThat(scopedFilter).isNotEqualTo(previousFilter);
-        assertThat(scopedFilter.withScopeKey(null)).isEqualTo(previousFilter);
-        assertThat(scopedFilter.withScopeKey("globex").scopeKey()).isEqualTo("globex");
+                .isEqualTo(new TaskFilter(
+                        null,
+                        "reviewers",
+                        null,
+                        ID,
+                        TaskStatus.OPEN,
+                        T1,
+                        "order",
+                        "o-1",
+                        true,
+                        null,
+                        null,
+                        Set.of("acme")));
+        assertThat(scopedFilter).isNotEqualTo(unscopedFilter);
+        assertThat(scopedFilter.withScopeKey(null)).isEqualTo(unscopedFilter);
+        assertThat(scopedFilter.withScopeKey("globex").scopeKeys()).containsExactly("globex");
 
         // When every other filter setter is applied to a scoped filter without an assignee
         // Then the scope is preserved and the changed field is the only difference
-        TaskFilter base = new TaskFilter(null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, "acme");
+        TaskFilter base = new TaskFilter(
+                null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, null, null, Set.of("acme"));
         assertThat(base.withAssigneeUser("alice"))
-                .isEqualTo(new TaskFilter("alice", null, null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        "alice",
+                        null,
+                        null,
+                        ID,
+                        TaskStatus.OPEN,
+                        T1,
+                        "order",
+                        "o-1",
+                        true,
+                        null,
+                        null,
+                        Set.of("acme")));
         assertThat(base.withAssigneeRole("auditors"))
-                .isEqualTo(
-                        new TaskFilter(null, "auditors", null, ID, TaskStatus.OPEN, T1, "order", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null,
+                        "auditors",
+                        null,
+                        ID,
+                        TaskStatus.OPEN,
+                        T1,
+                        "order",
+                        "o-1",
+                        true,
+                        null,
+                        null,
+                        Set.of("acme")));
         assertThat(base.withAssigneeQueue("inbox"))
-                .isEqualTo(new TaskFilter(null, null, "inbox", ID, TaskStatus.OPEN, T1, "order", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null,
+                        null,
+                        "inbox",
+                        ID,
+                        TaskStatus.OPEN,
+                        T1,
+                        "order",
+                        "o-1",
+                        true,
+                        null,
+                        null,
+                        Set.of("acme")));
         assertThat(TaskFilter.empty().withScopeKey("acme").withWorkflowId(ID))
-                .isEqualTo(new TaskFilter(null, null, null, ID, null, null, null, null, false, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null, null, null, ID, null, null, null, null, false, null, null, Set.of("acme")));
         assertThat(base.withStatus(TaskStatus.COMPLETED))
-                .isEqualTo(
-                        new TaskFilter(null, null, null, ID, TaskStatus.COMPLETED, T1, "order", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null,
+                        null,
+                        null,
+                        ID,
+                        TaskStatus.COMPLETED,
+                        T1,
+                        "order",
+                        "o-1",
+                        true,
+                        null,
+                        null,
+                        Set.of("acme")));
         assertThat(base.withDueBefore(T0))
-                .isEqualTo(new TaskFilter(null, null, null, ID, TaskStatus.OPEN, T0, "order", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null, null, null, ID, TaskStatus.OPEN, T0, "order", "o-1", true, null, null, Set.of("acme")));
         assertThat(base.withSubjectType("invoice"))
-                .isEqualTo(new TaskFilter(null, null, null, ID, TaskStatus.OPEN, T1, "invoice", "o-1", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null, null, null, ID, TaskStatus.OPEN, T1, "invoice", "o-1", true, null, null, Set.of("acme")));
         assertThat(base.withSubjectId("o-2"))
-                .isEqualTo(new TaskFilter(null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-2", true, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-2", true, null, null, Set.of("acme")));
         assertThat(base.withIncludeArchived(false))
-                .isEqualTo(new TaskFilter(null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-1", false, "acme"));
+                .isEqualTo(new TaskFilter(
+                        null, null, null, ID, TaskStatus.OPEN, T1, "order", "o-1", false, null, null, Set.of("acme")));
 
         // And the assignee exclusivity check is unchanged and does not depend on the scope
-        assertThatThrownBy(
-                        () -> new TaskFilter("alice", "reviewers", null, null, null, null, null, null, false, "acme"))
+        assertThatThrownBy(() -> new TaskFilter(
+                        "alice", "reviewers", null, null, null, null, null, null, false, null, null, Set.of("acme")))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> scopedFilter.withAssigneeUser("alice")).isInstanceOf(IllegalArgumentException.class);
     }

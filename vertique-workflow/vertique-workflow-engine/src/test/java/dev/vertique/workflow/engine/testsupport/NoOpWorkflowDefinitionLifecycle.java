@@ -76,8 +76,8 @@ public class NoOpWorkflowDefinitionLifecycle implements WorkflowDefinitionLifecy
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
-        calls.add("activations(" + scopeKey + ")");
+    public Future<List<DefinitionActivation>> activations(@Nullable Set<String> scopeKeys) {
+        calls.add("activations(" + scopeKeys + ")");
         return Future.succeededFuture(List.of());
     }
 }

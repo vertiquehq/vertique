@@ -1156,8 +1156,8 @@ public class PgTaskStoreIT {
     }
 
     @Test
-    @DisplayName("Task scopes intersect with assignment and open status before one-item pagination")
-    void intersectsScopes(VertxTestContext ctx) {
+    @DisplayName("Task scope selection combines with assignment and open status before one-item pagination")
+    void filtersByScopeSet(VertxTestContext ctx) {
         var acme = UUID.randomUUID();
         var beta = UUID.randomUUID();
         var shared = UUID.randomUUID();
@@ -1178,7 +1178,7 @@ public class PgTaskStoreIT {
                 .compose(v -> assertPages(filter.withScopeKeys(Set.of())))
                 .compose(v -> assertPages(selected, acme, shared))
                 .compose(v -> assertPages(selected.withScopeKey("acme"), acme))
-                .compose(v -> assertPages(selected.withScopeKey("beta")))
+                .compose(v -> assertPages(selected.withScopeKey("beta"), beta))
                 .onComplete(ctx.succeeding(v -> ctx.completeNow()));
     }
 

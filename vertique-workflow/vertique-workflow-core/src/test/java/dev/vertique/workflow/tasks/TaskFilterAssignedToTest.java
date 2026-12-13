@@ -19,10 +19,11 @@ class TaskFilterAssignedToTest {
     private static final TaskPrincipals ALICE = TaskPrincipals.ofUser("alice", Set.of("r"), Set.of("q"));
 
     @Test
-    @DisplayName("empty and the retained constructor leave assignedTo null")
+    @DisplayName("empty and task-type-only filters have no assignee group")
     void defaultsToNull() {
         assertThat(TaskFilter.empty().assignedTo()).isNull();
-        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false, null, "approval").assignedTo())
+        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false, "approval", null, null)
+                        .assignedTo())
                 .isNull();
     }
 

@@ -3,6 +3,7 @@
 
 package dev.vertique.workflow.postgresql.registry;
 
+import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgSqlRepository;
@@ -178,9 +179,9 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
 
         // The filter is applied by the database: each parameter is null when its criterion is absent.
         this.sqlList = "SELECT " + COLUMNS + " FROM " + definitions
-                + " WHERE ($1::varchar IS NULL OR scope_key = $1) AND ($2::varchar IS NULL OR definition_id = $2)"
-                + " AND ($3::varchar[] IS NULL OR status = ANY($3::varchar[]))"
-                + " AND ($4::varchar[] IS NULL OR scope_key = ANY($4::varchar[]))"
+                + " WHERE ($1::varchar IS NULL OR definition_id = $1)"
+                + " AND ($2::varchar[] IS NULL OR status = ANY($2::varchar[]))"
+                + " AND ($3::varchar[] IS NULL OR scope_key = ANY($3::varchar[]))"
                 + " ORDER BY definition_id, scope_key, definition_version";
 
         this.sqlInsert = "INSERT INTO " + definitions
@@ -259,8 +260,7 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
         this.sqlListActivations =
                 "SELECT scope_key, definition_id, target_scope_key, definition_version, activated_at, "
                         + ACTIVATION_ACTOR_COLUMNS + " FROM " + activations
-                        + " WHERE ($1::varchar IS NULL OR scope_key=$1)"
-                        + " AND ($2::varchar[] IS NULL OR scope_key = ANY($2::varchar[]))"
+                        + " WHERE ($1::varchar[] IS NULL OR scope_key = ANY($1::varchar[]))"
                         + " ORDER BY definition_id, scope_key";
 
         // Writes the default scope's record of the id to the inserted version unless the record names a higher one.
@@ -410,7 +410,6 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
                     ? null
                     : filter.statuses().stream().map(Enum::name).toArray(String[]::new);
             Tuple criteria = Tuple.tuple()
-                    .addString(filter.scopeKey())
                     .addString(filter.definitionId())
                     .addValue(statuses)
                     .addValue(
@@ -796,13 +795,12 @@ public final class PgWorkflowDefinitionRegistryStore extends PgSqlRepository
     }
 
     @Override
-    public Future<List<DefinitionActivation>> listActivations(
-            @Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
+    public Future<List<DefinitionActivation>> listActivations(@Nullable Set<String> scopeKeys) {
         return attempt(() -> {
-            if (scopeKey != null) new DefinitionKey(scopeKey, WorkflowScopes.DEFAULT, 1);
+            if (scopeKeys != null) scopeKeys.forEach(ScopeKey::requireValid);
             String[] scopes = scopeKeys == null ? null : scopeKeys.toArray(String[]::new);
             return transaction("activations", tx -> tx.preparedQuery(sqlListActivations)
-                    .execute(Tuple.tuple().addValue(scopeKey).addValue(scopes))
+                    .execute(Tuple.tuple().addValue(scopes))
                     .map(rows -> readable(rows, "activation", PgWorkflowDefinitionRegistryStore::activation)));
         });
     }

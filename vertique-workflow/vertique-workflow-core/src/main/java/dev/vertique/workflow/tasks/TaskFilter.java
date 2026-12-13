@@ -29,14 +29,13 @@ import java.util.Set;
  * @param subjectId filter by the subject id of the owning workflow instance; null means no filter
  * @param includeArchived when {@code true}, includes tasks belonging to archived workflow
  *     instances; defaults to {@code false}
- * @param scopeKey exact start scope, or {@code null} to omit this condition
  * @param taskType filter by the logical task type the plan declared for the step (exact match); null means no
  *     filter. A task created without a type matches no task type.
  * @param assignedTo filter to the tasks assigned to any of these principals: the user id, one of the roles or one
  *     of the queues, as {@link TaskAssignment#matches(TaskPrincipals)} decides; null means no filter. Principals
  *     that cannot match an assignment (any type but {@code USER}) match no task; they never mean "no assignee
  *     restriction". Build them from the authenticated security context, never from request input.
- * @param scopeKeys allowed start scopes intersected with {@code scopeKey}, or {@code null} to omit this condition. An empty set matches nothing.
+ * @param scopeKeys selected start scopes, or {@code null} to omit this condition. An empty set matches nothing.
  */
 public record TaskFilter(
         @Nullable String assigneeUser,
@@ -48,128 +47,9 @@ public record TaskFilter(
         @Nullable String subjectType,
         @Nullable String subjectId,
         boolean includeArchived,
-        @Nullable String scopeKey,
         @Nullable String taskType,
         @Nullable TaskPrincipals assignedTo,
         @Nullable Set<String> scopeKeys) {
-
-    /** Retains the previous constructor without a scope set. */
-    public TaskFilter(
-            @Nullable String assigneeUser,
-            @Nullable String assigneeRole,
-            @Nullable String assigneeQueue,
-            @Nullable WorkflowInstanceId workflowId,
-            @Nullable TaskStatus status,
-            @Nullable Instant dueBefore,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            boolean includeArchived,
-            @Nullable String scopeKey,
-            @Nullable String taskType,
-            @Nullable TaskPrincipals assignedTo) {
-        this(
-                assigneeUser,
-                assigneeRole,
-                assigneeQueue,
-                workflowId,
-                status,
-                dueBefore,
-                subjectType,
-                subjectId,
-                includeArchived,
-                scopeKey,
-                taskType,
-                assignedTo,
-                null);
-    }
-
-    /**
-     * Creates a filter without an assigned-to constraint. Retained so existing callers keep compiling; equivalent to
-     * the canonical constructor with a {@code null} {@code assignedTo}.
-     */
-    public TaskFilter(
-            @Nullable String assigneeUser,
-            @Nullable String assigneeRole,
-            @Nullable String assigneeQueue,
-            @Nullable WorkflowInstanceId workflowId,
-            @Nullable TaskStatus status,
-            @Nullable Instant dueBefore,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            boolean includeArchived,
-            @Nullable String scopeKey,
-            @Nullable String taskType) {
-        this(
-                assigneeUser,
-                assigneeRole,
-                assigneeQueue,
-                workflowId,
-                status,
-                dueBefore,
-                subjectType,
-                subjectId,
-                includeArchived,
-                scopeKey,
-                taskType,
-                null);
-    }
-
-    /**
-     * Creates a filter without a task type constraint. Retained so existing callers keep compiling; equivalent to the
-     * canonical constructor with a {@code null} {@code taskType}.
-     */
-    public TaskFilter(
-            @Nullable String assigneeUser,
-            @Nullable String assigneeRole,
-            @Nullable String assigneeQueue,
-            @Nullable WorkflowInstanceId workflowId,
-            @Nullable TaskStatus status,
-            @Nullable Instant dueBefore,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            boolean includeArchived,
-            @Nullable String scopeKey) {
-        this(
-                assigneeUser,
-                assigneeRole,
-                assigneeQueue,
-                workflowId,
-                status,
-                dueBefore,
-                subjectType,
-                subjectId,
-                includeArchived,
-                scopeKey,
-                null);
-    }
-
-    /**
-     * Creates a filter without a scope constraint. Retained so existing callers keep compiling;
-     * equivalent to the canonical constructor with a {@code null} {@code scopeKey}.
-     */
-    public TaskFilter(
-            @Nullable String assigneeUser,
-            @Nullable String assigneeRole,
-            @Nullable String assigneeQueue,
-            @Nullable WorkflowInstanceId workflowId,
-            @Nullable TaskStatus status,
-            @Nullable Instant dueBefore,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            boolean includeArchived) {
-        this(
-                assigneeUser,
-                assigneeRole,
-                assigneeQueue,
-                workflowId,
-                status,
-                dueBefore,
-                subjectType,
-                subjectId,
-                includeArchived,
-                null,
-                null);
-    }
 
     /**
      * Validates that at most one of {@code assigneeUser} / {@code assigneeRole} /
@@ -223,7 +103,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -246,7 +125,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -269,7 +147,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -292,7 +169,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -315,7 +191,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -338,7 +213,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -361,7 +235,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -384,7 +257,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -410,33 +282,19 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
     }
 
     /**
-     * Returns a copy of this filter with the {@code scopeKey} field set.
+     * Returns a copy of this filter with its scope selection replaced.
      *
-     * @param scopeKey exact start scope, or {@code null} to remove only this condition
+     * @param scopeKey one start scope, or {@code null} to clear the scope filter
      * @return a new {@code TaskFilter} with the updated field
      */
     public TaskFilter withScopeKey(@Nullable String scopeKey) {
-        return new TaskFilter(
-                assigneeUser,
-                assigneeRole,
-                assigneeQueue,
-                workflowId,
-                status,
-                dueBefore,
-                subjectType,
-                subjectId,
-                includeArchived,
-                scopeKey,
-                taskType,
-                assignedTo,
-                scopeKeys);
+        return withScopeKeys(scopeKey == null ? null : Set.of(scopeKey));
     }
 
     /**
@@ -456,7 +314,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
@@ -482,14 +339,13 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);
     }
 
     /**
-     * Restricts this selection to the supplied start scopes.
+     * Replaces the scope selection with the supplied start scopes.
      *
      * @param scopeKeys allowed scopes, empty to match nothing or {@code null} to remove this condition
      * @return a copy with all other criteria preserved
@@ -505,7 +361,6 @@ public record TaskFilter(
                 subjectType,
                 subjectId,
                 includeArchived,
-                scopeKey,
                 taskType,
                 assignedTo,
                 scopeKeys);

@@ -3,6 +3,7 @@
 
 package dev.vertique.workflow.engine;
 
+import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.config.WorkflowExecutorConfig;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
@@ -191,10 +192,10 @@ final class DefaultWorkflowDefinitionLifecycle implements WorkflowDefinitionLife
     }
 
     @Override
-    public Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
+    public Future<List<DefinitionActivation>> activations(@Nullable Set<String> scopeKeys) {
         try {
-            if (scopeKey != null) new DefinitionKey(scopeKey, WorkflowScopes.DEFAULT, 1);
-            return store.listActivations(scopeKey, scopeKeys);
+            if (scopeKeys != null) scopeKeys.forEach(ScopeKey::requireValid);
+            return store.listActivations(scopeKeys);
         } catch (RuntimeException e) {
             return Future.failedFuture(e);
         }

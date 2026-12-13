@@ -28,7 +28,7 @@ import java.util.Set;
  * @param statuses the statuses to filter by; an instance matches when its status is any member. An
  *     empty set matches every status, which is the reverse of an empty set in
  *     {@code DefinitionFilter}; it is never {@code null}, a {@code null} argument is read as empty.
- *     The set is copied and unmodifiable. Like {@code scopeKey}, this is a filter and not an
+ *     The set is copied and unmodifiable. Like {@code scopeKeys}, this is a filter and not an
  *     authorization boundary: a caller that computes the set from what a user may see must not
  *     pass an empty result expecting no rows.
  * @param businessKey optional business key to filter by (exact match); {@code null} means no filter
@@ -42,8 +42,7 @@ import java.util.Set;
  * @param definitionId optional definition id to filter by; {@code null} means no filter
  * @param includeArchived when {@code true}, archived instances (with a non-null {@code archived_at})
  *     are included in the result; defaults to {@code false}
- * @param scopeKey exact start scope, or {@code null} to omit this condition
- * @param scopeKeys allowed start scopes intersected with {@code scopeKey}, or {@code null} to omit this condition. An empty set matches nothing.
+ * @param scopeKeys selected start scopes, or {@code null} to omit this condition. An empty set matches nothing.
  */
 public record WorkflowInstanceQuery(
         Set<WorkflowStatus> statuses,
@@ -53,59 +52,12 @@ public record WorkflowInstanceQuery(
         @Nullable String subjectVersion,
         @Nullable String definitionId,
         boolean includeArchived,
-        @Nullable String scopeKey,
         @Nullable Set<String> scopeKeys) {
 
     /** Snapshots each supplied set. */
     public WorkflowInstanceQuery {
         statuses = statuses == null ? Set.of() : Set.copyOf(statuses);
         scopeKeys = scopeKeys == null ? null : Set.copyOf(scopeKeys);
-    }
-
-    /** Retains the previous constructor without a scope set. */
-    public WorkflowInstanceQuery(
-            Set<WorkflowStatus> statuses,
-            @Nullable String businessKey,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            @Nullable String subjectVersion,
-            @Nullable String definitionId,
-            boolean includeArchived,
-            @Nullable String scopeKey) {
-        this(
-                statuses,
-                businessKey,
-                subjectType,
-                subjectId,
-                subjectVersion,
-                definitionId,
-                includeArchived,
-                scopeKey,
-                null);
-    }
-
-    /**
-     * Creates a query with at most one status and without a scope filter. Retained so existing
-     * callers keep compiling; equivalent to the canonical constructor with the status as a
-     * one-member set ({@code null} as the empty set) and a {@code null} {@code scopeKey}.
-     */
-    public WorkflowInstanceQuery(
-            @Nullable WorkflowStatus status,
-            @Nullable String businessKey,
-            @Nullable String subjectType,
-            @Nullable String subjectId,
-            @Nullable String subjectVersion,
-            @Nullable String definitionId,
-            boolean includeArchived) {
-        this(
-                status == null ? Set.of() : Set.of(status),
-                businessKey,
-                subjectType,
-                subjectId,
-                subjectVersion,
-                definitionId,
-                includeArchived,
-                null);
     }
 
     // --- Factory methods ---
@@ -116,17 +68,17 @@ public record WorkflowInstanceQuery(
      * @return an empty query with {@code includeArchived = false}
      */
     public static WorkflowInstanceQuery none() {
-        return new WorkflowInstanceQuery(null, null, null, null, null, null, false);
+        return new WorkflowInstanceQuery(null, null, null, null, null, null, false, null);
     }
 
     /**
      * Returns a query that matches instances with the given status (excludes archived).
      *
-     * @param status the status to filter by
+     * @param status the status to filter by, or {@code null} for all statuses
      * @return a query for the given status
      */
-    public static WorkflowInstanceQuery byStatus(WorkflowStatus status) {
-        return new WorkflowInstanceQuery(status, null, null, null, null, null, false);
+    public static WorkflowInstanceQuery byStatus(@Nullable WorkflowStatus status) {
+        return none().withStatus(status);
     }
 
     /**
@@ -148,7 +100,7 @@ public record WorkflowInstanceQuery(
      * @return a query for the given definition id
      */
     public static WorkflowInstanceQuery byDefinitionId(String definitionId) {
-        return new WorkflowInstanceQuery(null, null, null, null, null, definitionId, false);
+        return new WorkflowInstanceQuery(null, null, null, null, null, definitionId, false, null);
     }
 
     /**
@@ -164,7 +116,7 @@ public record WorkflowInstanceQuery(
      */
     public static WorkflowInstanceQuery bySubject(WorkflowSubjectRef ref) {
         Objects.requireNonNull(ref, "ref must not be null");
-        return new WorkflowInstanceQuery(null, null, ref.type(), ref.id(), ref.version(), null, false);
+        return new WorkflowInstanceQuery(null, null, ref.type(), ref.id(), ref.version(), null, false, null);
     }
 
     /**
@@ -178,7 +130,7 @@ public record WorkflowInstanceQuery(
      * @return a query for the given subject type
      */
     public static WorkflowInstanceQuery bySubjectType(String subjectType) {
-        return new WorkflowInstanceQuery(null, null, subjectType, null, null, null, false);
+        return new WorkflowInstanceQuery(null, null, subjectType, null, null, null, false, null);
     }
 
     // --- Fluent with* setters ---
@@ -212,7 +164,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -231,7 +182,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -250,7 +200,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -269,7 +218,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -299,7 +247,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -318,7 +265,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
@@ -337,31 +283,21 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 
     /**
-     * Returns a copy of this query with the {@code scopeKey} field replaced.
+     * Returns a copy of this query with its scope selection replaced.
      *
-     * @param scopeKey exact start scope, or {@code null} to remove only this condition
+     * @param scopeKey one start scope, or {@code null} to clear the scope filter
      * @return a new {@code WorkflowInstanceQuery} with the updated field and all others preserved
      */
     public WorkflowInstanceQuery withScopeKey(@Nullable String scopeKey) {
-        return new WorkflowInstanceQuery(
-                statuses,
-                businessKey,
-                subjectType,
-                subjectId,
-                subjectVersion,
-                definitionId,
-                includeArchived,
-                scopeKey,
-                scopeKeys);
+        return withScopeKeys(scopeKey == null ? null : Set.of(scopeKey));
     }
 
     /**
-     * Restricts this selection to the supplied start scopes.
+     * Replaces the scope selection with the supplied start scopes.
      *
      * @param scopeKeys allowed scopes, empty to match nothing or {@code null} to remove this condition
      * @return a copy with all other criteria preserved
@@ -375,7 +311,6 @@ public record WorkflowInstanceQuery(
                 subjectVersion,
                 definitionId,
                 includeArchived,
-                scopeKey,
                 scopeKeys);
     }
 }

@@ -754,16 +754,16 @@ public final class PgWorkflowInstanceRepository extends PgSqlRepository
             sql.append(" subject_version = $").append(paramValues.size());
             hasWhere = true;
         }
-        if (query.scopeKey() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.scopeKey());
-            sql.append(" scope_key = $").append(paramValues.size());
-            hasWhere = true;
-        }
         if (query.scopeKeys() != null) {
             sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.scopeKeys().toArray(String[]::new));
-            sql.append(" scope_key = ANY($").append(paramValues.size()).append("::varchar[])");
+            sql.append(" scope_key = ");
+            if (query.scopeKeys().size() == 1) {
+                paramValues.add(query.scopeKeys().iterator().next());
+                sql.append("$").append(paramValues.size());
+            } else {
+                paramValues.add(query.scopeKeys().toArray(String[]::new));
+                sql.append("ANY($").append(paramValues.size()).append("::varchar[])");
+            }
             hasWhere = true;
         }
         if (!query.includeArchived()) {

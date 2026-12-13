@@ -345,7 +345,7 @@ A scope is a string key (nonblank, at most 255 code points, no control character
 - **Definitions.** A definition row is identified by `(scope, id, version)`. Code definitions are always in the default scope. Documents are loaded into the scope you name, and each scope numbers its own versions of an id, so a scope's first version of `purchase-approval` is version 1 beside the default scope's own versions. Ids carry no scope prefix.
 - **Instances and tasks.** An instance has a start scope (the scope its start named, or `default`) and a definition scope (the scope of the version it is pinned to). A task carries the start scope of its instance. A migration to another scope's definition changes only the definition scope, and the start scope stays for the life of the instance.
 - **Which definition a start uses.** A start in a scope uses that scope's current version of the id when the scope holds versions of the id under the client's contract, and the default scope's current version otherwise. A scope that has no record of its own follows the default scope. See [Current version and activation](#current-version-and-activation).
-- **Filters.** `WorkflowInstanceQuery` and `TaskFilter` accept a `scopeKey` that matches exactly when non-null; `null` matches every scope. Never pass an unresolved scope as `null` expecting scoping.
+- **Filters.** `WorkflowInstanceQuery` and `TaskFilter` accept one `scopeKeys` set. A null set selects every scope and an empty set selects none. Never pass an unresolved scope as `null` expecting scoping.
 - **Information, not isolation.** A scope is a label and a filter. Operations addressed by instance or task id do not check it. Before acting on a caller-supplied id, load the instance and compare its `scopeKey()` with the caller's scope.
 
 ## Type Names And Name Bindings
@@ -858,7 +858,7 @@ The version that a start without a version runs is selected by activation record
 - **Order.** A start consults the start scope's record and then the default scope's record. A scope with no record follows the default scope. Only the start scope and the default scope are consulted; a start never borrows a version of another scope, and nothing in the start path weights or splits traffic between versions.
 - **No record, no start.** A start without a version fails with `WorkflowNoCurrentVersionException` when neither record exists, including after `deactivateDefault`.
 - **Contract-aware.** A scope's own record applies only to clients of the contract that the scope's own versions implement. A client never starts a definition of another contract.
-- **Operations.** `activate(scopeKey, definitionId, targetScopeKey, version)` replaces the scope's record. The target must be `AVAILABLE` in the target scope, otherwise the call fails with `INVALID_TRANSITION`; a target in the default scope of another contract than the scope's own versions fails with `WorkflowDefinitionContractMismatchException`. `deactivateDefault(definitionId)` clears the default scope's record; an absent record is accepted. `follow(scopeKey, definitionId)` removes a non-default scope's record so that the scope follows the default again, and fails with `IllegalArgumentException` for the default scope. `activations(scopeKey)` lists the records of a scope or, with `null`, of every scope.
+- **Operations.** `activate(scopeKey, definitionId, targetScopeKey, version)` replaces the scope's record. The target must be `AVAILABLE` in the target scope, otherwise the call fails with `INVALID_TRANSITION`; a target in the default scope of another contract than the scope's own versions fails with `WorkflowDefinitionContractMismatchException`. `deactivateDefault(definitionId)` clears the default scope's record; an absent record is accepted. `follow(scopeKey, definitionId)` removes a non-default scope's record so that the scope follows the default again, and fails with `IllegalArgumentException` for the default scope. `activations(scopeKeys)` lists records in the selected scopes or, with `null`, of every scope.
 - **Publishing never activates.** `publish` makes a version available and changes no record.
 - **Visibility.** A node keeps no copy of the records. A first start reads the records of the id together with its rows on the caller's transaction, so freshness depends on the caller's isolation level. Under `READ COMMITTED` (the default) a start sees every activation, deprecation, retirement and publication committed before it, whichever node committed it. Under `REPEATABLE READ` or `SERIALIZABLE` a start sees the caller's snapshot, so an activation change made after the snapshot can be missed and the start can run the version the snapshot names. The engine neither checks nor changes the isolation level. Pin admission stays the fence for status, so a version deprecated or retired between the read and the insert is refused at every level.
 
@@ -957,7 +957,7 @@ Future<Void> activated = definitionService.activate("qa", "order-fulfillment", W
 Future<Void> following = definitionService.follow("qa", "order-fulfillment");
 
 Future<List<WorkflowDefinitionRecord>> live = definitionService.list(new DefinitionFilter(
-        WorkflowScopes.DEFAULT, null, Set.of(DefinitionStatus.AVAILABLE), null));
+        null, Set.of(DefinitionStatus.AVAILABLE), Set.of(WorkflowScopes.DEFAULT)));
 ```
 
 `list` returns immutable metadata rows without source text. `sourceMetadata(key)` returns the source attribution
@@ -1161,7 +1161,7 @@ cycle. Eight old declarations are removed; constructors and all other members st
 
 - **Added.** `deprecate(DefinitionKey)`, `retire(DefinitionKey)` and `reinstate(DefinitionKey)`, all returning `Future<Void>`, and the activation operations
   `activate(String scopeKey, String definitionId, String targetScopeKey, long version)` (the same name as the removed method, with a different meaning:
-  it selects the current version and does not publish), `deactivateDefault(String)`, `follow(String, String)` and `activations(String)`.
+  it selects the current version and does not publish), `deactivateDefault(String)`, `follow(String, String)` and `activations(Set<String>)`.
   `DefaultWorkflowDefinitionService` takes a `WorkflowDefinitionRegistryStore` and a `WorkflowDefinitionLifecycle`, both required: there is no mode without a store, and the activation operations read and write the store's records.
 - **Custom implementations.** A class that implements `WorkflowDefinitionService` must now implement all eleven operations.
   Classes that implement the new `WorkflowDefinitionRegistryStore`, `WorkflowDefinitionLifecycle` or
@@ -1262,15 +1262,14 @@ is registered, and a static source failing a limit fails startup naming the reso
   `UnsupportedOperationException`; the PostgreSQL implementation overrides it.
 - **Instance query statuses.** `WorkflowInstanceQuery` filters on a set, `statuses()`, and `status()` is removed. An empty set
   matches every status. `byStatus` and `withStatus` remain for one status, and `byStatuses` and `withStatuses` take several.
-  The canonical constructor now starts with a `Set<WorkflowStatus>`; the seven-argument constructor with one status is
-  retained. Record patterns that list the components must change, and a `WorkflowInstanceRepository` implementation must
+  The canonical constructor starts with a `Set<WorkflowStatus>`. Use `byStatus` for one status. Record patterns that list the components must change, and a `WorkflowInstanceRepository` implementation must
   match every member of `statuses()`.
 - **Added bindings.** Applications gain the bound `WorkflowDefinitionLifecycle` and the engine's plan cache. No timer is
   armed: a node reads the rows it needs when it needs them.
 - **Instance scopes.** `V002__` adds the scope columns, which default to `default` (see [Scopes](#scopes) and
   [Scope Keys On Instances And Tasks](#scope-keys-on-instances-and-tasks)). Record patterns that deconstruct `WorkflowInstance`,
-  `TaskRecord`, `WorkflowInstanceQuery` or `TaskFilter` by component list need the new trailing `scopeKey` components
-  (`scopeKey` and `definitionScopeKey` on the instance). Other modules or tools that read `workflow_instances` or
+  `TaskRecord`, `WorkflowInstanceQuery` or `TaskFilter` by component list must account for the scope fields.
+  Instance and task queries take a single trailing `scopeKeys` set. Other modules or tools that read `workflow_instances` or
   `workflow_tasks` see extra non-null columns, and tools that read `workflow_dedup.scope` must read `dedup_namespace`.
 
 ### 8. Configuration
@@ -1302,7 +1301,7 @@ See [Configuration](#configuration).
 `WorkflowScopes.DEFAULT` (`"default"`) is the reserved default scope. It is a value, not a stored record: it always exists
 and needs no registration. `WorkflowInstance` carries a non-null start scope (`scopeKey`) and the scope of its pinned
 definition version (`definitionScopeKey`); `TaskRecord` carries a non-null `scopeKey`; `WorkflowInstanceQuery` and
-`TaskFilter` carry a nullable `scopeKey` filter. The engine stamps the start scope of the `StartCommand` on a new instance
+`TaskFilter` carry a nullable `scopeKeys` set. The engine stamps the start scope of the `StartCommand` on a new instance
 (the default scope when the command names none) and the scope of the resolved definition version as the definition scope.
 The start scope is validated like any scope key: `StartCommand` refuses an invalid one. Migration and resurrection keep an
 instance's start scope for its life; a migration to another scope's definition changes only the definition scope.
@@ -1310,8 +1309,8 @@ instance's start scope for its life; a migration to another scope's definition c
 - **Tasks follow the instance.** The PostgreSQL task store writes the owning instance row's start scope on every task
   insert, whatever the `TaskRecord` carries, so a task created after another writer stamped its instance carries that
   scope and a task created earlier stays in the default scope.
-- **Filters.** `WorkflowInstanceQuery.scopeKey` and `TaskFilter.scopeKey` match exactly when non-null; `null` matches every
-  scope. Never pass an unresolved scope as `null` expecting scoping.
+- **Filters.** `WorkflowInstanceQuery.scopeKeys()` and `TaskFilter.scopeKeys()` select the permitted start scopes.
+  A null set matches every scope and an empty set matches none. Never pass an unresolved scope as `null` expecting scoping.
 - **Information, not isolation.** The scope is a label and a filter. Operations addressed by instance or task id (query,
   signal, cancel, retry, migrate, task complete or reassign) do not check it, and timers, branch tokens and definition
   resolution are global: before acting on a caller-supplied id, load the instance and compare its `scopeKey()` with the

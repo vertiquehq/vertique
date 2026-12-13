@@ -1066,7 +1066,7 @@ public class PgWorkflowInstanceRepositoryIT {
                         .compose(v -> repository.insert(instance(id2, WorkflowStatus.RUNNING), tx)))
                 .compose(v -> {
                     WorkflowInstanceQuery filter =
-                            new WorkflowInstanceQuery(null, null, "Order", "order-99", null, null, false);
+                            new WorkflowInstanceQuery(null, null, "Order", "order-99", null, null, false, null);
                     return repository.findFiltered(filter, PageCursor.first(10));
                 })
                 .onSuccess(result -> ctx.verify(() -> {
@@ -1105,8 +1105,8 @@ public class PgWorkflowInstanceRepositoryIT {
     }
 
     @Test
-    @DisplayName("Instance scopes intersect before live status filtering and one-item pagination")
-    void intersectsScopes(VertxTestContext ctx) {
+    @DisplayName("Scope selection combines with live status filtering and one-item pagination")
+    void filtersByScopeSet(VertxTestContext ctx) {
         var acme = new WorkflowInstanceId(UUID.randomUUID());
         var beta = new WorkflowInstanceId(UUID.randomUUID());
         var shared = new WorkflowInstanceId(UUID.randomUUID());
@@ -1132,7 +1132,7 @@ public class PgWorkflowInstanceRepositoryIT {
                 .compose(v -> assertPages(query.withScopeKeys(Set.of())))
                 .compose(v -> assertPages(selected, acme, shared))
                 .compose(v -> assertPages(selected.withScopeKey("acme"), acme))
-                .compose(v -> assertPages(selected.withScopeKey("beta")))
+                .compose(v -> assertPages(selected.withScopeKey("beta"), beta))
                 .onComplete(ctx.succeeding(v -> ctx.completeNow()));
     }
 

@@ -242,7 +242,6 @@ public class DefinitionLastChangeActorIT {
     private static WorkflowDefinitionRecord record(Scenario scenario, DefinitionKey key) {
         List<WorkflowDefinitionRecord> rows = await(scenario.service()
                 .list(new DefinitionFilter(
-                        key.scopeKey(),
                         key.definitionId(),
                         Set.of(
                                 DefinitionStatus.CANDIDATE,
@@ -250,7 +249,7 @@ public class DefinitionLastChangeActorIT {
                                 DefinitionStatus.AVAILABLE,
                                 DefinitionStatus.DEPRECATED,
                                 DefinitionStatus.RETIRED),
-                        null)));
+                        Set.of(key.scopeKey()))));
         return rows.stream()
                 .filter(row -> row.key().equals(key))
                 .findFirst()

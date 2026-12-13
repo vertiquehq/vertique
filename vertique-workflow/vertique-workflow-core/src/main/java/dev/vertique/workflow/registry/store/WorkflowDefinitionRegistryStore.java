@@ -284,11 +284,10 @@ public interface WorkflowDefinitionRegistryStore {
     /**
      * Lists activation records ordered by definition id and then scope key.
      *
-     * @param scopeKey the exact scope whose records to list, or {@code null} to omit the exact match
      * @param scopeKeys allowed record scopes, empty to match nothing or {@code null} to omit this condition
      * @return a future containing the matching records
      */
-    Future<List<DefinitionActivation>> listActivations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys);
+    Future<List<DefinitionActivation>> listActivations(@Nullable Set<String> scopeKeys);
 
     /**
      * Records that a document definition of a scope other than the default one is failing, or clears the mark, under

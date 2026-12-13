@@ -35,6 +35,7 @@ import jakarta.inject.Singleton;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -404,7 +405,7 @@ class TypeCatalogStartupTest {
             assertThat(recorder.requested()).doesNotContain(LegacyPlain.class.getName());
             assertThat(ServiceTestHelpers.await(component
                             .workflowDefinitionService()
-                            .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
+                            .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))))
                     .isEmpty();
         }
     }

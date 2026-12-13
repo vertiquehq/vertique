@@ -92,11 +92,10 @@ public interface WorkflowDefinitionService {
     /**
      * Lists activation records by definition id then scope. Both filters apply to the owning scope.
      *
-     * @param scopeKey exact scope or {@code null} to omit this condition
      * @param scopeKeys allowed scopes, empty to match nothing or {@code null} to omit this condition
      * @return the ordered matching records
      */
-    Future<List<DefinitionActivation>> activations(@Nullable String scopeKey, @Nullable Set<String> scopeKeys);
+    Future<List<DefinitionActivation>> activations(@Nullable Set<String> scopeKeys);
     /** Returns an immutable, source-free metadata snapshot in the selected scope. */
     Future<List<WorkflowDefinitionRecord>> list(DefinitionFilter filter);
     /** Returns the source attribution of a definition without reading its source body. */

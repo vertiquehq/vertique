@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
-/** Verifies scope intersections on ordered definition metadata and activation records through the service. */
+/** Verifies scope selections on ordered definition metadata and activation records through the service. */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
 public class ScopeListingIT {
@@ -45,7 +45,7 @@ public class ScopeListingIT {
     private static final String OTHER = "listing-return";
 
     @Test
-    @DisplayName("Definition scope sets intersect with scalar scope, id and status without reading document bodies")
+    @DisplayName("Definition scope sets combine with id and status without reading document bodies")
     void definitions(Vertx vertx) {
         try (var database = new DefinitionScenario(vertx, db)) {
             var observer = new WorkflowDefinitionSqlObserver();
@@ -66,16 +66,14 @@ public class ScopeListingIT {
             var second = new DefinitionKey(DEFAULT, ID, 2);
             var available = Set.of(DefinitionStatus.AVAILABLE);
             var keys = new HashSet<>(Set.of("acme", DEFAULT));
-            var selected = new DefinitionFilter(null, ID, available, keys);
+            var selected = new DefinitionFilter(ID, available, keys);
             keys.clear();
             int bodiesBefore = observer.queries().size();
 
-            assertKeys(service, new DefinitionFilter(null, ID, available, null), acme, beta, first, second);
-            assertKeys(service, new DefinitionFilter("beta", ID, available, null), beta);
-            assertKeys(service, new DefinitionFilter(null, ID, available, Set.of()));
+            assertKeys(service, new DefinitionFilter(ID, available, null), acme, beta, first, second);
+            assertKeys(service, new DefinitionFilter(ID, available, Set.of("beta")), beta);
+            assertKeys(service, new DefinitionFilter(ID, available, Set.of()));
             assertKeys(service, selected, acme, first, second);
-            assertKeys(service, new DefinitionFilter("acme", ID, available, Set.of("acme", DEFAULT)), acme);
-            assertKeys(service, new DefinitionFilter("beta", ID, available, Set.of("acme", DEFAULT)));
             assertThat(observer.queries()).hasSize(bodiesBefore);
         }
     }
@@ -105,24 +103,21 @@ public class ScopeListingIT {
             var beta = new Pointer("beta", ID, "beta", 1);
             var shared = new Pointer(DEFAULT, ID, DEFAULT, 1);
             var selected = Set.of("acme", DEFAULT);
-            assertPointers(service, null, null, acme, beta, shared);
-            assertPointers(service, "beta", null, beta);
-            assertPointers(service, null, Set.of());
-            assertPointers(service, null, selected, acme, shared);
-            assertPointers(service, null, Set.of("acme"), acme);
-            assertPointers(service, null, Set.of(DEFAULT), shared);
-            assertPointers(service, "acme", selected, acme);
-            assertPointers(service, "beta", selected);
+            assertPointers(service, null, acme, beta, shared);
+            assertPointers(service, Set.of("beta"), beta);
+            assertPointers(service, Set.of());
+            assertPointers(service, selected, acme, shared);
+            assertPointers(service, Set.of("acme"), acme);
+            assertPointers(service, Set.of(DEFAULT), shared);
         }
     }
 
     private record Pointer(String scope, String id, String target, long version) {}
 
-    private static void assertPointers(
-            WorkflowDefinitionService service, String scope, Set<String> keys, Pointer... expected) {
-        var pointers = await(service.activations(scope, keys)).stream()
+    private static void assertPointers(WorkflowDefinitionService service, Set<String> keys, Pointer... expected) {
+        var pointers = await(service.activations(keys)).stream()
                 .map(row -> new Pointer(row.scopeKey(), row.definitionId(), row.targetScopeKey(), row.version()))
                 .toList();
-        assertThat(pointers).as("scope %s and keys %s", scope, keys).containsExactly(expected);
+        assertThat(pointers).as("keys %s", keys).containsExactly(expected);
     }
 }

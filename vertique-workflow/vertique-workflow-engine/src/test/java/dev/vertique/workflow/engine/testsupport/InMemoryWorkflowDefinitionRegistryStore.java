@@ -261,8 +261,6 @@ public class InMemoryWorkflowDefinitionRegistryStore
         List<WorkflowDefinitionRecord> selected = rows.values().stream()
                 .filter(row -> filter.scopeKeys() == null
                         || filter.scopeKeys().contains(row.key().scopeKey()))
-                .filter(row -> filter.scopeKey() == null
-                        || filter.scopeKey().equals(row.key().scopeKey()))
                 .filter(row -> filter.definitionId() == null
                         || filter.definitionId().equals(row.key().definitionId()))
                 .filter(row -> filter.statuses() == null || filter.statuses().contains(row.status()))
@@ -436,11 +434,9 @@ public class InMemoryWorkflowDefinitionRegistryStore
     }
 
     @Override
-    public synchronized Future<List<DefinitionActivation>> listActivations(
-            @Nullable String scopeKey, @Nullable Set<String> scopeKeys) {
+    public synchronized Future<List<DefinitionActivation>> listActivations(@Nullable Set<String> scopeKeys) {
         List<DefinitionActivation> listed = activations.values().stream()
                 .filter(activation -> scopeKeys == null || scopeKeys.contains(activation.scopeKey()))
-                .filter(activation -> scopeKey == null || scopeKey.equals(activation.scopeKey()))
                 .sorted(Comparator.comparing(DefinitionActivation::definitionId)
                         .thenComparing(DefinitionActivation::scopeKey))
                 .toList();

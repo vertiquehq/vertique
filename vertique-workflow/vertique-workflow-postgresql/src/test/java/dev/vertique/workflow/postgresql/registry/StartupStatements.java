@@ -24,6 +24,8 @@ final class StartupStatements {
     private static final Pattern SCOPE_EQUALS_PARAMETER = Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*\\$(\\d+)");
     private static final Pattern SCOPE_EQUALS_DEFAULT = Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*'default'");
     private static final Pattern ID_EQUALS_PARAMETER = Pattern.compile("(?<![a-z_])definition_id\\s*=\\s*\\$(\\d+)");
+    private static final Pattern SCOPE_IN_PARAMETER =
+            Pattern.compile("(?<![a-z_])scope_key\\s*=\\s*any\\(\\s*\\$(\\d+)");
     private static final Pattern STATUS_IN_PARAMETER = Pattern.compile("(?<![a-z_])status\\s*=\\s*any\\(\\s*\\$(\\d+)");
     private static final Pattern STATUS_IS_PUBLISHING = Pattern.compile("(?<![a-z_])status\\s*=\\s*'publishing'");
 
@@ -58,6 +60,7 @@ final class StartupStatements {
         if (SCOPE_EQUALS_DEFAULT.matcher(sql).find()
                 || STATUS_IS_PUBLISHING.matcher(sql).find()) return true;
         if (anyParameter(SCOPE_EQUALS_PARAMETER, sql, parameters, "default"::equals)) return true;
+        if (anyParameter(SCOPE_IN_PARAMETER, sql, parameters, List.of("default")::equals)) return true;
         if (anyParameter(ID_EQUALS_PARAMETER, sql, parameters, value -> value instanceof String)) return true;
         return anyParameter(STATUS_IN_PARAMETER, sql, parameters, value -> List.of("PUBLISHING")
                 .equals(value));

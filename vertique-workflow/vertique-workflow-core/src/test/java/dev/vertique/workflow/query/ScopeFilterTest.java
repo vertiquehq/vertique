@@ -21,21 +21,27 @@ import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/** Checks scope set compatibility and immutable copies for instance and task queries. */
+/** Checks scope selection and immutable copies for instance and task queries. */
 class ScopeFilterTest {
 
     @Test
-    @DisplayName("Previous constructors omit scope sets and unrelated copies retain an immutable snapshot")
-    void previousConstructorsAndCopies() {
-        var instances = new WorkflowInstanceQuery(Set.of(), null, null, null, null, null, false, "beta");
-        var tasks = new TaskFilter(null, null, null, null, null, null, null, null, false, "beta", null, null);
-        assertNull(new WorkflowInstanceQuery(null, null, null, null, null, null, false).scopeKeys());
-        assertNull(instances.scopeKeys());
-        assertNull(new TaskFilter(null, null, null, null, null, null, null, null, false).scopeKeys());
-        assertNull(new TaskFilter(null, null, null, null, null, null, null, null, false, "beta").scopeKeys());
-        assertNull(new TaskFilter(null, null, null, null, null, null, null, null, false, "beta", null).scopeKeys());
-        assertNull(tasks.scopeKeys());
+    @DisplayName("Either scope setter replaces or clears the entire selection")
+    void replacesScopeSelection() {
+        var query = WorkflowInstanceQuery.none().withScopeKeys(Set.of("acme")).withScopeKey("beta");
+        var filter = TaskFilter.empty().withScopeKeys(Set.of("acme")).withScopeKey("beta");
+        assertEquals(Set.of("beta"), query.scopeKeys());
+        assertEquals(Set.of("beta"), filter.scopeKeys());
+        assertNull(query.withScopeKey(null).scopeKeys());
+        assertNull(filter.withScopeKey(null).scopeKeys());
+        assertEquals(WorkflowInstanceQuery.none(), query.withScopeKeys(null));
+        assertEquals(TaskFilter.empty(), filter.withScopeKeys(null));
+    }
 
+    @Test
+    @DisplayName("Unrelated copies retain an immutable scope selection")
+    void copiesPreserveScopes() {
+        var instances = WorkflowInstanceQuery.none();
+        var tasks = TaskFilter.empty();
         var keys = new HashSet<>(Set.of("acme"));
         var query = instances.withScopeKeys(keys);
         var filter = tasks.withScopeKeys(keys);
@@ -49,7 +55,6 @@ class ScopeFilterTest {
                 query.withSubjectVersion("v1").scopeKeys(),
                 query.withDefinitionId("review").scopeKeys(),
                 query.withIncludeArchived(true).scopeKeys(),
-                query.withScopeKey("default").scopeKeys(),
                 filter.scopeKeys(),
                 filter.withAssigneeUser("alice").scopeKeys(),
                 filter.withAssigneeRole("admin").scopeKeys(),
@@ -60,7 +65,6 @@ class ScopeFilterTest {
                 filter.withSubjectType("item").scopeKeys(),
                 filter.withSubjectId("42").scopeKeys(),
                 filter.withIncludeArchived(true).scopeKeys(),
-                filter.withScopeKey("default").scopeKeys(),
                 filter.withTaskType("review").scopeKeys(),
                 filter.withAssignedTo(new TaskPrincipals("alice", PrincipalType.USER, Set.of(), Set.of()))
                         .scopeKeys());

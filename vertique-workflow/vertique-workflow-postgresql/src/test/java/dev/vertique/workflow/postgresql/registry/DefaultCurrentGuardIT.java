@@ -33,6 +33,7 @@ import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -178,7 +179,7 @@ public class DefaultCurrentGuardIT {
             }
 
             // And in both cases the default's record targets version 2 and version 2 is still available
-            List<DefinitionActivation> records = await(activator.service().activations(DEFAULT, null)).stream()
+            List<DefinitionActivation> records = await(activator.service().activations(Set.of(DEFAULT))).stream()
                     .filter(activation -> activation.definitionId().equals(id))
                     .toList();
             assertThat(records)

@@ -698,7 +698,7 @@ class DocumentRegistrationParityTest {
                 .hasMessageContaining(Legacy.class.getName());
         assertThat(recorder.requested()).doesNotContain(Legacy.class.getName());
         assertThat(ServiceTestHelpers.await(service.workflowDefinitionService()
-                        .list(new DefinitionFilter(WorkflowScopes.DEFAULT, null, null, null))))
+                        .list(new DefinitionFilter(null, null, Set.of(WorkflowScopes.DEFAULT)))))
                 .isEmpty();
     }
 }

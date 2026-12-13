@@ -49,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -1086,7 +1087,7 @@ public class FailingScopeRowIT {
     static WorkflowDefinitionRecord listed(Boot node, DefinitionKey key) {
         return await(node.app()
                         .definitionService()
-                        .list(new DefinitionFilter(key.scopeKey(), key.definitionId(), null, null)))
+                        .list(new DefinitionFilter(key.definitionId(), null, Set.of(key.scopeKey()))))
                 .stream()
                 .filter(record -> record.key().equals(key))
                 .findFirst()

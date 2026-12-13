@@ -9,6 +9,7 @@ import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.DisplayName;
@@ -36,7 +37,18 @@ class TaskFilterTaskTypeTest {
         Instant due = Instant.parse("2026-12-31T00:00:00Z");
 
         TaskFilter filter = new TaskFilter(
-                        null, "role", null, workflowId, TaskStatus.OPEN, due, "order", "42", true, "scope", null)
+                        null,
+                        "role",
+                        null,
+                        workflowId,
+                        TaskStatus.OPEN,
+                        due,
+                        "order",
+                        "42",
+                        true,
+                        null,
+                        null,
+                        Set.of("scope"))
                 .withTaskType("approval");
 
         assertThat(filter)
@@ -50,8 +62,9 @@ class TaskFilterTaskTypeTest {
                         "order",
                         "42",
                         true,
-                        "scope",
-                        "approval"));
+                        "approval",
+                        null,
+                        Set.of("scope")));
     }
 
     @Test
@@ -76,11 +89,12 @@ class TaskFilterTaskTypeTest {
     }
 
     @Test
-    @DisplayName("the earlier constructors leave the task type null")
-    void earlierConstructorsHaveNoTaskType() {
-        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false).taskType())
+    @DisplayName("selecting scopes alone leaves the task type unset")
+    void scopeSelectionLeavesTaskTypeUnset() {
+        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false, null, null, null).taskType())
                 .isNull();
-        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false, "scope").taskType())
+        assertThat(new TaskFilter(null, null, null, null, null, null, null, null, false, null, null, Set.of("scope"))
+                        .taskType())
                 .isNull();
     }
 
