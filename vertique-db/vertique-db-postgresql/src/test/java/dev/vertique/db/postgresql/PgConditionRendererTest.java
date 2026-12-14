@@ -223,6 +223,43 @@ class PgConditionRendererTest {
     }
 
     @Test
+    @DisplayName("A boolean column named nowait remains part of the original predicate")
+    void acceptsNowaitAsBooleanColumn() {
+        stubSuccessfulRead();
+        String base = "SELECT id FROM (VALUES (1, TRUE)) t(id, nowait) WHERE nowait";
+
+        var result = repository.query(base).where(Condition.eq("id", 1)).rows();
+
+        assertSame(rows, result.result());
+        var sql = ArgumentCaptor.forClass(String.class);
+        verify(client).preparedQuery(sql.capture());
+        assertTrue(sql.getValue().matches(".* WHERE\\s*\\(\\s*nowait\\s*\\) AND \\(\"id\" = \\$1\\)"), sql.getValue());
+    }
+
+    @Test
+    @DisplayName("A bare table alias named nowait leaves room for a new WHERE")
+    void acceptsNowaitAsBareAlias() {
+        stubSuccessfulRead();
+        String base = "SELECT id FROM tickets nowait";
+
+        var result = repository.query(base).where(Condition.eq("id", 1)).rows();
+
+        assertSame(rows, result.result());
+        verify(client).preparedQuery(base + " WHERE \"id\" = $1");
+    }
+
+    @Test
+    @DisplayName("Actual outer row locks are rejected even across comments or with wait policies")
+    void rejectsOuterLocksWithWaitPoliciesAndComments() {
+        for (String lock :
+                List.of("FOR UPDATE NOWAIT", "FOR KEY SHARE SKIP LOCKED", "FOR /* mode */ NO KEY -- lock\nUPDATE")) {
+            var query = repository.query("SELECT id FROM tickets " + lock).where(Condition.eq("id", 1));
+            assertThrows(IllegalArgumentException.class, query::rows, lock);
+        }
+        verifyNoInteractions(client);
+    }
+
+    @Test
     @DisplayName("An AS label named as does not hide the following outer WHERE")
     void groupsExistingWhereAfterAsLabel() {
         var query = PgQuery.builder()

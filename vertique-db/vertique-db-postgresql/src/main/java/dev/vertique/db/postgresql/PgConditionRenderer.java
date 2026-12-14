@@ -110,8 +110,8 @@ final class PgConditionRenderer extends ConditionRenderer {
                     }
                     where = token.start() + word.length();
                 }
-                case "FOR", "NOWAIT", "SKIP" -> {
-                    if (isLock(tokens, i, paged)) {
+                case "FOR" -> {
+                    if (isLockStrength(tokens, i)) {
                         throw new IllegalArgumentException("Apply locks through queryClause");
                     }
                 }
@@ -139,13 +139,8 @@ final class PgConditionRenderer extends ConditionRenderer {
         return !token.isEmpty() && (Character.isLetter(token.charAt(0)) || token.charAt(0) == '_');
     }
 
-    private static boolean isLock(List<Token> tokens, int i, boolean paged) {
-        if (is(tokens, i, "SKIP")) {
-            return is(tokens, i + 1, "LOCKED");
-        }
-        if (is(tokens, i, "NOWAIT")) {
-            return !paged && i == tokens.size() - 1;
-        }
+    // NOWAIT and SKIP LOCKED only modify locks introduced by FOR.
+    private static boolean isLockStrength(List<Token> tokens, int i) {
         return is(tokens, i + 1, "UPDATE")
                 || is(tokens, i + 1, "SHARE")
                 || (is(tokens, i + 1, "KEY") && is(tokens, i + 2, "SHARE"))
