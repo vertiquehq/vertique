@@ -14,6 +14,7 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.exception.DataAccessException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.query.PageCursor;
+import dev.vertique.db.query.PagedResult;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.OutboxEntryState;
@@ -21,15 +22,19 @@ import dev.vertique.inboxoutbox.exception.InboxOutboxPersistenceException;
 import dev.vertique.inboxoutbox.query.OutboxEntrySummary;
 import dev.vertique.inboxoutbox.query.OutboxQuery;
 import dev.vertique.inboxoutbox.query.OutboxQueryConfig;
+import dev.vertique.inboxoutbox.query.OutboxSort;
+import dev.vertique.security.scope.ScopeGrants;
 import io.vertx.core.Vertx;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -78,6 +83,84 @@ class PgOutboxQueryOperationsSchemaIT {
 
     private static DbSchemas mapping() {
         return new DbSchemas(Map.of("inbox-outbox", MAPPED));
+    }
+
+    @BeforeEach
+    void resetMappedOutbox() throws SQLException {
+        fixture.reset();
+    }
+
+    @Test
+    @DisplayName("Every mapped sort pages past a hidden tie and returns to the first visible entry")
+    void pagesVisibleTiesInMappedSchema() throws Exception {
+        var recording = new RecordingPool(fixture.pool());
+        var service = new PgOutboxQueryService(
+                recording.pool(), new PgDbExceptionMapper(), mapping(), OutboxQueryConfig.defaults());
+        long lower = fixture.seed().scopeKey("acme").insert();
+        fixture.seed().scopeKey("excluded").insert();
+        long higher = fixture.seed().scopeKey("acme").insert();
+
+        for (OutboxSort sort : OutboxSort.values()) {
+            var query = OutboxQuery.builder()
+                    .states(Set.of(OutboxEntryState.DEAD_LETTER))
+                    .visibleTo(ScopeGrants.of(Set.of("acme")))
+                    .sort(sort)
+                    .build();
+            long firstId = sort.ascending() ? lower : higher;
+            long secondId = sort.ascending() ? higher : lower;
+
+            var first = assertVisiblePage(service, recording, query, PageCursor.first(1), firstId);
+            assertTrue(first.hasMore(), sort.name());
+            assertFalse(first.hasPrevious(), sort.name());
+            var second = assertVisiblePage(
+                    service, recording, query, PageCursor.fromToken(first.nextCursorToken()), secondId);
+            assertFalse(second.hasMore(), sort.name());
+            assertTrue(second.hasPrevious(), sort.name());
+            var back = assertVisiblePage(
+                    service, recording, query, PageCursor.fromToken(second.previousCursorToken()), firstId);
+            assertTrue(back.hasMore(), sort.name());
+            assertFalse(back.hasPrevious(), sort.name());
+        }
+        assertEquals("decoy-row", fixture.string("SELECT sentinel FROM public.outbox"));
+    }
+
+    private static PagedResult<OutboxEntrySummary> assertVisiblePage(
+            PgOutboxQueryService service,
+            RecordingPool recording,
+            OutboxQuery query,
+            PageCursor cursor,
+            long expectedId)
+            throws Exception {
+        recording.clear();
+        var page = await(service.list(query, cursor));
+
+        assertEquals(
+                List.of(expectedId),
+                page.items().stream().map(OutboxEntrySummary::entryId).toList(),
+                query.sort().name());
+        assertEquals(1, recording.statements().size());
+        var statement = recording.statements().getFirst();
+        String sql = statement.sql();
+        assertTrue(sql.startsWith("SELECT "), sql);
+        assertTrue(sql.contains("FROM \"messaging\".\"outbox\""), sql);
+        int where = sql.indexOf(" WHERE ");
+        int scope = sql.indexOf("scope_key = ANY($1)");
+        int order = sql.indexOf(" ORDER BY ");
+        assertTrue(where > 0 && where < scope && scope < order, sql);
+        assertTrue(sql.substring(order).contains(query.sort().column()), sql);
+        assertEquals(1, statement.bindings().size());
+        var parameters = statement.bindings().getFirst();
+        var keys = assertInstanceOf(String[].class, parameters.getValue(0));
+        assertEquals(Set.of("acme"), Set.of(keys));
+        var keyset = cursor.keysetValues();
+        assertEquals(1 + keyset.size(), parameters.size());
+        if (!keyset.isEmpty()) {
+            int seek = sql.indexOf("($2, $3)");
+            assertTrue(scope < seek && seek < order, sql);
+            assertEquals(keyset.get(0), parameters.getValue(1));
+            assertEquals(keyset.get(1), parameters.getValue(2));
+        }
+        return page;
     }
 
     @Test
