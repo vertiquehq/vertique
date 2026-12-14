@@ -3,6 +3,12 @@
 
 package dev.vertique.workflow.postgresql.repository;
 
+import static dev.vertique.db.query.Condition.eqIfPresent;
+import static dev.vertique.db.query.Condition.in;
+import static dev.vertique.db.query.Condition.inIfPresent;
+import static dev.vertique.db.query.Condition.isNull;
+import static dev.vertique.db.query.Condition.omit;
+
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.exception.UniqueConstraintViolationException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
@@ -49,8 +55,8 @@ import java.util.stream.Collectors;
  * transaction. {@link #findById} and {@link #findFiltered} are read-only and execute against the
  * pool directly (no row locking).
  *
- * <p>SQL follows the direct {@code tx.preparedQuery(SQL).execute(Tuple)} style used by the
- * reference {@code PgInboxOutboxRepository} implementation.
+ * <p>The instance listing composes conditions through the keyset query builder.
+ * Transactional operations execute prepared statements on the caller's client.
  */
 @Singleton
 public final class PgWorkflowInstanceRepository extends PgSqlRepository
@@ -705,77 +711,20 @@ public final class PgWorkflowInstanceRepository extends PgSqlRepository
      */
     @Override
     public Future<PagedResult<WorkflowInstance>> findFiltered(WorkflowInstanceQuery query, PageCursor cursor) {
-        StringBuilder sql = new StringBuilder(sqlSelectAllColumns);
-        List<Object> paramValues = new ArrayList<>();
-
-        // --- Dynamic WHERE clause ---
-        boolean hasWhere = false;
-
-        if (query.statuses().size() == 1) {
-            // A single status keeps the plain equality predicate, whose selectivity the planner estimates exactly.
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.statuses().iterator().next().name());
-            sql.append(" status = $").append(paramValues.size());
-            hasWhere = true;
-        } else if (!query.statuses().isEmpty()) {
-            // Several statuses go in one array parameter, so the statement text is the same for any number of them.
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.statuses().stream().map(Enum::name).toArray(String[]::new));
-            sql.append(" status = ANY($").append(paramValues.size()).append("::varchar[])");
-            hasWhere = true;
-        }
-        if (query.definitionId() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.definitionId());
-            sql.append(" definition_id = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (query.businessKey() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.businessKey());
-            sql.append(" business_key = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (query.subjectType() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.subjectType());
-            sql.append(" subject_type = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (query.subjectId() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.subjectId());
-            sql.append(" subject_id = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (query.subjectVersion() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(query.subjectVersion());
-            sql.append(" subject_version = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (query.scopeKeys() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            sql.append(" scope_key = ");
-            if (query.scopeKeys().size() == 1) {
-                paramValues.add(query.scopeKeys().iterator().next());
-                sql.append("$").append(paramValues.size());
-            } else {
-                paramValues.add(query.scopeKeys().toArray(String[]::new));
-                sql.append("ANY($").append(paramValues.size()).append("::varchar[])");
-            }
-            hasWhere = true;
-        }
-        if (!query.includeArchived()) {
-            // Exclude soft-deleted rows by default. Engine reads (findById, findByIdForUpdate)
-            // bypass this filter so the engine sees archived rows for auditing and purge validation.
-            sql.append(hasWhere ? " AND" : " WHERE");
-            sql.append(" archived_at IS NULL");
-            hasWhere = true;
-        }
-
-        return this.<WorkflowInstance>pagedQuery(sql.toString())
-                .params(Tuple.from(paramValues))
+        // Empty statuses include every status. Empty scopes deliberately match nothing.
+        var statuses = query.statuses().isEmpty()
+                ? omit()
+                : in("status", query.statuses().stream().map(Enum::name).toList());
+        return this.<WorkflowInstance>pagedQuery(sqlSelectAllColumns)
+                .where(
+                        statuses,
+                        eqIfPresent("definition_id", query.definitionId()),
+                        eqIfPresent("business_key", query.businessKey()),
+                        eqIfPresent("subject_type", query.subjectType()),
+                        eqIfPresent("subject_id", query.subjectId()),
+                        eqIfPresent("subject_version", query.subjectVersion()),
+                        inIfPresent("scope_key", query.scopeKeys()),
+                        query.includeArchived() ? omit() : isNull("archived_at"))
                 .mapping(RowMappers.workflowInstance())
                 .orderBy(OrderKey.desc("updated_at"), OrderKey.asc("id"))
                 .uniqueKey("id")

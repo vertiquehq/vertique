@@ -5,10 +5,15 @@ package dev.vertique.workflow.postgresql.repository;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import dev.vertique.core.context.DurableMetadata;
 import dev.vertique.db.DbPoolConfig;
@@ -33,8 +38,12 @@ import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -124,6 +133,16 @@ public class PgWorkflowInstanceRepositoryIT {
 
     private static WorkflowInstance instanceAt(
             WorkflowInstanceId id, WorkflowStatus status, Instant timestamp, String scope) {
+        return instanceAt(id, status, timestamp, scope, null, null);
+    }
+
+    private static WorkflowInstance instanceAt(
+            WorkflowInstanceId id,
+            WorkflowStatus status,
+            Instant timestamp,
+            String scope,
+            String businessKey,
+            WorkflowSubjectRef subject) {
         return new WorkflowInstance(
                 id,
                 "order-fulfillment",
@@ -131,8 +150,8 @@ public class PgWorkflowInstanceRepositoryIT {
                 "abc123hash",
                 0L,
                 status,
-                null,
-                null,
+                businessKey,
+                subject,
                 "start",
                 null,
                 null,
@@ -1134,6 +1153,128 @@ public class PgWorkflowInstanceRepositoryIT {
                 .compose(v -> assertPages(selected.withScopeKey("acme"), acme))
                 .compose(v -> assertPages(selected.withScopeKey("beta"), beta))
                 .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    @DisplayName("Status and scope selections preserve archive visibility and id order across one-item pages")
+    void pagesStatusAndScopeMatrix(VertxTestContext ctx) {
+        var west = new WorkflowInstanceId(new UUID(0, 1));
+        var archived = new WorkflowInstanceId(new UUID(0, 2));
+        var east = new WorkflowInstanceId(new UUID(0, 3));
+        var completed = new WorkflowInstanceId(new UUID(0, 4));
+        var other = new WorkflowInstanceId(new UUID(0, 5));
+        var tied = Instant.parse("2026-01-01T00:00:00Z");
+        var subject = new WorkflowSubjectRef("Order", "order-99", "v2");
+        var running = WorkflowStatus.RUNNING;
+        var waiting = WorkflowStatus.WAITING;
+        var all = WorkflowInstanceQuery.byStatuses(Set.of());
+        var single = WorkflowInstanceQuery.byStatus(running);
+        var active = WorkflowInstanceQuery.byStatuses(Set.of(running, waiting));
+        var both = Set.of("east", "west");
+        var exact = WorkflowInstanceQuery.bySubject(subject)
+                .withDefinitionId("order-fulfillment")
+                .withBusinessKey("bk-99")
+                .withStatuses(active.statuses())
+                .withScopeKeys(both);
+
+        pool.withTransaction(tx -> repository
+                        .insert(instanceAt(east, running, tied, "east", "bk-99", subject), tx)
+                        .compose(v -> repository.insert(instanceAt(west, waiting, tied, "west"), tx))
+                        .compose(v -> repository.insert(instanceAt(archived, running, tied, "east"), tx))
+                        .compose(v -> repository.insert(
+                                instanceAt(completed, WorkflowStatus.COMPLETED, tied.plusSeconds(1), "west"), tx))
+                        .compose(v -> repository.insert(instanceAt(other, running, tied.minusSeconds(1), "other"), tx))
+                        .compose(
+                                v -> tx.preparedQuery("UPDATE workflow_instances SET archived_at = now() WHERE id = $1")
+                                        .execute(Tuple.of(archived.value()))))
+                .compose(v -> assertPages(all, completed, west, east, other))
+                .compose(v -> assertPages(all.withScopeKeys(Set.of())))
+                .compose(v -> assertPages(all.withScopeKey("west"), completed, west))
+                .compose(v -> assertPages(all.withScopeKeys(both), completed, west, east))
+                .compose(v -> assertPages(single, east, other))
+                .compose(v -> assertPages(single.withScopeKeys(Set.of())))
+                .compose(v -> assertPages(single.withScopeKey("east"), east))
+                .compose(v -> assertPages(single.withScopeKeys(both), east))
+                .compose(v -> assertPages(active, west, east, other))
+                .compose(v -> assertPages(active.withScopeKeys(Set.of())))
+                .compose(v -> assertPages(active.withScopeKey("west"), west))
+                .compose(v -> assertPages(active.withScopeKeys(both), west, east))
+                .compose(v -> assertPages(all.withIncludeArchived(true), completed, west, archived, east, other))
+                .compose(v -> assertPages(single.withScopeKey("east").withIncludeArchived(true), archived, east))
+                .compose(v -> assertPages(active.withScopeKeys(both).withIncludeArchived(true), west, archived, east))
+                .compose(v -> assertPages(exact, east))
+                .compose(v -> assertPages(exact.withDefinitionId("other-definition")))
+                .compose(v -> assertPages(exact.withBusinessKey("other-key")))
+                .compose(v -> assertPages(exact.withSubjectType("Shipment")))
+                .compose(v -> assertPages(exact.withSubjectId("order-100")))
+                .compose(v -> assertPages(exact.withSubjectVersion("v1")))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    @DisplayName("Singletons bind scalars, multiple values bind arrays and empty scopes bind an empty array")
+    void preservesSelectionBindShapes(VertxTestContext ctx) {
+        var calls = new ArrayList<Selection>();
+        var observed = new PgWorkflowInstanceRepository(recordingPool(calls), new PgDbExceptionMapper());
+        var single = WorkflowInstanceQuery.byStatus(WorkflowStatus.RUNNING).withScopeKey("east");
+        var multiple = WorkflowInstanceQuery.byStatuses(Set.of(WorkflowStatus.RUNNING, WorkflowStatus.WAITING))
+                .withScopeKeys(Set.of("east", "west"));
+        var empty = WorkflowInstanceQuery.byStatuses(Set.of()).withScopeKeys(Set.of());
+        var cursor = PageCursor.first(1);
+
+        observed.findFiltered(single, cursor)
+                .compose(v -> observed.findFiltered(multiple, cursor))
+                .compose(v -> observed.findFiltered(empty, cursor))
+                .compose(v -> observed.findFiltered(WorkflowInstanceQuery.none(), cursor))
+                .onSuccess(v -> ctx.verify(() -> {
+                    assertEquals(4, calls.size());
+                    var scalar = calls.getFirst();
+                    assertTrue(scalar.sql().contains("status = $1"), scalar.sql());
+                    assertTrue(scalar.sql().contains("scope_key = $2"), scalar.sql());
+                    assertEquals(2, scalar.params().size());
+                    assertEquals("RUNNING", scalar.params().getValue(0));
+                    assertEquals("east", scalar.params().getValue(1));
+
+                    var arrays = calls.get(1);
+                    assertTrue(arrays.sql().contains("status = ANY($1::varchar[])"), arrays.sql());
+                    assertTrue(arrays.sql().contains("scope_key = ANY($2::varchar[])"), arrays.sql());
+                    assertEquals(2, arrays.params().size());
+                    String[] statuses =
+                            assertInstanceOf(String[].class, arrays.params().getValue(0));
+                    String[] scopes =
+                            assertInstanceOf(String[].class, arrays.params().getValue(1));
+                    assertEquals(Set.of("RUNNING", "WAITING"), Set.of(statuses));
+                    assertEquals(Set.of("east", "west"), Set.of(scopes));
+
+                    var noScopes = calls.get(2);
+                    assertTrue(noScopes.sql().contains("scope_key = ANY($1::varchar[])"), noScopes.sql());
+                    assertEquals(1, noScopes.params().size());
+                    assertEquals(
+                            0,
+                            assertInstanceOf(String[].class, noScopes.params().getValue(0)).length);
+                    assertEquals(0, calls.getLast().params().size());
+                    ctx.completeNow();
+                }))
+                .onFailure(ctx::failNow);
+    }
+
+    private record Selection(String sql, Tuple params) {}
+
+    /** Record at execution and pass the original statement and tuple through to PostgreSQL. */
+    @SuppressWarnings("unchecked")
+    private static Pool recordingPool(List<Selection> calls) {
+        var client = mock(Pool.class);
+        when(client.preparedQuery(anyString())).thenAnswer(preparation -> {
+            String sql = preparation.getArgument(0);
+            PreparedQuery<RowSet<Row>> prepared = mock(PreparedQuery.class);
+            when(prepared.execute(any(Tuple.class))).thenAnswer(execution -> {
+                Tuple tuple = execution.getArgument(0);
+                calls.add(new Selection(sql.replace("\"", ""), tuple));
+                return pool.preparedQuery(sql).execute(tuple);
+            });
+            return prepared;
+        });
+        return client;
     }
 
     private Future<Void> assertPages(WorkflowInstanceQuery query, WorkflowInstanceId... expected) {

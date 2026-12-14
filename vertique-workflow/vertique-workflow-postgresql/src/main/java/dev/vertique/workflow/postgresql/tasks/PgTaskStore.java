@@ -3,10 +3,22 @@
 
 package dev.vertique.workflow.postgresql.tasks;
 
+import static dev.vertique.db.query.Condition.and;
+import static dev.vertique.db.query.Condition.eq;
+import static dev.vertique.db.query.Condition.eqIfPresent;
+import static dev.vertique.db.query.Condition.identifier;
+import static dev.vertique.db.query.Condition.inIfPresent;
+import static dev.vertique.db.query.Condition.isNull;
+import static dev.vertique.db.query.Condition.ltIfPresent;
+import static dev.vertique.db.query.Condition.omit;
+import static dev.vertique.db.query.Condition.or;
+import static dev.vertique.db.query.Condition.sql;
+
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
+import dev.vertique.db.query.Condition;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.query.PagedResult;
@@ -59,8 +71,8 @@ import java.util.UUID;
  * reserved through {@link PgTaskReservations}); if zero rows are updated a follow-up {@code SELECT status} classifies
  * which terminal state was already present and returns the appropriate {@code LOST_TO_*} constant.
  *
- * <p>SQL follows the direct {@code tx.preparedQuery(SQL).execute(Tuple)} pattern used by all other
- * repositories in this module.
+ * <p>The listing uses keyset pagination on the supplied client. Other operations execute
+ * prepared statements directly on that client.
  */
 @Singleton
 public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlClient> {
@@ -70,7 +82,7 @@ public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlC
 
     // --- SQL statements ---
     //
-    // The statements are built once at construction because every table reference is qualified with
+    // The base statements are built once at construction because every table reference is qualified with
     // the schema mapped for the workflow instance (when there is one), so the text depends on the
     // configured placement rather than being a compile-time constant.
 
@@ -84,12 +96,8 @@ public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlC
      */
     private final String sqlSelectJoinedColumns;
 
-    /**
-     * Opening of the correlated {@code NOT EXISTS} predicate that {@link #findByFilter} uses to
-     * exclude tasks of archived workflow instances when no subject filter joins the instances
-     * table; the caller appends the correlated {@code workflow_id} column and the closing predicate.
-     */
-    private final String sqlNotArchivedPrefix;
+    /** Correlated archive check for listings without a subject join. */
+    private final Condition ownerNotArchived;
 
     private final String sqlFindById;
     private final String sqlLockForCompletion;
@@ -191,7 +199,8 @@ public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlC
                 + " JOIN (SELECT id, subject_type, subject_id, archived_at FROM " + instances + ") wi"
                 + " ON wt.workflow_id = wi.id";
 
-        this.sqlNotArchivedPrefix = " NOT EXISTS (SELECT 1 FROM " + instances + " wi2 WHERE wi2.id = ";
+        this.ownerNotArchived = sql("NOT EXISTS (SELECT 1 FROM " + instances
+                + " wi2 WHERE wi2.id = workflow_id AND wi2.archived_at IS NOT NULL)");
 
         this.sqlFindById = sqlSelectAllColumns + " WHERE task_id = $1";
 
@@ -432,205 +441,75 @@ public final class PgTaskStore extends PgSqlRepository implements TaskStore<SqlC
      */
     @Override
     public Future<PagedResult<TaskRecord>> findByFilter(TaskFilter filter, PageCursor cursor, SqlClient tx) {
-        return page(buildQuery(filter), cursor, tx);
-    }
-
-    /**
-     * The statement of a task query before paging: the {@code SELECT} with its {@code WHERE} clause,
-     * and the values of its positional parameters in order.
-     *
-     * @param sql the statement text
-     * @param params the parameter values, {@code $1} first
-     */
-    record FilterQuery(String sql, List<Object> params) {}
-
-    /**
-     * Builds the statement of {@link #findByFilter}. Package-private so the plan of the statement can be
-     * checked.
-     *
-     * @param filter the filter
-     * @return the statement and its parameters
-     */
-    FilterQuery buildQuery(TaskFilter filter) {
-        TaskPrincipals principals = filter.assignedTo();
-        // The subject filters (subjectType, subjectId) need a JOIN to workflow_instances.
-        // The joined side is a narrowed projection of workflow_instances (only the columns the
-        // filters read) so workflow_instances.updated_at is never visible: the keyset WHERE
-        // predicate references "updated_at" without a table qualifier. Without a subject filter the
-        // archived-filter uses a NOT EXISTS subquery instead of a JOIN for the same reason.
-        boolean needsInstanceJoin = filter.subjectType() != null || filter.subjectId() != null;
-
-        StringBuilder sql = new StringBuilder(sqlSelectAllColumns);
-        if (needsInstanceJoin) {
-            sql = new StringBuilder(sqlSelectJoinedColumns);
-        }
-
-        List<Object> paramValues = new ArrayList<>();
-        boolean hasWhere = false;
-
-        // Prefix for column names (with or without alias)
-        String colPrefix = needsInstanceJoin ? "wt." : "";
-
-        if (filter.workflowId() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(filter.workflowId().value());
-            sql.append(" ").append(colPrefix).append("workflow_id = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (filter.status() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            if (principals != null) {
-                // An enum name, never caller text: inlined so the partial indexes on open tasks apply.
-                sql.append(" ")
-                        .append(colPrefix)
-                        .append("status = '")
-                        .append(filter.status().name())
-                        .append("'");
-            } else {
-                paramValues.add(filter.status().name());
-                sql.append(" ").append(colPrefix).append("status = $").append(paramValues.size());
-            }
-            hasWhere = true;
-        }
-        if (filter.assigneeUser() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add("USER");
-            sql.append(" ").append(colPrefix).append("assignee_type = $").append(paramValues.size());
-            paramValues.add(filter.assigneeUser());
-            sql.append(" AND ").append(colPrefix).append("assignee_key = $").append(paramValues.size());
-            hasWhere = true;
-        } else if (filter.assigneeRole() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add("ROLE");
-            sql.append(" ").append(colPrefix).append("assignee_type = $").append(paramValues.size());
-            paramValues.add(filter.assigneeRole());
-            sql.append(" AND ").append(colPrefix).append("assignee_key = $").append(paramValues.size());
-            hasWhere = true;
-        } else if (filter.assigneeQueue() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add("QUEUE");
-            sql.append(" ").append(colPrefix).append("assignee_type = $").append(paramValues.size());
-            paramValues.add(filter.assigneeQueue());
-            sql.append(" AND ").append(colPrefix).append("assignee_key = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (principals != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            appendAssignedTo(sql, paramValues, colPrefix, principals);
-            hasWhere = true;
-        }
-        if (filter.dueBefore() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(toOffsetDateTime(filter.dueBefore()));
-            sql.append(" ").append(colPrefix).append("due_at < $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (filter.subjectType() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(filter.subjectType());
-            sql.append(" wi.subject_type = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (filter.subjectId() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(filter.subjectId());
-            sql.append(" wi.subject_id = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (filter.scopeKeys() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            sql.append(" ").append(colPrefix).append("scope_key = ");
-            if (filter.scopeKeys().size() == 1) {
-                paramValues.add(filter.scopeKeys().iterator().next());
-                sql.append("$").append(paramValues.size());
-            } else {
-                paramValues.add(filter.scopeKeys().toArray(String[]::new));
-                sql.append("ANY($").append(paramValues.size()).append("::varchar[])");
-            }
-            hasWhere = true;
-        }
-        if (filter.taskType() != null) {
-            sql.append(hasWhere ? " AND" : " WHERE");
-            paramValues.add(filter.taskType());
-            sql.append(" ").append(colPrefix).append("task_type = $").append(paramValues.size());
-            hasWhere = true;
-        }
-        if (!filter.includeArchived()) {
-            // Exclude tasks whose owning workflow instance has been soft-deleted (archived).
-            // When a subject-filter JOIN is present, reuse the already-joined wi alias.
-            // Otherwise, use a correlated NOT EXISTS subquery so the keyset pagination columns
-            // (updated_at, task_id) remain unambiguous — a plain JOIN of workflow_instances would
-            // introduce a second updated_at column and make the keyset WHERE predicate ambiguous.
-            sql.append(hasWhere ? " AND" : " WHERE");
-            if (needsInstanceJoin) {
-                sql.append(" wi.archived_at IS NULL");
-            } else {
-                sql.append(sqlNotArchivedPrefix)
-                        .append(colPrefix)
-                        .append("workflow_id AND wi2.archived_at IS NOT NULL)");
-            }
-        }
-
-        return new FilterQuery(sql.toString(), paramValues);
-    }
-
-    /**
-     * Appends the parenthesized predicate that the task is assigned to one of the principals.
-     * Parenthesized because the paged-query builder appends the keyset predicate after it.
-     */
-    private static void appendAssignedTo(
-            StringBuilder sql, List<Object> paramValues, String colPrefix, TaskPrincipals principals) {
-        if (!principals.canMatchAssignments()) {
-            sql.append(" FALSE");
-            return;
-        }
-        String type = colPrefix + "assignee_type";
-        String key = colPrefix + "assignee_key";
-        paramValues.add(principals.userId());
-        sql.append(" ((")
-                .append(type)
-                .append(" = 'USER' AND ")
-                .append(key)
-                .append(" = $")
-                .append(paramValues.size())
-                .append(")");
-        if (!principals.roles().isEmpty()) {
-            paramValues.add(principals.roles().toArray(String[]::new));
-            sql.append(" OR (")
-                    .append(type)
-                    .append(" = 'ROLE' AND ")
-                    .append(key)
-                    .append(" = ANY($")
-                    .append(paramValues.size())
-                    .append("))");
-        }
-        if (!principals.queues().isEmpty()) {
-            paramValues.add(principals.queues().toArray(String[]::new));
-            sql.append(" OR (")
-                    .append(type)
-                    .append(" = 'QUEUE' AND ")
-                    .append(key)
-                    .append(" = ANY($")
-                    .append(paramValues.size())
-                    .append("))");
-        }
-        sql.append(")");
-    }
-
-    private Future<PagedResult<TaskRecord>> page(FilterQuery query, PageCursor cursor, SqlClient tx) {
-        String orderCol = "updated_at";
-        String uniqueCol = "task_id";
-
-        // Pin execution to the caller's tx so that read-your-own-writes works inside a single
-        // withTransaction(...) block. The inherited pagedQuery() helper defaults to the pool;
-        // overriding via .on(tx) routes the read through the active SqlConnection.
-        return this.<TaskRecord>pagedQuery(query.sql())
+        boolean joined = filter.subjectType() != null || filter.subjectId() != null;
+        String prefix = joined ? "wt." : "";
+        return this.<TaskRecord>pagedQuery(joined ? sqlSelectJoinedColumns : sqlSelectAllColumns)
                 .on(tx)
-                .params(Tuple.from(query.params()))
+                .where(
+                        filter.workflowId() == null
+                                ? omit()
+                                : eq(prefix + "workflow_id", filter.workflowId().value()),
+                        statusCondition(filter, prefix),
+                        assigneeCondition(filter, prefix),
+                        ltIfPresent(prefix + "due_at", toOffsetDateTime(filter.dueBefore())),
+                        eqIfPresent("wi.subject_type", filter.subjectType()),
+                        eqIfPresent("wi.subject_id", filter.subjectId()),
+                        inIfPresent(prefix + "scope_key", filter.scopeKeys()),
+                        eqIfPresent(prefix + "task_type", filter.taskType()),
+                        filter.includeArchived() ? omit() : activeInstance(joined))
                 .mapping(this::mapRow)
-                .orderBy(OrderKey.desc(orderCol), OrderKey.asc(uniqueCol))
-                .uniqueKey(uniqueCol)
+                .orderBy(OrderKey.desc("updated_at"), OrderKey.asc("task_id"))
+                .uniqueKey("task_id")
                 .page(cursor);
+    }
+
+    private Condition activeInstance(boolean joined) {
+        return joined ? isNull("wi.archived_at") : ownerNotArchived;
+    }
+
+    private static Condition statusCondition(TaskFilter filter, String prefix) {
+        if (filter.status() == null) {
+            return omit();
+        }
+        String column = prefix + "status";
+        String status = filter.status().name();
+        // The generic inbox plan needs the enum literal to match the partial indexes.
+        return filter.assignedTo() == null ? eq(column, status) : sql("{0} = '" + status + "'", identifier(column));
+    }
+
+    private static Condition assigneeCondition(TaskFilter filter, String prefix) {
+        String type = prefix + "assignee_type";
+        String key = prefix + "assignee_key";
+        if (filter.assigneeUser() != null) {
+            return and(eq(type, "USER"), eq(key, filter.assigneeUser()));
+        }
+        if (filter.assigneeRole() != null) {
+            return and(eq(type, "ROLE"), eq(key, filter.assigneeRole()));
+        }
+        if (filter.assigneeQueue() != null) {
+            return and(eq(type, "QUEUE"), eq(key, filter.assigneeQueue()));
+        }
+        TaskPrincipals principals = filter.assignedTo();
+        if (principals == null) {
+            return omit();
+        }
+        if (!principals.canMatchAssignments()) {
+            return sql("FALSE");
+        }
+        var kind = identifier(type);
+        var assignee = identifier(key);
+        return or(
+                sql("{0} = 'USER' AND {1} = {2}", kind, assignee, principals.userId()),
+                principals.roles().isEmpty()
+                        ? omit()
+                        : sql(
+                                "{0} = 'ROLE' AND {1} = ANY({2})",
+                                kind, assignee, principals.roles().toArray(String[]::new)),
+                principals.queues().isEmpty()
+                        ? omit()
+                        : sql(
+                                "{0} = 'QUEUE' AND {1} = ANY({2})",
+                                kind, assignee, principals.queues().toArray(String[]::new)));
     }
 
     /**

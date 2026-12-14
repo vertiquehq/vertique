@@ -6,17 +6,21 @@ package dev.vertique.db;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.db.exception.DataAccessException;
 import dev.vertique.db.exception.IncorrectResultSizeDataAccessException;
 import dev.vertique.db.exception.InvalidDataAccessUsageException;
+import dev.vertique.db.query.Condition;
 import dev.vertique.db.query.Query;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Pool;
@@ -77,6 +81,49 @@ class QueryTest {
                     return new DataAccessException(inv.getArgument(1), t);
                 });
         builder = StubQuery.<String>builder().on(client).exceptionMapper(exceptionMapper);
+    }
+
+    @Test
+    @DisplayName("A legacy vendor executes the original SQL and tuple without any extra overrides")
+    @SuppressWarnings("unchecked")
+    void legacySubclassStillRuns() {
+        String sql = "SELECT name FROM t WHERE id = $1";
+        Tuple params = Tuple.of(7);
+        when(client.preparedQuery(sql)).thenReturn(preparedQuery);
+        when(preparedQuery.execute(same(params))).thenReturn(Future.succeededFuture(rowSet));
+
+        StubQuery<String> query = builder.sql(sql).params(params).build();
+
+        assertSame(rowSet, query.rows().result());
+        assertEquals(1, params.size());
+        assertEquals(7, params.getInteger(0));
+    }
+
+    @Test
+    @DisplayName("Vendors without condition support reject opt-in at every terminal before client access")
+    void unsupportedVendorRejectsAllThreeBuilders() {
+        String sql = "SELECT id FROM t";
+        var filter = Condition.eq("id", 7);
+        var regular = builder.sql(sql).where(filter).mapping(row -> row.getString(0));
+        var keyset = PagedQueryTest.StubPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(exceptionMapper)
+                .sql(sql)
+                .where(filter)
+                .mapping(row -> row.getInteger(0))
+                .orderBy("id");
+        var offset = OffsetPagedQueryTest.StubOffsetPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(exceptionMapper)
+                .sql(sql)
+                .where(filter)
+                .mapping(row -> row.getInteger(0))
+                .orderBy("id");
+
+        assertThrows(UnsupportedOperationException.class, regular::list);
+        assertThrows(UnsupportedOperationException.class, keyset::page);
+        assertThrows(UnsupportedOperationException.class, () -> offset.page(0));
+        verifyNoInteractions(client);
     }
 
     // -- Constructor null checks --

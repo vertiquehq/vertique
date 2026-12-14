@@ -3,11 +3,13 @@
 
 package dev.vertique.db;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.db.query.SqlScanner;
+import java.util.List;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -23,6 +25,58 @@ class SqlScannerTest {
 
     private static final Pattern ORDER_BY = Pattern.compile("\\bORDER\\s+BY\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern LIMIT = Pattern.compile("\\bLIMIT\\b", Pattern.CASE_INSENSITIVE);
+
+    @Test
+    @DisplayName("Executable binds retain offsets and depth across CTEs, nested queries and protected text")
+    void tracksNestedExecutableBaseBinds() {
+        String sql = """
+                WITH c AS (
+                    SELECT '$8' AS "$7", $tag$ WHERE $9 $tag$ AS label, id
+                    FROM t WHERE team = $1 AND id IN (SELECT id FROM u WHERE x = $2)
+                    /* WHERE $6 /* $5 */ */
+                )
+                SELECT id FROM c -- $4
+                WHERE id > $3 AND id <> $1
+                """;
+
+        var binds = SqlScanner.scan(sql).tokens().stream()
+                .filter(token -> token.text().startsWith("$"))
+                .toList();
+
+        assertEquals(
+                List.of("$1", "$2", "$3", "$1"),
+                binds.stream().map(SqlScanner.Token::text).toList());
+        assertEquals(
+                List.of(1, 2, 0, 0), binds.stream().map(SqlScanner.Token::depth).toList());
+        assertEquals(
+                List.of(sql.indexOf("$1"), sql.indexOf("$2"), sql.indexOf("$3"), sql.lastIndexOf("$1")),
+                binds.stream().map(SqlScanner.Token::start).toList());
+    }
+
+    @Test
+    @DisplayName("Slot delimiters retain executable offsets at every depth and skip protected text")
+    void visitsSlotsAtExecutableDepths() {
+        String expression = """
+                {0} = coalesce(({1}), '{8}', "{7}", $tag$ {6} $tag$, E'\\'{5}') /* {4} */
+                AND jsonb_exists(t.doc, {2}) -- {3}
+                """;
+
+        var braces = SqlScanner.scan(expression).tokens().stream()
+                .filter(token -> token.text().equals("{") || token.text().equals("}"))
+                .toList();
+
+        assertEquals(
+                List.of("{", "}", "{", "}", "{", "}"),
+                braces.stream().map(SqlScanner.Token::text).toList());
+        assertEquals(
+                List.of(0, 0, 2, 2, 1, 1),
+                braces.stream().map(SqlScanner.Token::depth).toList());
+        for (int i = 0; i < 3; i++) {
+            int start = expression.indexOf("{" + i + "}");
+            assertEquals(start, braces.get(2 * i).start());
+            assertEquals(start + 2, braces.get(2 * i + 1).start());
+        }
+    }
 
     @Nested
     @DisplayName("top-level ORDER BY detection")

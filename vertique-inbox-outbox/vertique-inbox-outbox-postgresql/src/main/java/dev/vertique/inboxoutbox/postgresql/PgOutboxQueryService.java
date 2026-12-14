@@ -3,11 +3,18 @@
 
 package dev.vertique.inboxoutbox.postgresql;
 
+import static dev.vertique.db.query.Condition.eqIfPresent;
+import static dev.vertique.db.query.Condition.gteIfPresent;
+import static dev.vertique.db.query.Condition.ltIfPresent;
+import static dev.vertique.db.query.Condition.omit;
+import static dev.vertique.db.query.Condition.sql;
+
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
+import dev.vertique.db.query.Condition;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.query.PagedResult;
@@ -27,6 +34,7 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.Tuple;
+import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -40,11 +48,10 @@ import java.util.stream.Collectors;
 /**
  * PostgreSQL implementation of {@link OutboxQueryService}.
  *
- * <p>Every statement is built once at construction, and every table reference in it is qualified with the
- * schema mapped for the {@code inbox-outbox} instance when there is one, exactly as
- * {@link PgInboxOutboxRepository} does. The state filter is written into the statement as literals taken from
- * {@link OutboxEntryState} constants, never from caller text, so the planner can match the partial indexes of
- * the outbox table; every other filter is a bound parameter appended from a constant fragment that names no table.
+ * <p>Table placement is fixed at construction, using the same schema mapping as
+ * {@link PgInboxOutboxRepository}. Each listing composes filters on the qualified summary SELECT.
+ * State literals come from {@link OutboxEntryState} constants so the planner can match partial indexes.
+ * Other filter values, including finite scope grants, are bound before paging.
  *
  * <p>Reads project only the columns they return: neither the list nor the detail selects payload, headers, metadata
  * or the last error text, and {@link #getPayload(long)} reads at most {@value OutboxEntryPayload#MAX_LAST_ERROR_LENGTH}
@@ -64,7 +71,7 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
     private final PgDbExceptionMapper failureMapper;
     private final int maxPayloadBytes;
 
-    private final String sqlListPrefix;
+    private final String sqlList;
     private final String sqlFind;
     private final String sqlReadPayload;
 
@@ -87,7 +94,7 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
 
         String outbox = PgTableNames.qualify(schemas, InboxOutboxMigrationsModule.INSTANCE_NAME, "outbox");
 
-        this.sqlListPrefix = "SELECT " + SUMMARY_COLUMNS + " FROM " + outbox + " WHERE ";
+        this.sqlList = "SELECT " + SUMMARY_COLUMNS + " FROM " + outbox;
 
         this.sqlFind = "SELECT " + SUMMARY_COLUMNS + ", available_at, scheduled_at, published_at,"
                 + " CASE WHEN state = 'PROCESSING' THEN claimed_at END AS claimed_at,"
@@ -131,54 +138,24 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
             return Future.failedFuture(new ValidationException("page size must be between 1 and " + MAX_PAGE_SIZE));
         }
 
-        StringBuilder sql = new StringBuilder(sqlListPrefix).append(stateFilter(query));
-        Tuple params = Tuple.tuple();
-        if (query.destinationType() != null) {
-            filter(
-                    sql,
-                    params,
-                    " AND destination_type = $",
-                    query.destinationType().id());
-        }
-        if (query.destination() != null) {
-            filter(sql, params, " AND destination = $", query.destination());
-        }
-        if (query.eventType() != null) {
-            filter(sql, params, " AND event_type = $", query.eventType());
-        }
-        if (query.aggregateType() != null) {
-            filter(sql, params, " AND aggregate_type = $", query.aggregateType());
-        }
-        if (query.aggregateId() != null) {
-            filter(sql, params, " AND aggregate_id = $", query.aggregateId());
-        }
-        if (query.createdFrom() != null) {
-            filter(sql, params, " AND created_at >= $", toOffset(query.createdFrom()));
-        }
-        if (query.createdBefore() != null) {
-            filter(sql, params, " AND created_at < $", toOffset(query.createdBefore()));
-        }
-        if (query.updatedFrom() != null) {
-            filter(sql, params, " AND updated_at >= $", toOffset(query.updatedFrom()));
-        }
-        if (query.updatedBefore() != null) {
-            filter(sql, params, " AND updated_at < $", toOffset(query.updatedBefore()));
-        }
-
-        if (query.visibleTo() instanceof ScopeGrants.Only only) {
-            if (!only.scopeKeys().isEmpty()) {
-                filter(sql, params, " AND scope_key = ANY($", only.scopeKeys().toArray(String[]::new));
-                sql.append(')');
-            } else {
-                sql.append(" AND FALSE");
-            }
-        }
-
+        String destinationType =
+                query.destinationType() == null ? null : query.destinationType().id();
         OutboxSort sort = query.sort();
         OrderKey primary = sort.ascending() ? OrderKey.asc(sort.column()) : OrderKey.desc(sort.column());
         OrderKey tiebreaker = sort.ascending() ? OrderKey.asc("id") : OrderKey.desc("id");
-        return this.<OutboxEntrySummary>pagedQuery(sql.toString())
-                .params(params)
+        return this.<OutboxEntrySummary>pagedQuery(sqlList)
+                .where(
+                        sql(stateFilter(query)),
+                        eqIfPresent("destination_type", destinationType),
+                        eqIfPresent("destination", query.destination()),
+                        eqIfPresent("event_type", query.eventType()),
+                        eqIfPresent("aggregate_type", query.aggregateType()),
+                        eqIfPresent("aggregate_id", query.aggregateId()),
+                        gteIfPresent("created_at", utc(query.createdFrom())),
+                        ltIfPresent("created_at", utc(query.createdBefore())),
+                        gteIfPresent("updated_at", utc(query.updatedFrom())),
+                        ltIfPresent("updated_at", utc(query.updatedBefore())),
+                        visibilityCondition(query.visibleTo()))
                 .mapping(PgOutboxQueryService::toSummary)
                 .orderBy(primary, tiebreaker)
                 .uniqueKey("id")
@@ -237,9 +214,15 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
                 .collect(Collectors.joining(", ", "state IN (", ")"));
     }
 
-    private static void filter(StringBuilder sql, Tuple params, String fragment, Object value) {
-        params.addValue(value);
-        sql.append(fragment).append(params.size());
+    private static Condition visibilityCondition(@Nullable ScopeGrants grants) {
+        return switch (grants) {
+            case null -> omit();
+            case ScopeGrants.All all -> omit();
+            case ScopeGrants.Only only ->
+                only.scopeKeys().isEmpty()
+                        ? sql("FALSE")
+                        : sql("scope_key = ANY({0})", (Object) only.scopeKeys().toArray(String[]::new));
+        };
     }
 
     private static OutboxEntrySummary toSummary(Row row) {
@@ -300,7 +283,7 @@ public class PgOutboxQueryService extends PgSqlRepository implements OutboxQuery
         return headers;
     }
 
-    private static OffsetDateTime toOffset(Instant instant) {
-        return instant.atOffset(ZoneOffset.UTC);
+    private static @Nullable OffsetDateTime utc(@Nullable Instant instant) {
+        return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
     }
 }

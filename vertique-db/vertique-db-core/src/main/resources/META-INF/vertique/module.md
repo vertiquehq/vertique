@@ -126,6 +126,80 @@ public class ItemRepository extends PgSqlRepository {
 }
 ```
 
+### Filtering repository reads
+
+Use `dev.vertique.db.query.Condition` with `query`, `pagedQuery` or `offsetPagedQuery`.
+Each `where` call adds one or more predicates with AND. Choose the column in application
+code. Dot-separated names are validated and quoted segment by segment, preserving case.
+Values are bound separately, including a null passed to `eq`.
+
+```java
+return this.<Order>query("SELECT * FROM orders")
+        .where(Condition.eq("customer_id", customerId))
+        .mapping(this::mapOrder)
+        .list();
+```
+
+For optional filters, use the `IfPresent` methods. Each validates its column even
+when its value is absent. Required `eq` and `lt` bind null. Use `isNull` to test for null.
+A null collection omits `inIfPresent`. An empty collection passed to `in` or
+`inIfPresent` matches no rows. Collections and arrays are copied. Other driver
+values must stay stable until execution.
+
+```java
+import static dev.vertique.db.query.Condition.*;
+
+// Inside a repository method
+return this.<Order>pagedQuery("SELECT * FROM orders")
+        .where(inIfPresent("scope_key", scopes),
+               or(eqIfPresent("owner", owner), eqIfPresent("delegate", delegate)),
+               gteIfPresent("created_at", from), ltIfPresent("created_at", until))
+        .mapping(this::mapOrder)
+        .orderBy("id").uniqueKey("id").page();
+```
+
+`and`, `or` and `where` require at least one non-null child and reject null elements.
+Use `omit()` to skip a domain-specific optional filter. An all-omitted group disappears,
+including an OR. For an explicit denial supply a predicate that matches no rows.
+
+An existing WHERE is grouped before adding filters, so an OR cannot bypass them.
+Base parameters come first, followed by conditions in call order and then non-null
+cursor values. Reusing the builder starts from its current SQL and parameters each time.
+Offset data and count use the same filtered statement and values.
+
+The builder composes the SELECT at build time, before any client call. Batch execution
+cannot use `where`. An adapter without condition support throws `UnsupportedOperationException`
+on opt-in. Calls without `where` retain their existing behavior.
+
+#### Custom predicates
+
+Use `Condition.sql` for one **trusted, application-owned** predicate. Never pass request
+text as SQL. Choose columns from your own allowed set. `identifier` validates and quotes
+a path, it does not decide which columns a caller may use.
+
+```java
+Condition visible = Condition.or(Condition.eq("owner_id", userId),
+                                 Condition.eq("delegate_id", userId));
+Condition filter = Condition.sql("{0} AND {1} ->> {2} = {3}",
+        visible, Condition.identifier("t.metadata"), "priority", priority);
+```
+
+An identifier inserts a quoted path and a condition inserts a grouped expression.
+All other values bind in occurrence order. Repeating `{0}` twice binds twice.
+Use `(Object) array` or `(Object) null` for one varargs slot.
+
+Use zero-based decimal indices without leading zeroes, and reference every argument.
+Slots inside parentheses are active. Slots inside PostgreSQL quoted strings, escape
+strings, dollar quotes, quoted identifiers and comments are literal text.
+The factory rejects invalid slots, unused arguments, omitted nested predicates,
+raw positional parameters, separators and unbalanced delimiters with
+`InvalidDataAccessUsageException`. The database checks expression grammar and types.
+
+Composition errors, their causes, composition logs and the diagnostic strings of
+conditions and identifier tokens exclude supplied SQL, paths and values.
+Execution failures retain the usual database exception translation, which can include
+statement text. Keep values in parameters.
+
 ### `Query<T>`
 
 Fluent builder and executor for non-paginated statements. Configuration methods return the builder;

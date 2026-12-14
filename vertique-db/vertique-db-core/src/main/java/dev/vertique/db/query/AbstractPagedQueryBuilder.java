@@ -5,6 +5,7 @@ package dev.vertique.db.query;
 
 import dev.vertique.db.DbExceptionMapper;
 import dev.vertique.db.RowMapper;
+import dev.vertique.db.exception.InvalidDataAccessUsageException;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
 import java.util.ArrayList;
@@ -48,6 +49,35 @@ abstract class AbstractPagedQueryBuilder<T, B extends AbstractPagedQueryBuilder<
 
     /** Creates a builder with default values. */
     protected AbstractPagedQueryBuilder() {}
+
+    private final List<Condition> conditions = new ArrayList<>();
+
+    /**
+     * Appends filters to a SELECT, combining them with AND at build time.
+     * Requires a supporting adapter. Cannot be combined with batch execution.
+     *
+     * @param conditions one or more predicates, in binding order
+     * @return this builder
+     * @throws InvalidDataAccessUsageException for an empty list or a missing condition
+     */
+    public B where(Condition... conditions) {
+        Condition.appendTo(this.conditions, conditions);
+        return self();
+    }
+
+    final ConditionRenderer.Result statement() {
+        String base = Objects.requireNonNull(sql, "sql must not be null");
+        Tuple values = params != null ? params : Tuple.tuple();
+        if (conditions.isEmpty()) {
+            return new ConditionRenderer.Result(base, values, false, false);
+        }
+        return composeConditions(base, values, conditions);
+    }
+
+    /** INTERNAL — framework adapters opt into condition composition here. */
+    protected ConditionRenderer.Result composeConditions(String base, Tuple values, List<Condition> filters) {
+        throw new UnsupportedOperationException("This database does not support where");
+    }
 
     /**
      * Returns this builder cast to the concrete type.

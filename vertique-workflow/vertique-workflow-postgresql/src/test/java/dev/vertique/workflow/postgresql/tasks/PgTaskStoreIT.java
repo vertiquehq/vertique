@@ -1156,6 +1156,18 @@ public class PgTaskStoreIT {
     }
 
     @Test
+    @DisplayName("A workflow id wrapping null matches no rows while an omitted id returns the seeded task")
+    void nullWorkflowIdValueMatchesNoRows(VertxTestContext ctx) {
+        UUID task = UUID.randomUUID();
+        var filter = TaskFilter.empty().withWorkflowId(new WorkflowInstanceId(null));
+
+        seedScopedTask(task, "east", "alice", 1)
+                .compose(v -> assertPages(TaskFilter.empty(), task))
+                .compose(v -> assertPages(filter))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
     @DisplayName("Task scope selection combines with assignment and open status before one-item pagination")
     void filtersByScopeSet(VertxTestContext ctx) {
         var acme = UUID.randomUUID();

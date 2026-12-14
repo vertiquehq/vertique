@@ -111,6 +111,38 @@ public class ItemRepository extends PgSqlRepository {
 
 `transaction().execute(...)` and `withConnection` (inherited from `AbstractSqlRepository`) automatically translate exceptions via the `PgDbExceptionMapper`.
 
+### Filtered SELECTs
+
+All three PostgreSQL builders support `where(Condition...)` on one SELECT,
+including joins, SELECT CTEs and an optional existing WHERE. Supply each base position
+from `$1` to the tuple size at least once. Repeating a base position is fine.
+Only executable parameters count, including inside subqueries. PostgreSQL standard
+conforming strings are assumed.
+
+Exclude data-changing CTEs, SELECT INTO, statement separators and outer set operations,
+GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT, OFFSET, FETCH or lock clauses.
+These restrictions protect composition. You remain responsible for supplying valid SQL.
+Outer locks and paged ordering, limits or offsets throw `IllegalArgumentException`.
+Other unsupported shapes and mismatched parameters throw `InvalidDataAccessUsageException`.
+Use `queryClause` for row locks and the paged builders for ordering and limits.
+For string membership the renderer uses `= $n` for one value and
+`= ANY($n::varchar[])` for zero or many. Each consumes one position. An omitted
+predicate consumes none. An all-omitted `where` still validates its base SELECT.
+
+The driver receives numbered placeholders and a fresh tuple for each filtered build.
+Opting in enables quote- and comment-aware validation before execution.
+
+For a PostgreSQL operator use a trusted expression such as
+`Condition.sql("metadata ? {0}", key)`. The question mark stays an operator.
+Casts, tagged dollar strings and nested block comments are preserved. A trailing
+line comment ends before any generated SQL. Use `(Object) keys` to pass a single
+array to `Condition.sql("scope_key = ANY({0})", (Object) keys)`.
+
+Composition errors, their causes, composition logs and the diagnostic strings of
+conditions and identifier tokens exclude supplied SQL, paths and values.
+Execution failures retain the usual database exception translation, which can include
+statement text. Keep values in parameters.
+
 ### `PgQuery<T>`
 
 PostgreSQL implementation of `Query`. In addition to the base `Query` behavior, `PgQuery` validates at construction time that the base SQL does not contain inline lock clauses (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) — these must be applied via `.queryClause(PgLockMode.xxx)` instead.

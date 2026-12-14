@@ -32,6 +32,7 @@ import dev.vertique.inboxoutbox.query.OutboxSort;
 import dev.vertique.security.scope.ScopeGrants;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
+import io.vertx.sqlclient.Pool;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -123,6 +124,57 @@ class PgOutboxQueryServiceIT {
     }
 
     @Test
+    @DisplayName("All five fields and both half-open UTC windows narrow the same listing")
+    void combinedFieldsAndUtcWindows() throws Exception {
+        Instant createdFrom = BASE.plusSeconds(10);
+        Instant createdBefore = BASE.plusSeconds(20);
+        Instant updatedFrom = BASE.plusSeconds(30);
+        Instant updatedBefore = BASE.plusSeconds(40);
+        long start = atTimes(createdFrom, updatedFrom).insert();
+        long last = atTimes(createdBefore.minusNanos(1_000), updatedBefore.minusNanos(1_000))
+                .insert();
+        atTimes(createdFrom.minusNanos(1_000), updatedFrom).insert();
+        atTimes(createdBefore, updatedFrom).insert();
+        atTimes(createdFrom, updatedFrom.minusNanos(1_000)).insert();
+        atTimes(createdFrom, updatedBefore).insert();
+        atTimes(createdFrom, updatedFrom).destinationType("KAFKA").insert();
+        atTimes(createdFrom, updatedFrom).destination("other.target").insert();
+        atTimes(createdFrom, updatedFrom).eventType("order.cancelled").insert();
+        atTimes(createdFrom, updatedFrom).aggregate("OrderLine", "order-1").insert();
+        atTimes(createdFrom, updatedFrom).aggregate("Order", "order-2").insert();
+        var query = deadLetters()
+                .destinationType(DestinationType.SERVICE)
+                .destination("orders.target")
+                .eventType("order.created")
+                .aggregateType("Order")
+                .aggregateId("order-1")
+                .createdFrom(createdFrom)
+                .createdBefore(createdBefore)
+                .updatedFrom(updatedFrom)
+                .updatedBefore(updatedBefore)
+                .sort(OutboxSort.CREATED_AT_ASC)
+                .build();
+
+        var statement = assertRecordedListing(query, List.of(start, last));
+
+        var parameters = statement.bindings().getFirst();
+        assertEquals(9, parameters.size());
+        assertEquals("SERVICE", parameters.getValue(0));
+        assertEquals("orders.target", parameters.getValue(1));
+        assertEquals("order.created", parameters.getValue(2));
+        assertEquals("Order", parameters.getValue(3));
+        assertEquals("order-1", parameters.getValue(4));
+        assertEquals(createdFrom.atOffset(ZoneOffset.UTC), parameters.getValue(5));
+        assertEquals(createdBefore.atOffset(ZoneOffset.UTC), parameters.getValue(6));
+        assertEquals(updatedFrom.atOffset(ZoneOffset.UTC), parameters.getValue(7));
+        assertEquals(updatedBefore.atOffset(ZoneOffset.UTC), parameters.getValue(8));
+    }
+
+    private static OutboxFixture.Seed atTimes(Instant created, Instant updated) {
+        return fixture.seed().created(created).updated(updated);
+    }
+
+    @Test
     @DisplayName(
             "Empty grants return nothing, while all and omitted grants preserve order and state without a scope bind")
     void explicitAndOmittedVisibility() throws Exception {
@@ -168,6 +220,34 @@ class PgOutboxQueryServiceIT {
         assertScopeArray(many, thousand);
     }
 
+    @Test
+    @DisplayName("Denied grants bind nothing and add FALSE while finite grants bind one array before paging")
+    void recordsDeniedAndFiniteVisibility() throws Exception {
+        long acme = fixture.seed().scopeKey("acme").insert();
+        long excluded = fixture.seed().scopeKey("excluded").insert();
+        long last = fixture.seed().scopeKey("scope-999").insert();
+        var query = deadLetters().sort(OutboxSort.CREATED_AT_ASC).build();
+        var single = Set.of("acme");
+
+        var denied = assertRecordedListing(
+                query.toBuilder().visibleTo(ScopeGrants.none()).build(), List.of());
+        var finite = assertRecordedListing(
+                query.toBuilder().visibleTo(ScopeGrants.of(single)).build(), List.of(acme));
+
+        String sql = denied.sql().toLowerCase(Locale.ROOT);
+        int where = sql.indexOf(" where ");
+        int order = sql.indexOf(" order by ");
+        assertTrue(where > 0 && order > where, sql);
+        assertTrue(sql.substring(where, order).contains("false"), sql);
+        assertEquals(0, denied.bindings().getFirst().size());
+        assertScopeArray(finite, single);
+        for (var unrestricted :
+                List.of(query, query.toBuilder().visibleTo(ScopeGrants.all()).build())) {
+            var statement = assertRecordedListing(unrestricted, List.of(acme, excluded, last));
+            assertEquals(0, statement.bindings().getFirst().size());
+        }
+    }
+
     private static RecordingPool.Statement assertRecordedListing(OutboxQuery query, List<Long> expected)
             throws Exception {
         recording.clear();
@@ -183,7 +263,7 @@ class PgOutboxQueryServiceIT {
         int where = sql.indexOf(" where ");
         int order = sql.indexOf(" order by ");
         assertTrue(where > 0 && order > where, sql);
-        assertTrue(sql.substring(where, order).contains("scope_key"), sql);
+        assertTrue(sql.substring(where, order).contains("scope_key = any($1)"), sql);
         var parameters = statement.bindings().getFirst();
         assertEquals(1, parameters.size());
         var keys = assertInstanceOf(String[].class, parameters.getValue(0));
@@ -191,6 +271,30 @@ class PgOutboxQueryServiceIT {
     }
 
     // --- Listing: states ---
+
+    @Test
+    @DisplayName("Literal equality and IN return only the chosen states and project the scope without content")
+    void returnsExactLiteralStateSelections() throws Exception {
+        long discarded = fixture.seed().state("DISCARDED").insert();
+        long pending = fixture.seed().state("PENDING").insert();
+        long dead = fixture.seed().state("DEAD_LETTER").insert();
+        fixture.seed().state("PUBLISHED").insert();
+
+        var one = assertRecordedListing(OutboxQuery.inStates(OutboxEntryState.DISCARDED), List.of(discarded));
+        var two = assertRecordedListing(
+                OutboxQuery.inStates(OutboxEntryState.PENDING, OutboxEntryState.DEAD_LETTER), List.of(dead, pending));
+
+        assertTrue(one.sql().contains("state = 'DISCARDED'"), one.sql());
+        assertTrue(two.sql().contains("state IN ('PENDING', 'DEAD_LETTER')"), two.sql());
+        for (var statement : List.of(one, two)) {
+            assertEquals(0, statement.bindings().getFirst().size());
+            var columns = statement.results().getFirst().columnsNames();
+            assertTrue(columns.contains("scope_key"));
+            for (String column : Projections.NEVER_SELECTED) {
+                assertFalse(columns.contains(column), "returned column " + column);
+            }
+        }
+    }
 
     @Nested
     @DisplayName("list: visible to the caller's scopes")
@@ -1454,34 +1558,50 @@ class PgOutboxQueryServiceIT {
 
     // --- Failures ---
 
+    private static PgOutboxQueryService brokenService(Pool pool) {
+        return new PgOutboxQueryService(
+                pool,
+                new PgDbExceptionMapper(),
+                new DbSchemas(Map.of("inbox-outbox", "no_such_schema")),
+                OutboxQueryConfig.defaults());
+    }
+
+    @Test
+    @DisplayName("A missing table fails a scoped listing after one attempt without exposing SQL or grants")
+    void failsScopedReadWithoutRetry() {
+        var broken = brokenService(recording.pool());
+        var keys = Set.of("acme");
+        var query = deadLetters().visibleTo(ScopeGrants.of(keys)).build();
+
+        Throwable failure = failureOf(broken.list(query, ALL));
+
+        assertOpaque(failure, "outbox entry list");
+        assertFalse(failure.getMessage().contains("acme"));
+        assertEquals(1, recording.statements().size());
+        var attempt = recording.statements().getFirst();
+        assertTrue(attempt.sql().contains("\"no_such_schema\".\"outbox\""), attempt.sql());
+        assertEquals(1, attempt.bindings().size());
+        assertScopeArray(attempt, keys);
+    }
+
+    private static void assertOpaque(Throwable failure, String operation) {
+        InboxOutboxPersistenceException persistence = assertInstanceOf(InboxOutboxPersistenceException.class, failure);
+        assertFalse(persistence.retryable());
+        String message = persistence.getMessage();
+        assertTrue(message.contains("'" + operation + "'"), message);
+        for (String leaked : List.of("SELECT", "FROM", "no_such_schema", "outbox\"", "does not exist", "WHERE", "$1")) {
+            assertFalse(message.contains(leaked), "message leaks '" + leaked + "': " + message);
+        }
+    }
+
     @Nested
     @DisplayName("database failures")
     class Failures {
 
-        private PgOutboxQueryService brokenService() {
-            return new PgOutboxQueryService(
-                    fixture.pool(),
-                    new PgDbExceptionMapper(),
-                    new DbSchemas(Map.of("inbox-outbox", "no_such_schema")),
-                    OutboxQueryConfig.defaults());
-        }
-
-        private void assertOpaque(Throwable failure, String operation) {
-            InboxOutboxPersistenceException persistence =
-                    assertInstanceOf(InboxOutboxPersistenceException.class, failure);
-            assertFalse(persistence.retryable());
-            String message = persistence.getMessage();
-            assertTrue(message.contains("'" + operation + "'"), message);
-            for (String leaked :
-                    List.of("SELECT", "FROM", "no_such_schema", "outbox\"", "does not exist", "WHERE", "$1")) {
-                assertFalse(message.contains(leaked), "message leaks '" + leaked + "': " + message);
-            }
-        }
-
         @Test
         @DisplayName("list, getById and getPayload report a missing table as a persistence exception without SQL text")
         void persistenceFailure() {
-            PgOutboxQueryService broken = brokenService();
+            PgOutboxQueryService broken = brokenService(fixture.pool());
 
             assertOpaque(failureOf(broken.list(deadLetters().build(), ALL)), "outbox entry list");
             assertOpaque(failureOf(broken.getById(1)), "outbox entry get");

@@ -3,7 +3,11 @@
 
 package dev.vertique.db.postgresql;
 
+import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.ConditionRenderer;
 import dev.vertique.db.query.Query;
+import io.vertx.sqlclient.Tuple;
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -36,7 +40,9 @@ public final class PgQuery<T> extends Query<T> {
 
     private PgQuery(Builder<T> builder) {
         super(builder);
-        validatePgBaseSql(sql());
+        if (!statement.optedIn()) {
+            validatePgBaseSql(sql());
+        }
     }
 
     private static final Pattern LOCK_PATTERN =
@@ -79,6 +85,12 @@ public final class PgQuery<T> extends Query<T> {
     public static final class Builder<T> extends Query.Builder<T, Builder<T>> {
 
         Builder() {}
+
+        /** INTERNAL — compose through the PostgreSQL adapter. */
+        @Override
+        protected ConditionRenderer.Result composeConditions(String base, Tuple values, List<Condition> filters) {
+            return PgSqlComposer.compose(base, values, filters, false);
+        }
 
         @Override
         protected Builder<T> self() {

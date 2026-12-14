@@ -3,10 +3,13 @@
 
 package dev.vertique.db.postgresql;
 
+import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.ConditionRenderer;
 import dev.vertique.db.query.NullHandling;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.SqlIdentifier;
 import dev.vertique.db.query.SqlScanner;
+import io.vertx.sqlclient.Tuple;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -20,6 +23,10 @@ import java.util.regex.Pattern;
 final class PgSqlComposer {
 
     private PgSqlComposer() {}
+
+    static ConditionRenderer.Result compose(String base, Tuple values, List<Condition> filters, boolean paged) {
+        return new PgConditionRenderer().compose(base, values, filters, paged);
+    }
 
     // --- SQL validation patterns ---
 

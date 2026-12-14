@@ -13,6 +13,7 @@ import dev.vertique.db.query.OrderDirection;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.QueryClause;
 import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.Tuple;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -33,6 +34,28 @@ class OffsetPagedQueryTest {
 
     @Mock
     private DbExceptionMapper exceptionMapper;
+
+    @Test
+    @DisplayName("Offset setters retain the vendor builder and its original inputs")
+    void preservesVendorBuilderTypes() {
+        String sql = "SELECT id FROM t WHERE status = $1";
+        Tuple params = Tuple.of("OPEN");
+        StubOffsetPagedQuery.Builder<Integer> builder = StubOffsetPagedQuery.<Integer>builder()
+                .on(client)
+                .exceptionMapper(exceptionMapper)
+                .sql(sql)
+                .params(params)
+                .mapping(row -> row.getInteger("id"))
+                .orderBy("id")
+                .pageSize(10);
+
+        StubOffsetPagedQuery<Integer> query = builder.build();
+
+        assertEquals(sql, query.sql());
+        assertSame(params, query.params());
+        assertSame(client, query.client());
+        assertEquals(10, query.defaultPageSize());
+    }
 
     // --- Builder null checks ---
 

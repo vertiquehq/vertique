@@ -3,11 +3,14 @@
 
 package dev.vertique.db.postgresql;
 
+import dev.vertique.db.query.Condition;
+import dev.vertique.db.query.ConditionRenderer;
 import dev.vertique.db.query.NullHandling;
 import dev.vertique.db.query.OrderDirection;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.PagedQuery;
 import dev.vertique.db.query.QueryClause;
+import io.vertx.sqlclient.Tuple;
 import java.util.List;
 import java.util.Objects;
 
@@ -54,7 +57,9 @@ public final class PgPagedQuery<T> extends PagedQuery<T> {
 
     private PgPagedQuery(Builder<T> builder) {
         super(builder);
-        validateBaseSql(sql());
+        if (!statement.optedIn()) {
+            validateBaseSql(sql());
+        }
     }
 
     /**
@@ -82,7 +87,7 @@ public final class PgPagedQuery<T> extends PagedQuery<T> {
 
         // Keyset condition
         if (hasKeysetValues) {
-            boolean hasWhere = hasWhereClause(baseSql);
+            boolean hasWhere = statement.optedIn() ? statement.hasOuterWhere() : hasWhereClause(baseSql);
             sb.append(hasWhere ? " AND " : " WHERE ");
 
             boolean allDisallow = orderKeys.stream().allMatch(k -> k.nullHandling() == NullHandling.DISALLOW);
@@ -332,6 +337,12 @@ public final class PgPagedQuery<T> extends PagedQuery<T> {
     public static final class Builder<T> extends PagedQuery.Builder<T, Builder<T>> {
 
         Builder() {}
+
+        /** INTERNAL — compose through the PostgreSQL adapter. */
+        @Override
+        protected ConditionRenderer.Result composeConditions(String base, Tuple values, List<Condition> filters) {
+            return PgSqlComposer.compose(base, values, filters, true);
+        }
 
         @Override
         protected Builder<T> self() {
