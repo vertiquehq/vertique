@@ -4,6 +4,7 @@
 package dev.vertique.workflow.postgresql.tasks;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
@@ -234,8 +235,60 @@ class PgTaskStoreAssignedToIT {
     }
 
     @Test
+    @DisplayName("Combined inbox filters apply to every assignee kind and archive path across one-item pages")
+    void listsCombinedInboxAcrossPages() {
+        var alice = TaskPrincipals.ofUser("alice", Set.of("reviewer"), Set.of("inbox"));
+        var user = new TaskAssignment.User("alice");
+        var role = new TaskAssignment.Role("reviewer");
+        var queue = new TaskAssignment.Queue("inbox");
+        var live = instance("invoice", "s-1", "east");
+        var archived = instance("invoice", "s-1", "east");
+        var cutoff = Instant.parse("2026-01-02T03:04:05Z");
+        var due = cutoff.minusSeconds(1);
+
+        UUID own = inboxTask(3, live, user, "approve", due, due);
+        UUID review = inboxTask(1, live, role, "approve", due, due.minusSeconds(1));
+        UUID queued = inboxTask(2, live, queue, "approve", due, due.minusSeconds(1));
+        UUID old = inboxTask(4, archived, role, "approve", due, due.minusSeconds(2));
+        await(pool.preparedQuery("UPDATE workflow_instances SET archived_at = NOW() WHERE id = $1")
+                .execute(Tuple.of(archived.value())));
+
+        // Each excluded row differs in just one filter dimension.
+        inboxTask(5, live, new TaskAssignment.User("bob"), "approve", due, due);
+        inboxTask(6, live, role, "approve", cutoff, due);
+        inboxTask(7, live, queue, "reject", due, due);
+        complete(inboxTask(8, live, user, "approve", due, due));
+        inboxTask(9, instance("order", "s-1", "east"), user, "approve", due, due);
+        inboxTask(10, instance("invoice", "s-2", "east"), role, "approve", due, due);
+        inboxTask(11, instance("invoice", "s-1", "west"), queue, "approve", due, due);
+
+        var filter = TaskFilter.empty()
+                .withStatus(TaskStatus.OPEN)
+                .withScopeKey("east")
+                .withDueBefore(cutoff)
+                .withTaskType("approve");
+        var subject = filter.withSubjectType("invoice").withSubjectId("s-1");
+
+        assertThat(findAll(alice, subject, 1)).extracting(TaskRecord::taskId).containsExactly(own, review, queued);
+        assertThat(findAll(alice, subject.withIncludeArchived(true), 1))
+                .extracting(TaskRecord::taskId)
+                .containsExactly(own, review, queued, old);
+        var service = new TaskPrincipals("alice", PrincipalType.SERVICE, alice.roles(), alice.queues());
+        assertThat(findAll(service, subject, 1)).isEmpty();
+
+        // Without a subject join, an unrelated archived instance must not hide live tasks.
+        assertThat(findAll(alice, filter.withWorkflowId(live), 1))
+                .extracting(TaskRecord::taskId)
+                .containsExactly(own, review, queued);
+        assertThat(findAll(alice, filter.withWorkflowId(archived), 1)).isEmpty();
+        assertThat(findAll(alice, filter.withWorkflowId(archived).withIncludeArchived(true), 1))
+                .extracting(TaskRecord::taskId)
+                .containsExactly(old);
+    }
+
+    @Test
     @DisplayName("on open tasks the generic plan reads the partial assignee indexes")
-    void openTasksUseThePartialIndexes() {
+    void openTasksUseThePartialIndexes() throws Exception {
         WorkflowInstanceId wf = instance(null);
         await(pool.preparedQuery("INSERT INTO workflow_tasks"
                         + " (task_id, workflow_id, step_id, status, assignee_type, assignee_key,"
@@ -247,8 +300,15 @@ class PgTaskStoreAssignedToIT {
                 .execute(Tuple.of(wf.value())));
         await(pool.query("ANALYZE workflow_tasks").execute());
 
-        PgTaskStore.FilterQuery query =
-                store.buildQuery(TaskFilter.empty().withStatus(TaskStatus.OPEN).withAssignedTo(ALICE));
+        var filter = TaskFilter.empty().withStatus(TaskStatus.OPEN).withAssignedTo(ALICE);
+        var query = PgTaskStoreQueryTest.capture(
+                store, filter, (sql, params) -> pool.preparedQuery(sql).execute(params));
+        assertThat(query.sql()).doesNotContain("alice", "approver", "auditor", "finance");
+        assertThat(query.params().size()).isEqualTo(3);
+        assertThat(query.params().getValue(0)).isEqualTo("alice");
+        assertThat(assertInstanceOf(String[].class, query.params().getValue(1)))
+                .containsExactlyInAnyOrder("approver", "auditor");
+        assertThat(assertInstanceOf(String[].class, query.params().getValue(2))).containsExactly("finance");
         String plan = await(pool.withConnection(conn -> explainGeneric(conn, query)));
 
         assertThat(plan)
@@ -259,11 +319,10 @@ class PgTaskStoreAssignedToIT {
 
     // --- Helpers ---
 
-    private static Future<String> explainGeneric(SqlConnection conn, PgTaskStore.FilterQuery query) {
-        String statement = query.sql() + " ORDER BY updated_at DESC, task_id ASC LIMIT 21";
+    private static Future<String> explainGeneric(SqlConnection conn, PgTaskStoreQueryTest.PageStatement query) {
         return conn.query("SET plan_cache_mode = force_generic_plan")
                 .execute()
-                .compose(v -> conn.preparedQuery("EXPLAIN " + statement).execute(Tuple.from(query.params())))
+                .compose(v -> conn.preparedQuery("EXPLAIN " + query.sql()).execute(query.params()))
                 .map(rows -> {
                     StringBuilder text = new StringBuilder();
                     for (Row row : rows) {
@@ -299,6 +358,7 @@ class PgTaskStoreAssignedToIT {
         PageCursor cursor = PageCursor.first(pageSize);
         for (int guard = 0; guard < 100; guard++) {
             PagedResult<TaskRecord> page = await(query.apply(cursor));
+            assertThat(page.items().size()).isLessThanOrEqualTo(pageSize);
             all.addAll(page.items());
             if (!page.hasMore()) {
                 return all;
@@ -309,6 +369,10 @@ class PgTaskStoreAssignedToIT {
     }
 
     private static WorkflowInstanceId instance(String subjectType) {
+        return instance(subjectType, "s-1", "default");
+    }
+
+    private static WorkflowInstanceId instance(String subjectType, String subjectId, String scope) {
         WorkflowInstanceId id = new WorkflowInstanceId(UUID.randomUUID());
         WorkflowInstance inst = new WorkflowInstance(
                 id,
@@ -318,7 +382,7 @@ class PgTaskStoreAssignedToIT {
                 0L,
                 WorkflowStatus.WAITING,
                 null,
-                subjectType != null ? new WorkflowSubjectRef(subjectType, "s-1", null) : null,
+                subjectType != null ? new WorkflowSubjectRef(subjectType, subjectId, null) : null,
                 "task-step",
                 WaitType.TASK,
                 null,
@@ -328,13 +392,34 @@ class PgTaskStoreAssignedToIT {
                 null,
                 Instant.now(),
                 Instant.now(),
-                null);
+                null,
+                scope,
+                "default");
         await(pool.withTransaction(tx -> instances.insert(inst, tx)));
         return id;
     }
 
     private static UUID task(WorkflowInstanceId workflowId, TaskAssignment assignment) {
-        UUID taskId = UUID.randomUUID();
+        return task(UUID.randomUUID(), workflowId, assignment, null, null, Instant.now());
+    }
+
+    private static UUID inboxTask(
+            int id,
+            WorkflowInstanceId workflowId,
+            TaskAssignment assignment,
+            String type,
+            Instant due,
+            Instant updated) {
+        return task(new UUID(0, id), workflowId, assignment, type, due, updated);
+    }
+
+    private static UUID task(
+            UUID taskId,
+            WorkflowInstanceId workflowId,
+            TaskAssignment assignment,
+            String type,
+            Instant due,
+            Instant updated) {
         TaskRecord record = new TaskRecord(
                 taskId,
                 workflowId,
@@ -342,23 +427,27 @@ class PgTaskStoreAssignedToIT {
                 assignment,
                 TaskStatus.OPEN,
                 List.of(new TaskDecisionDescriptor("approve", "java.lang.String", "ship")),
+                due,
+                null,
+                null,
+                null,
+                null,
+                updated,
                 null,
                 null,
                 null,
                 null,
                 null,
-                Instant.now(),
                 null,
                 null,
                 null,
                 null,
                 null,
                 null,
+                "default",
                 null,
                 null,
-                null,
-                null,
-                null);
+                type);
         await(pool.withTransaction(tx -> store.insertOpen(record, tx)));
         return taskId;
     }

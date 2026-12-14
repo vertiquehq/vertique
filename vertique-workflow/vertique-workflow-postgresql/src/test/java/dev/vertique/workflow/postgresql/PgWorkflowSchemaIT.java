@@ -363,6 +363,42 @@ public class PgWorkflowSchemaIT {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    @DisplayName("Only the caller transaction sees its uncommitted task through the mapped workflow tables")
+    void listsMappedUncommittedTask(Vertx vertx) throws Exception {
+        createDecoyDefaultSchema(WORKFLOW_TABLES);
+        var decoyBefore = decoySnapshot(WORKFLOW_TABLES);
+        var migration = DaggerPgWorkflowSchemaIT_WorkflowMigrationComponent.factory()
+                .create(vertx, migrationConfig(WORKFLOW_PLACEMENT));
+        var runtime = DaggerPgWorkflowSchemaIT_RuntimeComponent.factory()
+                .create(vertx, runtimeConfig(WORKFLOW_PLACEMENT), Clock.systemUTC());
+        try {
+            await(migration.runner().run(vertx));
+            var subject = new WorkflowSubjectRef(SUBJECT_TYPE, unique("subject"), "v1");
+            var instance = newInstance(FORK_JOIN_DEFINITION.definitionId(), null, subject, SCOPE_KEY);
+            var task = openTask(instance.id(), "review", new TaskAssignment.User("alice"), null);
+            var filter = TaskFilter.empty().withWorkflowId(instance.id()).withScopeKey(SCOPE_KEY);
+            var cursor = PageCursor.first(1);
+            var tasks = runtime.taskStore();
+
+            var visible = inTransaction(runtime, tx -> runtime.pgWorkflowInstanceRepository()
+                    .insert(instance, tx)
+                    .compose(v -> tasks.insertOpen(task, tx))
+                    .compose(v -> tasks.findByFilter(filter, cursor, tx))
+                    .compose(inside -> tasks.findByFilter(filter, cursor, runtime.pool())
+                            .map(outside -> List.of(taskIds(inside), taskIds(outside)))));
+
+            assertEquals(Set.of(task.taskId()), visible.getFirst(), "caller transaction");
+            assertEquals(Set.of(), visible.getLast(), "pool before commit");
+            assertEquals(Set.of(task.taskId()), taskIds(await(tasks.findByFilter(filter, cursor, runtime.pool()))));
+            assertEquals(1, mappedRows("workflow_tasks", "task_id", task.taskId()));
+            assertDecoyUntouched(decoyBefore, WORKFLOW_TABLES);
+        } finally {
+            await(runtime.pool().close());
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     @DisplayName("workflow, application and outbox writes roll back and commit together in one caller transaction")
     void rollsBackWorkflowAppAndOutboxTogether(Vertx vertx) throws Exception {
         // Given: a decoy default schema with the workflow, outbox, inbox and application table names, and
