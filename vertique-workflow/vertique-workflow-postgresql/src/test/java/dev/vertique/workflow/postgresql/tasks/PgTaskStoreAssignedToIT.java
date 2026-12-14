@@ -34,7 +34,6 @@ import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
-import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -309,28 +308,26 @@ class PgTaskStoreAssignedToIT {
         assertThat(assertInstanceOf(String[].class, query.params().getValue(1)))
                 .containsExactlyInAnyOrder("approver", "auditor");
         assertThat(assertInstanceOf(String[].class, query.params().getValue(2))).containsExactly("finance");
-        String plan = await(pool.withConnection(conn -> explainGeneric(conn, query)));
+        String plan = await(explainGeneric(query.sql()));
 
         assertThat(plan)
                 .contains("idx_workflow_tasks_open_by_user")
                 .contains("idx_workflow_tasks_open_by_role")
-                .contains("idx_workflow_tasks_open_by_queue");
+                .contains("idx_workflow_tasks_open_by_queue")
+                .contains("$1", "$2", "$3")
+                .doesNotContain("alice", "approver", "auditor", "finance");
     }
 
     // --- Helpers ---
 
-    private static Future<String> explainGeneric(SqlConnection conn, PgTaskStoreQueryTest.PageStatement query) {
-        return conn.query("SET plan_cache_mode = force_generic_plan")
-                .execute()
-                .compose(v -> conn.preparedQuery("EXPLAIN " + query.sql()).execute(query.params()))
-                .map(rows -> {
-                    StringBuilder text = new StringBuilder();
-                    for (Row row : rows) {
-                        text.append(row.getString(0)).append('\n');
-                    }
-                    return text.toString();
-                })
-                .eventually(() -> conn.query("RESET plan_cache_mode").execute());
+    private static Future<String> explainGeneric(String sql) {
+        return pool.query("EXPLAIN (GENERIC_PLAN) " + sql).execute().map(rows -> {
+            StringBuilder text = new StringBuilder();
+            for (Row row : rows) {
+                text.append(row.getString(0)).append('\n');
+            }
+            return text.toString();
+        });
     }
 
     private static <T> T await(Future<T> future) {
