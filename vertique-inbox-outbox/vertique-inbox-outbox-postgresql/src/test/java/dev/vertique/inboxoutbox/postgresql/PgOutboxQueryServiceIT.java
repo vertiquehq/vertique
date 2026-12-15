@@ -338,6 +338,85 @@ class PgOutboxQueryServiceIT {
     }
 
     @Nested
+    @DisplayName("list: scope selection on the query")
+    class ScopeSelection {
+
+        private long acme;
+        private long upper;
+        private long globex;
+        private long standard;
+
+        @BeforeEach
+        void seedScopes() throws SQLException {
+            acme = fixture.seed().scopeKey("acme").destination("x").insert();
+            upper = fixture.seed().scopeKey("ACME").destination("x").insert();
+            globex = fixture.seed().scopeKey("globex").destination("x").insert();
+            standard = fixture.seed().scopeKey("default").destination("x").insert();
+        }
+
+        private OutboxQuery all() {
+            return deadLetters().build();
+        }
+
+        private Set<Long> visible(OutboxQuery query) throws Exception {
+            return new HashSet<>(listIds(query));
+        }
+
+        @Test
+        @DisplayName("one key lists only the entries of that exact, case-sensitive scope")
+        void oneExactScope() throws Exception {
+            OutboxQuery query = all();
+
+            assertEquals(Set.of(acme), visible(query.withScopeKey("acme")));
+            assertEquals(Set.of(upper), visible(query.withScopeKey("ACME")));
+            assertEquals(Set.of(acme, upper, globex, standard), visible(query));
+        }
+
+        @Test
+        @DisplayName("several keys page through their entries once each, with the other criteria kept")
+        void severalScopesPaged() throws Exception {
+            fixture.seed().scopeKey("acme").destination("y").insert();
+            OutboxQuery query = deadLetters()
+                    .destination("x")
+                    .sort(OutboxSort.CREATED_AT_ASC)
+                    .build()
+                    .withScopeKeys(Set.of("acme", "globex"));
+
+            List<Long> ids = new ArrayList<>();
+            PagedResult<OutboxEntrySummary> page = await(service.list(query, PageCursor.first(1)));
+            ids.addAll(idsOf(page));
+            while (page.nextCursorToken() != null) {
+                assertTrue(ids.size() < 10, "paging does not end");
+                page = await(service.list(query, PageCursor.fromToken(page.nextCursorToken())));
+                ids.addAll(idsOf(page));
+            }
+
+            assertEquals(List.of(acme, globex), ids);
+            assertEquals("x", query.destination());
+            assertEquals(OutboxSort.CREATED_AT_ASC, query.sort());
+        }
+
+        @Test
+        @DisplayName("null lists every scope and an empty set lists nothing")
+        void nullAndEmpty() throws Exception {
+            OutboxQuery query = all();
+
+            assertEquals(Set.of(acme, upper, globex, standard), visible(query.withScopeKeys(null)));
+            assertEquals(Set.of(acme, upper, globex, standard), visible(query.withScopeKey(null)));
+            assertEquals(Set.of(), visible(query.withScopeKeys(Set.of())));
+        }
+
+        @Test
+        @DisplayName("a selection does not limit detail or payload reads by id")
+        void identifierReadsAreUnscoped() throws Exception {
+            assertEquals(List.of(acme), listIds(all().withScopeKey("acme")));
+
+            assertEquals("globex", await(service.getById(globex)).orElseThrow().scopeKey());
+            assertEquals(globex, await(service.getPayload(globex)).orElseThrow().entryId());
+        }
+    }
+
+    @Nested
     @DisplayName("list: state filter")
     class StateFilter {
 
