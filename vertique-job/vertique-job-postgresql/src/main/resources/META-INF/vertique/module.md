@@ -171,9 +171,23 @@ jobs. It includes `JobPostgresqlModule` and is only useful together with `CronPe
 worker's `PgJobRepository`, so scheduler startup fails if managed jobs would be admitted through a
 different repository.
 
-The store keeps one `job_cron_controls` row per managed job and takes a short row lock on it for every
-pause, resume, nominal fire and manual run of that job, each under a 2 s deadline. Unmanaged jobs never
-touch the table.
+The store locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
+Each operation has a 2 s deadline. A managed job is paused when its persisted `enabled` flag is false.
+Routine definition saves preserve that flag and the managed revision and resume boundary.
+
+**Manual admission** additionally requires `CronTriggerPostgresqlModule` and an `InboxService` from
+`vertique-inbox-outbox-postgresql`. Use `InboxPostgresqlModule` alone or the full transactional messaging
+module. Migrate both schemas in the same database. One transaction locks the schedule, claims the Inbox
+key, inserts the execution, advances the revision and stores the execution ID in `inbox.result_id`.
+Only the confirmed creator can dispatch. Retry the original request to recover the ID while retained.
+
+The trigger namespace defaults to `default`. To override it, bind a
+`CronTriggerPostgresqlModule.Namespace` using 1–64 ASCII letters, digits, underscores or hyphens.
+The reserved Inbox source is `vertique.job.cron.trigger.v1.` followed by that namespace.
+Use one immutable namespace across all scheduler nodes for a logical Jobs store. Independent stores
+sharing an Inbox must use distinct namespaces. Restrict write access to this reserved source.
+Run Inbox cleanup on a maintenance host. The standalone Inbox binding starts no maintenance scheduler.
+Removing an Inbox row ends receipt recovery. The advanced schedule revision still rejects the old request.
 
 ### Rolling out
 
@@ -200,7 +214,7 @@ Flyway migration:
 - `V005__drop_job_schedules_max_attempts.sql` — prepares the schema for administration and drops an unused column. In one transaction it:
   - adds the nullable `job_executions.retry_of_execution_id` and `retry_execution_id` (no backfill, no foreign keys);
   - creates `idx_job_executions_scope_created`, `idx_job_executions_created` and `idx_job_logs_execution_id`;
-  - creates the `job_cron_controls` table;
+  - adds nullable `revision` and `resumed_at` to `job_schedules`;
   - drops `job_schedules.max_attempts`, which nothing reads: cron never retries, and an execution records its own limit in `job_executions.max_attempts`, which is unchanged.
 
   Every application that applies the migration gets all of it, whether or not it uses the administration modules.
@@ -290,23 +304,9 @@ the tick cannot swallow the entries appended behind it.
 Indexes: `idx_job_logs_execution` on `(execution_id, logged_at)` and `idx_job_logs_execution_id` on
 `(execution_id, id DESC)`, which serves newest-first log pages.
 
-### `job_cron_controls`
-
-Pause state of the cron jobs selected for administration, written only by the cron control store. It
-references neither `job_schedules` nor `job_executions`, so a row outlives both. Retention does not
-delete it.
-
-| Column | Type | Description |
-|--------|------|-------------|
-| `job_id` | `VARCHAR(255) PK` | Cron job identifier |
-| `paused` | `BOOLEAN` | Whether new admissions are stopped |
-| `revision` | `BIGINT` | Advances with every pause, resume and admitted manual run |
-| `resumed_at` | `TIMESTAMPTZ` | Ticks at or before this instant are not fired; `NULL` if never resumed |
-| `request_id`, `expected_revision`, `admitted_revision`, `execution_id` | `UUID`, `BIGINT`, `BIGINT`, `UUID` | Receipt of the latest admitted manual run; all four set or all `NULL` |
-
 ### `job_schedules`
 
-Cron schedule definitions written by `JobRepository.saveSchedule()` at startup. Code is the source of truth — rows are overwritten on every deploy via UPSERT.
+Registration updates cron definitions. Managed rows also carry operator state, preserved across deploys.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -316,7 +316,9 @@ Cron schedule definitions written by `JobRepository.saveSchedule()` at startup. 
 | `target` | `VARCHAR(512)` | Resolved cron target reference the scheduler reads and writes |
 | `execution_mode` | `VARCHAR(20)` | `EVERY_INSTANCE` or `SINGLE_INSTANCE` |
 | `timezone` | `VARCHAR(50)` | IANA zone ID |
-| `enabled` | `BOOLEAN` | Whether the schedule is active |
+| `enabled` | `BOOLEAN` | False when a managed job is paused. Otherwise the saved definition flag for unmanaged jobs. |
+| `revision` | `BIGINT` | Null for unmanaged rows. Advances on a change of state or a fresh manual admission. |
+| `resumed_at` | `TIMESTAMPTZ` | Last resume boundary. Skip nominal ticks at or before it. |
 | `overlap_policy` | `VARCHAR(20)` | `SKIP` or `QUEUE_ONE` |
 | `tracked` | `BOOLEAN` | Whether executions are persisted |
 | `last_fired_at` | `TIMESTAMPTZ` | Last fire instant (for misfire detection) |
@@ -407,7 +409,11 @@ connection default match it, or the repository will look in a schema the migrati
 
 ## Upgrade notes
 
-- **`V005` changed before its first release.** A database migrated by a development build that carried an earlier `V005` fails Flyway validation and lacks the replay columns, the three indexes and `job_cron_controls`. `repair` alone is not enough, because it realigns the checksum without running the new statements: recreate such a database, or run the current script's statements against it and then repair. A database that upgrades from a release is unaffected.
+- **`V005` changed before its first release.** Recreate disposable development databases migrated with
+  earlier snapshots. Flyway repair alone cannot migrate data. For durable installations of a prior
+  snapshot, stop schedulers and plan a conversion preserving pause, revision, resume time and available
+  trigger references before upgrading. Never reset managed revisions. Released databases upgrade normally.
+
 - **The `V1` script comments changed, so its checksum changed.** `V1__create_job_tables.sql` creates the same objects as before; only comments were reworded. Flyway checksums the file text, so a database that applied the earlier `V1` fails validation with a checksum mismatch: `MIGRATE` mode stops at startup while `validateOnMigrate` is `true` (the default), and `VALIDATE` mode reports the mismatch. The framework has no repair setting of its own. Run Flyway's `repair` once, before the first node of this version starts, against every history that holds the script, with the same `locations`, schemas and history table the application uses: `flyway_schema_history_job` in the schema of the `job` instance in the named layout, or `flyway_schema_history` in the single layout. `repair` realigns the recorded checksum with the shipped file and applies no migration. A new database is unaffected.
 
 ---

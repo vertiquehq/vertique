@@ -11,7 +11,7 @@ public class CronControlConflictException extends ConflictException {
 
     /** Why the command was refused. */
     public enum Reason {
-        /** The expected revision is not current, can no longer advance, or the request was superseded. */
+        /** The expected revision is not current or can no longer advance. */
         STALE,
         /** The job is paused, so no new manual run is admitted. */
         PAUSED,

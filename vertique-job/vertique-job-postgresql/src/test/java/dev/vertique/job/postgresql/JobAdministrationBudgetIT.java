@@ -67,7 +67,8 @@ class JobAdministrationBudgetIT {
         this.vertx = vertx;
         blocker = DriverManager.getConnection(db.jdbcUrl(), db.username(), db.password());
         try (Statement statement = blocker.createStatement()) {
-            statement.execute("INSERT INTO job_cron_controls (job_id) VALUES ('" + JOB + "')"
+            statement.execute("INSERT INTO job_schedules (job_id, cron_expression, revision) VALUES ('" + JOB
+                    + "', '0 0 3 * * *', 0)"
                     + " ON CONFLICT (job_id) DO NOTHING");
         }
         blocker.setAutoCommit(false);
@@ -96,7 +97,7 @@ class JobAdministrationBudgetIT {
         pool = limitedPool("lock_timeout");
         var repository = new PgJobRepository(pool, mapper, DbSchemas.empty(), "budget-node");
         var store = new PgCronControlStore(repository, repository, DbSchemas.empty());
-        hold("SELECT 1 FROM job_cron_controls WHERE job_id = '" + JOB + "' FOR UPDATE");
+        hold("SELECT 1 FROM job_schedules WHERE job_id = '" + JOB + "' FOR UPDATE");
 
         failureWithin(Duration.ofSeconds(2), () -> store.change(JOB, 0, true, Duration.ofSeconds(10)));
 

@@ -379,7 +379,7 @@ Package `dev.vertique.job.query`. Read-only. Every failure, validation included,
 | `diagnostics(id)` | `JobDiagnostics` | Error message and progress status, each cut at 4,096 code points with a truncation flag |
 | `payload(id)` | `JobInput` | Payload and parameters as JSON text. Over 1,048,576 UTF-8 bytes combined it fails with `JobPayloadTooLargeException`; nothing partial is returned |
 | `logs(id, levels, page)` | `Page<JobLogItem>` | Newest first, each message cut at 8,192 code points |
-| `schedules(filter, page)` | `Page<JobScheduleSummary>` | Recorded cron definitions by job id; all are in scope `default` |
+| `schedules(filter, page)` | `Page<JobScheduleSummary>` | Recorded cron definitions in scope `default`. For managed jobs `enabled=false` means paused. A stored row does not establish a live registration. |
 
 Error text, logs and input are application content and are **not redacted**.
 

@@ -3,9 +3,11 @@
 
 package dev.vertique.job.control;
 
+import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import io.vertx.core.Future;
+import jakarta.annotation.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
@@ -36,13 +38,17 @@ public interface CronControlStore {
     boolean isBoundTo(JobRepository worker, String nodeId);
 
     /**
-     * Creates the control row, active at revision 0, for each job that has none. Existing rows are not touched.
+     * Initializes the schedule row of every given registration as managed, in an idempotent upsert. A new row starts
+     * active at revision 0, an unmanaged row is promoted at revision 0 with its then-current enabled flag, and a row
+     * that is already managed keeps its enabled flag, revision and resume boundary.
      *
-     * @param jobIds  the managed job ids
-     * @param timeout time allowed for the call
-     * @return a future that completes when every job has a row
+     * @param schedules      the definitions of the managed registrations
+     * @param requireTrigger whether any of the jobs accepts manual runs, in which case the store also verifies that
+     *                       it can record and read trigger references
+     * @param timeout        time allowed for the call
+     * @return a future that completes when every job has a managed row; failed if any could not be initialized
      */
-    Future<Void> provision(Collection<String> jobIds, Duration timeout);
+    Future<Void> provision(Collection<CronJobSchedule> schedules, boolean requireTrigger, Duration timeout);
 
     /**
      * Reads a job's control state without locking it.
@@ -56,7 +62,7 @@ public interface CronControlStore {
     /**
      * Sets the job's paused flag if the revision is current. Setting the flag it already has changes nothing.
      * Otherwise the revision advances by one and, when resuming, the resume boundary advances to the database's wall
-     * time read after the row lock was acquired, never moving backwards. The receipt is preserved.
+     * time read after the row lock was acquired, never moving backwards. Retained admissions are not touched.
      *
      * @param jobId            the job id
      * @param expectedRevision the revision the caller observed
@@ -78,20 +84,25 @@ public interface CronControlStore {
     Future<Optional<UUID>> admitTick(JobExecution execution, Duration timeout);
 
     /**
-     * Admits one manual execution under the row lock. In order: a receipt matching the request is returned as a
-     * replay, a revision that is not current or cannot advance is stale, a paused job is refused. Otherwise the
-     * execution is inserted and the receipt replaced, advancing the revision once, in one commit.
+     * Resolves one manual request under the row lock. In order: a retained admission of the same job id, named
+     * revision and request id is returned as a replay, however many admissions followed it; a revision that is not
+     * current or cannot advance is stale; a paused job is refused as paused; a call without a candidate is refused.
+     * Otherwise the candidate is inserted, its id retained for the request and the revision advanced once, in one
+     * commit. No outcome other than {@link ManualOutcome.Admitted} leaves anything written.
      *
      * <p>A failed future carries no information about whether the admission committed. The caller must not dispatch
      * on it.
      *
-     * @param execution        the execution to insert, without a nominal tick
+     * @param jobId            the job id
+     * @param execution        the candidate to insert, a run of {@code jobId} without a nominal tick, or
+     *                         {@code null} if the caller can only accept a replay or a refusal
      * @param expectedRevision the revision the request names
      * @param requestId        the request id
      * @param timeout          time allowed for the call
      * @return the outcome
      */
-    Future<ManualOutcome> admitManual(JobExecution execution, long expectedRevision, UUID requestId, Duration timeout);
+    Future<ManualOutcome> admitManual(
+            String jobId, @Nullable JobExecution execution, long expectedRevision, UUID requestId, Duration timeout);
 
     /** Outcome of {@link CronControlStore#change}. */
     sealed interface ChangeOutcome {
@@ -131,5 +142,8 @@ public interface CronControlStore {
 
         /** The job is paused. */
         record Paused() implements ManualOutcome {}
+
+        /** The job is active at the expected revision, but the caller supplied no candidate execution. */
+        record Refused() implements ManualOutcome {}
     }
 }

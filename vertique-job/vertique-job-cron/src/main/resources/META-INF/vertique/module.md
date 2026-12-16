@@ -271,24 +271,22 @@ them. Ticks that fall into the paused period are not caught up after `resume`, w
 parameters, and one attempt. It does not occupy a nominal tick and does not move the schedule's fire times.
 `JobDispatchContext.scheduledAt()` of the run is the database time of its admission.
 
-**Idempotency.** The store keeps the receipt of the latest manual admission of each job. Repeating a `trigger` with
-the same `jobId`, `expectedRevision` and `requestId` returns that receipt with `created = false` and dispatches
-nothing, also while the job is paused or busy and after the execution record has been purged. The next manual
-admission of the job replaces the receipt, after which the older request is `STALE`. A receipt proves admission,
-not that the handler ran or succeeded.
+**Idempotency.** Repeat the exact `jobId`, `expectedRevision` and `requestId`. Each admitted command has
+its own Inbox reference. While retained, the reference returns the original execution ID and admitted
+revision with `created = false`. A replay sends nothing, even after another trigger, a pause, local contention
+or execution purge. The job must still be registered, selected and trigger-enabled. Reusing the request ID
+with a fresh revision starts a new command. A receipt confirms admission only.
 
 **Unconfirmed admission.** A run is dispatched only after its admission is known to have committed, within the
 deadline, while the scheduler is still running. If the commit answer is lost or late, `trigger` fails as unavailable
 and nothing is dispatched, although the admission may have committed and left a `PROCESSING` execution behind. The
 scheduler logs the job id and candidate execution id at `ERROR`. To recover:
 
-1. Reconcile the identical request (`jobId`, `expectedRevision`, `requestId`) against the job's row in
-   `job_cron_controls`, the logged execution in `job_executions`, and operational evidence: scheduler logs, dispatcher
-   telemetry and the handler's own side effects.
-2. Missing evidence does not prove that nothing was admitted. A later manual admission supersedes the receipt, a purge
-   removes the execution record, and a commit can still be in flight. Repeating the identical request is safe: it
-   returns a retained receipt, is `STALE` once the revision has moved on, or competes as the same admission if the
-   revision is unchanged. A `STALE` answer is not evidence that the request never ran.
+1. Repeat the identical request to recover the execution ID. Check the execution, scheduler logs,
+   dispatcher telemetry and the handler's own side effects.
+2. Inbox cleanup can remove a reference independently of execution purge. After cleanup the old revision
+   returns `STALE`. If the original transaction rolled back and the revision is unchanged, the identical
+   request can still win. A missing reference or execution cannot establish whether the handler ran.
 3. Before requesting a new run at the current revision, establish that the work is still needed and that the earlier
    run had no unaccounted side effects, and resolve any orphaned execution through the application's normal procedure
    for stuck executions.
@@ -418,14 +416,17 @@ public interface AppComponent {
 
 ### `CronAdministrationModule` (opt-in, PostgreSQL)
 
-Include it with `CronPersistenceModule` and `CronControlPostgresqlModule` (from `vertique-job-postgresql`), and select
-jobs by id:
+Include `CronPersistenceModule` and `CronControlPostgresqlModule` for pause and resume. To allow manual
+runs, also install `CronTriggerPostgresqlModule` from `vertique-job-postgresql` and `InboxPostgresqlModule`
+from `vertique-inbox-outbox-postgresql`. The full transactional messaging module also supplies Inbox.
 
 ```java
 @Module(includes = {
     CronPersistenceModule.class,
     CronAdministrationModule.class,
-    CronControlPostgresqlModule.class
+    CronControlPostgresqlModule.class,
+    CronTriggerPostgresqlModule.class,
+    InboxPostgresqlModule.class
 })
 abstract class JobsModule {
     @Provides
@@ -438,18 +439,23 @@ abstract class JobsModule {
 
 - **Binds** `CronAdministration` and enables the administration gate on the application's `CronScheduler`, whether or
   not anything injects `CronAdministration`.
-- **Schema.** Needs the `job_cron_controls` table of the `job` migration instance. Rows for selected jobs are created
-  at startup, active at revision 0; existing rows are left as they are.
+- **Schedule state.** Startup waits for managed `job_schedules` rows before arming timers. First selection
+  initializes revision 0. Later saves preserve the revision, resume boundary and enabled flag.
+  Pause sets `enabled=false` on the stored schedule. Configuration `enabled=false` skips registration entirely.
+- **Manual runs.** Apply the Inbox migrations in the same database. Provide a stable, distinct namespace
+  for each independent Jobs store sharing an Inbox. Arrange Inbox cleanup separately for standalone Inbox.
+  Its configured retention controls how long a retry can recover the original ID.
 - **Startup fails**, with no timers armed, if a selection names no registered and enabled job, names an
   `EVERY_INSTANCE` or untracked job, repeats a job id, or has no control store sharing the scheduler's job repository
   and node identity. `CronModule` (in-memory) cannot host selected jobs.
-- **Unselected jobs** are unaffected. A selected job's timer and misfire admissions read its control row in the same
+- **Unselected jobs** are unaffected. A selected job's timer and misfire admissions lock its schedule row in the same
   transaction as the tick election, so they do not run while the control store is unavailable.
 - **Rollout.** Only nodes that select a job honor its pause. Deploy the selection to every node that schedules the
   job before relying on `pause`; a node on an older release, or without the selection, keeps firing.
 - **Rollback.** Removing the selection, the module or downgrading makes a paused job fire again, including misfire
   recovery of ticks from the paused period. Disable such jobs through `@CronJob` configuration first.
-- **Do not delete control rows.** A missing row stops the job's admissions until the next startup recreates it active.
+- **Keep managed rows and job IDs stable.** A missing row blocks admission. Deleting a schedule and
+  recreating it at revision zero invalidates the protection against old commands.
 
 ### Auto-deployment
 

@@ -4,6 +4,7 @@
 package dev.vertique.job.cron;
 
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.control.CronControlState;
@@ -24,6 +25,7 @@ import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import jakarta.annotation.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -107,7 +109,7 @@ final class ManagedCronControl implements CronAdministration {
     // --- Lifecycle ---
 
     /**
-     * Validates the selections against the scanned registrations and provisions their control rows.
+     * Validates the selections against the scanned registrations and initializes their schedule rows as managed.
      *
      * @param jobs       the registered definitions
      * @param repository the scheduler's repository, or {@code null}
@@ -154,13 +156,42 @@ final class ManagedCronControl implements CronAdministration {
             opened.ready = true;
             return Future.succeededFuture();
         }
+        List<CronJobSchedule> schedules =
+                managed.values().stream().map(entry -> toSchedule(entry.job())).toList();
+        boolean requireTrigger = managed.values().stream().anyMatch(Managed::allowTrigger);
         return bounded(
                         opened,
                         nanoTime.getAsLong(),
                         PROVISION_TIMEOUT,
-                        timeout -> store.provision(opened.jobs.keySet(), timeout))
+                        timeout -> store.provision(schedules, requireTrigger, timeout))
                 .onSuccess(v -> opened.ready = true)
                 .onFailure(err -> close(opened));
+    }
+
+    /**
+     * Builds the definition a selected registration is initialized with. It is built from the registration rather
+     * than read back, because the registrar's own save is best-effort and a directly registered job has none.
+     */
+    private static CronJobSchedule toSchedule(CronJobDefinition job) {
+        Instant nextFire = null;
+        try {
+            nextFire = job.cronExpression().computeNextFireTime(Instant.now(), job.timezone());
+        } catch (RuntimeException e) {
+            // The timer loop reports an expression it cannot plan. The row is still needed for the control state.
+            log.warn("Failed to compute next fire time for managed cron job '{}'", CronScheduler.forLog(job.id()));
+        }
+        return new CronJobSchedule(
+                job.id(),
+                job.cronExpression().expression(),
+                job.handlerAddress(),
+                job.target() != null ? job.target().toCanonical() : null,
+                job.mode().name(),
+                job.timezone().getId(),
+                true,
+                job.overlapPolicy().name(),
+                job.tracked(),
+                null,
+                nextFire);
     }
 
     /** Closes the current session: no new admissions, pending store calls fail, late callbacks are fenced. */
@@ -258,12 +289,17 @@ final class ManagedCronControl implements CronAdministration {
         if (requestId == null) {
             return invalid("requestId is required");
         }
-        return onOwner(jobId, (current, managed) -> read(current, managed).compose(state -> {
-            CronTriggerReceipt replay = precheck(managed, state, expectedRevision, requestId);
-            return replay != null
-                    ? Future.succeededFuture(replay)
-                    : admitManual(current, managed, expectedRevision, requestId);
-        }));
+        return onOwner(jobId, (current, managed) -> {
+            // The owner's opt-in gates replays too, so it is checked before the store is consulted at all.
+            if (!managed.allowTrigger()) {
+                return Future.failedFuture(new CronControlConflictException(Reason.DISABLED));
+            }
+            // One budget from the preflight read through the confirmation, target resolution included.
+            long startedNanos = nanoTime.getAsLong();
+            return bounded(current, startedNanos, DEADLINE, timeout -> settings.store()
+                            .find(jobId, timeout))
+                    .compose(state -> admitManual(current, managed, state, expectedRevision, requestId, startedNanos));
+        });
     }
 
     private Future<CronChange> change(String jobId, long expectedRevision, boolean paused) {
@@ -290,62 +326,44 @@ final class ManagedCronControl implements CronAdministration {
     }
 
     /**
-     * Applies the durable checks of a trigger in their fixed order.
-     *
-     * @return the replay receipt if the request was already admitted, or {@code null} if a fresh admission may be
-     *         attempted
-     * @throws CronControlConflictException if the request is stale, disabled or the job is paused
+     * What the preflight of a trigger obtained locally: a candidate execution holding the job's guard and one slot,
+     * or nothing. {@code refusal} is what the caller is told if the store finds the request fresh and admissible but
+     * there is no candidate.
      */
-    private CronTriggerReceipt precheck(
-            Managed managed, CronControlState state, long expectedRevision, UUID requestId) {
-        if (state.matches(expectedRevision, requestId)) {
-            return toReceipt(managed, state.receipt(), false);
+    private record Candidate(
+            @Nullable JobExecution execution, @Nullable String address, RuntimeException refusal) {
+
+        static Candidate none(RuntimeException refusal) {
+            return new Candidate(null, null, refusal);
         }
-        if (state.revision() != expectedRevision || state.revision() == Long.MAX_VALUE) {
-            throw new CronControlConflictException(Reason.STALE);
-        }
-        if (!managed.allowTrigger()) {
-            throw new CronControlConflictException(Reason.DISABLED);
-        }
-        if (state.paused()) {
-            throw new CronControlConflictException(Reason.PAUSED);
-        }
-        return null;
     }
 
     private Future<CronTriggerReceipt> admitManual(
-            Session current, Managed managed, long expectedRevision, UUID requestId) {
+            Session current,
+            Managed managed,
+            CronControlState observed,
+            long expectedRevision,
+            UUID requestId,
+            long startedNanos) {
         if (current.closed) {
             return Future.failedFuture(new CronControlUnavailableException());
         }
+        if (expectedRevision > observed.revision()) {
+            return Future.failedFuture(new CronControlConflictException(Reason.STALE));
+        }
         CronJobDefinition job = managed.job();
-        if (!scheduler.tryReserve(job)) {
-            // A competing identical request may have committed since the first read.
-            return read(current, managed).compose(state -> {
-                CronTriggerReceipt replay = precheck(managed, state, expectedRevision, requestId);
-                return replay != null
-                        ? Future.succeededFuture(replay)
-                        : Future.failedFuture(new CronControlConflictException(Reason.BUSY));
-            });
-        }
-
-        // One budget from the reservation through the confirmation: target resolution spends part of it.
-        long startedNanos = nanoTime.getAsLong();
-        String address = scheduler.resolveEffectiveAddress(job);
-        if (address == null) {
-            release(current, job);
-            return Future.failedFuture(new CronControlUnavailableException());
-        }
-        JobExecution execution;
-        try {
-            execution = scheduler.buildManualExecution(job, address);
-        } catch (RuntimeException e) {
-            release(current, job);
-            return Future.failedFuture(new CronControlUnavailableException());
-        }
+        boolean admissible =
+                expectedRevision == observed.revision() && !observed.paused() && observed.revision() != Long.MAX_VALUE;
+        // A local refusal does not end the request: an earlier admission of it must still win, and only the locked
+        // admission can tell.
+        Candidate candidate =
+                admissible ? reserve(current, job) : Candidate.none(new CronControlUnavailableException());
+        JobExecution execution = candidate.execution();
 
         if (remainingMs(startedNanos, DEADLINE) < 1) {
-            release(current, job);
+            if (execution != null) {
+                release(current, job);
+            }
             log.warn(
                     "Manual cron admission was refused before the store call: the admission deadline passed after {}ms",
                     elapsedMs(startedNanos));
@@ -355,32 +373,50 @@ final class ManagedCronControl implements CronAdministration {
         // The bounded future settles once. A store answer that arrives after the deadline or after stop is dropped,
         // so exactly one of the branches below runs and only the confirmed admission dispatches.
         return bounded(current, startedNanos, DEADLINE, timeout -> settings.store()
-                        .admitManual(execution, expectedRevision, requestId, timeout))
+                        .admitManual(job.id(), execution, expectedRevision, requestId, timeout))
                 .transform(ar -> {
                     if (ar.failed()) {
-                        release(current, job);
-                        log.error(
-                                "Manual cron admission was not confirmed: job '{}', candidate execution {}, node '{}'."
-                                        + " Nothing was dispatched; the admission may have committed. Reconcile the"
-                                        + " control receipt and the execution before authorizing another run.",
-                                CronScheduler.forLog(job.id()),
-                                execution.id(),
-                                execution.lockedBy());
+                        if (execution != null) {
+                            release(current, job);
+                            log.error(
+                                    "Manual cron admission was not confirmed: job '{}', candidate execution {}, node"
+                                            + " '{}'. Nothing was dispatched; the admission may have committed."
+                                            + " Reconcile by repeating the identical request and checking the"
+                                            + " execution before authorizing another run.",
+                                    CronScheduler.forLog(job.id()),
+                                    execution.id(),
+                                    execution.lockedBy());
+                        }
                         return Future.failedFuture(new CronControlUnavailableException());
                     }
-                    return settle(current, managed, execution, address, ar.result(), startedNanos);
+                    return settle(current, managed, candidate, ar.result(), startedNanos);
                 });
     }
 
+    /** Takes the job's guard and an immediate slot and resolves the target, or takes nothing. */
+    private Candidate reserve(Session current, CronJobDefinition job) {
+        if (!scheduler.tryReserve(job)) {
+            return Candidate.none(new CronControlConflictException(Reason.BUSY));
+        }
+        String address = scheduler.resolveEffectiveAddress(job);
+        if (address == null) {
+            release(current, job);
+            return Candidate.none(new CronControlUnavailableException());
+        }
+        try {
+            return new Candidate(
+                    scheduler.buildManualExecution(job, address), address, new CronControlUnavailableException());
+        } catch (RuntimeException e) {
+            release(current, job);
+            return Candidate.none(new CronControlUnavailableException());
+        }
+    }
+
     private Future<CronTriggerReceipt> settle(
-            Session current,
-            Managed managed,
-            JobExecution execution,
-            String address,
-            ManualOutcome outcome,
-            long startedNanos) {
+            Session current, Managed managed, Candidate candidate, ManualOutcome outcome, long startedNanos) {
         CronJobDefinition job = managed.job();
-        if (outcome instanceof ManualOutcome.Admitted admitted) {
+        JobExecution execution = candidate.execution();
+        if (execution != null && outcome instanceof ManualOutcome.Admitted admitted) {
             boolean expired = nanoTime.getAsLong() - startedNanos >= DEADLINE.toNanos();
             if (current.closed || expired) {
                 release(current, job);
@@ -399,15 +435,26 @@ final class ManagedCronControl implements CronAdministration {
                     execution.id(),
                     admitted.receipt().admittedRevision());
             // From here the dispatcher's completion latch owns the guard and the slot.
-            scheduler.dispatchManual(job, admitted.admittedAt(), execution, address);
+            scheduler.dispatchManual(job, admitted.admittedAt(), execution, candidate.address());
             return Future.succeededFuture(toReceipt(managed, admitted.receipt(), true));
         }
-        release(current, job);
+        if (execution != null) {
+            release(current, job);
+        }
         if (outcome instanceof ManualOutcome.Replayed replayed) {
             return Future.succeededFuture(toReceipt(managed, replayed.receipt(), false));
         }
-        Reason reason = outcome instanceof ManualOutcome.Paused ? Reason.PAUSED : Reason.STALE;
-        return Future.failedFuture(new CronControlConflictException(reason));
+        if (outcome instanceof ManualOutcome.Stale) {
+            return Future.failedFuture(new CronControlConflictException(Reason.STALE));
+        }
+        if (outcome instanceof ManualOutcome.Paused) {
+            return Future.failedFuture(new CronControlConflictException(Reason.PAUSED));
+        }
+        if (outcome instanceof ManualOutcome.Refused && execution == null) {
+            return Future.failedFuture(candidate.refusal());
+        }
+        // An admission without a candidate, or a refusal of a supplied one, breaks the store contract.
+        return Future.failedFuture(new CronControlUnavailableException());
     }
 
     private void release(Session current, CronJobDefinition job) {

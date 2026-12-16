@@ -11,19 +11,18 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.core.context.DurableMetadata;
-import dev.vertique.core.util.UUIDV7;
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.control.CronControlStore.ChangeOutcome;
-import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -56,9 +55,10 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Integration tests for {@link PgCronControlStore} against PostgreSQL: revision-checked changes, the resume boundary,
- * nominal and manual admission under the control row lock, receipts, rollback and lock timeouts. Races are made
- * deterministic by holding the row lock on a second connection.
+ * Integration tests for {@link PgCronControlStore} against PostgreSQL, without a manual trigger adapter: promotion of
+ * schedule rows, revision-checked changes, the resume boundary, definition saves against managed rows, nominal
+ * admission under the schedule row lock and lock timeouts. Races are made deterministic by holding the row lock on a
+ * second connection.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -102,40 +102,163 @@ public class PgCronControlStoreIT {
 
     @BeforeEach
     void reset() throws Exception {
-        await(pool.query("TRUNCATE TABLE job_executions, job_cron_controls CASCADE")
-                .execute());
-        call(() -> store.provision(List.of(JOB), TIMEOUT));
+        await(pool.query("TRUNCATE TABLE job_executions, job_schedules CASCADE").execute());
+        provision(JOB);
     }
 
     // --- Provisioning and reads ---
 
     @Test
-    @DisplayName("a provisioned job starts active at revision 0 with no resume boundary or receipt")
-    void provisionedState() throws Exception {
-        assertEquals(new CronControlState(false, 0, null, null), find());
+    @DisplayName("an incomplete provisioning batch fails and rolls back every new schedule")
+    void incompleteProvisioning() throws Exception {
+        await(pool.query("""
+                CREATE FUNCTION skip_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.job_id = 'skip' THEN RETURN NULL; END IF; RETURN NEW; END $$;
+                CREATE TRIGGER skip_schedule BEFORE INSERT ON job_schedules
+                    FOR EACH ROW EXECUTE FUNCTION skip_schedule()
+                """).execute());
+        try {
+            assertThrows(
+                    ExecutionException.class,
+                    () -> call(
+                            () -> store.provision(List.of(definition("first"), definition("skip")), false, TIMEOUT)));
+            assertEquals(
+                    0,
+                    await(pool.query("SELECT job_id FROM job_schedules WHERE job_id IN ('first', 'skip')")
+                                    .execute())
+                            .size());
+        } finally {
+            await(pool.query("DROP FUNCTION skip_schedule() CASCADE").execute());
+        }
     }
 
     @Test
-    @DisplayName("provisioning again does not reset an existing row")
-    void provisioningPreservesState() throws Exception {
+    @DisplayName("a new schedule is provisioned active at revision 0 with no resume boundary")
+    void provisionedState() throws Exception {
+        assertEquals(new CronControlState(false, 0, null), find());
+        assertTrue(scheduleRow(JOB).getBoolean("enabled"));
+    }
+
+    @Test
+    @DisplayName("promoting an unmanaged schedule derives paused from its stored enabled flag")
+    void promotionPreservesDisabled() throws Exception {
+        call(() -> repository.saveSchedule(definition("legacy", "0 0 1 * * *", false, null)));
+
+        provision("legacy");
+
+        assertEquals(new CronControlState(true, 0, null), call(() -> store.find("legacy", TIMEOUT)));
+        assertFalse(scheduleRow("legacy").getBoolean("enabled"));
+    }
+
+    @Test
+    @DisplayName("promoting an unmanaged schedule keeps its recorded fire time")
+    void promotionPreservesHistory() throws Exception {
+        Instant fired = tick();
+        call(() -> repository.saveSchedule(definition("legacy", "0 0 1 * * *", true, null)));
+        call(() -> repository.updateScheduleFireTimes("legacy", fired, fired.plusSeconds(60)));
+
+        provision("legacy");
+
+        assertEquals(
+                fired, scheduleRow("legacy").getOffsetDateTime("last_fired_at").toInstant());
+    }
+
+    @Test
+    @DisplayName("provisioning again resets neither the pause nor the revision")
+    void provisioningPreservesPause() throws Exception {
         change(0, true);
 
-        call(() -> store.provision(List.of(JOB), TIMEOUT));
+        provision(JOB);
 
-        CronControlState state = find();
-        assertTrue(state.paused());
-        assertEquals(1, state.revision());
+        assertEquals(new CronControlState(true, 1, null), find());
     }
 
     @Test
-    @DisplayName("a job without a control row fails closed on every operation")
+    @DisplayName("provisioning again does not move the resume boundary")
+    void provisioningPreservesResumeBoundary() throws Exception {
+        change(0, true);
+        change(1, false);
+        CronControlState resumed = find();
+
+        provision(JOB);
+
+        assertEquals(resumed, find());
+    }
+
+    @Test
+    @DisplayName("a promotion blocked on the row lock past its timeout fails and leaves the schedule unmanaged")
+    void promotionLockTimeout() throws Exception {
+        call(() -> repository.saveSchedule(definition("legacy", "0 0 1 * * *", true, null)));
+        Held held = holdRow("legacy");
+        try {
+            assertThrows(
+                    ExecutionException.class,
+                    () -> call(() -> store.provision(List.of(definition("legacy")), false, Duration.ofMillis(500))));
+        } finally {
+            held.commit();
+        }
+
+        assertNull(scheduleRow("legacy").getLong("revision"));
+    }
+
+    @Test
+    @DisplayName("a promotion that waited behind another one does not reset the state it finds")
+    void promotionWaitingBehindAnother() throws Exception {
+        call(() -> repository.saveSchedule(definition("legacy", "0 0 1 * * *", true, null)));
+        Held held = holdRow("legacy");
+        await(held.connection
+                .query("UPDATE job_schedules SET enabled = FALSE, revision = 1 WHERE job_id = 'legacy'")
+                .execute());
+        Future<Void> promotion = start(() -> store.provision(List.of(definition("legacy")), false, TIMEOUT));
+        awaitLockWaiter();
+
+        held.commit();
+
+        await(promotion);
+        assertEquals(new CronControlState(true, 1, null), call(() -> store.find("legacy", TIMEOUT)));
+    }
+
+    @Test
+    @DisplayName("provisioning that requires a trigger fails on a store without a trigger adapter")
+    void triggerRequiresAdapter() {
+        assertThrows(
+                ExecutionException.class, () -> call(() -> store.provision(List.of(definition(JOB)), true, TIMEOUT)));
+    }
+
+    @Test
+    @DisplayName("a manual admission fails on a store without a trigger adapter and writes nothing")
+    void manualRequiresAdapter() throws Exception {
+        assertThrows(
+                ExecutionException.class,
+                () -> call(() -> store.admitManual(JOB, null, 0, UUID.randomUUID(), TIMEOUT)));
+
+        assertEquals(new CronControlState(false, 0, null), find());
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    @DisplayName("a job without a schedule row fails closed")
     void missingRow() {
         assertThrows(ExecutionException.class, () -> call(() -> store.find("unknown", TIMEOUT)));
         assertThrows(ExecutionException.class, () -> call(() -> store.change("unknown", 0, true, TIMEOUT)));
         assertThrows(ExecutionException.class, () -> call(() -> store.admitTick(nominal("unknown", tick()), TIMEOUT)));
+    }
+
+    @Test
+    @DisplayName("an unmanaged schedule fails closed and is left unchanged")
+    void unmanagedRow() throws Exception {
+        call(() -> repository.saveSchedule(definition("unmanaged", "0 0 1 * * *", true, null)));
+
+        assertThrows(ExecutionException.class, () -> call(() -> store.find("unmanaged", TIMEOUT)));
+        assertThrows(ExecutionException.class, () -> call(() -> store.change("unmanaged", 0, true, TIMEOUT)));
         assertThrows(
-                ExecutionException.class,
-                () -> call(() -> store.admitManual(manual("unknown"), 0, UUID.randomUUID(), TIMEOUT)));
+                ExecutionException.class, () -> call(() -> store.admitTick(nominal("unmanaged", tick()), TIMEOUT)));
+
+        Row row = scheduleRow("unmanaged");
+        assertTrue(row.getBoolean("enabled"));
+        assertNull(row.getLong("revision"));
+        assertNull(row.getOffsetDateTime("resumed_at"));
+        assertEquals(0, executionCount());
     }
 
     @Test
@@ -173,7 +296,7 @@ public class PgCronControlStoreIT {
     @Test
     @DisplayName("an exhausted revision cannot change")
     void exhaustedRevision() throws Exception {
-        await(pool.query("UPDATE job_cron_controls SET revision = 9223372036854775807")
+        await(pool.query("UPDATE job_schedules SET revision = 9223372036854775807")
                 .execute());
 
         assertInstanceOf(ChangeOutcome.Stale.class, change(Long.MAX_VALUE, true));
@@ -203,7 +326,7 @@ public class PgCronControlStoreIT {
     void resumeBoundaryIsMonotone() throws Exception {
         change(0, true);
         Instant future = Instant.now().plus(1, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS);
-        await(pool.preparedQuery("UPDATE job_cron_controls SET resumed_at = $1")
+        await(pool.preparedQuery("UPDATE job_schedules SET resumed_at = $1")
                 .execute(Tuple.of(future.atOffset(java.time.ZoneOffset.UTC))));
 
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
@@ -258,7 +381,7 @@ public class PgCronControlStoreIT {
         assertFalse(admission.isComplete());
 
         await(held.connection
-                .query("UPDATE job_cron_controls SET paused = TRUE, revision = revision + 1")
+                .query("UPDATE job_schedules SET enabled = FALSE, revision = revision + 1")
                 .execute());
         held.commit();
 
@@ -266,169 +389,112 @@ public class PgCronControlStoreIT {
         assertEquals(0, executionCount());
     }
 
-    // --- Manual admission ---
+    // --- Definition saves ---
 
     @Test
-    @DisplayName("an admission commits the execution and the receipt together")
-    void manualAdmission() throws Exception {
-        UUID requestId = UUID.randomUUID();
-        JobExecution execution = manual(JOB);
-
-        ManualOutcome.Admitted admitted = assertInstanceOf(
-                ManualOutcome.Admitted.class, call(() -> store.admitManual(execution, 0, requestId, TIMEOUT)));
-
-        CronControlState.Receipt expected = new CronControlState.Receipt(requestId, 0, 1, execution.id());
-        assertEquals(expected, admitted.receipt());
-        assertEquals(new CronControlState(false, 1, null, expected), find());
-        Row row = await(pool.query("SELECT * FROM job_executions").execute().map(rows -> rows.iterator()
-                .next()));
-        assertEquals(execution.id(), row.getUUID("id"));
-        assertEquals("PROCESSING", row.getString("state"));
-        assertEquals("test-node", row.getString("locked_by"));
-        assertNull(row.getOffsetDateTime("scheduled_at"));
-    }
-
-    @Test
-    @DisplayName("a manual run does not occupy a nominal slot")
-    void manualLeavesTickFree() throws Exception {
-        call(() -> store.admitManual(manual(JOB), 0, UUID.randomUUID(), TIMEOUT));
-        call(() -> store.admitManual(manual(JOB), 1, UUID.randomUUID(), TIMEOUT));
-
-        assertTrue(call(() -> store.admitTick(nominal(JOB, tick()), TIMEOUT)).isPresent());
-        assertEquals(3, executionCount());
-    }
-
-    @Test
-    @DisplayName("the identical request replays after a pause and after its execution was purged")
-    void replay() throws Exception {
-        UUID requestId = UUID.randomUUID();
-        JobExecution execution = manual(JOB);
-        call(() -> store.admitManual(execution, 0, requestId, TIMEOUT));
-        change(1, true);
-        await(pool.query("DELETE FROM job_executions").execute());
-
-        ManualOutcome.Replayed replayed = assertInstanceOf(
-                ManualOutcome.Replayed.class, call(() -> store.admitManual(manual(JOB), 0, requestId, TIMEOUT)));
-
-        assertEquals(execution.id(), replayed.receipt().executionId());
-        assertEquals(1, replayed.receipt().admittedRevision());
-        assertEquals(0, executionCount());
-    }
-
-    @Test
-    @DisplayName("a paused job refuses a fresh request at the current revision")
-    void pausedManual() throws Exception {
+    @DisplayName("a late save of an enabled definition does not lift a pause or move the revision")
+    void lateSaveKeepsPause() throws Exception {
         change(0, true);
 
-        assertInstanceOf(
-                ManualOutcome.Paused.class, call(() -> store.admitManual(manual(JOB), 1, UUID.randomUUID(), TIMEOUT)));
-        assertEquals(0, executionCount());
+        call(() -> repository.saveSchedule(definition(JOB)));
+
+        assertEquals(new CronControlState(true, 1, null), find());
     }
 
     @Test
-    @DisplayName("a request whose receipt was replaced is stale")
-    void replacedReceipt() throws Exception {
-        UUID first = UUID.randomUUID();
-        call(() -> store.admitManual(manual(JOB), 0, first, TIMEOUT));
-        call(() -> store.admitManual(manual(JOB), 1, UUID.randomUUID(), TIMEOUT));
+    @DisplayName("a late save of a disabled definition does not pause an active managed schedule")
+    void lateSaveKeepsActive() throws Exception {
+        call(() -> repository.saveSchedule(definition(JOB, "0 0 1 * * *", false, null)));
 
-        assertInstanceOf(ManualOutcome.Stale.class, call(() -> store.admitManual(manual(JOB), 0, first, TIMEOUT)));
-        assertEquals(2, executionCount());
+        assertEquals(new CronControlState(false, 0, null), find());
     }
 
     @Test
-    @DisplayName("the same request id with the current revision is a new request")
-    void reusedRequestId() throws Exception {
-        UUID requestId = UUID.randomUUID();
-        call(() -> store.admitManual(manual(JOB), 0, requestId, TIMEOUT));
+    @DisplayName("a late save preserves the resume boundary")
+    void lateSaveKeepsResumeBoundary() throws Exception {
+        change(0, true);
+        change(1, false);
+        CronControlState resumed = find();
 
-        assertInstanceOf(
-                ManualOutcome.Admitted.class, call(() -> store.admitManual(manual(JOB), 1, requestId, TIMEOUT)));
-        assertEquals(2, executionCount());
+        call(() -> repository.saveSchedule(definition(JOB)));
+
+        assertEquals(resumed, find());
     }
 
     @Test
-    @DisplayName("two concurrent submissions of one request admit once and replay once")
-    void concurrentSameRequest() throws Exception {
-        UUID requestId = UUID.randomUUID();
+    @DisplayName("a late save still updates the definition and next fire time, and keeps the recorded fire time")
+    void lateSaveUpdatesDefinition() throws Exception {
+        Instant fired = tick();
+        Instant next = fired.plusSeconds(3600);
+        call(() -> repository.updateScheduleFireTimes(JOB, fired, fired.plusSeconds(60)));
+        change(0, true);
+
+        call(() -> repository.saveSchedule(definition(JOB, "0 30 4 * * *", true, next)));
+
+        Row row = scheduleRow(JOB);
+        assertEquals("0 30 4 * * *", row.getString("cron_expression"));
+        assertEquals(next, row.getOffsetDateTime("next_fire_at").toInstant());
+        assertEquals(fired, row.getOffsetDateTime("last_fired_at").toInstant());
+        assertFalse(row.getBoolean("enabled"));
+    }
+
+    @Test
+    @DisplayName("a save of an unmanaged definition still takes the enabled flag")
+    void unmanagedSaveTakesEnabled() throws Exception {
+        call(() -> repository.saveSchedule(definition("unmanaged", "0 0 1 * * *", true, null)));
+
+        call(() -> repository.saveSchedule(definition("unmanaged", "0 0 1 * * *", false, null)));
+
+        Row row = scheduleRow("unmanaged");
+        assertFalse(row.getBoolean("enabled"));
+        assertNull(row.getLong("revision"));
+    }
+
+    @Test
+    @DisplayName("a save waiting behind an uncommitted pause preserves the pause once it commits")
+    void saveWaitingBehindPause() throws Exception {
         Held held = holdRow();
-        Future<ManualOutcome> first = start(() -> store.admitManual(manual(JOB), 0, requestId, TIMEOUT));
-        Future<ManualOutcome> second = start(() -> store.admitManual(manual(JOB), 0, requestId, TIMEOUT));
-        Thread.sleep(300);
+        await(held.connection
+                .query("UPDATE job_schedules SET enabled = FALSE, revision = revision + 1")
+                .execute());
+        Future<Void> save = start(() -> repository.saveSchedule(definition(JOB, "0 30 4 * * *", true, null)));
+        awaitLockWaiter();
 
         held.commit();
 
-        List<ManualOutcome> outcomes = List.of(await(first), await(second));
-        assertEquals(
-                1,
-                outcomes.stream()
-                        .filter(ManualOutcome.Admitted.class::isInstance)
-                        .count());
-        assertEquals(
-                1,
-                outcomes.stream()
-                        .filter(ManualOutcome.Replayed.class::isInstance)
-                        .count());
-        assertEquals(1, executionCount());
+        await(save);
+        assertEquals(new CronControlState(true, 1, null), find());
+        assertEquals("0 30 4 * * *", scheduleRow(JOB).getString("cron_expression"));
     }
 
-    @Test
-    @DisplayName("two concurrent requests at one revision admit once and conflict once")
-    void concurrentDistinctRequests() throws Exception {
-        Held held = holdRow();
-        Future<ManualOutcome> first = start(() -> store.admitManual(manual(JOB), 0, UUID.randomUUID(), TIMEOUT));
-        Future<ManualOutcome> second = start(() -> store.admitManual(manual(JOB), 0, UUID.randomUUID(), TIMEOUT));
-        Thread.sleep(300);
-
-        held.commit();
-
-        List<ManualOutcome> outcomes = List.of(await(first), await(second));
-        assertEquals(
-                1,
-                outcomes.stream()
-                        .filter(ManualOutcome.Admitted.class::isInstance)
-                        .count());
-        assertEquals(
-                1,
-                outcomes.stream().filter(ManualOutcome.Stale.class::isInstance).count());
-        assertEquals(1, executionCount());
-    }
+    // --- Deadlines ---
 
     @Test
-    @DisplayName("a failure writing the receipt rolls back the execution insert")
-    void receiptFailureRollsBack() throws Exception {
-        await(pool.query("CREATE FUNCTION reject_cron_receipt() RETURNS trigger LANGUAGE plpgsql"
-                        + " AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$")
-                .execute());
-        await(pool.query("CREATE TRIGGER reject_cron_receipt BEFORE UPDATE ON job_cron_controls"
-                        + " FOR EACH ROW EXECUTE FUNCTION reject_cron_receipt()")
-                .execute());
-        try {
-            assertThrows(
-                    ExecutionException.class,
-                    () -> call(() -> store.admitManual(manual(JOB), 0, UUID.randomUUID(), TIMEOUT)));
-            assertEquals(0, executionCount());
-            assertEquals(new CronControlState(false, 0, null, null), find());
-        } finally {
-            await(pool.query("DROP TRIGGER reject_cron_receipt ON job_cron_controls")
-                    .execute());
-            await(pool.query("DROP FUNCTION reject_cron_receipt()").execute());
-        }
-    }
-
-    @Test
-    @DisplayName("an admission blocked on the row lock past its timeout fails and leaves nothing behind")
-    void lockTimeout() throws Exception {
+    @DisplayName("a change blocked on the row lock past its timeout fails and leaves the state unchanged")
+    void changeLockTimeout() throws Exception {
         Held held = holdRow();
         try {
             assertThrows(
-                    ExecutionException.class,
-                    () -> call(() -> store.admitManual(manual(JOB), 0, UUID.randomUUID(), Duration.ofMillis(500))));
+                    ExecutionException.class, () -> call(() -> store.change(JOB, 0, true, Duration.ofMillis(500))));
         } finally {
             held.commit();
         }
 
-        assertEquals(new CronControlState(false, 0, null, null), find());
+        assertEquals(new CronControlState(false, 0, null), find());
+    }
+
+    @Test
+    @DisplayName("a tick blocked on the row lock past its timeout fails and admits nothing")
+    void tickLockTimeout() throws Exception {
+        Held held = holdRow();
+        try {
+            assertThrows(
+                    ExecutionException.class,
+                    () -> call(() -> store.admitTick(nominal(JOB, tick()), Duration.ofMillis(500))));
+        } finally {
+            held.commit();
+        }
+
         assertEquals(0, executionCount());
     }
 
@@ -443,24 +509,30 @@ public class PgCronControlStoreIT {
     }
 
     private static Held holdRow() throws Exception {
+        return holdRow(JOB);
+    }
+
+    private static Held holdRow(String jobId) throws Exception {
         SqlConnection connection = await(pool.getConnection());
         Transaction transaction = await(connection.begin());
         await(connection
-                .preparedQuery("SELECT 1 FROM job_cron_controls WHERE job_id = $1 FOR UPDATE")
-                .execute(Tuple.of(JOB)));
+                .preparedQuery("SELECT 1 FROM job_schedules WHERE job_id = $1 FOR UPDATE")
+                .execute(Tuple.of(jobId)));
         return new Held(connection, transaction);
     }
 
     /** Starts a store call on a Vert.x context, which deadline-bounded transactions require. */
     private static <T> Future<T> start(Supplier<Future<T>> operation) {
         CompletableFuture<T> result = new CompletableFuture<>();
-        context.runOnContext(ignored -> operation.get().onComplete(ar -> {
-            if (ar.succeeded()) {
-                result.complete(ar.result());
-            } else {
-                result.completeExceptionally(ar.cause());
-            }
-        }));
+        context.runOnContext(ignored -> Future.<Void>succeededFuture()
+                .compose(nothing -> operation.get())
+                .onComplete(ar -> {
+                    if (ar.succeeded()) {
+                        result.complete(ar.result());
+                    } else {
+                        result.completeExceptionally(ar.cause());
+                    }
+                }));
         return Future.fromCompletionStage(result);
     }
 
@@ -470,6 +542,50 @@ public class PgCronControlStoreIT {
 
     private static <T> T await(Future<T> future) throws Exception {
         return future.toCompletionStage().toCompletableFuture().get(15, TimeUnit.SECONDS);
+    }
+
+    /** Waits until another session of this database is blocked on a lock. */
+    private static void awaitLockWaiter() throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (await(pool.query("SELECT COUNT(*) FROM pg_stat_activity"
+                                + " WHERE datname = current_database() AND wait_event_type = 'Lock'")
+                        .execute()
+                        .map(rows -> rows.iterator().next().getLong(0)))
+                == 0) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("no session started waiting for the row lock");
+            }
+            Thread.sleep(20);
+        }
+    }
+
+    private static void provision(String jobId) throws Exception {
+        call(() -> store.provision(List.of(definition(jobId)), false, TIMEOUT));
+    }
+
+    private static CronJobSchedule definition(String jobId) {
+        return definition(jobId, "0 0 1 * * *", true, null);
+    }
+
+    private static CronJobSchedule definition(String jobId, String expression, boolean enabled, Instant nextFireAt) {
+        return new CronJobSchedule(
+                jobId,
+                expression,
+                null,
+                "service:test.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                enabled,
+                "SKIP",
+                true,
+                null,
+                nextFireAt);
+    }
+
+    private static Row scheduleRow(String jobId) throws Exception {
+        return await(pool.preparedQuery("SELECT * FROM job_schedules WHERE job_id = $1")
+                .execute(Tuple.of(jobId))
+                .map(rows -> rows.iterator().next()));
     }
 
     private static CronControlState find() throws Exception {
@@ -492,10 +608,6 @@ public class PgCronControlStoreIT {
 
     private static JobExecution nominal(String jobId, Instant scheduledAt) {
         return execution(UUID.randomUUID(), jobId, scheduledAt);
-    }
-
-    private static JobExecution manual(String jobId) {
-        return execution(UUIDV7.randomUUID(), jobId, null);
     }
 
     private static JobExecution execution(UUID id, String jobId, Instant scheduledAt) {

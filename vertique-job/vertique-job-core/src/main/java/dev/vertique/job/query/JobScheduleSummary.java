@@ -16,7 +16,7 @@ import java.util.Objects;
  * @param timezone       the recorded time zone
  * @param executionMode  the recorded execution mode
  * @param overlapPolicy  the recorded overlap policy
- * @param enabled        the recorded enabled flag
+ * @param enabled        the stored flag, false while a managed schedule is paused
  * @param tracked        the recorded tracked flag
  * @param lastFiredAt    the recorded last fire time, or {@code null}
  * @param nextFireAt     the recorded next fire time, or {@code null}

@@ -277,8 +277,8 @@ public interface JobRepository {
      * dashboard visibility.
      *
      * <p>This is an UPSERT: if a row for {@code schedule.jobId()} already exists, it is updated
-     * with the latest annotation-derived values. Code is always the source of truth — the DB
-     * entry is overwritten on every deploy.
+     * with the latest definition. For managed jobs the store preserves the operator's enabled
+     * flag, revision and resume boundary, including when a registration save finishes late.
      *
      * @param schedule the schedule definition to persist
      * @return a succeeded future when the upsert is applied

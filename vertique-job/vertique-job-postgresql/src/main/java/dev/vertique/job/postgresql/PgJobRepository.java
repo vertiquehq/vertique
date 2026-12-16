@@ -236,7 +236,8 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
                 ON CONFLICT (job_id) DO UPDATE SET
                     cron_expression = $2, handler = $3, target = $4, execution_mode = $5, timezone = $6,
-                    enabled = $7, overlap_policy = $8, tracked = $9,
+                    enabled = CASE WHEN %1$s.revision IS NULL THEN $7 ELSE %1$s.enabled END,
+                    overlap_policy = $8, tracked = $9,
                     next_fire_at = COALESCE($10, %1$s.next_fire_at), updated_at = NOW()
                 """.formatted(jobSchedules);
 
@@ -706,8 +707,10 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * {@inheritDoc}
      *
      * <p>Uses an UPSERT so that every application restart refreshes the schedule definition from
-     * code (annotation + config). The database entry is never the source of truth for schedule
-     * configuration — only for dashboard visibility.
+     * code (annotation + config). The database entry is not the source of truth for schedule
+     * configuration. The one exception is a managed row (a non-null {@code revision}), whose
+     * {@code enabled} flag holds the operator's pause state: the upsert leaves that flag as stored,
+     * and never writes {@code revision} or {@code resumed_at}.
      */
     @Override
     public Future<Void> saveSchedule(CronJobSchedule schedule) {

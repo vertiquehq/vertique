@@ -5,17 +5,16 @@
 --   * job_executions.retry_of_execution_id and retry_execution_id link an execution to the execution it replays and to
 --     the one recorded replay of it. Both are nullable, existing rows read NULL, and neither is a foreign key: either
 --     end of a link may be purged first.
---   * job_cron_controls holds the pause state, the revision and the latest manual admission receipt of a cron job. It
---     references neither job_schedules nor job_executions, so it outlives both kinds of row. A receipt is complete or
---     absent, it moved the revision by exactly one, and it is never ahead of the revision. Later pause and resume
---     changes raise the revision and keep the receipt.
+--   * job_schedules.revision and resumed_at hold the control state of a managed cron job beside its enabled flag. Both
+--     are nullable and existing rows read NULL: a NULL revision marks an unmanaged schedule, and a NULL resume time a
+--     schedule that was never resumed. A revision is never negative.
 --   * Three indexes serve keyset reads, in either direction: executions of one scope by creation, executions of all
 --     scopes by creation, and the newest logs of one execution.
 --   * job_schedules.max_attempts is dropped. Cron never retries, so the limit was always 1 and nothing reads it: an
 --     execution records its own limit in job_executions.max_attempts, which this migration does not touch.
 --
 -- Run the script in one transaction (Flyway does), or SET LOCAL has no effect. Adding the columns and dropping the
--- column are catalog-only and rewrite no row. All locks are taken before the first index build and held until the
+-- column rewrite no row; the revision check reads the schedule rows once. All locks are taken before the first index build and held until the
 -- script commits:
 --   * job_executions is locked against every read and write.
 --   * job_logs is locked against every write. A log insert holds job_logs while its foreign key check waits for
@@ -50,6 +49,11 @@ ALTER TABLE job_executions
 
 ALTER TABLE job_schedules DROP COLUMN IF EXISTS max_attempts;
 
+ALTER TABLE job_schedules
+    ADD COLUMN IF NOT EXISTS revision BIGINT
+        CONSTRAINT job_schedules_revision_check CHECK (revision >= 0),
+    ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
+
 DO $$
 DECLARE
     index_name TEXT;
@@ -74,22 +78,3 @@ CREATE INDEX IF NOT EXISTS idx_job_executions_created
 
 CREATE INDEX IF NOT EXISTS idx_job_logs_execution_id
     ON job_logs (execution_id, id DESC);
-
--- The receipt comparison is in NUMERIC so that the largest revision cannot overflow it.
-CREATE TABLE IF NOT EXISTS job_cron_controls (
-    job_id            VARCHAR(255) PRIMARY KEY,
-    paused            BOOLEAN NOT NULL DEFAULT FALSE,
-    revision          BIGINT NOT NULL DEFAULT 0
-                      CONSTRAINT job_cron_controls_revision_check CHECK (revision >= 0),
-    resumed_at        TIMESTAMPTZ,
-    request_id        UUID,
-    expected_revision BIGINT,
-    admitted_revision BIGINT,
-    execution_id      UUID,
-    CONSTRAINT job_cron_controls_receipt_complete_check
-        CHECK (num_nulls(request_id, expected_revision, admitted_revision, execution_id) IN (0, 4)),
-    CONSTRAINT job_cron_controls_receipt_revision_check
-        CHECK (expected_revision >= 0
-            AND admitted_revision::NUMERIC = expected_revision::NUMERIC + 1
-            AND admitted_revision <= revision)
-);

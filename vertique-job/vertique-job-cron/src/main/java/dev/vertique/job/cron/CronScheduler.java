@@ -153,6 +153,9 @@ public class CronScheduler {
 
     private volatile boolean running;
 
+    /** Outcome of the current start; a repeated {@link #start()} shares it while the scheduler is running. */
+    private Future<Void> startup = Future.succeededFuture();
+
     /**
      * Identifies the current start-to-stop lifecycle; advanced by every effective {@link #start()} and every
      * {@link #stop()}. Timers, misfire recovery and repository or store continuations capture it and do nothing
@@ -390,23 +393,28 @@ public class CronScheduler {
      * timer per job and overwrite the previous {@code activeTimers} entry, orphaning the prior
      * timer and doubling every job's fires per tick.
      *
-     * <p>With administration enabled, the selections are validated and their control rows created before any timer
-     * is armed or recovery runs; a failure fails the returned future and leaves the scheduler stopped.
+     * <p>With administration enabled, the selections are validated and their schedule rows initialized as managed
+     * before any timer is armed or recovery runs; a failure fails the returned future and leaves the scheduler
+     * stopped. A repeated {@code start()} during that initialization returns the same pending future.
      *
      * @return a future that succeeds once timers are set; immediately unless administration is enabled
      */
     public Future<Void> start() {
         if (running) {
             log.warn("CronScheduler.start() called while already running — dropped (no-op)");
-            return Future.succeededFuture();
+            return startup;
         }
         running = true;
         long started = generation.incrementAndGet();
         if (management == null) {
+            startup = Future.succeededFuture();
             armAndRecover();
-            return Future.succeededFuture();
+            return startup;
         }
-        return management
+        // Published before it can settle, so a repeated start() never observes the previous outcome.
+        Promise<Void> outcome = Promise.promise();
+        startup = outcome.future();
+        management
                 .open(List.copyOf(jobs), repository, nodeId)
                 .compose(v -> {
                     if (!isCurrent(started)) {
@@ -420,7 +428,9 @@ public class CronScheduler {
                     if (generation.get() == started) {
                         running = false;
                     }
-                });
+                })
+                .onComplete(outcome);
+        return outcome.future();
     }
 
     private boolean isCurrent(long lifecycle) {

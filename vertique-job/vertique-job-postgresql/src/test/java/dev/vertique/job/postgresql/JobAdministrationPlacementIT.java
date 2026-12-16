@@ -16,13 +16,13 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.control.CronControlStore.ChangeOutcome;
-import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.operations.JobCancellation;
 import dev.vertique.job.operations.JobRetry;
@@ -167,8 +167,8 @@ class JobAdministrationPlacementIT {
         decoys = jdbc();
         decoys.setAutoCommit(false);
         try (Statement statement = decoys.createStatement()) {
-            statement.execute("LOCK TABLE public.job_executions, public.job_logs, public.job_schedules,"
-                    + " public.job_cron_controls IN ACCESS EXCLUSIVE MODE");
+            statement.execute("LOCK TABLE public.job_executions, public.job_logs, public.job_schedules"
+                    + " IN ACCESS EXCLUSIVE MODE");
         }
         decoysBefore = decoySnapshot();
     }
@@ -296,27 +296,38 @@ class JobAdministrationPlacementIT {
     // --- Cron control ---
 
     @Test
-    @DisplayName("control provisioning, reads, changes and both admissions stay in the mapped schema")
+    @DisplayName("control promotion, reads, changes, late saves and tick admission stay in the mapped schema")
     void cronControl() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
         var store = new PgCronControlStore(repository, repository, PLACEMENT);
+        var definition = new CronJobSchedule(
+                CRON_JOB,
+                "0 0 2 * * *",
+                null,
+                "service:placed.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                true,
+                "SKIP",
+                true,
+                null,
+                null);
 
-        call(() -> store.provision(List.of(CRON_JOB), TIMEOUT));
-        assertEquals(new CronControlState(false, 0, null, null), call(() -> store.find(CRON_JOB, TIMEOUT)));
+        call(() -> store.provision(List.of(definition), false, TIMEOUT));
+        assertEquals(new CronControlState(false, 0, null), call(() -> store.find(CRON_JOB, TIMEOUT)));
 
         assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 0, true, TIMEOUT)));
-        assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 1, false, TIMEOUT)));
+        call(() -> repository.saveSchedule(definition));
+        assertEquals(
+                "false 1",
+                scalar("SELECT enabled::text || ' ' || revision FROM ops.job_schedules WHERE job_id = '" + CRON_JOB
+                        + "'"));
 
-        JobExecution manual = cronExecution(null);
-        ManualOutcome.Admitted admitted = assertInstanceOf(
-                ManualOutcome.Admitted.class, call(() -> store.admitManual(manual, 2, UUID.randomUUID(), TIMEOUT)));
+        assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 1, false, TIMEOUT)));
         assertEquals(
-                admitted.receipt().executionId().toString(),
-                scalar("SELECT execution_id::text FROM ops.job_cron_controls WHERE job_id = '" + CRON_JOB + "'"));
-        assertEquals(
-                "1",
-                scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '"
-                        + admitted.receipt().executionId() + "'"));
+                "true 2 true",
+                scalar("SELECT enabled::text || ' ' || revision || ' ' || (resumed_at IS NOT NULL)::text"
+                        + " FROM ops.job_schedules WHERE job_id = '" + CRON_JOB + "'"));
 
         JobExecution nominal = cronExecution(Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.SECONDS));
         Optional<UUID> tick = call(() -> store.admitTick(nominal, TIMEOUT));
@@ -328,8 +339,7 @@ class JobAdministrationPlacementIT {
 
     private void seedMapped() throws SQLException {
         String table = SCHEMA + ".job_executions";
-        execute("TRUNCATE " + table + ", " + SCHEMA + ".job_logs, " + SCHEMA + ".job_schedules, " + SCHEMA
-                + ".job_cron_controls CASCADE");
+        execute("TRUNCATE " + table + ", " + SCHEMA + ".job_logs, " + SCHEMA + ".job_schedules CASCADE");
         execute(insertExecution(table, DEAD, "DEAD_LETTER", SCOPE, "mapped"));
         execute(insertExecution(table, RUNNING, "PROCESSING", SCOPE, "mapped"));
         execute(insertExecution(table, DUE, "ENQUEUED", SCOPE, "mapped"));
@@ -340,17 +350,15 @@ class JobAdministrationPlacementIT {
 
     private void seedDecoys() throws SQLException {
         String table = "public.job_executions";
-        execute("TRUNCATE public.job_executions, public.job_logs, public.job_schedules, public.job_cron_controls"
-                + " CASCADE");
+        execute("TRUNCATE public.job_executions, public.job_logs, public.job_schedules CASCADE");
         execute(insertExecution(table, DEAD, "SUCCEEDED", "decoy", "decoy"));
         execute(insertExecution(table, RUNNING, "SUCCEEDED", "decoy", "decoy"));
         execute(insertExecution(table, DUE, "ENQUEUED", "decoy", "decoy"));
         execute(insertExecution(table, DECOY_ONLY, "ENQUEUED", "decoy", "decoy"));
         execute("INSERT INTO public.job_logs (execution_id, level, message) VALUES ('" + DEAD
                 + "', 'INFO', 'decoy log')");
-        execute("INSERT INTO public.job_schedules (job_id, cron_expression) VALUES ('" + CRON_JOB
-                + "', '0 0 23 * * *')");
-        execute("INSERT INTO public.job_cron_controls (job_id, paused, revision) VALUES ('" + CRON_JOB + "', TRUE, 7)");
+        execute("INSERT INTO public.job_schedules (job_id, cron_expression, enabled, revision) VALUES ('" + CRON_JOB
+                + "', '0 0 23 * * *', FALSE, 7)");
     }
 
     private String insertExecution(String table, UUID id, String state, String scope, String origin) {
@@ -394,8 +402,7 @@ class JobAdministrationPlacementIT {
                 ResultSet rows = statement.executeQuery("SELECT jsonb_build_object("
                         + "'executions', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM public.job_executions t),"
                         + " 'logs', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM public.job_logs t),"
-                        + " 'schedules', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_schedules t),"
-                        + " 'controls', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_cron_controls t)"
+                        + " 'schedules', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_schedules t)"
                         + ")::text")) {
             rows.next();
             return rows.getString(1);

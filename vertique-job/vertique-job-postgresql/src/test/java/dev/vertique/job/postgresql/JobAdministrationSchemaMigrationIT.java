@@ -32,7 +32,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Proves the schema for execution and schedule administration against a database that already holds job executions:
- * the replay link columns, the cron control table and its constraints, and the keyset indexes.
+ * the replay link columns, the managed control columns of a schedule, and the keyset indexes.
  *
  * <p>The container starts without a migration so the test controls the target version: it migrates to the version
  * before the change, seeds an execution, and each test applies the rest.
@@ -65,6 +65,8 @@ class JobAdministrationSchemaMigrationIT {
         execute("INSERT INTO job_executions (id, job_id, job_type, handler, state)"
                 + " VALUES ('00000000-0000-7000-8000-0000000000aa', 'legacy', 'DELAYED', 'job.delayed.legacy',"
                 + " 'DEAD_LETTER')");
+        execute("INSERT INTO job_schedules (job_id, cron_expression, enabled)"
+                + " VALUES ('nightly', '0 0 3 * * *', FALSE)");
         relfilenodeBefore = scalar("SELECT relfilenode FROM pg_class WHERE oid = 'job_executions'::regclass");
     }
 
@@ -96,80 +98,47 @@ class JobAdministrationSchemaMigrationIT {
     }
 
     @Test
-    @DisplayName("a new control row is active at revision zero with no resume time and no receipt")
-    void controlDefaults() throws SQLException {
+    @DisplayName("the control columns are nullable and have no default")
+    void addsNullableControlColumns() throws SQLException {
         migrate();
-        execute("INSERT INTO job_cron_controls (job_id) VALUES ('nightly')");
+
+        assertEquals(
+                "2",
+                scalar("SELECT count(*) FROM information_schema.columns WHERE table_name = 'job_schedules'"
+                        + " AND is_nullable = 'YES' AND column_default IS NULL"
+                        + " AND ((column_name = 'revision' AND data_type = 'bigint')"
+                        + " OR (column_name = 'resumed_at' AND data_type = 'timestamp with time zone'))"));
+    }
+
+    @Test
+    @DisplayName("an existing schedule stays unmanaged and keeps its enabled flag")
+    void existingScheduleStaysUnmanaged() throws SQLException {
+        migrate();
 
         assertEquals(
                 "1",
-                scalar("SELECT count(*) FROM job_cron_controls WHERE job_id = 'nightly' AND NOT paused"
-                        + " AND revision = 0 AND resumed_at IS NULL AND request_id IS NULL"
-                        + " AND expected_revision IS NULL AND admitted_revision IS NULL AND execution_id IS NULL"));
+                scalar("SELECT count(*) FROM job_schedules WHERE job_id = 'nightly' AND NOT enabled"
+                        + " AND revision IS NULL AND resumed_at IS NULL"));
     }
 
-    @Test
-    @DisplayName("a job has one control row")
-    void controlIsUniquePerJob() throws SQLException {
-        migrate();
-        execute("INSERT INTO job_cron_controls (job_id) VALUES ('nightly')");
-
-        assertSqlState("23505", "INSERT INTO job_cron_controls (job_id) VALUES ('nightly')");
-    }
-
-    @Test
+    @ParameterizedTest
+    @ValueSource(longs = {-1L, Long.MIN_VALUE})
     @DisplayName("a negative revision is refused")
-    void negativeRevisionIsRefused() throws SQLException {
+    void negativeRevisionIsRefused(long revision) throws SQLException {
         migrate();
 
-        assertSqlState("23514", "INSERT INTO job_cron_controls (job_id, revision) VALUES ('nightly', -1)");
+        assertSqlState("23514", "UPDATE job_schedules SET revision = " + revision + " WHERE job_id = 'nightly'");
     }
 
-    @ParameterizedTest(name = "[{index}] {0}")
-    @ValueSource(
-            strings = {
-                REQUEST + ", NULL, NULL, NULL",
-                "NULL, 4, NULL, NULL",
-                "NULL, NULL, 5, NULL",
-                "NULL, NULL, NULL, " + EXECUTION,
-                "NULL, 4, 5, " + EXECUTION,
-                REQUEST + ", NULL, 5, " + EXECUTION,
-                REQUEST + ", 4, NULL, " + EXECUTION,
-                REQUEST + ", 4, 5, NULL"
-            })
-    @DisplayName("an incomplete receipt is refused")
-    void incompleteReceiptIsRefused(String receipt) throws SQLException {
+    @ParameterizedTest
+    @ValueSource(longs = {0L, Long.MAX_VALUE})
+    @DisplayName("the whole nonnegative revision range is stored")
+    void nonnegativeRevisionIsStored(long revision) throws SQLException {
         migrate();
 
-        assertSqlState("23514", insertReceipt(10, receipt));
-    }
+        execute("UPDATE job_schedules SET revision = " + revision + " WHERE job_id = 'nightly'");
 
-    @ParameterizedTest(name = "[{index}] {0}")
-    @ValueSource(
-            strings = {
-                REQUEST + ", -1, 0, " + EXECUTION,
-                REQUEST + ", 4, 4, " + EXECUTION,
-                REQUEST + ", 4, 6, " + EXECUTION,
-                REQUEST + ", 5, 4, " + EXECUTION,
-                REQUEST + ", 10, 11, " + EXECUTION,
-                REQUEST + ", 9223372036854775807, 9223372036854775807, " + EXECUTION
-            })
-    @DisplayName("a receipt that did not move the revision by one, or is ahead of the revision, is refused")
-    void inconsistentReceiptIsRefused(String receipt) throws SQLException {
-        migrate();
-
-        assertSqlState("23514", insertReceipt(10, receipt));
-    }
-
-    @Test
-    @DisplayName("a receipt at the current revision is kept when a later change raises the revision")
-    void receiptSurvivesLaterRevisions() throws SQLException {
-        migrate();
-        execute(insertReceipt(5, REQUEST + ", 4, 5, " + EXECUTION));
-
-        execute("UPDATE job_cron_controls SET paused = TRUE, revision = 6 WHERE job_id = 'nightly'");
-
-        assertEquals("5", scalar("SELECT admitted_revision FROM job_cron_controls WHERE job_id = 'nightly'"));
+        assertEquals(Long.toString(revision), scalar("SELECT revision FROM job_schedules WHERE job_id = 'nightly'"));
     }
 
     @Test
@@ -199,15 +168,18 @@ class JobAdministrationSchemaMigrationIT {
     }
 
     @Test
-    @DisplayName("a rerun of the script keeps the schema and the stored control row")
+    @DisplayName("a rerun of the script keeps the schema and the stored control state")
     void rerunSucceeds() throws SQLException {
         migrate();
-        execute(insertReceipt(5, REQUEST + ", 4, 5, " + EXECUTION));
+        execute("UPDATE job_schedules SET revision = 5, resumed_at = '2026-01-01T00:00:00Z' WHERE job_id = 'nightly'");
 
         execute(readMigrationScript());
 
         assertIndexes();
-        assertEquals("5", scalar("SELECT revision FROM job_cron_controls WHERE job_id = 'nightly'"));
+        assertEquals(
+                "1",
+                scalar("SELECT count(*) FROM job_schedules WHERE job_id = 'nightly' AND NOT enabled AND revision = 5"
+                        + " AND resumed_at = '2026-01-01T00:00:00Z'"));
     }
 
     @ParameterizedTest
@@ -258,12 +230,6 @@ class JobAdministrationSchemaMigrationIT {
     private static String indexOids() throws SQLException {
         return scalar("SELECT string_agg(oid::text, ',' ORDER BY relname) FROM pg_class WHERE relname IN"
                 + " ('idx_job_executions_scope_created', 'idx_job_executions_created', 'idx_job_logs_execution_id')");
-    }
-
-    private static String insertReceipt(long revision, String receipt) {
-        return "INSERT INTO job_cron_controls"
-                + " (job_id, revision, request_id, expected_revision, admitted_revision, execution_id)"
-                + " VALUES ('nightly', " + revision + ", " + receipt + ")";
     }
 
     private static void assertSqlState(String expected, String sql) {

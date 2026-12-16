@@ -10,9 +10,8 @@ import java.time.Instant;
  * {@code job_schedules} table for dashboard visibility.
  *
  * <p>Schedule definitions are written by {@link dev.vertique.job.JobRepository#saveSchedule} at
- * application startup using an UPSERT — code (annotations + config) is always the source of
- * truth. The dashboard reads this table to display which jobs are configured, when they last
- * fired, and when they will fire next.
+ * application startup. Registration refreshes the definition but preserves the enabled flag
+ * of a managed schedule so a restart cannot undo an operator pause.
  *
  * @param jobId          unique job identifier
  * @param cronExpression cron expression string (e.g. {@code "0 0 8 * * *"})
