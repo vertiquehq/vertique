@@ -7,7 +7,6 @@ import dev.vertique.job.cron.exception.CronControlConflictException;
 import dev.vertique.job.cron.exception.CronControlNotFoundException;
 import dev.vertique.job.cron.exception.CronControlUnavailableException;
 import io.vertx.core.Future;
-import java.util.UUID;
 
 /**
  * Controls the registered cron jobs an application selected with {@link ManagedCronJob}.
@@ -66,20 +65,13 @@ public interface CronAdministration {
     /**
      * Admits and dispatches one tracked manual execution of the job.
      *
-     * <p>The job id, {@code expectedRevision} and {@code requestId} identify one logical request. While the store
-     * retains that request's admission, repeating it returns the original receipt with
-     * {@link CronTriggerReceipt#created()} {@code false} and dispatches nothing, even after later admissions, a pause
-     * or while the job is busy. Once the admission is no longer retained, the repeat is stale. A job selected without
-     * trigger permission refuses every call, replays included.
+     * <p>Every call is a new request: a repeated call can admit another run. A receipt acknowledges a durable
+     * admission; it does not certify delivery to the handler. After an unavailable outcome the admission may have
+     * committed without being dispatched, so establish what happened before calling again. Manual runs do not change
+     * the control revision.
      *
-     * <p>A receipt acknowledges a durable admission; it does not certify delivery to the handler. After an
-     * unavailable outcome, repeat the identical arguments: substituting a newer revision or another request id makes
-     * it a new request.
-     *
-     * @param jobId            the exact job id
-     * @param expectedRevision the revision the caller observed; not negative
-     * @param requestId        a client-generated id for this request
+     * @param jobId the exact job id
      * @return the admission receipt
      */
-    Future<CronTriggerReceipt> trigger(String jobId, long expectedRevision, UUID requestId);
+    Future<CronTriggerReceipt> trigger(String jobId);
 }

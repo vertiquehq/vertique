@@ -23,6 +23,7 @@ import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.control.CronControlStore.ChangeOutcome;
+import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -55,9 +56,9 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Integration tests for {@link PgCronControlStore} against PostgreSQL, without a manual trigger adapter: promotion of
- * schedule rows, revision-checked changes, the resume boundary, definition saves against managed rows, nominal
- * admission under the schedule row lock and lock timeouts. Races are made deterministic by holding the row lock on a
+ * Integration tests for {@link PgCronControlStore} against PostgreSQL: promotion of schedule rows, revision-checked
+ * changes, the resume boundary, definition saves against managed rows, nominal and manual admission under the schedule
+ * row lock and lock timeouts. Races are made deterministic by holding the row lock on a
  * second connection.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
@@ -120,8 +121,7 @@ public class PgCronControlStoreIT {
         try {
             assertThrows(
                     ExecutionException.class,
-                    () -> call(
-                            () -> store.provision(List.of(definition("first"), definition("skip")), false, TIMEOUT)));
+                    () -> call(() -> store.provision(List.of(definition("first"), definition("skip")), TIMEOUT)));
             assertEquals(
                     0,
                     await(pool.query("SELECT job_id FROM job_schedules WHERE job_id IN ('first', 'skip')")
@@ -193,7 +193,7 @@ public class PgCronControlStoreIT {
         try {
             assertThrows(
                     ExecutionException.class,
-                    () -> call(() -> store.provision(List.of(definition("legacy")), false, Duration.ofMillis(500))));
+                    () -> call(() -> store.provision(List.of(definition("legacy")), Duration.ofMillis(500))));
         } finally {
             held.commit();
         }
@@ -209,31 +209,13 @@ public class PgCronControlStoreIT {
         await(held.connection
                 .query("UPDATE job_schedules SET enabled = FALSE, revision = 1 WHERE job_id = 'legacy'")
                 .execute());
-        Future<Void> promotion = start(() -> store.provision(List.of(definition("legacy")), false, TIMEOUT));
+        Future<Void> promotion = start(() -> store.provision(List.of(definition("legacy")), TIMEOUT));
         awaitLockWaiter();
 
         held.commit();
 
         await(promotion);
         assertEquals(new CronControlState(true, 1, null), call(() -> store.find("legacy", TIMEOUT)));
-    }
-
-    @Test
-    @DisplayName("provisioning that requires a trigger fails on a store without a trigger adapter")
-    void triggerRequiresAdapter() {
-        assertThrows(
-                ExecutionException.class, () -> call(() -> store.provision(List.of(definition(JOB)), true, TIMEOUT)));
-    }
-
-    @Test
-    @DisplayName("a manual admission fails on a store without a trigger adapter and writes nothing")
-    void manualRequiresAdapter() throws Exception {
-        assertThrows(
-                ExecutionException.class,
-                () -> call(() -> store.admitManual(JOB, null, 0, UUID.randomUUID(), TIMEOUT)));
-
-        assertEquals(new CronControlState(false, 0, null), find());
-        assertEquals(0, executionCount());
     }
 
     @Test
@@ -389,6 +371,117 @@ public class PgCronControlStoreIT {
         assertEquals(0, executionCount());
     }
 
+    // --- Manual admission ---
+
+    @Test
+    @DisplayName("a manual run stores its execution and returns database time, without writing the schedule row")
+    void manualAdmission() throws Exception {
+        Instant before = databaseTime();
+        Row schedule = scheduleRow(JOB);
+        JobExecution execution = manual();
+
+        ManualOutcome.Admitted admitted = assertInstanceOf(ManualOutcome.Admitted.class, admit(execution));
+
+        assertEquals(execution.id(), admitted.executionId());
+        assertFalse(admitted.admittedAt().isBefore(before));
+        assertFalse(admitted.admittedAt().isAfter(databaseTime()));
+        Row stored = await(pool.query("SELECT * FROM job_executions").execute())
+                .iterator()
+                .next();
+        assertEquals(execution.id(), stored.getUUID("id"));
+        assertNull(stored.getOffsetDateTime("scheduled_at"));
+        assertEquals(new CronControlState(false, 0, null), find());
+        assertEquals(schedule.getOffsetDateTime("updated_at"), scheduleRow(JOB).getOffsetDateTime("updated_at"));
+    }
+
+    @Test
+    @DisplayName("repeated manual runs are separate executions and do not change the revision")
+    void repeatedManualAdmission() throws Exception {
+        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+
+        assertEquals(2, executionCount());
+        assertEquals(new CronControlState(false, 0, null), find());
+    }
+
+    @Test
+    @DisplayName("a manual run does not occupy a nominal slot")
+    void manualLeavesTickFree() throws Exception {
+        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+
+        assertTrue(call(() -> store.admitTick(nominal(JOB, tick()), TIMEOUT)).isPresent());
+        assertEquals(2, executionCount());
+    }
+
+    @Test
+    @DisplayName("a paused job admits no manual run")
+    void pausedManualAdmission() throws Exception {
+        change(0, true);
+
+        assertInstanceOf(ManualOutcome.Paused.class, admit(manual()));
+
+        assertEquals(0, executionCount());
+        assertEquals(new CronControlState(true, 1, null), find());
+    }
+
+    @Test
+    @DisplayName("a manual run waiting on the row lock loses to a pause that commits first")
+    void pauseWinsAgainstWaitingManualAdmission() throws Exception {
+        Held held = holdRow();
+        Future<ManualOutcome> admission;
+        try {
+            admission = start(() -> store.admitManual(manual(), TIMEOUT));
+            awaitLockWaiter();
+            await(held.connection
+                    .query("UPDATE job_schedules SET enabled = FALSE, revision = revision + 1")
+                    .execute());
+        } finally {
+            held.commit();
+        }
+
+        assertInstanceOf(ManualOutcome.Paused.class, await(admission));
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    @DisplayName("a manual admission rejects an execution with a nominal tick")
+    void manualRejectsTick() throws Exception {
+        // The transaction translates the failure, so only the refusal and the empty table are asserted.
+        assertThrows(ExecutionException.class, () -> admit(nominal(JOB, tick())));
+
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    @DisplayName("a manual admission for a job without a managed schedule row fails closed")
+    void manualRequiresManagedRow() throws Exception {
+        assertThrows(ExecutionException.class, () -> admit(execution(UUID.randomUUID(), "unknown", null)));
+        call(() -> repository.saveSchedule(definition("unmanaged", "0 0 1 * * *", true, null)));
+        assertThrows(ExecutionException.class, () -> admit(execution(UUID.randomUUID(), "unmanaged", null)));
+
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    @DisplayName("a commit the database refuses rolls the manual execution back")
+    void manualCommitFailureRollsBack() throws Exception {
+        await(pool.query("""
+                CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql
+                    AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$;
+                CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON job_executions
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit()
+                """).execute());
+        try {
+            assertThrows(ExecutionException.class, () -> admit(manual()));
+
+            assertEquals(0, executionCount());
+        } finally {
+            await(pool.query("DROP FUNCTION reject_commit() CASCADE").execute());
+        }
+
+        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+    }
+
     // --- Definition saves ---
 
     @Test
@@ -498,7 +591,65 @@ public class PgCronControlStoreIT {
         assertEquals(0, executionCount());
     }
 
+    @Test
+    @DisplayName("a manual admission blocked on the row lock past its timeout fails and admits nothing")
+    void manualLockTimeout() throws Exception {
+        Held held = holdRow();
+        try {
+            assertThrows(
+                    ExecutionException.class, () -> call(() -> store.admitManual(manual(), Duration.ofMillis(500))));
+        } finally {
+            held.commit();
+        }
+
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    @DisplayName("a second lock wait releases the schedule row within the original admission budget")
+    void manualConsecutiveLockWaits() throws Exception {
+        SqlConnection tableConnection = await(pool.getConnection());
+        Held table = new Held(tableConnection, await(tableConnection.begin()));
+        try {
+            await(tableConnection
+                    .query("LOCK TABLE job_executions IN ACCESS EXCLUSIVE MODE")
+                    .execute());
+            Held row = holdRow();
+            Future<ManualOutcome> admission;
+            long started = System.nanoTime();
+            try {
+                admission = start(() -> store.admitManual(manual(), Duration.ofSeconds(2)));
+                awaitLockWaiter();
+                await(row.connection.query("SELECT pg_sleep(1.1)").execute());
+            } finally {
+                row.commit();
+            }
+            assertThrows(ExecutionException.class, () -> await(admission));
+            // The local deadline can fire while PostgreSQL is still running the blocked insert.
+            holdRow().commit();
+            assertTrue(System.nanoTime() - started < Duration.ofMillis(2750).toNanos());
+        } finally {
+            table.commit();
+        }
+
+        assertEquals(0, executionCount());
+    }
+
     // --- Helpers ---
+
+    private static ManualOutcome admit(JobExecution execution) throws Exception {
+        return call(() -> store.admitManual(execution, TIMEOUT));
+    }
+
+    private static JobExecution manual() {
+        return execution(UUID.randomUUID(), JOB, null);
+    }
+
+    private static Instant databaseTime() throws Exception {
+        return await(pool.query("SELECT clock_timestamp() AS t")
+                .execute()
+                .map(rows -> rows.iterator().next().getOffsetDateTime("t").toInstant()));
+    }
 
     /** The row lock held by a transaction on its own connection. */
     private record Held(SqlConnection connection, Transaction transaction) {
@@ -560,7 +711,7 @@ public class PgCronControlStoreIT {
     }
 
     private static void provision(String jobId) throws Exception {
-        call(() -> store.provision(List.of(definition(jobId)), false, TIMEOUT));
+        call(() -> store.provision(List.of(definition(jobId)), TIMEOUT));
     }
 
     private static CronJobSchedule definition(String jobId) {

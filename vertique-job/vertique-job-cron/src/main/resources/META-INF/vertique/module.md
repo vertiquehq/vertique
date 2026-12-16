@@ -246,23 +246,24 @@ Pause, resume and manually run selected cron jobs from application code. Nothing
 | `get(jobId)` | `Future<CronControl>` | Reads `paused`, `revision`, `resumedAt` and `triggerEnabled` |
 | `pause(jobId, expectedRevision)` | `Future<CronChange>` | Stops new timer, misfire and manual admissions on every node |
 | `resume(jobId, expectedRevision)` | `Future<CronChange>` | Admits ticks strictly after the recorded `resumedAt` |
-| `trigger(jobId, expectedRevision, requestId)` | `Future<CronTriggerReceipt>` | Admits and dispatches one tracked run on this node |
+| `trigger(jobId)` | `Future<CronTriggerReceipt>` | Admits and dispatches one tracked run on this node and returns its `executionId` |
 
 **Outcomes.** Failures are reported through the returned future. The three `CronControl*Exception` types are in
 `dev.vertique.job.cron.exception`:
 
 | Failure | Meaning |
 |---|---|
-| `ValidationException` | Malformed job id, negative revision or missing `requestId` |
+| `ValidationException` | Malformed job id or negative revision |
 | `CronControlNotFoundException` | The job is not selected for administration |
 | `CronControlConflictException` with `reason()` `STALE` | `expectedRevision` is not the current revision. Read again and decide again |
-| ... `PAUSED` | A fresh manual run was requested for a paused job |
+| ... `PAUSED` | A manual run was requested for a paused job |
 | ... `DISABLED` | The job is selected without trigger permission |
-| ... `BUSY` | This node is already running the job or has no free concurrency slot. Manual runs never queue |
+| ... `BUSY` | This node is already running the job or has no free concurrency slot. Decided before the pause state is read, so it takes precedence over `PAUSED`. Manual runs never queue |
 | `CronControlUnavailableException` | The scheduler is not running, the target cannot be resolved, or the store failed, or the admission did not complete within 2 seconds (for a manual run this includes target resolution) |
 
-**Revisions.** Each applied pause, resume or manual admission advances the revision by one. Asking for the state a
-job already has, at the current revision, succeeds with `changed = false` and does not advance it.
+**Revisions.** A pause or resume that changes the job's state advances the revision by one. Asking for the state a
+job already has, at the current revision, succeeds with `changed = false` and does not advance it. Manual runs do not
+change the revision.
 
 **What pause does not do.** Executions admitted before the pause keep running; pause does not cancel or interrupt
 them. Ticks that fall into the paused period are not caught up after `resume`, whatever the misfire policy.
@@ -271,25 +272,17 @@ them. Ticks that fall into the paused period are not caught up after `resume`, w
 parameters, and one attempt. It does not occupy a nominal tick and does not move the schedule's fire times.
 `JobDispatchContext.scheduledAt()` of the run is the database time of its admission.
 
-**Idempotency.** Repeat the exact `jobId`, `expectedRevision` and `requestId`. Each admitted command has
-its own Inbox reference. While retained, the reference returns the original execution ID and admitted
-revision with `created = false`. A replay sends nothing, even after another trigger, a pause, local contention
-or execution purge. The job must still be registered, selected and trigger-enabled. Reusing the request ID
-with a fresh revision starts a new command. A receipt confirms admission only.
+**Unconfirmed admission.** Every `trigger` call is a new request; calling it again can admit another run. A run is
+dispatched only after its admission is known to have committed, within the deadline, while the scheduler is still
+running. If the commit answer is lost or late, `trigger` fails as unavailable and nothing is dispatched, although the
+admission may have committed and left a `PROCESSING` execution behind. The scheduler logs the job id and candidate
+execution id at `ERROR`. To recover:
 
-**Unconfirmed admission.** A run is dispatched only after its admission is known to have committed, within the
-deadline, while the scheduler is still running. If the commit answer is lost or late, `trigger` fails as unavailable
-and nothing is dispatched, although the admission may have committed and left a `PROCESSING` execution behind. The
-scheduler logs the job id and candidate execution id at `ERROR`. To recover:
-
-1. Repeat the identical request to recover the execution ID. Check the execution, scheduler logs,
-   dispatcher telemetry and the handler's own side effects.
-2. Inbox cleanup can remove a reference independently of execution purge. After cleanup the old revision
-   returns `STALE`. If the original transaction rolled back and the revision is unchanged, the identical
-   request can still win. A missing reference or execution cannot establish whether the handler ran.
-3. Before requesting a new run at the current revision, establish that the work is still needed and that the earlier
-   run had no unaccounted side effects, and resolve any orphaned execution through the application's normal procedure
-   for stuck executions.
+1. Look up the logged execution id. Check the execution, scheduler logs, dispatcher telemetry and the handler's own
+   side effects. A missing execution cannot establish whether the handler ran, because executions can be purged.
+2. Before calling `trigger` again, establish that the work is still needed and that the earlier run had no
+   unaccounted side effects, and resolve any orphaned execution through the application's normal procedure for stuck
+   executions.
 
 **Authorization.** The API takes no principal and performs no access check. Code that exposes it (a REST resource,
 a console) authorizes the caller first.
@@ -416,17 +409,14 @@ public interface AppComponent {
 
 ### `CronAdministrationModule` (opt-in, PostgreSQL)
 
-Include `CronPersistenceModule` and `CronControlPostgresqlModule` for pause and resume. To allow manual
-runs, also install `CronTriggerPostgresqlModule` from `vertique-job-postgresql` and `InboxPostgresqlModule`
-from `vertique-inbox-outbox-postgresql`. The full transactional messaging module also supplies Inbox.
+Include `CronPersistenceModule` and `CronControlPostgresqlModule` from `vertique-job-postgresql`. They cover pause,
+resume and manual runs.
 
 ```java
 @Module(includes = {
     CronPersistenceModule.class,
     CronAdministrationModule.class,
-    CronControlPostgresqlModule.class,
-    CronTriggerPostgresqlModule.class,
-    InboxPostgresqlModule.class
+    CronControlPostgresqlModule.class
 })
 abstract class JobsModule {
     @Provides
@@ -442,9 +432,6 @@ abstract class JobsModule {
 - **Schedule state.** Startup waits for managed `job_schedules` rows before arming timers. First selection
   initializes revision 0. Later saves preserve the revision, resume boundary and enabled flag.
   Pause sets `enabled=false` on the stored schedule. Configuration `enabled=false` skips registration entirely.
-- **Manual runs.** Apply the Inbox migrations in the same database. Provide a stable, distinct namespace
-  for each independent Jobs store sharing an Inbox. Arrange Inbox cleanup separately for standalone Inbox.
-  Its configured retention controls how long a retry can recover the original ID.
 - **Startup fails**, with no timers armed, if a selection names no registered and enabled job, names an
   `EVERY_INSTANCE` or untracked job, repeats a job id, or has no control store sharing the scheduler's job repository
   and node identity. `CronModule` (in-memory) cannot host selected jobs.
@@ -455,7 +442,7 @@ abstract class JobsModule {
 - **Rollback.** Removing the selection, the module or downgrading makes a paused job fire again, including misfire
   recovery of ticks from the paused period. Disable such jobs through `@CronJob` configuration first.
 - **Keep managed rows and job IDs stable.** A missing row blocks admission. Deleting a schedule and
-  recreating it at revision zero invalidates the protection against old commands.
+  recreating it restarts its revision at zero, so a stale pause or resume can apply.
 
 ### Auto-deployment
 

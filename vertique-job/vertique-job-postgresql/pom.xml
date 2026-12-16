@@ -42,15 +42,6 @@ SPDX-License-Identifier: EUPL-1.2
             <groupId>dev.vertique</groupId>
             <artifactId>vertique-core</artifactId>
         </dependency>
-        <!--
-            Optional: only CronTriggerPostgresqlModule links the Inbox API. Components without that module
-            load without it.
-        -->
-        <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-inbox-outbox-core</artifactId>
-            <optional>true</optional>
-        </dependency>
         <dependency>
             <groupId>io.vertx</groupId>
             <artifactId>vertx-pg-client</artifactId>

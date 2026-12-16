@@ -23,6 +23,7 @@ import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.control.CronControlStore.ChangeOutcome;
+import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.operations.JobCancellation;
 import dev.vertique.job.operations.JobRetry;
@@ -296,7 +297,8 @@ class JobAdministrationPlacementIT {
     // --- Cron control ---
 
     @Test
-    @DisplayName("control promotion, reads, changes, late saves and tick admission stay in the mapped schema")
+    @DisplayName(
+            "control promotion, reads, changes, late saves, tick admission and manual admission stay in the mapped schema")
     void cronControl() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
         var store = new PgCronControlStore(repository, repository, PLACEMENT);
@@ -313,7 +315,7 @@ class JobAdministrationPlacementIT {
                 null,
                 null);
 
-        call(() -> store.provision(List.of(definition), false, TIMEOUT));
+        call(() -> store.provision(List.of(definition), TIMEOUT));
         assertEquals(new CronControlState(false, 0, null), call(() -> store.find(CRON_JOB, TIMEOUT)));
 
         assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 0, true, TIMEOUT)));
@@ -333,6 +335,15 @@ class JobAdministrationPlacementIT {
         Optional<UUID> tick = call(() -> store.admitTick(nominal, TIMEOUT));
         assertEquals(
                 "1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + tick.orElseThrow() + "'"));
+
+        JobExecution manual = cronExecution(null);
+        ManualOutcome.Admitted admitted =
+                assertInstanceOf(ManualOutcome.Admitted.class, call(() -> store.admitManual(manual, TIMEOUT)));
+        assertEquals(
+                "1",
+                scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + admitted.executionId()
+                        + "' AND scheduled_at IS NULL"));
+        assertEquals("2", scalar("SELECT revision::text FROM ops.job_schedules WHERE job_id = '" + CRON_JOB + "'"));
     }
 
     // --- Fixtures ---

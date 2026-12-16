@@ -18,28 +18,21 @@ import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.control.CronControlStore;
-import dev.vertique.job.postgresql.CronTriggerBridge.Claim;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
-import jakarta.annotation.Nullable;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -48,8 +41,7 @@ import java.util.function.Function;
  * <p>PostgreSQL {@link CronControlStore} over the {@code job_schedules} table. A row with a non-null {@code revision}
  * is managed, and its {@code enabled} flag is the inverse of the paused state. It takes its pool, exception mapper,
  * execution inserts and node identity from the {@link PgJobRepository} the worker uses, so admissions and completions
- * cannot target different databases. Manual admission additionally needs a {@link CronTriggerBridge}; without one the
- * store supports pause and resume only.
+ * cannot target different databases.
  *
  * <p>Every operation runs in one {@code READ COMMITTED} transaction bounded by the caller's timeout, with
  * transaction-local {@code lock_timeout} and {@code statement_timeout} no longer than the remaining time and never
@@ -69,23 +61,11 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
 
     private final PgJobRepository executions;
     private final JobRepository worker;
-    private final @Nullable CronTriggerBridge trigger;
     private final String sqlProvision;
     private final String sqlSelect;
     private final String sqlPause;
     private final String sqlResume;
-    private final String sqlAdvance;
-
-    /**
-     * Creates a store without manual-trigger support.
-     *
-     * @param executions the worker's PostgreSQL repository
-     * @param worker     the repository binding the scheduler completes and recovers executions through
-     * @param schemas    the schema placement the worker's repository was built with
-     */
-    PgCronControlStore(PgJobRepository executions, JobRepository worker, DbSchemas schemas) {
-        this(executions, worker, schemas, null);
-    }
+    private static final String SQL_NOW = "SELECT clock_timestamp() AS admitted_at";
 
     /**
      * Creates a store.
@@ -93,14 +73,11 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
      * @param executions the worker's PostgreSQL repository
      * @param worker     the repository binding the scheduler completes and recovers executions through
      * @param schemas    the schema placement the worker's repository was built with
-     * @param trigger    the manual-trigger support, or {@code null} for a store that only pauses and resumes
      */
-    PgCronControlStore(
-            PgJobRepository executions, JobRepository worker, DbSchemas schemas, @Nullable CronTriggerBridge trigger) {
+    PgCronControlStore(PgJobRepository executions, JobRepository worker, DbSchemas schemas) {
         super(executions.pool(), (PgDbExceptionMapper) executions.exceptionMapper());
         this.executions = executions;
         this.worker = Objects.requireNonNull(worker, "worker must not be null");
-        this.trigger = trigger;
         String table = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_schedules");
         // A new row starts active. An unmanaged row is promoted with the flag it has, and a managed row is not touched.
         this.sqlProvision = "INSERT INTO " + table + " AS s (job_id, cron_expression, handler, target, execution_mode,"
@@ -115,8 +92,6 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
         this.sqlResume = "UPDATE " + table + " SET enabled = TRUE, revision = revision + 1,"
                 + " resumed_at = GREATEST(resumed_at, clock_timestamp()), updated_at = NOW()"
                 + " WHERE job_id = $1 RETURNING " + COLUMNS;
-        this.sqlAdvance = "UPDATE " + table + " SET revision = revision + 1, updated_at = NOW() WHERE job_id = $1"
-                + " RETURNING clock_timestamp() AS admitted_at";
     }
 
     @Override
@@ -125,13 +100,8 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
     }
 
     @Override
-    public Future<Void> provision(Collection<CronJobSchedule> schedules, boolean requireTrigger, Duration timeout) {
-        CronTriggerBridge bridge = trigger;
-        if (requireTrigger && bridge == null) {
-            return Future.failedFuture(new ConfigurationException(
-                    "Manual cron triggers require CronTriggerPostgresqlModule in the component"));
-        }
-        if (schedules.isEmpty() && !requireTrigger) {
+    public Future<Void> provision(Collection<CronJobSchedule> schedules, Duration timeout) {
+        if (schedules.isEmpty()) {
             return Future.succeededFuture();
         }
         // Sorted, so nodes provisioning the same rows at the same time take them in one order.
@@ -139,16 +109,11 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
                 .sorted(Comparator.comparing(CronJobSchedule::jobId))
                 .map(PgCronControlStore::provisionParams)
                 .toList();
-        return inTransaction("cron control provision", timeout, conn -> {
-            Future<Void> provisioned = batch.isEmpty()
-                    ? Future.succeededFuture()
-                    : this.<Void>query(sqlProvision)
-                            .on(conn)
-                            .batch(batch)
-                            .execute()
-                            .compose(ignored -> verifyProvisioning(conn, schedules));
-            return requireTrigger ? provisioned.compose(ignored -> bridge.verifyAccess(conn)) : provisioned;
-        });
+        return inTransaction("cron control provision", timeout, conn -> this.<Void>query(sqlProvision)
+                .on(conn)
+                .batch(batch)
+                .execute()
+                .compose(ignored -> verifyProvisioning(conn, schedules)));
     }
 
     // Already managed rows legitimately affect zero rows. Verify the complete selection instead.
@@ -217,142 +182,28 @@ final class PgCronControlStore extends PgSqlRepository implements CronControlSto
     }
 
     @Override
-    public Future<ManualOutcome> admitManual(
-            String jobId, @Nullable JobExecution execution, long expectedRevision, UUID requestId, Duration timeout) {
-        CronTriggerBridge bridge = trigger;
-        if (bridge == null) {
-            return Future.failedFuture(new IllegalStateException("Manual cron triggers are not installed"));
-        }
-        if (execution != null
-                && (!jobId.equals(execution.jobId())
-                        || execution.scheduledAt() != null
-                        || execution.idempotencyKey() != null)) {
-            return Future.failedFuture(new IllegalArgumentException(
-                    "A manual execution belongs to the admitted job and has no tick or idempotency key"));
-        }
+    public Future<ManualOutcome> admitManual(JobExecution execution, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
-        String messageId = messageId(jobId, expectedRevision, requestId);
-        // Held outside the transaction: the transaction translates the failure that rolls a refused claim back.
-        AtomicReference<ManualOutcome> refusal = new AtomicReference<>();
-        AtomicReference<Instant> admittedAt = new AtomicReference<>();
-        return this.<ManualOutcome>inTransaction("cron manual admission", timeout, conn -> lock(conn, jobId)
-                        .compose(state -> limitWait(conn, deadline)
-                                .compose(ignored -> bridge.processOnce(
-                                        messageId,
-                                        conn,
-                                        () -> admitFresh(
-                                                conn,
-                                                jobId,
-                                                execution,
-                                                expectedRevision,
-                                                state,
-                                                refusal,
-                                                admittedAt,
-                                                deadline)))
-                                .compose(claim -> outcome(claim, state, expectedRevision, requestId, admittedAt))))
-                .recover(failure -> {
-                    ManualOutcome refused = refusal.get();
-                    return refused != null ? Future.succeededFuture(refused) : Future.failedFuture(failure);
-                });
-    }
-
-    /**
-     * Runs on a new claim, under the schedule row lock. A refusal is recorded and fails the returned future, so the
-     * transaction rolls the claim back.
-     */
-    private Future<UUID> admitFresh(
-            SqlConnection conn,
-            String jobId,
-            @Nullable JobExecution execution,
-            long expectedRevision,
-            CronControlState state,
-            AtomicReference<ManualOutcome> refusal,
-            AtomicReference<Instant> admittedAt,
-            long deadline) {
-        if (state.revision() != expectedRevision || state.revision() == Long.MAX_VALUE) {
-            return refuse(refusal, new ManualOutcome.Stale());
-        }
-        if (state.paused()) {
-            return refuse(refusal, new ManualOutcome.Paused());
-        }
-        if (execution == null) {
-            return refuse(refusal, new ManualOutcome.Refused());
-        }
-        return limitWait(conn, deadline)
-                .compose(ignored -> executions.save(execution, conn))
-                .compose(executionId -> limitWait(conn, deadline)
-                        .compose(ignored -> this.<Instant>query(sqlAdvance)
-                                .on(conn)
-                                .params(Tuple.of(jobId))
-                                .mapping(row ->
-                                        row.getOffsetDateTime("admitted_at").toInstant())
-                                .returning())
-                        .compose(at -> {
-                            admittedAt.set(at);
-                            // The Inbox service writes its reference after this callback completes.
-                            return limitWait(conn, deadline).map(executionId);
-                        }));
-    }
-
-    private static Future<UUID> refuse(AtomicReference<ManualOutcome> refusal, ManualOutcome outcome) {
-        refusal.set(outcome);
-        return Future.failedFuture(new IllegalStateException("The cron manual admission was refused"));
-    }
-
-    /** Maps a claim to its outcome before the commit, so an unusable claim fails the transaction. */
-    private static Future<ManualOutcome> outcome(
-            Claim claim,
-            CronControlState state,
-            long expectedRevision,
-            UUID requestId,
-            AtomicReference<Instant> admittedAt) {
-        return switch (claim) {
-            case Claim.Created created -> {
-                Instant at = admittedAt.get();
-                yield at == null
-                        ? Future.failedFuture(new IllegalStateException("The cron manual admission did not complete"))
-                        : Future.succeededFuture(new ManualOutcome.Admitted(
-                                receipt(requestId, expectedRevision, created.executionId()), at));
-            }
-            case Claim.Recorded recorded -> {
-                UUID executionId = canonicalUuid(recorded.resultId());
-                // The admission advanced the revision past the one it named, so anything else cannot be its record.
-                yield executionId == null || expectedRevision >= state.revision()
-                        ? Future.failedFuture(new IllegalStateException("The recorded cron admission is not usable"))
-                        : Future.succeededFuture(
-                                new ManualOutcome.Replayed(receipt(requestId, expectedRevision, executionId)));
-            }
-        };
-    }
-
-    private static CronControlState.Receipt receipt(UUID requestId, long expectedRevision, UUID executionId) {
-        return new CronControlState.Receipt(requestId, expectedRevision, expectedRevision + 1, executionId);
-    }
-
-    /** Returns the UUID whose canonical lowercase text is exactly {@code value}, or {@code null}. */
-    private static @Nullable UUID canonicalUuid(@Nullable String value) {
-        if (value == null) {
-            return null;
-        }
-        try {
-            UUID parsed = UUID.fromString(value);
-            return parsed.toString().equals(value) ? parsed : null;
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-    }
-
-    /**
-     * Returns the command key: the lowercase hex SHA-256 of the job id's UTF-8 bytes, a slash, the decimal expected
-     * revision, a slash and the lowercase request UUID. Only the job id is hashed.
-     */
-    private static String messageId(String jobId, long expectedRevision, UUID requestId) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(jobId.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest) + '/' + expectedRevision + '/' + requestId;
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 is not available", e);
-        }
+        return inTransaction("cron manual admission", timeout, conn -> lock(conn, execution.jobId())
+                .compose(state -> {
+                    if (state.paused()) {
+                        return Future.<ManualOutcome>succeededFuture(new ManualOutcome.Paused());
+                    }
+                    // A keyed save can return another execution's id, and a tick would occupy a nominal slot.
+                    if (execution.scheduledAt() != null || execution.idempotencyKey() != null) {
+                        return Future.<ManualOutcome>failedFuture(
+                                new IllegalArgumentException("A manual execution has no tick or idempotency key"));
+                    }
+                    return limitWait(conn, deadline)
+                            .compose(ignored -> executions.save(execution, conn))
+                            .compose(executionId -> limitWait(conn, deadline)
+                                    .compose(ignored -> this.<Instant>query(SQL_NOW)
+                                            .on(conn)
+                                            .mapping(row -> row.getOffsetDateTime("admitted_at")
+                                                    .toInstant())
+                                            .returning())
+                                    .<ManualOutcome>map(at -> new ManualOutcome.Admitted(executionId, at)));
+                }));
     }
 
     private static Tuple provisionParams(CronJobSchedule schedule) {

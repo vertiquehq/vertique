@@ -173,21 +173,15 @@ different repository.
 
 The store locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
 Each operation has a 2 s deadline. A managed job is paused when its persisted `enabled` flag is false.
-Routine definition saves preserve that flag and the managed revision and resume boundary.
+Routine definition saves preserve that flag and the managed revision and resume boundary. Only a pause or
+a resume advances the revision.
 
-**Manual admission** additionally requires `CronTriggerPostgresqlModule` and an `InboxService` from
-`vertique-inbox-outbox-postgresql`. Use `InboxPostgresqlModule` alone or the full transactional messaging
-module. Migrate both schemas in the same database. One transaction locks the schedule, claims the Inbox
-key, inserts the execution, advances the revision and stores the execution ID in `inbox.result_id`.
-Only the confirmed creator can dispatch. Retry the original request to recover the ID while retained.
-
-The trigger namespace defaults to `default`. To override it, bind a
-`CronTriggerPostgresqlModule.Namespace` using 1–64 ASCII letters, digits, underscores or hyphens.
-The reserved Inbox source is `vertique.job.cron.trigger.v1.` followed by that namespace.
-Use one immutable namespace across all scheduler nodes for a logical Jobs store. Independent stores
-sharing an Inbox must use distinct namespaces. Restrict write access to this reserved source.
-Run Inbox cleanup on a maintenance host. The standalone Inbox binding starts no maintenance scheduler.
-Removing an Inbox row ends receipt recovery. The advanced schedule revision still rejects the old request.
+**Manual admission** needs no other module or table. One transaction locks the job's schedule row, refuses
+the run while the job is paused, inserts the execution without a nominal tick and reads the admission time
+from the database. It does not write the schedule row. Every admitted call is a separate execution: there
+is no request deduplication or replay, and a failed call does not tell whether the run was committed, so
+repeating it can run the job again. The lock is held only for the admission and is not a gate against
+executions that are already running; overlap handling stays with the scheduler on each node.
 
 ### Rolling out
 
@@ -317,7 +311,7 @@ Registration updates cron definitions. Managed rows also carry operator state, p
 | `execution_mode` | `VARCHAR(20)` | `EVERY_INSTANCE` or `SINGLE_INSTANCE` |
 | `timezone` | `VARCHAR(50)` | IANA zone ID |
 | `enabled` | `BOOLEAN` | False when a managed job is paused. Otherwise the saved definition flag for unmanaged jobs. |
-| `revision` | `BIGINT` | Null for unmanaged rows. Advances on a change of state or a fresh manual admission. |
+| `revision` | `BIGINT` | Null for unmanaged rows. Advances on a pause or a resume. Runs do not change it. |
 | `resumed_at` | `TIMESTAMPTZ` | Last resume boundary. Skip nominal ticks at or before it. |
 | `overlap_policy` | `VARCHAR(20)` | `SKIP` or `QUEUE_ONE` |
 | `tracked` | `BOOLEAN` | Whether executions are persisted |
@@ -411,8 +405,8 @@ connection default match it, or the repository will look in a schema the migrati
 
 - **`V005` changed before its first release.** Recreate disposable development databases migrated with
   earlier snapshots. Flyway repair alone cannot migrate data. For durable installations of a prior
-  snapshot, stop schedulers and plan a conversion preserving pause, revision, resume time and available
-  trigger references before upgrading. Never reset managed revisions. Released databases upgrade normally.
+  snapshot, stop schedulers and plan a conversion preserving pause, revision and resume time before
+  upgrading. Never reset managed revisions. Released databases upgrade normally.
 
 - **The `V1` script comments changed, so its checksum changed.** `V1__create_job_tables.sql` creates the same objects as before; only comments were reworded. Flyway checksums the file text, so a database that applied the earlier `V1` fails validation with a checksum mismatch: `MIGRATE` mode stops at startup while `validateOnMigrate` is `true` (the default), and `VALIDATE` mode reports the mismatch. The framework has no repair setting of its own. Run Flyway's `repair` once, before the first node of this version starts, against every history that holds the script, with the same `locations`, schemas and history table the application uses: `flyway_schema_history_job` in the schema of the `job` instance in the named layout, or `flyway_schema_history` in the single layout. `repair` realigns the recorded checksum with the shipped file and applies no migration. A new database is unaffected.
 

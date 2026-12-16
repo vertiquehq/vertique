@@ -12,7 +12,7 @@ import java.time.Instant;
  * @param jobId          the exact job id
  * @param scopeKey       the scope the job's executions run in; always {@code default}
  * @param paused         whether new admissions are stopped
- * @param revision       the control revision; advances on every pause, resume and admitted manual run
+ * @param revision       the control revision; advances when a pause or resume changes the job's state
  * @param triggerEnabled whether the application allows manual runs of the job; says nothing about the caller's
  *                       permissions or free capacity
  * @param resumedAt      database time of the latest resume, or {@code null} if the job was never resumed
