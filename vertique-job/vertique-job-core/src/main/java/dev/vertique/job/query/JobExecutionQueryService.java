@@ -51,19 +51,6 @@ public interface JobExecutionQueryService {
     Future<Page<JobExecutionSummary>> list(JobExecutionFilter filter, JobExecutionSort sort, PageRequest page);
 
     /**
-     * Counts the executions matching a filter at one database observation time.
-     *
-     * <p>The filter must carry both {@link JobExecutionFilter#createdFrom()} and
-     * {@link JobExecutionFilter#createdBefore()}, at most 24 hours apart; otherwise the future fails with
-     * {@link ValidationException} before the store is accessed. This also holds for a filter that matches nothing.
-     * A query that exceeds the store's time budget fails with {@link JobStoreUnavailableException}.
-     *
-     * @param filter the selection, including the creation window
-     * @return a future of the counts
-     */
-    Future<JobExecutionStats> stats(JobExecutionFilter filter);
-
-    /**
      * Returns the stored scope of an execution, without reading anything else of it. The scope of an execution never
      * changes.
      *

@@ -21,13 +21,11 @@ import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.exception.JobPayloadTooLargeException;
-import dev.vertique.job.exception.JobStoreUnavailableException;
 import dev.vertique.job.operations.JobRetryTarget;
 import dev.vertique.job.query.JobDiagnostics;
 import dev.vertique.job.query.JobExecutionDetail;
 import dev.vertique.job.query.JobExecutionFilter;
 import dev.vertique.job.query.JobExecutionSort;
-import dev.vertique.job.query.JobExecutionStats;
 import dev.vertique.job.query.JobExecutionSummary;
 import dev.vertique.job.query.JobInput;
 import dev.vertique.job.query.JobLogItem;
@@ -42,8 +40,6 @@ import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
-import io.vertx.sqlclient.SqlConnection;
-import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -71,8 +67,8 @@ import org.junit.jupiter.params.provider.EnumSource;
  * Integration tests for {@link PgJobExecutionQueryService} against a migrated PostgreSQL schema.
  *
  * <p>Verifies scope and field selection, keyset traversal under every order including ties and missing
- * timestamps, statistics and their statement timeout, the stored-scope lookup, detail eligibility, bounded
- * diagnostics and input, log listings by parent and recorded schedule listings.
+ * timestamps, the stored-scope lookup, detail eligibility, bounded diagnostics and input, log listings by
+ * parent and recorded schedule listings.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -259,108 +255,6 @@ public class PgJobExecutionQueryServiceIT {
 
         assertEquals(2, page.items().size());
         assertNull(page.nextCursorToken());
-    }
-
-    // --- Statistics ---
-
-    @Test
-    @DisplayName("statistics count every state, split delayed backlog into due and future and find the oldest due")
-    void statistics() throws Exception {
-        Instant oldest = now.minusSeconds(7200);
-        insert(row().scheduledAt(oldest));
-        insert(row().scheduledAt(now.minusSeconds(3600)));
-        insert(row().scheduledAt(now.plusSeconds(3600)));
-        insert(row());
-        insert(row().type(JobType.CRON).scheduledAt(now.minusSeconds(9000)));
-        insert(row().state(JobState.DEAD_LETTER).scheduledAt(now.minusSeconds(9000)));
-        insert(row().state(JobState.PROCESSING));
-        insert(row().createdAt(now.minusSeconds(3 * 3600)));
-
-        JobExecutionStats stats = await(service.stats(window()));
-
-        assertEquals(JobState.values().length, stats.counts().size());
-        assertEquals(5L, stats.counts().get(JobState.ENQUEUED));
-        assertEquals(1L, stats.counts().get(JobState.PROCESSING));
-        assertEquals(1L, stats.counts().get(JobState.DEAD_LETTER));
-        assertEquals(0L, stats.counts().get(JobState.SUCCEEDED));
-        assertEquals(2, stats.due());
-        assertEquals(1, stats.future());
-        assertEquals(oldest, stats.oldestDueAt());
-    }
-
-    @Test
-    @DisplayName("statistics apply the same selection as the listing")
-    void statisticsSelection() throws Exception {
-        insert(row().scope("blue").scheduledAt(now.minusSeconds(60)));
-        insert(row().scope("green").scheduledAt(now.minusSeconds(60)));
-        insert(row().scope("blue").state(JobState.FAILED));
-
-        JobExecutionStats stats = await(service.stats(window().toBuilder()
-                .states(Set.of(JobState.ENQUEUED))
-                .scopeKeys(Set.of("blue"))
-                .build()));
-
-        assertEquals(1L, stats.counts().get(JobState.ENQUEUED));
-        assertEquals(0L, stats.counts().get(JobState.FAILED));
-        assertEquals(1, stats.due());
-    }
-
-    @Test
-    @DisplayName("statistics over an empty scope set are all zero with no oldest due time")
-    void statisticsMatchingNothing() throws Exception {
-        insert(row().scheduledAt(now.minusSeconds(60)));
-
-        JobExecutionStats stats = await(service.stats(window().withScopeKeys(Set.of())));
-
-        assertTrue(stats.counts().values().stream().allMatch(count -> count == 0L));
-        assertEquals(0, stats.due());
-        assertEquals(0, stats.future());
-        assertNull(stats.oldestDueAt());
-    }
-
-    @Test
-    @DisplayName("a blocked statistics query is stopped by its statement timeout and reported as unavailable")
-    void statisticsTimeout() throws Exception {
-        SqlConnection blocker = await(pool.getConnection());
-        try {
-            Transaction transaction = await(blocker.begin());
-            await(blocker.query("LOCK TABLE job_executions IN ACCESS EXCLUSIVE MODE")
-                    .execute());
-            try {
-                assertInstanceOf(JobStoreUnavailableException.class, failure(service.stats(window())));
-            } finally {
-                await(transaction.rollback());
-            }
-        } finally {
-            await(blocker.close());
-        }
-    }
-
-    @Test
-    @DisplayName("the statistics statement timeout does not outlive its transaction")
-    void statisticsTimeoutIsTransactionLocal(Vertx vertx) throws Exception {
-        DbPoolConfig config = db.toPoolConfig();
-        Pool single = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(new PgConnectOptions()
-                        .setHost(config.host())
-                        .setPort(config.port())
-                        .setDatabase(config.database())
-                        .setUser(config.user())
-                        .setPassword(config.password()))
-                .using(vertx)
-                .build();
-        try {
-            String before = statementTimeout(single);
-            var isolated =
-                    new PgJobExecutionQueryService(single, new PgDbExceptionMapper(), DbSchemas.empty(), Set.of());
-
-            await(isolated.stats(window()));
-
-            assertEquals(before, statementTimeout(single));
-        } finally {
-            await(single.close());
-        }
     }
 
     // --- Item reads ---
@@ -627,13 +521,6 @@ public class PgJobExecutionQueryServiceIT {
 
     // --- Helpers ---
 
-    private JobExecutionFilter window() {
-        return JobExecutionFilter.builder()
-                .createdFrom(now.minusSeconds(3600))
-                .createdBefore(now.plusSeconds(3600))
-                .build();
-    }
-
     private static Set<UUID> ids(JobExecutionFilter filter) throws Exception {
         return Set.copyOf(
                 await(service.list(filter, JobExecutionSort.CREATED_AT_ASC, PageRequest.first(100))).items().stream()
@@ -664,13 +551,6 @@ public class PgJobExecutionQueryServiceIT {
 
     private static String jsonString(int characters) {
         return "\"" + "a".repeat(characters) + "\"";
-    }
-
-    private static String statementTimeout(Pool target) throws Exception {
-        return await(target.query("SHOW statement_timeout").execute())
-                .iterator()
-                .next()
-                .getString(0);
     }
 
     private void log(UUID executionId, String level, String message) throws Exception {

@@ -46,9 +46,8 @@ telemetry-library dependencies.
 The optional `vertique-micrometer-workflow` adapter consumes only the workflow executor observer SPI
 from `vertique-workflow-core` and the shared Micrometer registry, and no workflow module depends on it.
 
-The optional `vertique-micrometer-job` adapter consumes only the job interceptor SPI, the persisted-transition
-listener SPI and the optional queue probe from `vertique-job-core` and the shared Micrometer registry, and no job
-module depends on it. `vertique-job-postgresql` provides the probe in a module an application installs separately.
+The optional `vertique-micrometer-job` adapter uses the interceptor and persisted-transition listener in
+`vertique-job-core` and the shared Micrometer registry. It records only runtime events. No job module depends on it.
 
 The optional `vertique-micrometer-outbox` adapter consumes only the outbox publish observer SPI and the
 queue probe from `vertique-inbox-outbox-core` and the shared Micrometer registry, and no outbox module

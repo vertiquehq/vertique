@@ -168,36 +168,6 @@ class PgJobExecutionQueryServiceTest {
     }
 
     @Nested
-    class Statistics {
-
-        @Test
-        @DisplayName("both creation bounds are required, even for a selection that matches nothing")
-        void bothBoundsRequired() {
-            assertRejected(service.stats(all));
-            assertRejected(service.stats(all.withScopeKeys(Set.of())));
-            assertRejected(service.stats(
-                    JobExecutionFilter.builder().createdFrom(START).build()));
-            assertRejected(service.stats(
-                    JobExecutionFilter.builder().createdBefore(START).build()));
-        }
-
-        @Test
-        @DisplayName("a window longer than 24 hours is rejected")
-        void windowTooLong() {
-            assertRejected(service.stats(JobExecutionFilter.builder()
-                    .createdFrom(START)
-                    .createdBefore(START.plusSeconds(86_400).plusNanos(1_000))
-                    .build()));
-        }
-
-        @Test
-        @DisplayName("a missing filter fails the future")
-        void missingFilter() {
-            assertRejected(service.stats(null));
-        }
-    }
-
-    @Nested
     class Items {
 
         @Test

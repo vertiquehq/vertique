@@ -9,13 +9,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
-import dev.vertique.db.exception.QueryTimeoutException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.control.CronControlStore.ChangeOutcome;
-import dev.vertique.job.exception.JobStoreUnavailableException;
-import dev.vertique.job.query.JobExecutionFilter;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
@@ -28,11 +25,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -45,12 +38,12 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Proves that the statement and lock budgets the administration services set for their own transactions never extend
- * a shorter limit configured for the deployment's connections.
+ * Proves that the lock budget the cron control store sets for its own transactions never extends a shorter limit
+ * configured for the deployment's connections.
  *
- * <p>Each call runs against a lock held by another connection, on a pool whose limit is far below the service's own
- * cap. The call must fail while the lock is still held and before that cap could have expired; a service that replaced
- * the shorter limit with its cap would still be waiting.
+ * <p>The call runs against a lock held by another connection, on a pool whose limit is far below the caller's timeout.
+ * It must fail while the lock is still held and before that timeout could have expired; a store that replaced the
+ * shorter limit with its own would still be waiting.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -95,43 +88,6 @@ class JobAdministrationBudgetIT {
                 await(pool.close());
             }
         }
-    }
-
-    @Test
-    @DisplayName("statistics keep a statement timeout shorter than their two-second cap")
-    void statisticsKeepShorterStatementTimeout() throws Exception {
-        pool = limitedPool("statement_timeout");
-        var service = new PgJobExecutionQueryService(pool, mapper, DbSchemas.empty(), Set.of());
-        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
-        JobExecutionFilter window = JobExecutionFilter.builder()
-                .createdFrom(now.minus(Duration.ofHours(1)))
-                .createdBefore(now)
-                .build();
-        hold("LOCK TABLE job_executions IN ACCESS EXCLUSIVE MODE");
-
-        Throwable failure = failureWithin(Duration.ofMillis(1500), () -> service.stats(window));
-
-        assertInstanceOf(JobStoreUnavailableException.class, failure);
-        blocker.rollback();
-        await(service.stats(window));
-        assertEquals(DEPLOYMENT_LIMIT, show("statement_timeout"));
-    }
-
-    @Test
-    @DisplayName("the queue probe keeps a statement timeout shorter than its one-second cap")
-    void probeKeepsShorterStatementTimeout() throws Exception {
-        pool = limitedPool("statement_timeout");
-        var probe = new PgJobQueueProbe(pool, mapper, DbSchemas.empty());
-        hold("LOCK TABLE job_executions IN ACCESS EXCLUSIVE MODE");
-
-        Throwable failure = failureWithin(Duration.ofMillis(800), () -> probe.sample(Set.of("mail")));
-
-        assertInstanceOf(
-                QueryTimeoutException.class,
-                failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure);
-        blocker.rollback();
-        await(probe.sample(Set.of("mail")));
-        assertEquals(DEPLOYMENT_LIMIT, show("statement_timeout"));
     }
 
     @Test

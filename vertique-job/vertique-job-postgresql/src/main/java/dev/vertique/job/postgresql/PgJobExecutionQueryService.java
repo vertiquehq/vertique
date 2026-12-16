@@ -34,7 +34,6 @@ import dev.vertique.job.query.JobExecutionDetail;
 import dev.vertique.job.query.JobExecutionFilter;
 import dev.vertique.job.query.JobExecutionQueryService;
 import dev.vertique.job.query.JobExecutionSort;
-import dev.vertique.job.query.JobExecutionStats;
 import dev.vertique.job.query.JobExecutionSummary;
 import dev.vertique.job.query.JobInput;
 import dev.vertique.job.query.JobLogItem;
@@ -46,11 +45,9 @@ import io.vertx.core.Future;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import jakarta.annotation.Nullable;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -62,7 +59,7 @@ import java.util.function.Predicate;
  * PostgreSQL implementation of {@link JobExecutionQueryService}.
  *
  * <p>Table placement is fixed at construction, using the same schema mapping as {@link PgJobRepository}. Every read
- * selects only the columns its result needs, applies its filter before paging or counting, and bounds application
+ * selects only the columns its result needs, applies its filter before paging, and bounds application
  * content in the statement itself, so text over a limit is never transferred.
  *
  * <p>Failures leave this class as the semantic exceptions documented on {@link JobExecutionQueryService}.
@@ -74,15 +71,6 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     private static final int MAX_DIAGNOSTIC_CODE_POINTS = 4_096;
     private static final int MAX_LOG_CODE_POINTS = 8_192;
     private static final int MAX_INPUT_BYTES = 1_048_576;
-    private static final Duration MAX_STATS_WINDOW = Duration.ofHours(24);
-
-    /**
-     * Caps the current transaction's statement timeout at two seconds. A shorter positive timeout already in effect
-     * is kept, and the setting ends with the transaction.
-     */
-    private static final String SQL_STATS_TIMEOUT = "SELECT set_config('statement_timeout',"
-            + " LEAST(NULLIF(setting::bigint, 0), 2000)::text, true)"
-            + " FROM pg_settings WHERE name = 'statement_timeout'";
 
     private static final String SUMMARY_COLUMNS = "e.id, e.scope_key, e.job_id, e.job_type, e.handler, e.queue,"
             + " e.state, e.attempt, e.max_attempts, e.priority, e.created_at, e.scheduled_at, e.started_at,"
@@ -92,7 +80,6 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     private final Set<JobRetryTarget> retryTargets;
 
     private final String sqlList;
-    private final String sqlStats;
     private final String sqlScopeKey;
     private final String sqlDetail;
     private final String sqlDiagnostics;
@@ -123,22 +110,6 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
         String schedules = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_schedules");
 
         this.sqlList = "SELECT " + SUMMARY_COLUMNS + " FROM " + executions + " e";
-
-        String delayedEnqueued = "e.state = 'ENQUEUED' AND e.job_type = 'DELAYED'";
-        String due = delayedEnqueued + " AND e.scheduled_at <= statement_timestamp()";
-        StringBuilder stats = new StringBuilder("SELECT statement_timestamp() AS as_of");
-        for (JobState state : JobState.values()) {
-            stats.append(", count(*) FILTER (WHERE e.state = '")
-                    .append(state.name())
-                    .append("') AS count_")
-                    .append(state.name().toLowerCase(java.util.Locale.ROOT));
-        }
-        stats.append(", count(*) FILTER (WHERE " + due + ") AS due")
-                .append(", count(*) FILTER (WHERE " + delayedEnqueued
-                        + " AND e.scheduled_at > statement_timestamp()) AS future")
-                .append(", min(e.scheduled_at) FILTER (WHERE " + due + ") AS oldest_due_at")
-                .append(" FROM " + executions + " e");
-        this.sqlStats = stats.toString();
 
         this.sqlScopeKey = "SELECT e.scope_key FROM " + executions + " e";
 
@@ -210,34 +181,6 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                 .page(cursor)
                 .map(PgJobExecutionQueryService::forwardOnly)
                 .recover(t -> failed(t, "job execution list"));
-    }
-
-    @Override
-    public Future<JobExecutionStats> stats(JobExecutionFilter filter) {
-        if (filter == null) {
-            return invalid("filter must not be null");
-        }
-        Instant from = filter.createdFrom();
-        Instant before = filter.createdBefore();
-        if (from == null || before == null) {
-            return invalid("statistics require both createdFrom and createdBefore");
-        }
-        // The filter has already rejected an empty or reversed interval.
-        if (Duration.between(from, before).compareTo(MAX_STATS_WINDOW) > 0) {
-            return invalid("the statistics creation window must not exceed 24 hours");
-        }
-        return transaction()
-                .readOnly()
-                .execute(conn -> this.<Void>query(SQL_STATS_TIMEOUT)
-                        .on(conn)
-                        .execute()
-                        .compose(ignored -> this.<JobExecutionStats>query(sqlStats)
-                                .on(conn)
-                                .where(selection(filter))
-                                .mapping(PgJobExecutionQueryService::toStats)
-                                .one()))
-                .map(Optional::orElseThrow)
-                .recover(t -> failed(t, "job execution stats"));
     }
 
     @Override
@@ -372,7 +315,7 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
 
     // --- Selection and paging ---
 
-    /** The one predicate an execution filter stands for, shared by the listing and the statistics. */
+    /** The one predicate an execution filter stands for. */
     private static Condition selection(JobExecutionFilter filter) {
         Set<JobState> states = filter.states();
         OffsetDateTime scheduledThrough = utc(filter.scheduledThrough());
@@ -500,19 +443,6 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                 retryExecutionId,
                 delayed && summary.state() == JobState.PROCESSING,
                 retryEligible);
-    }
-
-    private static JobExecutionStats toStats(Row row) {
-        var counts = new EnumMap<JobState, Long>(JobState.class);
-        for (JobState state : JobState.values()) {
-            counts.put(state, row.getLong("count_" + state.name().toLowerCase(java.util.Locale.ROOT)));
-        }
-        return new JobExecutionStats(
-                row.getOffsetDateTime("as_of").toInstant(),
-                counts,
-                row.getLong("due"),
-                row.getLong("future"),
-                instant(row.getOffsetDateTime("oldest_due_at")));
     }
 
     private static JobDiagnostics toDiagnostics(Row row) {

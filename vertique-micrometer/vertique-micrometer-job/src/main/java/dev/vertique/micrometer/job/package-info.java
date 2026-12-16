@@ -4,13 +4,13 @@
 /**
  * Micrometer job metrics adapter.
  *
- * <p>This package bridges job dispatch callbacks, persisted state transitions and the optional job queue probe into
- * Micrometer meters. It is observe-only and never changes what a job does.
+ * <p>This package bridges job dispatch callbacks and persisted state transitions into Micrometer meters. These runtime
+ * events are its only source. It is observe-only and never changes what a job does.
  *
  * <p>Key classes:
  * <ul>
- *   <li>{@link dev.vertique.micrometer.job.MicrometerJobModule} — Dagger module contributing the interceptor, the
- *       transition listener and the queue sampler</li>
+ *   <li>{@link dev.vertique.micrometer.job.MicrometerJobModule} — Dagger module contributing the interceptor and the
+ *       transition listener</li>
  *   <li>{@link dev.vertique.micrometer.job.JobMetricsConfig} — the {@code metrics.job} settings</li>
  * </ul>
  */

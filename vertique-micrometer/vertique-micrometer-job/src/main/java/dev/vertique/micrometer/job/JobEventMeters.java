@@ -5,7 +5,6 @@ package dev.vertique.micrometer.job;
 
 import dev.vertique.core.eventbus.Result;
 import dev.vertique.job.JobDispatchContext;
-import dev.vertique.job.JobQueueProbe;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.micrometer.MetricsConfig;
@@ -112,7 +111,7 @@ final class JobEventMeters {
 
     private Tags tags(JobType type, String queue) {
         // The vocabulary is an immutable set, which rejects a null lookup.
-        String bucket = queue != null && config.queues().contains(queue) ? queue : JobQueueProbe.OTHER;
+        String bucket = queue != null && config.queues().contains(queue) ? queue : JobMetricsConfig.OTHER;
         return Tags.of("type", type.name(), "queue", bucket);
     }
 

@@ -6,7 +6,7 @@ package dev.vertique.job.exception;
 import dev.vertique.core.exception.UnavailableException;
 
 /**
- * A transient failure of the job store, including a statistics query stopped by its statement timeout.
+ * A transient failure of the job store, including a statement stopped by a timeout.
  *
  * <p>For a command, the outcome of the commit can be unknown: retryability signals that another attempt might
  * succeed, never that a previous write rolled back. The message names only the operation and the failure

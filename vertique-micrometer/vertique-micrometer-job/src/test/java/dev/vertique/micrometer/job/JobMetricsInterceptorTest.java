@@ -27,8 +27,8 @@ class JobMetricsInterceptorTest {
     private static final Instant DUE = Instant.parse("2026-01-01T10:00:00Z");
 
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
-    private final JobMetricsInterceptor interceptor = new JobMetricsInterceptor(
-            new JobEventMeters(registry, true, new JobMetricsConfig(Set.of("mail"), false, 5_000L)));
+    private final JobMetricsInterceptor interceptor =
+            new JobMetricsInterceptor(new JobEventMeters(registry, true, new JobMetricsConfig(Set.of("mail"))));
 
     private static JobDispatchContext context(
             JobType type, int attempt, String queue, Instant scheduledAt, Instant startedAt) {

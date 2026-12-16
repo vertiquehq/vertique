@@ -15,9 +15,8 @@ record and its state machine, the `JobContext` handler-side API for progress, st
 step deduplication and the cancellation flag, the `JobRepository` persistence SPI, and the two
 observation SPIs. It also ships `JobCompletionHandler`, which turns a handler reply into a persisted
 outcome, and `JobCoordinator`, which runs node heartbeats, dead-node detection, orphan recovery and
-cancellation across a cluster. Separate from the worker SPI, it declares the contracts for operator
-queries, operator commands and queue monitoring
-(see [Administration and monitoring](#administration-and-monitoring)).
+cancellation across a cluster. The [administration contracts](#administration) cover operator
+queries and commands independently of the worker SPI.
 
 This module schedules nothing by itself — it owns no trigger and no queue. Install
 `dev.vertique:vertique-job-cron` for recurring work or `dev.vertique:vertique-job-delayed` for
@@ -351,22 +350,21 @@ outside the compatibility promise. It is the port through which cron administrat
 `vertique-job-cron` and a persistence module meet without depending on each other; applications use
 the administration API of `vertique-job-cron` and do not call or implement it.
 
-## Administration and monitoring
+## Administration
 
-Three contracts for code that inspects or operates persisted jobs. None is part of `JobRepository`,
-so a custom worker store keeps compiling and opts in by implementing the ones it wants. This module
-binds none of them; `vertique-job-postgresql` supplies opt-in implementations.
+`JobExecutionQueryService` and `JobOperations` sit alongside `JobRepository`. Custom worker stores
+keep compiling and can implement either interface independently. For PostgreSQL, install the
+opt-in bindings supplied by `vertique-job-postgresql`.
 
-**They authorize nothing.** All three are trusted application APIs: they read no security context and
+**The host authorizes access.** Both services are trusted application APIs. They read no security context and
 no ambient scope. A host that exposes them to callers must
 
 - authorize each operation itself, with separate permission for input, for diagnostic text and logs,
   and for each command;
-- restrict `list`, `stats` and `schedules` through the filter's `scopeKeys` (`null` is every scope, an
+- restrict `list` and `schedules` through the filter's `scopeKeys` (`null` is every scope, an
   empty set is none);
 - for a method or command that takes an execution id, compare `getScopeKey(id)` with the caller's
-  scopes first, and answer a hidden execution like a missing one;
-- keep `JobQueueProbe` results, which span all scopes, out of anything served to a single tenant.
+  scopes first, and answer a hidden execution like a missing one.
 
 ### `JobExecutionQueryService`
 
@@ -376,7 +374,6 @@ Package `dev.vertique.job.query`. Read-only. Every failure, validation included,
 | Method | Returns | Bounds and cost |
 |---|---|---|
 | `list(filter, sort, page)` | `Page<JobExecutionSummary>` | Forward keyset paging, 1–100 rows per page; no input, error message or propagation metadata |
-| `stats(filter)` | `JobExecutionStats` | Requires `createdFrom` and `createdBefore`, at most 24 hours apart. An aggregate over every matching row: the window limits the answer's meaning, not the rows scanned. Do not call it on every page load or metrics scrape |
 | `getScopeKey(id)` | `String` | Reads only the stored scope; the authorization lookup |
 | `getById(id)` | `JobExecutionDetail` | Progress counters, replay links and `cancelEligible` / `retryEligible`, which describe the row as read and promise nothing about a later command |
 | `diagnostics(id)` | `JobDiagnostics` | Error message and progress status, each cut at 4,096 code points with a truncation flag |
@@ -385,6 +382,9 @@ Package `dev.vertique.job.query`. Read-only. Every failure, validation included,
 | `schedules(filter, page)` | `Page<JobScheduleSummary>` | Recorded cron definitions by job id; all are in scope `default` |
 
 Error text, logs and input are application content and are **not redacted**.
+
+The service offers no counts, backlog size or backlog age. Derive job statistics from observed
+execution events and keep their history in a metrics backend.
 
 Pages use the store-neutral `PageRequest` and `Page` of `dev.vertique.core.pagination`: start with
 `PageRequest.first(limit)` and continue with `PageRequest.after(page.nextCursorToken(), limit)`. The
@@ -433,14 +433,6 @@ Job-specific exceptions are in `dev.vertique.job.exception`. Filter construction
 
 Messages of the two store exceptions name the operation and a category only; the underlying failure
 is the cause.
-
-### `JobQueueProbe`
-
-Package `dev.vertique.job`. `sample(namedQueues)` returns a `JobQueueSample`: a store timestamp and one
-`JobQueueBucket` (due count and oldest due time) for each requested queue, plus `other` for all
-remaining queues. Only `DELAYED`, `ENQUEUED` executions whose scheduled time has passed are counted.
-At most 16 names can be requested; `JobQueueProbe.requireQueueNames` defines a valid name.
-`vertique-micrometer-job` consumes the probe for queue gauges.
 
 ## Extension Points
 

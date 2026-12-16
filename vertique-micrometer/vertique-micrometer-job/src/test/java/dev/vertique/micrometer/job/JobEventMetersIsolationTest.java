@@ -98,8 +98,7 @@ class JobEventMetersIsolationTest {
     @Test
     @DisplayName("an absent type is contained")
     void absentTypeIsContained() {
-        JobEventMeters meters =
-                new JobEventMeters(new SimpleMeterRegistry(), true, new JobMetricsConfig(Set.of(), false, 5_000L));
+        JobEventMeters meters = new JobEventMeters(new SimpleMeterRegistry(), true, new JobMetricsConfig(Set.of()));
 
         assertDoesNotThrow(() -> meters.transition(null, "mail", dev.vertique.job.JobState.FAILED));
     }

@@ -17,7 +17,6 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.JobExecution;
-import dev.vertique.job.JobQueueSample;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
@@ -32,7 +31,6 @@ import dev.vertique.job.query.JobDiagnostics;
 import dev.vertique.job.query.JobExecutionDetail;
 import dev.vertique.job.query.JobExecutionFilter;
 import dev.vertique.job.query.JobExecutionSort;
-import dev.vertique.job.query.JobExecutionStats;
 import dev.vertique.job.query.JobExecutionSummary;
 import dev.vertique.job.query.JobInput;
 import dev.vertique.job.query.JobLogItem;
@@ -77,8 +75,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Proves that the execution query service, the execution commands, the queue probe and the cron control store read
- * and write only the schema mapped to the {@code job} instance.
+ * Proves that the execution query service, the execution commands and the cron control store read and write only
+ * the schema mapped to the {@code job} instance.
  *
  * <p>The default search path holds a second, fully migrated set of job tables whose rows share the IDs, queue and job
  * names of the mapped rows but differ in content. Each test runs while another connection holds those decoy tables in
@@ -206,21 +204,6 @@ class JobAdministrationPlacementIT {
     }
 
     @Test
-    @DisplayName("the statistics count only mapped rows")
-    void stats() throws Exception {
-        JobExecutionStats stats = call(() -> queries.stats(JobExecutionFilter.builder()
-                .createdFrom(created.minusSeconds(3600))
-                .createdBefore(created.plusSeconds(3600))
-                .build()));
-
-        assertEquals(1L, stats.counts().get(JobState.DEAD_LETTER));
-        assertEquals(1L, stats.counts().get(JobState.PROCESSING));
-        assertEquals(1L, stats.counts().get(JobState.ENQUEUED));
-        assertEquals(0L, stats.counts().get(JobState.SUCCEEDED));
-        assertEquals(1L, stats.due());
-    }
-
-    @Test
     @DisplayName("the scope lookup and the detail read the mapped row behind a shared ID")
     void scopeAndDetail() throws Exception {
         assertEquals(SCOPE, call(() -> queries.getScopeKey(DEAD)));
@@ -308,20 +291,6 @@ class JobAdministrationPlacementIT {
 
         assertEquals(new JobCancellation(RUNNING, JobState.CANCELLED, 0, true), result);
         assertEquals("CANCELLED", scalar("SELECT state FROM ops.job_executions WHERE id = '" + RUNNING + "'"));
-    }
-
-    // --- Queue probe ---
-
-    @Test
-    @DisplayName("the queue probe counts only due mapped rows")
-    void queueProbe() throws Exception {
-        var probe = new PgJobQueueProbe(pool, mapper, PLACEMENT);
-
-        JobQueueSample sample = call(() -> probe.sample(Set.of(QUEUE)));
-
-        assertEquals(1L, sample.buckets().get(QUEUE).due());
-        assertEquals(created, sample.buckets().get(QUEUE).oldestDueAt());
-        assertEquals(0L, sample.buckets().get("other").due());
     }
 
     // --- Cron control ---

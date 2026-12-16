@@ -27,8 +27,7 @@ class JobMetricsTransitionListenerTest {
     private static final Instant NOW = Instant.parse("2026-01-01T10:00:00Z");
 
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
-    private final JobEventMeters meters =
-            new JobEventMeters(registry, true, new JobMetricsConfig(Set.of("mail"), false, 5_000L));
+    private final JobEventMeters meters = new JobEventMeters(registry, true, new JobMetricsConfig(Set.of("mail")));
     private final JobMetricsTransitionListener listener = new JobMetricsTransitionListener(meters);
 
     private static JobExecutionStateTransitionEvent event(JobState state, String queue) {

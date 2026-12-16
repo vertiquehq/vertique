@@ -15,10 +15,9 @@ SPDX-License-Identifier: EUPL-1.2
 
 PostgreSQL implementation of the `JobRepository` SPI defined in `job-core`. Persists job execution state, logs, cron schedule definitions, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
 
-It also provides three opt-in capabilities, each with its own Dagger module: [operator queries and
-commands](#operator-queries-and-commands), a [queue probe](#queue-probe) for monitoring, and the
-[cron control store](#cron-control-store) behind cron administration. None is bound by
-`JobPostgresqlModule`.
+It also provides two opt-in capabilities, each with its own Dagger module: [operator queries and
+commands](#operator-queries-and-commands) and the [cron control store](#cron-control-store) behind cron
+administration. Neither is bound by `JobPostgresqlModule`.
 
 ---
 
@@ -118,7 +117,7 @@ Metadata-only Dagger module that contributes one `MigrationDefinition` (from `de
 
 ---
 
-## Administration and monitoring
+## Administration
 
 The contracts, their failures and what a host must authorize are documented in
 `dev.vertique:vertique-job-core`. This section covers wiring and what the PostgreSQL implementations
@@ -151,10 +150,7 @@ public interface AppComponent { ... }
 
 - **Cost.** A page is one statement (logs add a parent check in the same read-only snapshot). Indexes
   cover creation-ordered listings, within one scope or across all, and an execution's logs; other
-  sorts and filter combinations can scan and sort. `stats` is one aggregate under a
-  transaction-local `statement_timeout` of at most 2 s (a shorter configured limit is kept), after
-  which it fails as `JobStoreUnavailableException`; narrow the window before trying again. The
-  timeout does not bound the wait for a pooled connection.
+  sorts and filter combinations can scan and sort.
 - **Commands** are one `READ COMMITTED` transaction each, serialized with workers, coordinators and
   retention by a row lock on the execution. A cancel that wins makes a later handler reply a no-op.
 - **Retry admission fails closed.** Beyond the opted-in target, the stored durable context must be
@@ -165,14 +161,6 @@ public interface AppComponent { ... }
 - **Events.** A cancel that changed the row notifies the registered
   `JobExecutionStateTransitionListener`s after its commit. A retry emits no event for either row; the
   successor's later transitions are reported as usual.
-
-### Queue probe
-
-`JobQueueProbePostgresqlModule` binds `JobQueueProbe`. It needs a `Pool` and a `PgDbExceptionMapper` and
-contributes no migration. Each sample is one aggregate in a read-only transaction with a
-`statement_timeout` of at most 1 s (a shorter configured limit is kept). Its cost grows with the due
-backlog it counts and it has no dedicated index, so check the plan and the load on your data before
-sampling on a short interval, and sample from one instance where possible.
 
 ### Cron control store
 
