@@ -4,8 +4,8 @@
 package dev.vertique.job.query;
 
 import dev.vertique.core.exception.ValidationException;
-import dev.vertique.db.query.PageCursor;
-import dev.vertique.db.query.PagedResult;
+import dev.vertique.core.pagination.Page;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.exception.JobPayloadTooLargeException;
 import dev.vertique.job.exception.JobStoreException;
@@ -25,17 +25,18 @@ import java.util.UUID;
  * future:
  *
  * <ul>
- *   <li>{@link ValidationException} for a missing argument or a page cursor that does not fit the listing
+ *   <li>{@link ValidationException} for a missing argument, a page limit over 100, or a page cursor that is
+ *       malformed, backward or does not fit the listing
  *   <li>{@link JobExecutionNotFoundException} for an execution ID that does not exist, including a purged one
  *   <li>{@link JobPayloadTooLargeException} for stored input over the size limit of {@link #payload(UUID)}
  *   <li>{@link JobStoreUnavailableException} for a transient store failure
  *   <li>{@link JobStoreException} for any other persistence or result-decoding failure
  * </ul>
  *
- * <p>Listings page forward only, with 1 to 100 rows per page. Start with {@link PageCursor#first(int)} and continue
- * with {@link PageCursor#fromToken(String)} applied to {@link PagedResult#nextCursorToken()}, passing the same
- * filter and order again. A result never carries a previous-page token. A token is only a position: it does not
- * restrict or widen what a filter selects.
+ * <p>Listings page forward only, with 1 to 100 rows per page. Start with {@link PageRequest#first(int)} and continue
+ * with {@link PageRequest#after(String, int)} and {@link Page#nextCursorToken()}, passing the same filter and order
+ * again. The limit of the request sets the page size and may change between pages. A result never carries a
+ * previous-page token. A token is opaque and only a position: it does not restrict or widen what a filter selects.
  */
 public interface JobExecutionQueryService {
 
@@ -47,7 +48,7 @@ public interface JobExecutionQueryService {
      * @param page   the page to read
      * @return a future of the page
      */
-    Future<PagedResult<JobExecutionSummary>> list(JobExecutionFilter filter, JobExecutionSort sort, PageCursor page);
+    Future<Page<JobExecutionSummary>> list(JobExecutionFilter filter, JobExecutionSort sort, PageRequest page);
 
     /**
      * Counts the executions matching a filter at one database observation time.
@@ -105,7 +106,7 @@ public interface JobExecutionQueryService {
      * @param page        the page to read
      * @return a future of the page
      */
-    Future<PagedResult<JobLogItem>> logs(UUID executionId, Set<JobLogLevel> levels, PageCursor page);
+    Future<Page<JobLogItem>> logs(UUID executionId, Set<JobLogLevel> levels, PageRequest page);
 
     /**
      * Lists the recorded cron schedules matching a filter, by job ID ascending.
@@ -114,5 +115,5 @@ public interface JobExecutionQueryService {
      * @param page   the page to read
      * @return a future of the page
      */
-    Future<PagedResult<JobScheduleSummary>> schedules(JobScheduleFilter filter, PageCursor page);
+    Future<Page<JobScheduleSummary>> schedules(JobScheduleFilter filter, PageRequest page);
 }

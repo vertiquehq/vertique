@@ -13,6 +13,8 @@ import static dev.vertique.db.query.Condition.ltIfPresent;
 import static dev.vertique.db.query.Condition.omit;
 
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.pagination.Page;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
@@ -68,6 +70,7 @@ import java.util.function.Predicate;
 final class PgJobExecutionQueryService extends PgSqlRepository implements JobExecutionQueryService {
 
     private static final int MAX_PAGE_SIZE = 100;
+    private static final String INVALID_CURSOR = "page cursor does not belong to this listing";
     private static final int MAX_DIAGNOSTIC_CODE_POINTS = 4_096;
     private static final int MAX_LOG_CODE_POINTS = 8_192;
     private static final int MAX_INPUT_BYTES = 1_048_576;
@@ -183,27 +186,28 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     // --- JobExecutionQueryService ---
 
     @Override
-    public Future<PagedResult<JobExecutionSummary>> list(
-            JobExecutionFilter filter, JobExecutionSort sort, PageCursor page) {
+    public Future<Page<JobExecutionSummary>> list(JobExecutionFilter filter, JobExecutionSort sort, PageRequest page) {
         if (filter == null || sort == null || page == null) {
             return invalid("filter, sort and page must not be null");
         }
         OrderKey primary = orderKey(sort);
         boolean nullable = primary.nullHandling().allowsNulls();
-        String problem = pageProblem(
-                page,
-                keyset -> keyset.size() == 2
-                        && (keyset.get(0) instanceof OffsetDateTime || (nullable && keyset.get(0) == null))
-                        && keyset.get(1) instanceof UUID);
-        if (problem != null) {
-            return invalid(problem);
+        PageCursor cursor;
+        try {
+            cursor = cursor(
+                    page,
+                    keyset -> keyset.size() == 2
+                            && (keyset.get(0) instanceof OffsetDateTime || (nullable && keyset.get(0) == null))
+                            && keyset.get(1) instanceof UUID);
+        } catch (ValidationException e) {
+            return Future.failedFuture(e);
         }
         return this.<JobExecutionSummary>pagedQuery(sqlList)
                 .where(selection(filter))
                 .mapping(PgJobExecutionQueryService::toSummary)
                 .orderBy(primary, OrderKey.of("id", primary.direction()))
                 .uniqueKey("id")
-                .page(page)
+                .page(cursor)
                 .map(PgJobExecutionQueryService::forwardOnly)
                 .recover(t -> failed(t, "job execution list"));
     }
@@ -292,7 +296,7 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     }
 
     @Override
-    public Future<PagedResult<JobLogItem>> logs(UUID executionId, Set<JobLogLevel> levels, PageCursor page) {
+    public Future<Page<JobLogItem>> logs(UUID executionId, Set<JobLogLevel> levels, PageRequest page) {
         if (executionId == null || levels == null || page == null) {
             return invalid("executionId, levels and page must not be null");
         }
@@ -300,9 +304,11 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
         if (selected.contains(null)) {
             return invalid("levels must not contain null");
         }
-        String problem = pageProblem(page, keyset -> keyset.size() == 1 && keyset.get(0) instanceof Long);
-        if (problem != null) {
-            return invalid(problem);
+        PageCursor cursor;
+        try {
+            cursor = cursor(page, keyset -> keyset.size() == 1 && keyset.get(0) instanceof Long);
+        } catch (ValidationException e) {
+            return Future.failedFuture(e);
         }
         Condition levelFilter = selected.isEmpty()
                 ? omit()
@@ -328,7 +334,7 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                                     .mapping(row -> toLogItem(row, executionId, scopeKey))
                                     .orderBy(OrderKey.desc("id"))
                                     .uniqueKey("id")
-                                    .page(page)
+                                    .page(cursor)
                                     .map(Optional::of);
                         }))
                 .recover(t -> failed(t, "job execution logs"))
@@ -337,17 +343,19 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     }
 
     @Override
-    public Future<PagedResult<JobScheduleSummary>> schedules(JobScheduleFilter filter, PageCursor page) {
+    public Future<Page<JobScheduleSummary>> schedules(JobScheduleFilter filter, PageRequest page) {
         if (filter == null || page == null) {
             return invalid("filter and page must not be null");
         }
-        String problem = pageProblem(page, keyset -> keyset.size() == 1 && keyset.get(0) instanceof String);
-        if (problem != null) {
-            return invalid(problem);
+        PageCursor cursor;
+        try {
+            cursor = cursor(page, keyset -> keyset.size() == 1 && keyset.get(0) instanceof String);
+        } catch (ValidationException e) {
+            return Future.failedFuture(e);
         }
         Set<String> scopeKeys = filter.scopeKeys();
         if (scopeKeys != null && !scopeKeys.contains(ScopeKey.DEFAULT.value())) {
-            return Future.succeededFuture(PagedResult.empty());
+            return Future.succeededFuture(Page.empty());
         }
         return this.<JobScheduleSummary>pagedQuery(sqlSchedules)
                 .where(
@@ -357,7 +365,7 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                 .mapping(PgJobExecutionQueryService::toSchedule)
                 .orderBy(OrderKey.asc("job_id"))
                 .uniqueKey("job_id")
-                .page(page)
+                .page(cursor)
                 .map(PgJobExecutionQueryService::forwardOnly)
                 .recover(t -> failed(t, "job schedule list"));
     }
@@ -398,27 +406,35 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
     }
 
     /**
-     * Checks a cursor before any store access.
+     * Turns a page request into a cursor for this listing, before any store access. The request's limit is the page
+     * size, whatever size the token was issued with.
      *
-     * @param page        the cursor
-     * @param keysetFits  whether a non-empty keyset has the arity, types and nullability of the listing
-     * @return a description of the problem, or {@code null} when the cursor fits
+     * @param page        the request
+     * @param keysetFits  whether a keyset has the arity, types and nullability of the listing
+     * @return the cursor to read the page with
+     * @throws ValidationException if the limit or the token is not acceptable; the message never contains the token
      */
-    private static @Nullable String pageProblem(PageCursor page, Predicate<List<Object>> keysetFits) {
-        if (page.backward()) {
-            return "only forward pagination is supported";
+    private static PageCursor cursor(PageRequest page, Predicate<List<Object>> keysetFits) {
+        if (page.limit() > MAX_PAGE_SIZE) {
+            throw new ValidationException("page size must be between 1 and " + MAX_PAGE_SIZE);
         }
-        if (page.pageSize() < 1 || page.pageSize() > MAX_PAGE_SIZE) {
-            return "page size must be between 1 and " + MAX_PAGE_SIZE;
+        PageCursor cursor;
+        try {
+            cursor = PageCursor.from(page);
+        } catch (ValidationException e) {
+            throw new ValidationException(INVALID_CURSOR);
         }
-        if (!page.isFirstPage() && !keysetFits.test(page.keysetValues())) {
-            return "page cursor does not belong to this listing";
+        if (cursor.backward()) {
+            throw new ValidationException("only forward pagination is supported");
         }
-        return null;
+        if (page.cursor() != null && !keysetFits.test(cursor.keysetValues())) {
+            throw new ValidationException(INVALID_CURSOR);
+        }
+        return cursor;
     }
 
-    private static <T> PagedResult<T> forwardOnly(PagedResult<T> result) {
-        return new PagedResult<>(result.items(), result.nextCursorToken(), null);
+    private static <T> Page<T> forwardOnly(PagedResult<T> result) {
+        return result.hasPrevious() ? new PagedResult<>(result.items(), result.nextCursorToken(), null) : result;
     }
 
     // --- Outcomes ---

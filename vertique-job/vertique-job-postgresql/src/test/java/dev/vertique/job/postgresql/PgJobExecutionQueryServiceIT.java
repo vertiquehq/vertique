@@ -10,11 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.vertique.core.pagination.Page;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
-import dev.vertique.db.query.PageCursor;
-import dev.vertique.db.query.PagedResult;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.JobState;
@@ -196,7 +196,7 @@ public class PgJobExecutionQueryServiceIT {
             insert(fixture);
         }
         List<JobExecutionSummary> everything = await(service.list(
-                        JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_ASC, PageCursor.first(100)))
+                        JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_ASC, PageRequest.first(100)))
                 .items();
         List<UUID> expected = everything.stream()
                 .sorted(comparator(sort))
@@ -204,19 +204,47 @@ public class PgJobExecutionQueryServiceIT {
                 .toList();
 
         List<UUID> actual = new ArrayList<>();
-        PageCursor cursor = PageCursor.first(5);
+        PageRequest request = PageRequest.first(5);
         while (true) {
-            PagedResult<JobExecutionSummary> page =
-                    await(service.list(JobExecutionFilter.builder().build(), sort, cursor));
+            Page<JobExecutionSummary> page =
+                    await(service.list(JobExecutionFilter.builder().build(), sort, request));
             assertNull(page.previousCursorToken());
             page.items().forEach(item -> actual.add(item.executionId()));
             if (page.nextCursorToken() == null) {
                 break;
             }
             assertEquals(5, page.items().size());
-            cursor = PageCursor.fromToken(page.nextCursorToken());
+            request = PageRequest.after(page.nextCursorToken(), 5);
         }
 
+        assertEquals(expected, actual);
+    }
+
+    @Test
+    @DisplayName("changing the limit between pages keeps the order without gaps or duplicates")
+    void changedLimit() throws Exception {
+        List<UUID> expected = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            UUID id = insert(row().createdAt(now.minusSeconds(100 - i)));
+            expected.add(id);
+        }
+        JobExecutionFilter filter = JobExecutionFilter.builder().build();
+
+        List<UUID> actual = new ArrayList<>();
+        PageRequest request = PageRequest.first(2);
+        for (int[] step : new int[][] {{2, 7}, {7, 1}, {1, 100}}) {
+            Page<JobExecutionSummary> page = await(service.list(filter, JobExecutionSort.CREATED_AT_ASC, request));
+            assertEquals(step[0], page.items().size());
+            assertNull(page.previousCursorToken());
+            page.items().forEach(item -> actual.add(item.executionId()));
+            request = PageRequest.after(page.nextCursorToken(), step[1]);
+        }
+        Page<JobExecutionSummary> last = await(service.list(filter, JobExecutionSort.CREATED_AT_ASC, request));
+        last.items().forEach(item -> actual.add(item.executionId()));
+
+        assertEquals(2, last.items().size());
+        assertNull(last.nextCursorToken());
+        assertNull(last.previousCursorToken());
         assertEquals(expected, actual);
     }
 
@@ -226,8 +254,8 @@ public class PgJobExecutionQueryServiceIT {
         insert(row());
         insert(row());
 
-        PagedResult<JobExecutionSummary> page = await(service.list(
-                JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_DESC, PageCursor.first(2)));
+        Page<JobExecutionSummary> page = await(service.list(
+                JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_DESC, PageRequest.first(2)));
 
         assertEquals(2, page.items().size());
         assertNull(page.nextCursorToken());
@@ -428,7 +456,7 @@ public class PgJobExecutionQueryServiceIT {
         assertInstanceOf(JobExecutionNotFoundException.class, failure(service.diagnostics(missing)));
         assertInstanceOf(JobExecutionNotFoundException.class, failure(service.payload(missing)));
         assertInstanceOf(
-                JobExecutionNotFoundException.class, failure(service.logs(missing, Set.of(), PageCursor.first(10))));
+                JobExecutionNotFoundException.class, failure(service.logs(missing, Set.of(), PageRequest.first(10))));
     }
 
     // --- Diagnostics and input ---
@@ -491,7 +519,7 @@ public class PgJobExecutionQueryServiceIT {
     void logsEmpty() throws Exception {
         UUID id = insert(row());
 
-        PagedResult<JobLogItem> page = await(service.logs(id, Set.of(), PageCursor.first(10)));
+        Page<JobLogItem> page = await(service.logs(id, Set.of(), PageRequest.first(10)));
 
         assertEquals(List.of(), page.items());
         assertNull(page.nextCursorToken());
@@ -507,9 +535,8 @@ public class PgJobExecutionQueryServiceIT {
         log(id, "WARN", "two");
         log(id, "ERROR", "three");
 
-        PagedResult<JobLogItem> first = await(service.logs(id, Set.of(), PageCursor.first(2)));
-        PagedResult<JobLogItem> second =
-                await(service.logs(id, Set.of(), PageCursor.fromToken(first.nextCursorToken())));
+        Page<JobLogItem> first = await(service.logs(id, Set.of(), PageRequest.first(2)));
+        Page<JobLogItem> second = await(service.logs(id, Set.of(), PageRequest.after(first.nextCursorToken(), 2)));
 
         assertEquals(
                 List.of("three", "two"),
@@ -531,8 +558,8 @@ public class PgJobExecutionQueryServiceIT {
         log(id, "WARN", "two");
         log(id, "ERROR", "three");
 
-        PagedResult<JobLogItem> page =
-                await(service.logs(id, Set.of(JobLogLevel.WARN, JobLogLevel.ERROR), PageCursor.first(10)));
+        Page<JobLogItem> page =
+                await(service.logs(id, Set.of(JobLogLevel.WARN, JobLogLevel.ERROR), PageRequest.first(10)));
 
         assertEquals(
                 List.of("three", "two"),
@@ -547,7 +574,7 @@ public class PgJobExecutionQueryServiceIT {
         log(id, "INFO", "b".repeat(8193));
 
         List<JobLogItem> items =
-                await(service.logs(id, Set.of(), PageCursor.first(10))).items();
+                await(service.logs(id, Set.of(), PageRequest.first(10))).items();
 
         assertEquals("b".repeat(8192), items.get(0).message());
         assertTrue(items.get(0).messageTruncated());
@@ -565,9 +592,8 @@ public class PgJobExecutionQueryServiceIT {
         schedule("bravo", false, false);
         var all = JobScheduleFilter.builder().build();
 
-        PagedResult<JobScheduleSummary> first = await(service.schedules(all, PageCursor.first(2)));
-        PagedResult<JobScheduleSummary> second =
-                await(service.schedules(all, PageCursor.fromToken(first.nextCursorToken())));
+        Page<JobScheduleSummary> first = await(service.schedules(all, PageRequest.first(2)));
+        Page<JobScheduleSummary> second = await(service.schedules(all, PageRequest.after(first.nextCursorToken(), 2)));
 
         assertEquals(
                 List.of("alpha", "bravo"),
@@ -610,13 +636,13 @@ public class PgJobExecutionQueryServiceIT {
 
     private static Set<UUID> ids(JobExecutionFilter filter) throws Exception {
         return Set.copyOf(
-                await(service.list(filter, JobExecutionSort.CREATED_AT_ASC, PageCursor.first(100))).items().stream()
+                await(service.list(filter, JobExecutionSort.CREATED_AT_ASC, PageRequest.first(100))).items().stream()
                         .map(JobExecutionSummary::executionId)
                         .toList());
     }
 
     private static List<String> scheduleIds(JobScheduleFilter filter) throws Exception {
-        return await(service.schedules(filter, PageCursor.first(100))).items().stream()
+        return await(service.schedules(filter, PageRequest.first(100))).items().stream()
                 .map(JobScheduleSummary::jobId)
                 .toList();
     }

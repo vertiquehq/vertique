@@ -499,7 +499,7 @@ such as a dashboard on `idx_job_executions_state`, sees only the last `retention
 ## Dependencies
 
 - **job-core** — `JobRepository` SPI, `JobExecution`, `JobExecutionStateTransitionListener`, `JobState`, `JobType`, `ProgressSnapshot`, `LogEntry`, `CronJobSchedule`
-- **db-core** — `DbSchemas`, `DbSchemasModule`, `MigrationDefinition` (through db-postgresql)
+- **db-core** — `DbSchemas`, `DbSchemasModule`, `MigrationDefinition`, and the `PageCursor` / `PagedResult` keyset paging behind the query service (through db-postgresql)
 - **db-postgresql** — `PgSqlRepository`, `PgDbExceptionMapper`, `PgTableNames`, `Pool`
 - **job-cron**, **services** — the `@CronJob` and `@ServiceContract` annotations of the execution retention job; they bring no behavior unless `JobRetentionModule` is included
 - **db-flyway** — `FlywayMigrationRunner` applies the bundled migration; test-scope here, so the application supplies it

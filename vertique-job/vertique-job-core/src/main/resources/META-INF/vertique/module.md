@@ -8,7 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Status:** Stable
 > **Package:** `dev.vertique.job`
 > **Artifact:** `vertique-job-core`
-> **Depends on:** core, db-core, resilience, deploy
+> **Depends on:** core, resilience, deploy
 
 `vertique-job-core` defines the vocabulary every Vertique scheduling module shares: the job execution
 record and its state machine, the `JobContext` handler-side API for progress, structured logging,
@@ -375,20 +375,25 @@ Package `dev.vertique.job.query`. Read-only. Every failure, validation included,
 
 | Method | Returns | Bounds and cost |
 |---|---|---|
-| `list(filter, sort, page)` | `PagedResult<JobExecutionSummary>` | Forward keyset paging, 1–100 rows per page; no input, error message or propagation metadata |
+| `list(filter, sort, page)` | `Page<JobExecutionSummary>` | Forward keyset paging, 1–100 rows per page; no input, error message or propagation metadata |
 | `stats(filter)` | `JobExecutionStats` | Requires `createdFrom` and `createdBefore`, at most 24 hours apart. An aggregate over every matching row: the window limits the answer's meaning, not the rows scanned. Do not call it on every page load or metrics scrape |
 | `getScopeKey(id)` | `String` | Reads only the stored scope; the authorization lookup |
 | `getById(id)` | `JobExecutionDetail` | Progress counters, replay links and `cancelEligible` / `retryEligible`, which describe the row as read and promise nothing about a later command |
 | `diagnostics(id)` | `JobDiagnostics` | Error message and progress status, each cut at 4,096 code points with a truncation flag |
 | `payload(id)` | `JobInput` | Payload and parameters as JSON text. Over 1,048,576 UTF-8 bytes combined it fails with `JobPayloadTooLargeException`; nothing partial is returned |
-| `logs(id, levels, page)` | `PagedResult<JobLogItem>` | Newest first, each message cut at 8,192 code points |
-| `schedules(filter, page)` | `PagedResult<JobScheduleSummary>` | Recorded cron definitions by job id; all are in scope `default` |
+| `logs(id, levels, page)` | `Page<JobLogItem>` | Newest first, each message cut at 8,192 code points |
+| `schedules(filter, page)` | `Page<JobScheduleSummary>` | Recorded cron definitions by job id; all are in scope `default` |
 
 Error text, logs and input are application content and are **not redacted**.
 
-A cursor is only a position. Pass the same filter and sort on every page; the store rejects a cursor
-of the wrong shape but does not bind it to a filter, so a host that hands cursors to clients protects
-them itself.
+Pages use the store-neutral `PageRequest` and `Page` of `dev.vertique.core.pagination`: start with
+`PageRequest.first(limit)` and continue with `PageRequest.after(page.nextCursorToken(), limit)`. The
+request's limit is the page size and may change between pages. A page never carries a previous-page
+token.
+
+A cursor is only a position. Pass the same filter and sort on every page; the store rejects a
+malformed cursor, a backward one and one of the wrong shape with `ValidationException`, but does not
+bind a cursor to a filter, so a host that hands cursors to clients protects them itself.
 
 ### `JobOperations`
 
@@ -625,13 +630,10 @@ public interface AppComponent { ... }
 
 ## Dependencies
 
-- **core** — `ContextValue` and `@DispatchContextValue` (handler-parameter injection), `Result`
+- **core** — `PageRequest` and `Page` in the signatures of `JobExecutionQueryService`; `ContextValue` and `@DispatchContextValue` (handler-parameter injection), `Result`
   (dispatch outcomes), `DurableMetadata` (durable propagation context on `JobExecution` and the
   transition event), `OrderedExtension` (interceptor ordering), and `ConfigParser` /
   `JsonConfigPaths` (the `job.coordinator` parse boundary).
-- **db-core** — `PageCursor` and `PagedResult` in the signatures of `JobExecutionQueryService`. It is a
-  compile dependency, so it also brings the Vert.x SQL client API and db-core's other dependencies to
-  applications that use no database. It brings no database driver, pool or migration.
 - **resilience** — the `BackoffStrategy` contract used for retry delays.
 - **deploy** — `VerticleDeployment`, through which `JobCoordinatorModule` deploys the coordinator.
 - **jackson-databind** — `@JsonDeserialize`, which Lombok's `@Jacksonized` generates on the config builders.

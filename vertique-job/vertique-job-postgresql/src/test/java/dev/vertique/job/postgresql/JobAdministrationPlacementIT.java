@@ -9,11 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.core.context.DurableMetadata;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.core.util.UUIDV7;
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
-import dev.vertique.db.query.PageCursor;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.JobExecution;
@@ -197,7 +197,7 @@ class JobAdministrationPlacementIT {
     @DisplayName("the execution listing returns only mapped rows")
     void list() throws Exception {
         var page = call(() -> queries.list(
-                JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_DESC, PageCursor.first(20)));
+                JobExecutionFilter.builder().build(), JobExecutionSort.CREATED_AT_DESC, PageRequest.first(20)));
 
         assertEquals(
                 Set.of(DEAD, RUNNING, DUE),
@@ -263,7 +263,7 @@ class JobAdministrationPlacementIT {
     @Test
     @DisplayName("the log listing reads the mapped parent and its mapped log rows")
     void logs() throws Exception {
-        var page = call(() -> queries.logs(DEAD, Set.of(), PageCursor.first(20)));
+        var page = call(() -> queries.logs(DEAD, Set.of(), PageRequest.first(20)));
 
         assertEquals(
                 List.of("mapped log"),
@@ -274,7 +274,7 @@ class JobAdministrationPlacementIT {
     @Test
     @DisplayName("the schedule listing returns only mapped schedules")
     void schedules() throws Exception {
-        var page = call(() -> queries.schedules(JobScheduleFilter.builder().build(), PageCursor.first(20)));
+        var page = call(() -> queries.schedules(JobScheduleFilter.builder().build(), PageRequest.first(20)));
 
         assertEquals(
                 List.of("0 0 1 * * *"),
