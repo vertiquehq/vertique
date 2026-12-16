@@ -5,8 +5,10 @@ package dev.vertique.rest.core.pagination;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.vertique.core.pagination.Page;
 import jakarta.annotation.Nullable;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Generic cursor-paginated response wrapper for collection endpoints.
@@ -107,6 +109,24 @@ public record CursorPage<T>(
                 items,
                 nextRawCursor != null ? codec.encode(nextRawCursor) : null,
                 prevRawCursor != null ? codec.encode(prevRawCursor) : null);
+    }
+
+    /**
+     * Creates a {@code CursorPage} from a {@link Page}, encoding its cursor tokens through the given
+     * {@link CursorCodec}.
+     *
+     * <p>There is deliberately no overload without a codec.
+     *
+     * @param <T>   the element type
+     * @param page  the page, whose tokens are raw (not yet codec-encoded)
+     * @param codec the codec used to encode the tokens; required even when the page has none
+     * @return the response page, with the same items and the encoded tokens
+     * @throws NullPointerException if {@code page} or {@code codec} is {@code null}
+     */
+    public static <T> CursorPage<T> from(Page<T> page, CursorCodec codec) {
+        Objects.requireNonNull(page, "page");
+        Objects.requireNonNull(codec, "codec");
+        return of(page.items(), page.nextCursorToken(), page.previousCursorToken(), codec);
     }
 
     /**

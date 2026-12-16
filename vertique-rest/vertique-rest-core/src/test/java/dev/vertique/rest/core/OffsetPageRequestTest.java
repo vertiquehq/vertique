@@ -5,9 +5,12 @@ package dev.vertique.rest.core;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.pagination.OffsetRequest;
 import dev.vertique.rest.core.pagination.OffsetPageRequest;
 import java.util.List;
 import java.util.Map;
@@ -235,5 +238,54 @@ class OffsetPageRequestTest {
         Map<String, Object> values = Map.of("page", 1, "size", 10, "unknownField", "ignored");
 
         assertDoesNotThrow(() -> mapper.convertValue(values, OffsetPageRequest.class));
+    }
+
+    // --- toOffsetRequest ---
+
+    @Test
+    @DisplayName("toOffsetRequest uses page 0 and the default size when nothing is supplied")
+    void shouldConvertDefaults() {
+        assertEquals(new OffsetRequest(0, 20), new OffsetPageRequest(null, null, null).toOffsetRequest(20, 100));
+    }
+
+    @Test
+    @DisplayName("toOffsetRequest keeps a supplied page and an in-range size")
+    void shouldConvertSuppliedValues() {
+        assertEquals(new OffsetRequest(2, 15), new OffsetPageRequest(2, 15, null).toOffsetRequest(20, 100));
+    }
+
+    @Test
+    @DisplayName("toOffsetRequest clamps a negative page and a non-positive size")
+    void shouldClampLowValues() {
+        assertEquals(new OffsetRequest(0, 1), new OffsetPageRequest(-3, 0, null).toOffsetRequest(20, 100));
+        assertEquals(
+                new OffsetRequest(0, 1),
+                new OffsetPageRequest(Integer.MIN_VALUE, Integer.MIN_VALUE, null).toOffsetRequest(20, 100));
+    }
+
+    @Test
+    @DisplayName("toOffsetRequest caps the supplied size and the default size at the maximum")
+    void shouldCapAtMaximum() {
+        assertEquals(new OffsetRequest(0, 100), new OffsetPageRequest(0, 500, null).toOffsetRequest(20, 100));
+        assertEquals(new OffsetRequest(0, 10), new OffsetPageRequest(0, null, null).toOffsetRequest(20, 10));
+    }
+
+    @Test
+    @DisplayName("toOffsetRequest rejects a maximum size below 1")
+    void shouldRejectNonPositiveMaximum() {
+        OffsetPageRequest request = new OffsetPageRequest(0, 10, null);
+
+        assertThrows(ValidationException.class, () -> request.toOffsetRequest(20, 0));
+    }
+
+    @Test
+    @DisplayName("toOffsetRequest ignores sorting, which stays available from sortOrders()")
+    void shouldKeepSortingSeparate() {
+        OffsetPageRequest sorted = new OffsetPageRequest(1, 10, "name,desc");
+
+        assertEquals(new OffsetPageRequest(1, 10, null).toOffsetRequest(20, 100), sorted.toOffsetRequest(20, 100));
+        assertEquals(
+                List.of(new OffsetPageRequest.SortOrder("name", OffsetPageRequest.SortOrder.Direction.DESC)),
+                sorted.sortOrders());
     }
 }

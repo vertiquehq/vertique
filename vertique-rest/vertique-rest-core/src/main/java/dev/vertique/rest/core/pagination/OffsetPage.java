@@ -4,6 +4,7 @@
 package dev.vertique.rest.core.pagination;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.vertique.core.pagination.OffsetResult;
 import java.util.List;
 
 /**
@@ -78,7 +79,22 @@ public record OffsetPage<T>(
      * @return a fully populated {@code OffsetPage}
      */
     public static <T> OffsetPage<T> of(List<T> items, long totalItems, int page, int pageSize) {
-        int totalPages = pageSize > 0 ? (int) Math.ceil((double) totalItems / pageSize) : 0;
+        // Keep the final partial page even when the item count exceeds the precision of a double.
+        int totalPages =
+                pageSize > 0 ? Math.clamp(Math.ceilDiv(totalItems, pageSize), Integer.MIN_VALUE, Integer.MAX_VALUE) : 0;
         return new OffsetPage<>(items, totalItems, totalPages, page, pageSize, page == 0, page >= totalPages - 1);
+    }
+
+    /**
+     * Creates an {@code OffsetPage} from a backend-neutral {@link OffsetResult}. Equivalent to
+     * {@link #of(List, long, int, int)} with the result's items, total item count, page number and page size.
+     *
+     * @param <T>    the element type
+     * @param result the page returned by a backend
+     * @return a fully populated {@code OffsetPage}
+     * @throws NullPointerException if {@code result} is null
+     */
+    public static <T> OffsetPage<T> from(OffsetResult<T> result) {
+        return of(result.items(), result.totalItems(), result.page(), result.pageSize());
     }
 }

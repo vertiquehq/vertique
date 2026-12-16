@@ -7,13 +7,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import dev.vertique.core.pagination.OffsetRequest;
+import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.db.query.NullHandling;
 import dev.vertique.db.query.OffsetPagedQuery;
+import dev.vertique.db.query.OffsetPagedResult;
 import dev.vertique.db.query.OrderDirection;
 import dev.vertique.db.query.OrderKey;
 import dev.vertique.db.query.QueryClause;
+import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -309,6 +314,149 @@ class OffsetPagedQueryTest {
         void buildCountSql_withWhere() {
             var q = buildStubQuery("SELECT id FROM items WHERE status = $1");
             assertEquals("SELECT COUNT(*) FROM (SELECT id FROM items WHERE status = $1) _cnt", q.publicBuildCountSql());
+        }
+    }
+
+    // --- Backend-neutral requests ---
+
+    @Nested
+    @DisplayName("Backend-neutral requests")
+    class BackendNeutralRequests {
+
+        private final OffsetPagedResult<String> result = new OffsetPagedResult<>(List.of("a"), 46L, 3, 15);
+
+        @Test
+        @DisplayName("page(OffsetRequest) runs page(int, int) with the request's values")
+        void query_delegatesToPageAndSize() {
+            var q = recordingBuilder().build();
+
+            Future<OffsetResult<String>> future = q.page(new OffsetRequest(3, 15));
+
+            assertEquals(List.of(3, 15), q.calls);
+            assertSame(result, future.result());
+        }
+
+        @Test
+        @DisplayName("Builder.page(OffsetRequest) reaches the built query's page(int, int)")
+        void builder_delegatesToBuiltQuery() {
+            var b = recordingBuilder();
+
+            Future<OffsetResult<String>> future = b.page(new OffsetRequest(3, 15));
+
+            assertEquals(List.of(3, 15), b.calls);
+            assertSame(result, future.result());
+        }
+
+        @Test
+        @DisplayName("the request's page size overrides the configured default")
+        void requestSizeOverridesDefault() {
+            var b = recordingBuilder().pageSize(50);
+
+            b.page(new OffsetRequest(0, 5));
+
+            assertEquals(List.of(0, 5), b.calls);
+        }
+
+        @Test
+        @DisplayName("the request leaves the configured ordering in place")
+        void orderingStaysSeparate() {
+            var q = recordingBuilder()
+                    .orderBy(OrderKey.desc("created_at"), OrderKey.asc("id"))
+                    .build();
+
+            q.page(new OffsetRequest(1, 10));
+
+            assertEquals(List.of(OrderKey.desc("created_at"), OrderKey.asc("id")), q.orderKeys());
+        }
+
+        @Test
+        @DisplayName("a failure of page(int, int) is propagated unchanged")
+        void propagatesFailure() {
+            var b = recordingBuilder();
+            var failure = new IllegalStateException("boom");
+            b.outcome = Future.failedFuture(failure);
+
+            Future<OffsetResult<String>> future = b.page(new OffsetRequest(0, 5));
+
+            assertSame(failure, future.cause());
+        }
+
+        @Test
+        @DisplayName("a null request is rejected")
+        void rejectsNullRequest() {
+            var b = recordingBuilder();
+            assertThrows(NullPointerException.class, () -> b.page((OffsetRequest) null));
+        }
+
+        @Test
+        @DisplayName("the existing terminals keep returning OffsetPagedResult")
+        void existingTerminalsKeepTheirType() {
+            var b = recordingBuilder().pageSize(15);
+            var q = b.build();
+
+            Future<OffsetPagedResult<String>> builderDefault = b.page(3);
+            Future<OffsetPagedResult<String>> builderExplicit = b.page(3, 15);
+            Future<OffsetPagedResult<String>> queryDefault = q.page(3);
+            Future<OffsetPagedResult<String>> queryExplicit = q.page(3, 15);
+
+            assertSame(result, builderDefault.result());
+            assertSame(result, builderExplicit.result());
+            assertSame(result, queryDefault.result());
+            assertSame(result, queryExplicit.result());
+        }
+
+        private RecordingBuilder recordingBuilder() {
+            var b = new RecordingBuilder();
+            b.outcome = Future.succeededFuture(result);
+            return b.on(client)
+                    .sql("SELECT 1")
+                    .exceptionMapper(exceptionMapper)
+                    .mapping(row -> "x")
+                    .orderBy("id");
+        }
+    }
+
+    /** Query double that records the arguments of {@code page(int, int)} instead of executing SQL. */
+    static final class RecordingQuery extends OffsetPagedQuery<String> {
+
+        private final Future<OffsetPagedResult<String>> outcome;
+        private final List<Integer> calls;
+
+        RecordingQuery(RecordingBuilder b) {
+            super(b);
+            this.outcome = b.outcome;
+            this.calls = b.calls;
+        }
+
+        @Override
+        public Future<OffsetPagedResult<String>> page(int page, int pageSize) {
+            calls.clear();
+            calls.add(page);
+            calls.add(pageSize);
+            return outcome;
+        }
+
+        @Override
+        protected String buildDataSql(
+                String baseSql, List<OrderKey> orderKeys, long offset, int limit, QueryClause queryClause) {
+            return baseSql;
+        }
+    }
+
+    /** Builder of {@link RecordingQuery}. */
+    static final class RecordingBuilder extends OffsetPagedQuery.Builder<String, RecordingBuilder> {
+
+        private Future<OffsetPagedResult<String>> outcome;
+        private final List<Integer> calls = new ArrayList<>();
+
+        @Override
+        protected RecordingBuilder self() {
+            return this;
+        }
+
+        @Override
+        public RecordingQuery build() {
+            return new RecordingQuery(this);
         }
     }
 

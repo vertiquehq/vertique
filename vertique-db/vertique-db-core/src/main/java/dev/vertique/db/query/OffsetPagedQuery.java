@@ -3,6 +3,8 @@
 
 package dev.vertique.db.query;
 
+import dev.vertique.core.pagination.OffsetRequest;
+import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.db.DbExceptionMapper;
 import dev.vertique.db.RowMapper;
 import io.vertx.core.Future;
@@ -163,6 +165,20 @@ public abstract class OffsetPagedQuery<T> {
     }
 
     /**
+     * Executes the paginated query for a backend-neutral page request. The request's page number and page size are
+     * used as given, so the configured default page size does not apply. Runs the same count and data queries as
+     * {@link #page(int, int)}; the ordering is the one configured on the builder.
+     *
+     * @param request the page request
+     * @return a future with the page
+     * @throws NullPointerException if {@code request} is null
+     */
+    public Future<OffsetResult<T>> page(OffsetRequest request) {
+        Objects.requireNonNull(request, "request must not be null");
+        return page(request.page(), request.pageSize()).map(result -> result);
+    }
+
+    /**
      * Translates a failure through the configured exception mapper.
      *
      * @param t       the throwable to translate
@@ -225,8 +241,8 @@ public abstract class OffsetPagedQuery<T> {
      * Abstract builder for {@link OffsetPagedQuery} subclasses. Uses the self-type pattern so
      * subclass builders return the correct type from setter methods.
      *
-     * <p>The builder doubles as the executor — the terminal methods {@link #page(int)} and
-     * {@link #page(int, int)} build and execute the query in one step.
+     * <p>The builder doubles as the executor — the terminal methods {@link #page(int)},
+     * {@link #page(int, int)} and {@link #page(OffsetRequest)} build and execute the query in one step.
      *
      * @param <T> the domain type
      * @param <B> the concrete builder type (self-type)
@@ -264,6 +280,17 @@ public abstract class OffsetPagedQuery<T> {
          */
         public Future<OffsetPagedResult<T>> page(int page, int pageSize) {
             return build().page(page, pageSize);
+        }
+
+        /**
+         * Executes the paged query for a backend-neutral page request. See
+         * {@link OffsetPagedQuery#page(OffsetRequest)}.
+         *
+         * @param request the page request
+         * @return a future with the page
+         */
+        public Future<OffsetResult<T>> page(OffsetRequest request) {
+            return build().page(request);
         }
     }
 }

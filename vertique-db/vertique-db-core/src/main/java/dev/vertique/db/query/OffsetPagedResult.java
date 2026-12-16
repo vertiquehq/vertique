@@ -4,6 +4,7 @@
 package dev.vertique.db.query;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.vertique.core.pagination.OffsetResult;
 import java.util.List;
 
 /**
@@ -31,7 +32,7 @@ import java.util.List;
  * @see OffsetPagedQuery
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int pageSize) {
+public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int pageSize) implements OffsetResult<T> {
 
     /**
      * Compact constructor. Makes a defensive copy of the items list and normalises a {@code null}
@@ -61,13 +62,9 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
      *
      * @return the total number of pages
      */
+    @Override
     public int totalPages() {
-        if (totalItems == 0) {
-            return 0;
-        }
-        // Overflow-safe ceiling division: avoids (totalItems + pageSize - 1) which can wrap long
-        long pages = totalItems / pageSize + (totalItems % pageSize == 0 ? 0 : 1);
-        return (int) Math.min(pages, Integer.MAX_VALUE);
+        return OffsetResult.super.totalPages();
     }
 
     /**
@@ -75,8 +72,9 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
      *
      * @return true when page is 0
      */
+    @Override
     public boolean first() {
-        return page == 0;
+        return OffsetResult.super.first();
     }
 
     /**
@@ -84,9 +82,9 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
      *
      * @return true when page &gt;= totalPages - 1, or when totalItems is 0
      */
+    @Override
     public boolean last() {
-        int tp = totalPages();
-        return tp == 0 || page >= tp - 1;
+        return OffsetResult.super.last();
     }
 
     // --- Convenience methods ---
@@ -96,8 +94,9 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
      *
      * @return the item count
      */
+    @Override
     public int size() {
-        return items.size();
+        return OffsetResult.super.size();
     }
 
     /**
@@ -105,8 +104,9 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
      *
      * @return true if the items list is empty
      */
+    @Override
     public boolean isEmpty() {
-        return items.isEmpty();
+        return OffsetResult.super.isEmpty();
     }
 
     // --- Factory methods ---

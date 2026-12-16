@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.db.query.OffsetPagedResult;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +24,30 @@ import org.junit.jupiter.api.Test;
  * copying behaviour.
  */
 class OffsetPagedResultTest {
+
+    // --- Backend-neutral view ---
+
+    @Test
+    @DisplayName("is usable as a backend-neutral OffsetResult with the same values")
+    void implementsOffsetResult() {
+        OffsetResult<String> result = new OffsetPagedResult<>(List.of("a", "b"), 25L, 2, 10);
+        OffsetResult<String> expected = OffsetResult.of(List.of("a", "b"), 25L, 2, 10);
+
+        assertEquals(expected.items(), result.items());
+        assertEquals(expected.totalItems(), result.totalItems());
+        assertEquals(expected.totalPages(), result.totalPages());
+        assertEquals(expected.first(), result.first());
+        assertEquals(expected.last(), result.last());
+        assertEquals(expected.size(), result.size());
+        assertEquals(expected.isEmpty(), result.isEmpty());
+    }
+
+    @Test
+    @DisplayName("saturates totalPages at Integer.MAX_VALUE")
+    void totalPages_saturates() {
+        var result = new OffsetPagedResult<>(List.of("a"), Long.MAX_VALUE, 0, 1);
+        assertEquals(Integer.MAX_VALUE, result.totalPages());
+    }
 
     // --- totalPages ---
 
