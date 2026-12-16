@@ -15,6 +15,11 @@ SPDX-License-Identifier: EUPL-1.2
 
 PostgreSQL implementation of the `JobRepository` SPI defined in `job-core`. Persists job execution state, logs, cron schedule definitions, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
 
+It also provides three opt-in capabilities, each with its own Dagger module: [operator queries and
+commands](#operator-queries-and-commands), a [queue probe](#queue-probe) for monitoring, and the
+[cron control store](#cron-control-store) behind cron administration. None is bound by
+`JobPostgresqlModule`.
+
 ---
 
 ## Key Classes
@@ -80,6 +85,8 @@ Package-private decorator that wraps the raw `PgJobRepository` and fires registe
 
 All `JobRepository` methods except `completeExecution`, `failAndScheduleRetry`, `abandonAndScheduleRetry`, `completeClaimedExecution`, and `abandonClaimedAndScheduleRetry` delegate verbatim to the inner repository. Those five delegate (the two claim-fenced ones to the inner repository's fenced implementation, carrying the claim owner and attempt), then — when the returned `Optional` is present — build a curated `JobExecutionStateTransitionEvent` from the persisted `JobExecution` snapshot (the `FAILED`/`ABANDONED` mark snapshot for the retry ops) and call `onStateTransition` on each listener in sequence. Listener exceptions are isolated: a `RuntimeException` thrown by one listener is caught, logged as a warning, and does not prevent subsequent listeners from running or cause the future to fail.
 
+An operator cancellation through `JobOperations` does not pass through this decorator; it notifies the same listeners itself after its commit (see [Operator queries and commands](#operator-queries-and-commands)).
+
 Instances are constructed exclusively by `JobPostgresqlModule`; no application code constructs or injects this class directly.
 
 ### `@RawJobRepository`
@@ -111,6 +118,88 @@ Metadata-only Dagger module that contributes one `MigrationDefinition` (from `de
 
 ---
 
+## Administration and monitoring
+
+The contracts, their failures and what a host must authorize are documented in
+`dev.vertique:vertique-job-core`. This section covers wiring and what the PostgreSQL implementations
+add. All of them use the `job` schema placement and need the job migrations through `V005`.
+
+### Operator queries and commands
+
+`JobOperationsPostgresqlModule` binds `JobExecutionQueryService` and `JobOperations` as singletons and
+declares the `Set<JobRetryTarget>` multibinding, empty until the application contributes to it. It
+includes `JobModule` and `JobMigrationsModule` but **not** `JobPostgresqlModule`: an application that
+also runs workers includes both. It needs a `Pool`, a `PgDbExceptionMapper` and `Vertx` (for the stop
+signal), and starts no worker, timer or pool.
+
+```java
+@Module
+interface JobAdminModule {
+    @Provides
+    @IntoSet
+    static JobRetryTarget mailRetries() {
+        return new JobRetryTarget("job.delayed.mail", "mail");
+    }
+}
+
+@Component(modules = {
+    VertxModule.class, DbPostgresqlModule.class, DbFlywayModule.class,
+    JobPostgresqlModule.class, JobOperationsPostgresqlModule.class, JobAdminModule.class, ...
+})
+public interface AppComponent { ... }
+```
+
+- **Cost.** A page is one statement (logs add a parent check in the same read-only snapshot). Indexes
+  cover creation-ordered listings, within one scope or across all, and an execution's logs; other
+  sorts and filter combinations can scan and sort. `stats` is one aggregate under a
+  transaction-local `statement_timeout` of at most 2 s (a shorter configured limit is kept), after
+  which it fails as `JobStoreUnavailableException`; narrow the window before trying again. The
+  timeout does not bound the wait for a pooled connection.
+- **Commands** are one `READ COMMITTED` transaction each, serialized with workers, coordinators and
+  retention by a row lock on the execution. A cancel that wins makes a later handler reply a no-op.
+- **Retry admission fails closed.** Beyond the opted-in target, the stored durable context must be
+  absent or contain nothing but the `correlation`, `localization` and `scope` namespaces, with `scope`
+  naming the row's own scope, in at most 262,144 bytes. A context with any other namespace, such as a
+  captured caller identity, or a malformed one, is refused with `RETRY_UNAVAILABLE`. Input and context
+  are copied inside the database.
+- **Events.** A cancel that changed the row notifies the registered
+  `JobExecutionStateTransitionListener`s after its commit. A retry emits no event for either row; the
+  successor's later transitions are reported as usual.
+
+### Queue probe
+
+`JobQueueProbePostgresqlModule` binds `JobQueueProbe`. It needs a `Pool` and a `PgDbExceptionMapper` and
+contributes no migration. Each sample is one aggregate in a read-only transaction with a
+`statement_timeout` of at most 1 s (a shorter configured limit is kept). Its cost grows with the due
+backlog it counts and it has no dedicated index, so check the plan and the load on your data before
+sampling on a short interval, and sample from one instance where possible.
+
+### Cron control store
+
+`CronControlPostgresqlModule` binds the store that `vertique-job-cron` uses to administer selected cron
+jobs. It includes `JobPostgresqlModule` and is only useful together with `CronPersistenceModule` and
+`CronAdministrationModule`; job selection and operation are documented in
+`dev.vertique:vertique-job-cron`. It takes its pool, schema placement and node identity from the
+worker's `PgJobRepository`, so scheduler startup fails if managed jobs would be admitted through a
+different repository.
+
+The store keeps one `job_cron_controls` row per managed job and takes a short row lock on it for every
+pause, resume, nominal fire and manual run of that job, each under a 2 s deadline. Unmanaged jobs never
+touch the table.
+
+### Rolling out
+
+1. Apply `V005` (see the locking note under [Database Schema](#database-schema)).
+2. Add the query module and expose reads; contribute retry targets last, one handler at a time.
+3. For cron administration, deploy the control store and the same job selection to **every** scheduler
+   that runs a selected job before allowing any pause. A scheduler without them keeps firing a paused
+   job.
+4. To withdraw a surface, stop exposing its commands first. Committed cancellations and retry
+   successors remain. Removing the cron control store or a selection resumes a paused job; keep the
+   rows and drain or stop the schedulers first.
+
+---
+
 ## Database Schema
 
 Flyway migration:
@@ -120,7 +209,26 @@ Flyway migration:
 
 - `V003__add_job_execution_scope.sql` — adds `job_executions.scope_key VARCHAR(255) NOT NULL DEFAULT 'default'`, so every existing row reads `default`. The default is a constant, so PostgreSQL 11 and later add the column without rewriting the table. The script sets `lock_timeout` to 30 s, which bounds only the wait for the table lock. No index and no check constraint are added.
 - `V004__add_job_execution_idempotency_key.sql` — adds the nullable `job_executions.idempotency_key VARCHAR(255)`, so every existing row reads `NULL`, and the partial unique index `idx_job_executions_idempotency_key` on `(handler, scope_key, idempotency_key)` that holds for every execution whose key is not `NULL` and whose state is not `SUCCEEDED`, `CANCELLED` or `DEAD_LETTER`. The column is added without a default, so no row is rewritten. The plain `CREATE UNIQUE INDEX` blocks every write to `job_executions` (enqueue, claim, completion) while it builds, so on a very large installation add the column and build the index ahead of the upgrade with `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS` and the same name and definition. The script sets `lock_timeout` to 30 s, which bounds only the wait for the lock, not the build, and it drops an index of that name that a cancelled concurrent build left invalid before it creates one. The script can be rerun after a failure
-- `V005__drop_job_schedules_max_attempts.sql` — drops `job_schedules.max_attempts`, the attempt limit of a cron schedule that nothing reads: cron never retries, and an execution records its own limit in `job_executions.max_attempts`, which is unchanged. The drop is catalog-only and rewrites no row. The script sets `lock_timeout` to 30 s, which bounds only the wait for the lock, and can be rerun after a failure. During a rolling upgrade a node still on the earlier version reads and writes the dropped column at startup, when it persists its schedules and when its misfire recovery looks up the schedule of each single-instance job; both fail after the migration and are logged and ignored, so that node skips its misfire catch-up until it is upgraded.
+- `V005__drop_job_schedules_max_attempts.sql` — prepares the schema for administration and drops an unused column. In one transaction it:
+  - adds the nullable `job_executions.retry_of_execution_id` and `retry_execution_id` (no backfill, no foreign keys);
+  - creates `idx_job_executions_scope_created`, `idx_job_executions_created` and `idx_job_logs_execution_id`;
+  - creates the `job_cron_controls` table;
+  - drops `job_schedules.max_attempts`, which nothing reads: cron never retries, and an execution records its own limit in `job_executions.max_attempts`, which is unchanged.
+
+  Every application that applies the migration gets all of it, whether or not it uses the administration modules.
+
+  **Plan for the index builds.** The column changes rewrite no row, but the script takes all its locks before the first index build and holds them until it commits: `job_executions` and `job_schedules` against reads and writes, `job_logs` against writes. Without prebuilt indexes, enqueue, claim, completion, logging and schedule access therefore stop for as long as the builds take. On a large installation build all three ahead of the upgrade, outside a transaction, one at a time, in the job schema:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_executions_scope_created
+      ON job_executions (scope_key, created_at DESC, id DESC);
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_executions_created
+      ON job_executions (created_at DESC, id DESC);
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_logs_execution_id
+      ON job_logs (execution_id, id DESC);
+  ```
+
+  The script sets `lock_timeout` to 30 s, which bounds only the wait for each lock and not a build, drops an index of those names that a cancelled concurrent build left invalid, and can be rerun after a failure. During a rolling upgrade a node still on the earlier version reads and writes the dropped column at startup, when it persists its schedules and when its misfire recovery looks up the schedule of each single-instance job; both fail after the migration and are logged and ignored, so that node skips its misfire catch-up until it is upgraded.
 
 **The `V1` schema is frozen.** `vertique-job-postgresql` is Stable, so every later schema change ships
 as a new `V2+` migration file; `V1` is not edited for a schema change. A database that applied an earlier `V1`
@@ -143,7 +251,7 @@ comment-only edit that changed the checksum (see [Upgrade notes](#upgrade-notes)
 | `attempt` | `INTEGER` | Zero-based attempt counter (default: 0) |
 | `max_attempts` | `INTEGER` | Maximum allowed attempts (default: 5) |
 | `priority` | `INTEGER` | Higher values claimed first (default: 0) |
-| `scheduled_at` | `TIMESTAMPTZ` | When this execution is eligible for claiming |
+| `scheduled_at` | `TIMESTAMPTZ` | When this execution is eligible for claiming, or a cron fire's nominal tick; `NULL` for a manually triggered cron run |
 | `started_at` | `TIMESTAMPTZ` | When processing began |
 | `completed_at` | `TIMESTAMPTZ` | When processing finished |
 | `locked_by` | `VARCHAR(255)` | Node identity of the worker; null when not PROCESSING |
@@ -151,6 +259,8 @@ comment-only edit that changed the checksum (see [Upgrade notes](#upgrade-notes)
 | `error_type` | `VARCHAR(500)` | Exception class name on failure |
 | `scope_key` | `VARCHAR(255)` | Scope label chosen at enqueue (default: `'default'`); not read by claim, retry, retention or cron de-duplication |
 | `idempotency_key` | `VARCHAR(255)` | Optional key chosen at enqueue (`NULL` when none); unique per handler and scope while the execution is unfinished (see the index below) |
+| `retry_of_execution_id` | `UUID` | The execution an operator retry created this one from; `NULL` otherwise. Not a foreign key |
+| `retry_execution_id` | `UUID` | The execution an operator retry created from this one; `NULL` otherwise. Not a foreign key |
 | `metadata` | `JSONB` | Durable context `DurableMetadata` document persisted as a `{"context": {namespace: {...}}}` carrier; written at enqueue time by `DelayedJobService`; read at dispatch time by `DelayedJobPoller` |
 | `created_at` | `TIMESTAMPTZ` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ` | Last update time (also serves as heartbeat timestamp) |
@@ -163,6 +273,8 @@ comment-only edit that changed the checksum (see [Upgrade notes](#upgrade-notes)
 | `idx_job_executions_heartbeat` | `updated_at` | `WHERE state = 'PROCESSING'` | Serves `findStale(heartbeatTimeout)`, which no framework component calls. The coordinator recovers a dead node's executions through the heartbeat table (`job_server_heartbeats`), not this index |
 | `idx_job_executions_state` | `state, created_at DESC` | — | Dashboard queries by state |
 | `idx_job_executions_job_id` | `job_id, created_at DESC` | — | Dashboard queries by job |
+| `idx_job_executions_scope_created` | `scope_key, created_at DESC, id DESC` | — | Operator listings of one scope by creation time |
+| `idx_job_executions_created` | `created_at DESC, id DESC` | — | Operator listings across scopes by creation time |
 | `idx_job_executions_idempotency_key` | `handler, scope_key, idempotency_key` (UNIQUE) | `WHERE idempotency_key IS NOT NULL AND state NOT IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')` | Delayed-job idempotency key: at most one unfinished execution per handler, scope and key; `FAILED` and `ABANDONED` stay unfinished because a retry can still re-enqueue them |
 | `idx_job_executions_cron_dedup` | `job_id, scheduled_at` (UNIQUE) | `WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED')` | SINGLE_INSTANCE leader election — only one node wins the INSERT race |
 | `idx_job_executions_retention` | `COALESCE(completed_at, updated_at)` | `WHERE state IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER', 'FAILED', 'ABANDONED')` | Execution retention scan: finished executions in age order (see [Execution retention](#execution-retention)) |
@@ -187,7 +299,22 @@ the tick cannot swallow the entries appended behind it.
 | `message` | `TEXT` | Log message |
 | `logged_at` | `TIMESTAMPTZ` | When the entry was logged |
 
-Index: `idx_job_logs_execution` on `(execution_id, logged_at)`.
+Indexes: `idx_job_logs_execution` on `(execution_id, logged_at)` and `idx_job_logs_execution_id` on
+`(execution_id, id DESC)`, which serves newest-first log pages.
+
+### `job_cron_controls`
+
+Pause state of the cron jobs selected for administration, written only by the cron control store. It
+references neither `job_schedules` nor `job_executions`, so a row outlives both. Retention does not
+delete it.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `job_id` | `VARCHAR(255) PK` | Cron job identifier |
+| `paused` | `BOOLEAN` | Whether new admissions are stopped |
+| `revision` | `BIGINT` | Advances with every pause, resume and admitted manual run |
+| `resumed_at` | `TIMESTAMPTZ` | Ticks at or before this instant are not fired; `NULL` if never resumed |
+| `request_id`, `expected_revision`, `admitted_revision`, `execution_id` | `UUID`, `BIGINT`, `BIGINT`, `UUID` | Receipt of the latest admitted manual run; all four set or all `NULL` |
 
 ### `job_schedules`
 
@@ -292,6 +419,7 @@ connection default match it, or the repository will look in a schema the migrati
 
 ## Upgrade notes
 
+- **`V005` changed before its first release.** A database migrated by a development build that carried an earlier `V005` fails Flyway validation and lacks the replay columns, the three indexes and `job_cron_controls`. `repair` alone is not enough, because it realigns the checksum without running the new statements: recreate such a database, or run the current script's statements against it and then repair. A database that upgrades from a release is unaffected.
 - **The `V1` script comments changed, so its checksum changed.** `V1__create_job_tables.sql` creates the same objects as before; only comments were reworded. Flyway checksums the file text, so a database that applied the earlier `V1` fails validation with a checksum mismatch: `MIGRATE` mode stops at startup while `validateOnMigrate` is `true` (the default), and `VALIDATE` mode reports the mismatch. The framework has no repair setting of its own. Run Flyway's `repair` once, before the first node of this version starts, against every history that holds the script, with the same `locations`, schemas and history table the application uses: `flyway_schema_history_job` in the schema of the `job` instance in the named layout, or `flyway_schema_history` in the single layout. `repair` realigns the recorded checksum with the shipped file and applies no migration. A new database is unaffected.
 
 ---
@@ -352,7 +480,8 @@ longer. The `job_logs` rows go with their execution.
 restart recovers missed fires only after the schedule's `last_fired_at`. A cron execution is therefore also kept
 while its fire time is after the schedule's `last_fired_at`, so deleting a row never lets a fire time that a
 recovery can still reach run twice. A cron execution whose schedule never recorded a fire is kept. To make that
-bound hold, `last_fired_at` only moves forward: a fire that completes late does not set it back.
+bound hold, `last_fired_at` only moves forward: a fire that completes late does not set it back. A manually triggered
+run has no fire time, is not held back by this rule, and ages out like any other finished cron execution.
 
 **Batching.** One run deletes batch after batch until a batch comes back short, up to 100 batches (100 000
 executions at the default batch size). A batch limits executions, not logs: the logs of each deleted execution go

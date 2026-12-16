@@ -183,7 +183,7 @@ One behavior worth knowing: a job whose handler or repository fails on every fir
 |--------|-------------|
 | `register(CronJobDefinition)` | Registers a job definition |
 | `start()` | Schedules first timers for all registered jobs; runs misfire recovery |
-| `stop()` | Cancels all timers, unregisters reply consumers, and takes a bounded cutoff drain of every in-flight execution's buffered job logs |
+| `stop()` | Cancels timers, unregisters reply consumers and takes a bounded cutoff drain of in-flight job logs. Across managed and unmanaged jobs, a timer, recovery read, election or save that finishes after stop cannot dispatch through a later start. A write already in progress may still commit. |
 
 ### `CronJobRegistrar`
 
@@ -235,6 +235,66 @@ Immutable record describing a registered job:
 | `misfirePolicy` | `MisfirePolicy` | Misfire handling policy |
 
 ---
+
+### Cron administration (`dev.vertique.job.cron.admin`)
+
+Pause, resume and manually run selected cron jobs from application code. Nothing is exposed unless the application
+[includes the administration module](#cronadministrationmodule-opt-in-postgresql) and selects jobs.
+
+| Method on `CronAdministration` | Result | Effect |
+|---|---|---|
+| `get(jobId)` | `Future<CronControl>` | Reads `paused`, `revision`, `resumedAt` and `triggerEnabled` |
+| `pause(jobId, expectedRevision)` | `Future<CronChange>` | Stops new timer, misfire and manual admissions on every node |
+| `resume(jobId, expectedRevision)` | `Future<CronChange>` | Admits ticks strictly after the recorded `resumedAt` |
+| `trigger(jobId, expectedRevision, requestId)` | `Future<CronTriggerReceipt>` | Admits and dispatches one tracked run on this node |
+
+**Outcomes.** Failures are reported through the returned future. The three `CronControl*Exception` types are in
+`dev.vertique.job.cron.exception`:
+
+| Failure | Meaning |
+|---|---|
+| `ValidationException` | Malformed job id, negative revision or missing `requestId` |
+| `CronControlNotFoundException` | The job is not selected for administration |
+| `CronControlConflictException` with `reason()` `STALE` | `expectedRevision` is not the current revision. Read again and decide again |
+| ... `PAUSED` | A fresh manual run was requested for a paused job |
+| ... `DISABLED` | The job is selected without trigger permission |
+| ... `BUSY` | This node is already running the job or has no free concurrency slot. Manual runs never queue |
+| `CronControlUnavailableException` | The scheduler is not running, the target cannot be resolved, or the store failed, or the admission did not complete within 2 seconds (for a manual run this includes target resolution) |
+
+**Revisions.** Each applied pause, resume or manual admission advances the revision by one. Asking for the state a
+job already has, at the current revision, succeeds with `changed = false` and does not advance it.
+
+**What pause does not do.** Executions admitted before the pause keep running; pause does not cancel or interrupt
+them. Ticks that fall into the paused period are not caught up after `resume`, whatever the misfire policy.
+
+**Manual runs.** A manual run is a `CRON` execution with no `scheduledAt`, the job's configured target, payload and
+parameters, and one attempt. It does not occupy a nominal tick and does not move the schedule's fire times.
+`JobDispatchContext.scheduledAt()` of the run is the database time of its admission.
+
+**Idempotency.** The store keeps the receipt of the latest manual admission of each job. Repeating a `trigger` with
+the same `jobId`, `expectedRevision` and `requestId` returns that receipt with `created = false` and dispatches
+nothing, also while the job is paused or busy and after the execution record has been purged. The next manual
+admission of the job replaces the receipt, after which the older request is `STALE`. A receipt proves admission,
+not that the handler ran or succeeded.
+
+**Unconfirmed admission.** A run is dispatched only after its admission is known to have committed, within the
+deadline, while the scheduler is still running. If the commit answer is lost or late, `trigger` fails as unavailable
+and nothing is dispatched, although the admission may have committed and left a `PROCESSING` execution behind. The
+scheduler logs the job id and candidate execution id at `ERROR`. To recover:
+
+1. Reconcile the identical request (`jobId`, `expectedRevision`, `requestId`) against the job's row in
+   `job_cron_controls`, the logged execution in `job_executions`, and operational evidence: scheduler logs, dispatcher
+   telemetry and the handler's own side effects.
+2. Missing evidence does not prove that nothing was admitted. A later manual admission supersedes the receipt, a purge
+   removes the execution record, and a commit can still be in flight. Repeating the identical request is safe: it
+   returns a retained receipt, is `STALE` once the revision has moved on, or competes as the same admission if the
+   revision is unchanged. A `STALE` answer is not evidence that the request never ran.
+3. Before requesting a new run at the current revision, establish that the work is still needed and that the earlier
+   run had no unaccounted side effects, and resolve any orphaned execution through the application's normal procedure
+   for stuck executions.
+
+**Authorization.** The API takes no principal and performs no access check. Code that exposes it (a REST resource,
+a console) authorizes the caller first.
 
 ## Configuration
 
@@ -356,6 +416,41 @@ public interface AppComponent {
 }
 ```
 
+### `CronAdministrationModule` (opt-in, PostgreSQL)
+
+Include it with `CronPersistenceModule` and `CronControlPostgresqlModule` (from `vertique-job-postgresql`), and select
+jobs by id:
+
+```java
+@Module(includes = {
+    CronPersistenceModule.class,
+    CronAdministrationModule.class,
+    CronControlPostgresqlModule.class
+})
+abstract class JobsModule {
+    @Provides
+    @IntoSet
+    static ManagedCronJob invoiceReminders() {
+        return new ManagedCronJob("invoice-reminders", true); // second argument: allow manual runs
+    }
+}
+```
+
+- **Binds** `CronAdministration` and enables the administration gate on the application's `CronScheduler`, whether or
+  not anything injects `CronAdministration`.
+- **Schema.** Needs the `job_cron_controls` table of the `job` migration instance. Rows for selected jobs are created
+  at startup, active at revision 0; existing rows are left as they are.
+- **Startup fails**, with no timers armed, if a selection names no registered and enabled job, names an
+  `EVERY_INSTANCE` or untracked job, repeats a job id, or has no control store sharing the scheduler's job repository
+  and node identity. `CronModule` (in-memory) cannot host selected jobs.
+- **Unselected jobs** are unaffected. A selected job's timer and misfire admissions read its control row in the same
+  transaction as the tick election, so they do not run while the control store is unavailable.
+- **Rollout.** Only nodes that select a job honor its pause. Deploy the selection to every node that schedules the
+  job before relying on `pause`; a node on an older release, or without the selection, keeps firing.
+- **Rollback.** Removing the selection, the module or downgrading makes a paused job fire again, including misfire
+  recovery of ticks from the paused period. Disable such jobs through `@CronJob` configuration first.
+- **Do not delete control rows.** A missing row stops the job's admissions until the next startup recreates it active.
+
 ### Auto-deployment
 
 Both `CronModule` and `CronPersistenceModule` transitively include `CronBaseModule`, which contributes a `VerticleDeployment` named `cron-scheduler` at `LifecyclePhase.SERVICES`, priority 100. The deployment is handled by a package-private `CronLifecycleVerticle` that runs `CronJobRegistrar.scan()` then `CronScheduler.start()` on verticle start, and `CronScheduler.stop()` on stop.
@@ -384,7 +479,8 @@ static JobInterceptor metricsInterceptor(MetricsService metrics) {
 ### Framework seams
 
 `CronConcurrencyManager`, `CronJobDispatcher`, `CronMisfireRecovery`, `CronLifecycleVerticle`,
-`CronPersistenceMarker`, and `CronBaseModule` are framework seams. Their Javadoc marks them
+`CronPersistenceMarker`, `CronBaseModule`, `CronManagement`, and `CronScheduler.enableAdministration(...)` are
+framework seams, as is the `dev.vertique.job.control` port behind cron administration. Their Javadoc marks them
 INTERNAL. Applications include `CronModule` or `CronPersistenceModule` and use the declaration and
 configuration surfaces above; they never construct these collaborators.
 

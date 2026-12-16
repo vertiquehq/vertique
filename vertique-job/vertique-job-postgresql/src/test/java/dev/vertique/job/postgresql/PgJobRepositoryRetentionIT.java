@@ -179,6 +179,28 @@ public class PgJobRepositoryRetentionIT {
     }
 
     @Test
+    @DisplayName("deletes an expired manual cron execution while keeping a nominal one of a never-fired schedule")
+    void deletesManualCronExecutionOfNeverFiredSchedule(VertxTestContext ctx) {
+        OffsetDateTime finished = ago(Duration.ofDays(10));
+        pool.query("INSERT INTO job_schedules(job_id, cron_expression) VALUES ('never-fired', '0 0 3 * * *')")
+                .execute()
+                .compose(v -> seed("never-fired", "CRON", JobState.SUCCEEDED, null, finished, finished))
+                .compose(manual -> seed("never-fired", "CRON", JobState.SUCCEEDED, finished, finished, finished)
+                        .compose(nominal -> repository
+                                .purgeTerminalExecutions(RETENTION, 100)
+                                .compose(deleted -> remaining().map(left -> {
+                                    ctx.verify(() -> {
+                                        assertEquals(1, deleted);
+                                        assertFalse(left.contains(manual), "a manual run occupies no tick");
+                                        assertTrue(left.contains(nominal), "a nominal tick could still be recovered");
+                                    });
+                                    return null;
+                                }))))
+                .onSuccess(v -> ctx.completeNow())
+                .onFailure(ctx::failNow);
+    }
+
+    @Test
     @DisplayName("keeps a terminal execution that finished within the retention")
     void keepsRecentTerminalExecutions(VertxTestContext ctx) {
         seedDelayed(JobState.SUCCEEDED, Duration.ofDays(6))

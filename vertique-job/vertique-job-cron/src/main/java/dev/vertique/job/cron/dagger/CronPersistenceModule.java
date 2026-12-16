@@ -13,6 +13,7 @@ import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobNodeId;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.cron.CronJobRegistrar;
+import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.cron.config.CronConfig;
 import dev.vertique.job.dagger.JobCoordinatorModule;
@@ -22,6 +23,7 @@ import dev.vertique.services.ServiceTargetResolver;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -89,6 +91,7 @@ public abstract class CronPersistenceModule {
      * @param config                the coordinator configuration supplying timeout and flush interval
      * @param nodeId                this node's job-scheduling identity, stamped as {@code locked_by}
      *                              on tracked executions so the coordinator can recover them
+     * @param management            cron administration settings, if included
      * @return the singleton cron scheduler
      */
     @Provides
@@ -101,8 +104,9 @@ public abstract class CronPersistenceModule {
             EventBusClient eventBusClient,
             JobCoordinatorConfig config,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
-            @JobNodeId String nodeId) {
-        return new CronScheduler(
+            @JobNodeId String nodeId,
+            Optional<CronManagement> management) {
+        CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
                 repository,
@@ -113,6 +117,8 @@ public abstract class CronPersistenceModule {
                 config.progressFlushIntervalMs(),
                 envelopeBuilder,
                 nodeId);
+        management.ifPresent(scheduler::enableAdministration);
+        return scheduler;
     }
 
     /**

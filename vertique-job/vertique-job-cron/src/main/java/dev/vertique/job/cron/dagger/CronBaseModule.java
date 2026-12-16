@@ -3,12 +3,14 @@
 
 package dev.vertique.job.cron.dagger;
 
+import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.IntoSet;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.deploy.VerticleDeployment;
 import dev.vertique.job.cron.CronJobRegistrar;
+import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.dagger.JobModule;
 
@@ -37,6 +39,16 @@ import dev.vertique.job.dagger.JobModule;
  */
 @Module(includes = JobModule.class)
 public abstract class CronBaseModule {
+
+    /**
+     * Declares the administration settings as optional: absent unless {@link CronAdministrationModule} is included.
+     * The scheduler providers read it, so selected jobs are gated whether or not anything injects
+     * {@link dev.vertique.job.cron.admin.CronAdministration}.
+     *
+     * @return the optional settings
+     */
+    @BindsOptionalOf
+    abstract CronManagement cronManagement();
 
     /**
      * Contributes the cron lifecycle deployment so that including any cron module is sufficient

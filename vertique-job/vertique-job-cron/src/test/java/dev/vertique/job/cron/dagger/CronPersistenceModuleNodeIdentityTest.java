@@ -67,7 +67,8 @@ class CronPersistenceModuleNodeIdentityTest {
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 JobCoordinatorConfig.builder().build(),
                 DispatchEnvelopeBuilder.forTesting(),
-                "node-a-1234abcd");
+                "node-a-1234abcd",
+                Optional.empty());
         try {
             scheduler.register(new CronJobDefinition(
                     "node-identity-job",

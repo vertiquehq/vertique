@@ -8,14 +8,16 @@ SPDX-License-Identifier: EUPL-1.2
 > **Status:** Stable
 > **Package:** `dev.vertique.job`
 > **Artifact:** `vertique-job-core`
-> **Depends on:** core, resilience, deploy
+> **Depends on:** core, db-core, resilience, deploy
 
 `vertique-job-core` defines the vocabulary every Vertique scheduling module shares: the job execution
 record and its state machine, the `JobContext` handler-side API for progress, structured logging,
 step deduplication and the cancellation flag, the `JobRepository` persistence SPI, and the two
 observation SPIs. It also ships `JobCompletionHandler`, which turns a handler reply into a persisted
 outcome, and `JobCoordinator`, which runs node heartbeats, dead-node detection, orphan recovery and
-cancellation across a cluster.
+cancellation across a cluster. Separate from the worker SPI, it declares the contracts for operator
+queries, operator commands and queue monitoring
+(see [Administration and monitoring](#administration-and-monitoring)).
 
 This module schedules nothing by itself — it owns no trigger and no queue. Install
 `dev.vertique:vertique-job-cron` for recurring work or `dev.vertique:vertique-job-delayed` for
@@ -82,7 +84,9 @@ report `default`.
 
 There is no `SCHEDULED` state. Future-dated work is `ENQUEUED` with a future `scheduledAt`, and claim
 queries filter by `scheduled_at <= NOW()`, so a job becomes claimable exactly when its time arrives
-without a transition timer.
+without a transition timer. `scheduledAt` can be `null`: a manually triggered run of a cron job
+occupies no nominal tick, so its execution row and its transition events carry none (its dispatch
+context reports the admission time).
 
 | State | Meaning | Allowed next states |
 |---|---|---|
@@ -90,7 +94,7 @@ without a transition timer.
 | `PROCESSING` | Claimed and running | `SUCCEEDED`, `FAILED`, `CANCELLED`, `ABANDONED`, `DEAD_LETTER` |
 | `SUCCEEDED` | Completed successfully | *(terminal)* |
 | `FAILED` | Attempt failed; may retry | `ENQUEUED`, `DEAD_LETTER` |
-| `CANCELLED` | Cancelled through the coordinator | *(terminal)* |
+| `CANCELLED` | Cancelled through the coordinator or an operator command | *(terminal)* |
 | `ABANDONED` | Interrupted — timeout or dead-node reclaim | `ENQUEUED`, `DEAD_LETTER`, `SUCCEEDED`, `FAILED` |
 | `DEAD_LETTER` | Attempts exhausted; parked | *(terminal)* |
 
@@ -342,6 +346,97 @@ framework implementations behind the contracts above, and their Javadoc marks th
 are outside this module's compatibility promise: an application receives a `JobContext` (and its
 `JobLogger` and `ProgressReporter`) from the framework and never constructs one.
 
+The package `dev.vertique.job.control` (`CronControlStore`, `CronControlState`) is also INTERNAL and
+outside the compatibility promise. It is the port through which cron administration in
+`vertique-job-cron` and a persistence module meet without depending on each other; applications use
+the administration API of `vertique-job-cron` and do not call or implement it.
+
+## Administration and monitoring
+
+Three contracts for code that inspects or operates persisted jobs. None is part of `JobRepository`,
+so a custom worker store keeps compiling and opts in by implementing the ones it wants. This module
+binds none of them; `vertique-job-postgresql` supplies opt-in implementations.
+
+**They authorize nothing.** All three are trusted application APIs: they read no security context and
+no ambient scope. A host that exposes them to callers must
+
+- authorize each operation itself, with separate permission for input, for diagnostic text and logs,
+  and for each command;
+- restrict `list`, `stats` and `schedules` through the filter's `scopeKeys` (`null` is every scope, an
+  empty set is none);
+- for a method or command that takes an execution id, compare `getScopeKey(id)` with the caller's
+  scopes first, and answer a hidden execution like a missing one;
+- keep `JobQueueProbe` results, which span all scopes, out of anything served to a single tenant.
+
+### `JobExecutionQueryService`
+
+Package `dev.vertique.job.query`. Read-only. Every failure, validation included, fails the returned
+`Future`.
+
+| Method | Returns | Bounds and cost |
+|---|---|---|
+| `list(filter, sort, page)` | `PagedResult<JobExecutionSummary>` | Forward keyset paging, 1–100 rows per page; no input, error message or propagation metadata |
+| `stats(filter)` | `JobExecutionStats` | Requires `createdFrom` and `createdBefore`, at most 24 hours apart. An aggregate over every matching row: the window limits the answer's meaning, not the rows scanned. Do not call it on every page load or metrics scrape |
+| `getScopeKey(id)` | `String` | Reads only the stored scope; the authorization lookup |
+| `getById(id)` | `JobExecutionDetail` | Progress counters, replay links and `cancelEligible` / `retryEligible`, which describe the row as read and promise nothing about a later command |
+| `diagnostics(id)` | `JobDiagnostics` | Error message and progress status, each cut at 4,096 code points with a truncation flag |
+| `payload(id)` | `JobInput` | Payload and parameters as JSON text. Over 1,048,576 UTF-8 bytes combined it fails with `JobPayloadTooLargeException`; nothing partial is returned |
+| `logs(id, levels, page)` | `PagedResult<JobLogItem>` | Newest first, each message cut at 8,192 code points |
+| `schedules(filter, page)` | `PagedResult<JobScheduleSummary>` | Recorded cron definitions by job id; all are in scope `default` |
+
+Error text, logs and input are application content and are **not redacted**.
+
+A cursor is only a position. Pass the same filter and sort on every page; the store rejects a cursor
+of the wrong shape but does not bind it to a filter, so a host that hands cursors to clients protects
+them itself.
+
+### `JobOperations`
+
+Package `dev.vertique.job.operations`. Both commands name the execution and the zero-based attempt
+number the caller observed, so neither acts on a later attempt. Both apply only to executions of job type
+`DELAYED`.
+
+- **`cancel(id, expectedAttemptNumber)`** moves a `PROCESSING` attempt to `CANCELLED`. Repeating it for
+  that attempt succeeds with `changed = false`. The state change is durable when the future succeeds;
+  the transition event and the `job.cancel.<id>` stop signal follow the commit on a best-effort basis,
+  and the handler may run to the end. Unlike `JobCoordinator.cancelExecution(UUID)`, it checks the job
+  type and attempt and tells the caller when nothing matched.
+- **`retry(id, expectedAttemptNumber)`** enqueues a **new** execution from a `DEAD_LETTER` one, copying
+  its input, context, scope and idempotency key, at attempt 0. The source stays dead-lettered and
+  records the successor's id; repeating the command while the source exists returns that id with
+  `created = false`. The links are not maintained by retention, so either id can point at a purged
+  execution. Once the source is purged, a repeat fails as not found. Side effects of the earlier
+  attempts are not undone.
+
+**Retry is closed by default.** An application contributes each handler address and queue that is safe
+to run again as a `JobRetryTarget` (exact match, no wildcard). Contribute a pair only if its handler
+tolerates processing the same input again and takes its scope from the persisted job. An
+implementation may refuse more; see `vertique-job-postgresql` for the stored-context rule it applies.
+
+### Failures
+
+Job-specific exceptions are in `dev.vertique.job.exception`. Filter construction validates UTC years 1 through 9999 and microsecond precision before a query reaches the store.
+
+| Failure | Meaning |
+|---|---|
+| `ValidationException` | Invalid argument, filter, window or cursor |
+| `JobExecutionNotFoundException` | No execution with that id, including a purged one |
+| `JobPayloadTooLargeException` | Stored input is over the `payload` limit |
+| `JobOperationConflictException` | The command had no effect; `reason()` is `ATTEMPT_CONFLICT` (type, state or attempt differs), `RETRY_UNAVAILABLE` (not an opted-in target, or its stored context is not replayable) or `KEY_IN_USE` (another unfinished execution holds the idempotency key) |
+| `JobStoreUnavailableException` | Transient store failure or timeout. **A command may have committed**: read the execution, or repeat the identical command, before doing anything else |
+| `JobStoreException` | Any other persistence or decoding failure |
+
+Messages of the two store exceptions name the operation and a category only; the underlying failure
+is the cause.
+
+### `JobQueueProbe`
+
+Package `dev.vertique.job`. `sample(namedQueues)` returns a `JobQueueSample`: a store timestamp and one
+`JobQueueBucket` (due count and oldest due time) for each requested queue, plus `other` for all
+remaining queues. Only `DELAYED`, `ENQUEUED` executions whose scheduled time has passed are counted.
+At most 16 names can be requested; `JobQueueProbe.requireQueueNames` defines a valid name.
+`vertique-micrometer-job` consumes the probe for queue gauges.
+
 ## Extension Points
 
 ### JobRepository
@@ -534,6 +629,9 @@ public interface AppComponent { ... }
   (dispatch outcomes), `DurableMetadata` (durable propagation context on `JobExecution` and the
   transition event), `OrderedExtension` (interceptor ordering), and `ConfigParser` /
   `JsonConfigPaths` (the `job.coordinator` parse boundary).
+- **db-core** — `PageCursor` and `PagedResult` in the signatures of `JobExecutionQueryService`. It is a
+  compile dependency, so it also brings the Vert.x SQL client API and db-core's other dependencies to
+  applications that use no database. It brings no database driver, pool or migration.
 - **resilience** — the `BackoffStrategy` contract used for retry delays.
 - **deploy** — `VerticleDeployment`, through which `JobCoordinatorModule` deploys the coordinator.
 - **jackson-databind** — `@JsonDeserialize`, which Lombok's `@Jacksonized` generates on the config builders.

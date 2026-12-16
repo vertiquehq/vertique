@@ -481,7 +481,10 @@ final class CronJobDispatcher {
                             // Persist completion and update fire times if tracked
                             if (execution != null && repository != null) {
                                 persistCompletion(job, execution, result);
-                                updateFireTimes(job, scheduledAt);
+                                // A manual run has no nominal tick and leaves the schedule's fire times alone.
+                                if (execution.scheduledAt() != null) {
+                                    updateFireTimes(job, scheduledAt);
+                                }
                             }
 
                             // Log the completion result

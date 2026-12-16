@@ -265,8 +265,9 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         // index idx_job_executions_retention is built on. SUCCEEDED, CANCELLED and DEAD_LETTER have no outgoing
         // transition. FAILED and ABANDONED can be re-enqueued, except on a CRON execution: the cron dispatcher
         // writes both through completeExecution and re-fires on the next tick as a new row, so nothing moves
-        // them again. ENQUEUED and PROCESSING are live and never match. A CRON row is kept while a misfire
-        // recovery could still fire its tick: recovery fires only ticks after the schedule's last_fired_at, and
+        // them again. ENQUEUED and PROCESSING are live and never match. A CRON row without a scheduled_at is a
+        // manual run: it occupies no tick and ages out like any finished row. A nominal CRON row is kept while a
+        // misfire recovery could still fire its tick. Recovery fires only ticks after last_fired_at, and
         // idx_job_executions_cron_dedup is what stops such a tick from running twice, so a row whose tick is not
         // after last_fired_at is the only kind whose deletion cannot re-run a fire. job_logs rows go with their
         // execution through ON DELETE CASCADE.
@@ -274,7 +275,8 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + " WHERE (e.state IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')"
                 + "        OR (e.job_type = 'CRON' AND e.state IN ('FAILED', 'ABANDONED')))"
                 + "   AND COALESCE(e.completed_at, e.updated_at) < NOW() - ($1 * interval '1 second')"
-                + "   AND (e.job_type <> 'CRON' OR NOT EXISTS (SELECT 1 FROM " + jobSchedules + " s"
+                + "   AND (e.job_type <> 'CRON' OR e.scheduled_at IS NULL OR NOT EXISTS (SELECT 1 FROM "
+                + jobSchedules + " s"
                 + "        WHERE s.job_id = e.job_id"
                 + "          AND (s.last_fired_at IS NULL OR s.last_fired_at < e.scheduled_at)))"
                 + " ORDER BY COALESCE(e.completed_at, e.updated_at)"
@@ -685,6 +687,22 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     }
 
     /**
+     * Runs the {@link #tryInsert(JobExecution)} election insert on the given client, so it commits or rolls back
+     * with the caller's transaction.
+     *
+     * @param execution the nominal cron execution to insert
+     * @param client    the connection of the caller's transaction
+     * @return a future of the inserted execution id, or empty when the tick is already taken
+     */
+    Future<Optional<UUID>> tryInsert(JobExecution execution, SqlClient client) {
+        return withInsertParams(execution, params -> this.<UUID>query(sqlTryInsert)
+                .on(client)
+                .params(params)
+                .mapping(row -> row.getUUID(JobExecutionMapper.COL_ID))
+                .returningOptional());
+    }
+
+    /**
      * {@inheritDoc}
      *
      * <p>Uses an UPSERT so that every application restart refreshes the schedule definition from
@@ -808,7 +826,8 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * least {@code retention}: the age is {@code completed_at}, or {@code updated_at} for a state
      * change that did not set it. A {@code CRON} execution is also kept while its fire time is after
      * the schedule's {@code last_fired_at}, because that is the only range a misfire recovery can
-     * fire again, and the row is what keeps such a fire from running twice. Rows another transaction
+     * fire again, and the row is what keeps such a fire from running twice. A {@code CRON} execution
+     * without a fire time (a manual run) is not held back by that rule. Rows another transaction
      * holds are skipped. The scan follows {@code idx_job_executions_retention}.
      *
      * <p>The batch limits executions, not their logs: the logs of each deleted execution go with it.

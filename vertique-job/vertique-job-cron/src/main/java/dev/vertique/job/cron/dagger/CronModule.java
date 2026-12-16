@@ -11,6 +11,7 @@ import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobNodeId;
 import dev.vertique.job.cron.CronJobRegistrar;
+import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.cron.config.CronConfig;
 import dev.vertique.logging.LoggingContextModule;
@@ -19,6 +20,7 @@ import dev.vertique.services.ServiceTargetResolver;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -65,6 +67,8 @@ public abstract class CronModule {
      * @param serviceTargetResolver resolver for stable service target ids to event bus addresses
      * @param envelopeBuilder       dispatch envelope builder for dispatch-context capture
      * @param nodeId                this node's job-scheduling identity
+     * @param management            cron administration settings, if included; selecting a job on this in-memory
+     *                              scheduler fails startup
      * @return the singleton cron scheduler
      */
     @Provides
@@ -75,8 +79,9 @@ public abstract class CronModule {
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
-            @JobNodeId String nodeId) {
-        return new CronScheduler(
+            @JobNodeId String nodeId,
+            Optional<CronManagement> management) {
+        CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
                 null,
@@ -87,6 +92,8 @@ public abstract class CronModule {
                 0L,
                 envelopeBuilder,
                 nodeId);
+        management.ifPresent(scheduler::enableAdministration);
+        return scheduler;
     }
 
     /**

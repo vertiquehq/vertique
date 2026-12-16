@@ -158,6 +158,24 @@ final class CronConcurrencyManager {
     }
 
     /**
+     * Acquires a global concurrency slot only if one is free right now and no dispatch is waiting for one. Never
+     * queues. A caller that gets a slot releases it with {@link #releaseSlot()}.
+     *
+     * @return {@code true} if a slot was acquired
+     */
+    boolean tryAcquireSlot() {
+        if (!waitingForSlot.isEmpty()) {
+            return false;
+        }
+        int current = activeConcurrentCount.getAndIncrement();
+        if (current < maxConcurrentJobs) {
+            return true;
+        }
+        activeConcurrentCount.decrementAndGet();
+        return false;
+    }
+
+    /**
      * Runs one dispatch action with both guards contained: a synchronous throw releases the job's
      * in-flight entry and the concurrency slot the caller just acquired, then stops propagating.
      *

@@ -296,6 +296,16 @@ final class NotifyingJobRepository implements JobRepository {
                 exec.completedAt(),
                 exec.metadata(),
                 exec.scopeKey());
+        dispatch(listeners, event);
+    }
+
+    /**
+     * Delivers one committed transition event to each listener in order, isolating listener failures.
+     *
+     * @param listeners the listeners to notify
+     * @param event     the event describing the persisted transition
+     */
+    static void dispatch(List<JobExecutionStateTransitionListener> listeners, JobExecutionStateTransitionEvent event) {
         // Deliberate observer-isolation broadening: forEachSwallowSync catches Exception (broader
         // than this site's original RuntimeException). For a conforming listener (no checked
         // exceptions) the behaviour is identical; a sneak-thrown checked exception now logs-and-
@@ -306,7 +316,6 @@ final class NotifyingJobRepository implements JobRepository {
                 (listener, e) -> log.warn(
                         "JobExecutionStateTransitionListener {} threw during onStateTransition: {}",
                         listener.getClass().getName(),
-                        e.toString(),
-                        e));
+                        e.getClass().getName()));
     }
 }

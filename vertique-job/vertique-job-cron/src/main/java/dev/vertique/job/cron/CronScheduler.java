@@ -6,12 +6,14 @@ package dev.vertique.job.cron;
 import dev.vertique.core.context.DeferredExecutionOrigin;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.extension.OrderedExtension;
+import dev.vertique.core.util.UUIDV7;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
+import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.services.ServiceTargetResolver;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -25,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -150,6 +153,16 @@ public class CronScheduler {
     private volatile boolean running;
 
     /**
+     * Identifies the current start-to-stop lifecycle; advanced by every effective {@link #start()} and every
+     * {@link #stop()}. Timers, misfire recovery and repository or store continuations capture it and do nothing
+     * once it has moved on: their definitions are stale and {@link #stop()} has already reset their guards.
+     */
+    private volatile long generation;
+
+    /** Administration of selected jobs; {@code null} unless enabled before {@link #start()}. */
+    private ManagedCronControl management;
+
+    /**
      * Creates a cron scheduler that stamps the given node identity as {@code locked_by} on the executions
      * this scheduler persists.
      *
@@ -270,6 +283,42 @@ public class CronScheduler {
     }
 
     /**
+     * INTERNAL framework seam — enables administration of the selected jobs on this scheduler. The Dagger cron
+     * modules call it when {@code CronAdministrationModule} is included.
+     *
+     * <p>From the next {@link #start()} on, every timer and misfire admission of a selected job passes through the
+     * control store, and {@link #start()} fails without arming any timer if a selection cannot be honored.
+     *
+     * @param settings the selections and the control store
+     * @throws IllegalStateException if the scheduler is running or administration is already enabled
+     */
+    public void enableAdministration(CronManagement settings) {
+        enableAdministration(settings, System::nanoTime);
+    }
+
+    /** Test seam: {@link #enableAdministration(CronManagement)} with the clock admission deadlines are measured on. */
+    void enableAdministration(CronManagement settings, LongSupplier nanoTime) {
+        if (running || management != null) {
+            throw new IllegalStateException("Cron administration must be enabled once, before the scheduler starts");
+        }
+        management = new ManagedCronControl(this, vertx, settings, nanoTime);
+    }
+
+    /**
+     * Returns the administration API for the jobs selected on this scheduler. It answers while the scheduler is
+     * running and reports unavailable otherwise.
+     *
+     * @return the administration API
+     * @throws IllegalStateException if administration was not enabled
+     */
+    public CronAdministration administration() {
+        if (management == null) {
+            throw new IllegalStateException("Cron administration is not enabled on this scheduler");
+        }
+        return management;
+    }
+
+    /**
      * Registers a cron job definition. Must be called before {@link #start()}.
      *
      * <p>Validates that:
@@ -340,7 +389,10 @@ public class CronScheduler {
      * timer per job and overwrite the previous {@code activeTimers} entry, orphaning the prior
      * timer and doubling every job's fires per tick.
      *
-     * @return a future that succeeds immediately after timers are set
+     * <p>With administration enabled, the selections are validated and their control rows created before any timer
+     * is armed or recovery runs; a failure fails the returned future and leaves the scheduler stopped.
+     *
+     * @return a future that succeeds once timers are set; immediately unless administration is enabled
      */
     public Future<Void> start() {
         if (running) {
@@ -348,12 +400,44 @@ public class CronScheduler {
             return Future.succeededFuture();
         }
         running = true;
+        long started = ++generation;
+        if (management == null) {
+            armAndRecover();
+            return Future.succeededFuture();
+        }
+        return management
+                .open(List.copyOf(jobs), repository, nodeId)
+                .compose(v -> {
+                    if (!isCurrent(started)) {
+                        return Future.<Void>failedFuture(
+                                new IllegalStateException("CronScheduler was stopped while it was starting"));
+                    }
+                    armAndRecover();
+                    return Future.<Void>succeededFuture();
+                })
+                .onFailure(err -> {
+                    if (generation == started) {
+                        running = false;
+                    }
+                });
+    }
+
+    private boolean isCurrent(long lifecycle) {
+        return running && generation == lifecycle;
+    }
+
+    private void armAndRecover() {
+        long lifecycle = generation;
         for (CronJobDefinition job : jobs) {
-            scheduleNext(job, null);
+            scheduleNext(lifecycle, job, null);
         }
         if (misfireRecovery != null) {
             try {
-                misfireRecovery.recover(jobs, this::fire);
+                misfireRecovery.recover(
+                        jobs,
+                        (job, scheduledAt) -> fire(lifecycle, job, scheduledAt),
+                        this::recoverAfter,
+                        () -> isCurrent(lifecycle));
             } catch (Exception e) {
                 // Documented contract: misfire recovery failures must not block startup. Async
                 // failures already bottom out in onFailure handlers; catch sync throws here so
@@ -362,7 +446,12 @@ public class CronScheduler {
             }
         }
         log.info("CronScheduler started with {} job(s), maxConcurrent={}", jobs.size(), maxConcurrentJobs);
-        return Future.succeededFuture();
+    }
+
+    private Future<Optional<Instant>> recoverAfter(CronJobDefinition job, Instant lastFiredAt) {
+        return management == null
+                ? Future.succeededFuture(Optional.of(lastFiredAt))
+                : management.recoverAfter(job, lastFiredAt);
     }
 
     /**
@@ -386,6 +475,11 @@ public class CronScheduler {
      */
     public Future<Void> stop() {
         running = false;
+        generation++;
+        // First, so no admission or late store answer can dispatch or release a guard while the rest is torn down.
+        if (management != null) {
+            management.close();
+        }
         activeTimers.forEach((id, timerId) -> {
             vertx.cancelTimer(timerId);
             log.debug("Cancelled timer for cron job '{}'", id);
@@ -419,12 +513,13 @@ public class CronScheduler {
      * <p>A planning failure is caught, logged, and the job is <em>not</em> rescheduled — the same
      * contract this method has always had for a throwing {@link CronExpression}.
      *
+     * @param lifecycle           the lifecycle generation the timer belongs to
      * @param job                 the cron job to schedule
      * @param previousScheduledAt the nominal fire instant of the tick this call re-arms after, or
      *                            {@code null} when called from {@link #start()}
      */
-    private void scheduleNext(CronJobDefinition job, @Nullable Instant previousScheduledAt) {
-        if (!running) {
+    private void scheduleNext(long lifecycle, CronJobDefinition job, @Nullable Instant previousScheduledAt) {
+        if (!isCurrent(lifecycle)) {
             return;
         }
         Instant now = Instant.now();
@@ -439,10 +534,10 @@ public class CronScheduler {
         log.debug("Scheduling cron job '{}' to fire in {}ms (at {})", job.id(), tick.delayMs(), tick.scheduledAt());
 
         long timerId = vertx.setTimer(tick.delayMs(), id -> {
-            if (running) {
-                scheduleNext(job, tick.scheduledAt());
+            if (isCurrent(lifecycle)) {
+                scheduleNext(lifecycle, job, tick.scheduledAt());
                 try {
-                    fire(job, tick.scheduledAt());
+                    fire(lifecycle, job, tick.scheduledAt());
                 } catch (Exception e) {
                     log.error("Cron job '{}' fire() threw unexpected exception", job.id(), e);
                 }
@@ -459,15 +554,19 @@ public class CronScheduler {
      * abandoned without holding the guard). Timer ticks ignore the future; {@link
      * MisfirePolicy#FIRE_ALL} recovery chains it so catch-up fires run sequentially.
      *
+     * @param lifecycle   the lifecycle generation the fire originates from; a stale one does nothing
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      * @return a future that completes when this fire no longer blocks the next admission
      */
-    private Future<Void> fire(CronJobDefinition job, Instant scheduledAt) {
-        if (job.mode() == ExecutionMode.SINGLE_INSTANCE) {
-            return fireSingleInstance(job, scheduledAt);
+    private Future<Void> fire(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        if (!isCurrent(lifecycle)) {
+            return Future.succeededFuture();
         }
-        fireEveryInstance(job, scheduledAt);
+        if (job.mode() == ExecutionMode.SINGLE_INSTANCE) {
+            return fireSingleInstance(lifecycle, job, scheduledAt);
+        }
+        fireEveryInstance(lifecycle, job, scheduledAt);
         // EVERY_INSTANCE is never used by misfire recovery; timer ticks ignore this future.
         return Future.succeededFuture();
     }
@@ -495,11 +594,22 @@ public class CronScheduler {
      * the fire was skipped / abandoned without holding it), so callers such as {@link
      * MisfirePolicy#FIRE_ALL} recovery can admit the next catch-up fire only after this one.
      *
+     * @param lifecycle   the lifecycle generation the fire originates from
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      * @return a future that completes when this fire no longer blocks the next admission
      */
-    private Future<Void> fireSingleInstance(CronJobDefinition job, Instant scheduledAt) {
+    private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        // A selected job is elected through the control store, under its pause and resume state. Without a running
+        // session such a fire does not run at all.
+        ManagedCronControl.Session gate = null;
+        if (management != null && management.isSelected(job.id())) {
+            gate = management.admittingSession();
+            if (gate == null) {
+                return Future.succeededFuture();
+            }
+        }
+        final ManagedCronControl.Session admission = gate;
         // Local in-flight guard — prevent overlapping executions on this node
         if (!concurrency.tryAcquireInFlight(job.id())) {
             log.debug("SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node", job.id());
@@ -522,7 +632,7 @@ public class CronScheduler {
         final Future<Optional<UUID>> insert;
         try {
             execution = buildExecution(job, scheduledAt, effectiveAddress);
-            insert = repository.tryInsert(execution);
+            insert = admission != null ? management.admitTick(admission, execution) : repository.tryInsert(execution);
             java.util.Objects.requireNonNull(insert, "JobRepository.tryInsert must not return a null Future");
         } catch (Exception e) {
             concurrency.removeInFlight(job.id());
@@ -535,6 +645,12 @@ public class CronScheduler {
         }
         Promise<Void> done = Promise.promise();
         insert.onSuccess(optId -> {
+                    if (!isCurrent(lifecycle)) {
+                        // Stopped while the admission was pending: the guards are already reset, and any guard
+                        // held now belongs to a later start.
+                        done.tryComplete();
+                        return;
+                    }
                     if (optId.isPresent()) {
                         log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
                         concurrency.acquireSlotAndRun(job.id(), () -> {
@@ -561,6 +677,10 @@ public class CronScheduler {
                     }
                 })
                 .onFailure(err -> {
+                    if (!isCurrent(lifecycle)) {
+                        done.tryComplete();
+                        return;
+                    }
                     concurrency.removeInFlight(job.id());
                     // Log the throwable, not just its message: the repository wraps the driver
                     // failure, so the message alone names the statement but not the constraint or
@@ -570,6 +690,58 @@ public class CronScheduler {
                     done.tryFail(err);
                 });
         return done.future();
+    }
+
+    // --- Manual runs of managed jobs ---
+
+    /**
+     * Reserves the job's in-flight guard and one immediately available concurrency slot, or neither.
+     *
+     * @param job the managed job
+     * @return {@code true} if both were reserved
+     */
+    boolean tryReserve(CronJobDefinition job) {
+        if (!concurrency.tryAcquireInFlight(job.id())) {
+            return false;
+        }
+        if (!concurrency.tryAcquireSlot()) {
+            concurrency.removeInFlight(job.id());
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Releases what {@link #tryReserve} took, for a reservation that was never handed to the dispatcher.
+     *
+     * @param job the managed job
+     */
+    void releaseReservation(CronJobDefinition job) {
+        concurrency.removeInFlight(job.id());
+        concurrency.releaseSlot();
+    }
+
+    /**
+     * Dispatches a committed manual admission. The reservation passes to the dispatcher's completion latch.
+     *
+     * @param job              the managed job
+     * @param admittedAt       the admission instant, used as the dispatch context's time
+     * @param execution        the committed execution
+     * @param effectiveAddress the resolved event bus address
+     */
+    void dispatchManual(CronJobDefinition job, Instant admittedAt, JobExecution execution, String effectiveAddress) {
+        dispatcher.dispatch(job, admittedAt, execution, effectiveAddress, this::markCompleted);
+    }
+
+    /**
+     * Builds the record of a manual run: a tracked cron execution without a nominal tick.
+     *
+     * @param job              the managed job
+     * @param effectiveAddress the resolved event bus address
+     * @return the execution to admit
+     */
+    JobExecution buildManualExecution(CronJobDefinition job, String effectiveAddress) {
+        return buildExecution(UUIDV7.randomUUID(), job, null, effectiveAddress);
     }
 
     // --- EVERY_INSTANCE: local in-flight guard + overlap policy ---
@@ -593,10 +765,11 @@ public class CronScheduler {
      * {@link #markCompleted(CronJobDefinition)}, {@code pendingFires} has already been drained and
      * that one queued tick is discarded. See {@link #resolveEffectiveAddress(CronJobDefinition)}.
      *
+     * @param lifecycle   the lifecycle generation the fire originates from
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      */
-    private void fireEveryInstance(CronJobDefinition job, Instant scheduledAt) {
+    private void fireEveryInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
         if (!concurrency.tryAcquireInFlight(job.id())) {
             concurrency.handleOverlap(job, scheduledAt);
             return;
@@ -631,11 +804,19 @@ public class CronScheduler {
                         e);
                 return;
             }
-            saved.onSuccess(id -> concurrency.acquireSlotAndRun(
-                            job.id(),
-                            () -> dispatcher.dispatch(
-                                    job, scheduledAt, execution, effectiveAddress, this::markCompleted)))
+            saved.onSuccess(id -> {
+                        if (!isCurrent(lifecycle)) {
+                            return;
+                        }
+                        concurrency.acquireSlotAndRun(
+                                job.id(),
+                                () -> dispatcher.dispatch(
+                                        job, scheduledAt, execution, effectiveAddress, this::markCompleted));
+                    })
                     .onFailure(err -> {
+                        if (!isCurrent(lifecycle)) {
+                            return;
+                        }
                         log.warn("Failed to persist execution for '{}' — dispatching in-memory", forLog(job.id()), err);
                         concurrency.acquireSlotAndRun(job.id(), dispatchUntracked);
                     });
@@ -654,7 +835,7 @@ public class CronScheduler {
      * the queued fire.
      *
      * <p>A queued fire is a <em>new</em> fire, so it resolves its own effective event bus address
-     * — this path bypasses {@link #fire(CronJobDefinition, Instant)} entirely and therefore needs
+     * — this path bypasses {@link #fire(long, CronJobDefinition, Instant)} entirely and therefore needs
      * the resolution gate independently. When resolution fails, <b>both</b> guards are released:
      * {@link CronConcurrencyManager#markCompleted(String)} deliberately retains the in-flight
      * entry when a pending fire exists, and the concurrency slot is still held for reuse. A
@@ -689,6 +870,7 @@ public class CronScheduler {
                 // registered after the try: dispatcher.dispatch() contains its own synchronous
                 // failures and releases through this same callback, so catching an inline handler's
                 // throw here would double-release.
+                final long lifecycle = generation;
                 final JobExecution queuedExecution;
                 final Future<UUID> saved;
                 try {
@@ -705,9 +887,16 @@ public class CronScheduler {
                             e);
                     return;
                 }
-                saved.onSuccess(id -> dispatcher.dispatch(
-                                job, pending, queuedExecution, effectiveAddress, this::markCompleted))
+                saved.onSuccess(id -> {
+                            if (isCurrent(lifecycle)) {
+                                dispatcher.dispatch(
+                                        job, pending, queuedExecution, effectiveAddress, this::markCompleted);
+                            }
+                        })
                         .onFailure(err -> {
+                            if (!isCurrent(lifecycle)) {
+                                return;
+                            }
                             log.warn(
                                     "Failed to persist queued execution for '{}' — dispatching in-memory: {}",
                                     job.id(),
@@ -767,7 +956,7 @@ public class CronScheduler {
      * @return the non-blank effective event bus address, or {@code null} when the target cannot be
      *         resolved to one
      */
-    private String resolveEffectiveAddress(CronJobDefinition job) {
+    String resolveEffectiveAddress(CronJobDefinition job) {
         // Never dereference job.target() unguarded, including in the log statements below. This
         // method's contract is "return null, never throw": a throw would escape into
         // fireSingleInstance/fireEveryInstance *after* they acquired the in-flight guard, leaking
@@ -876,7 +1065,11 @@ public class CronScheduler {
      * @return the constructed execution record
      */
     private JobExecution buildExecution(CronJobDefinition job, Instant scheduledAt, String effectiveAddress) {
-        UUID executionId = UUID.randomUUID();
+        return buildExecution(UUID.randomUUID(), job, scheduledAt, effectiveAddress);
+    }
+
+    private JobExecution buildExecution(
+            UUID executionId, CronJobDefinition job, @Nullable Instant scheduledAt, String effectiveAddress) {
         return new JobExecution(
                 executionId,
                 job.id(),

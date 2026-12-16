@@ -4,6 +4,7 @@
 package dev.vertique.job.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -710,20 +711,10 @@ class NotifyingJobRepositoryTest {
                     "SLF4J message template must match verbatim");
 
             Object[] args = event.getArgumentArray();
-            // SLF4J receives three args: className, e.toString(), throwable.
-            // Logback strips the trailing Throwable from getArgumentArray() — it is available
-            // separately via getThrowableProxy(). So the array holds exactly two elements.
-            assertEquals(ThrowingListener.class.getName(), args[0], "first arg must be listener class name");
-            assertEquals(boom.toString(), args[1], "second arg must be e.toString()");
-            // The trailing throwable is accessible via the throwable proxy, not via the arg array.
-            assertEquals(
-                    boom.getClass().getName(),
-                    event.getThrowableProxy().getClassName(),
-                    "throwable proxy class must match the thrown exception class");
-            assertEquals(
-                    boom.getMessage(),
-                    event.getThrowableProxy().getMessage(),
-                    "throwable proxy message must match the thrown exception message");
+            assertEquals(ThrowingListener.class.getName(), args[0]);
+            assertEquals(boom.getClass().getName(), args[1]);
+            assertNull(event.getThrowableProxy(), "listener exceptions may include event metadata");
+            assertFalse(event.getFormattedMessage().contains(boom.getMessage()));
         }
 
         @Test
