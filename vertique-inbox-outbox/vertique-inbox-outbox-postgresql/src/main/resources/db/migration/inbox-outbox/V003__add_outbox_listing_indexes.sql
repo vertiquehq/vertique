@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: EUPL-1.2
 
 -- Adds the partial indexes that serve the outbox entry listing for the two states an operator works with, and the
--- purge of discarded entries.
+-- purge of discarded entries. Also adds the nullable identifier that inbox processing can record for a message.
 --
 -- The listing orders by updated_at or created_at, then id. Entries enter DEAD_LETTER and DISCARDED rarely, so
 -- indexing only those two states costs the relay's insert, claim and publish path nothing. PENDING and PROCESSING
@@ -34,3 +34,9 @@ CREATE INDEX IF NOT EXISTS idx_outbox_listing_created
 CREATE INDEX IF NOT EXISTS idx_outbox_discarded
     ON outbox (updated_at ASC)
     WHERE state = 'DISCARDED';
+
+-- The identifier recorded for a processed message. NULL for rows written before this script and for messages processed
+-- without one. A nullable column without a default is a catalog-only change: no row is rewritten and no index is built.
+-- The statement needs a lock that blocks every read and write of inbox until the transaction ends, so it comes last:
+-- the lock is not held while the indexes above are built.
+ALTER TABLE inbox ADD COLUMN IF NOT EXISTS result_id VARCHAR(255);

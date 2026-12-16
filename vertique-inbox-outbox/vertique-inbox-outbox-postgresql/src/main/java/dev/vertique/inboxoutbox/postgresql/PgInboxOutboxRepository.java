@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -52,8 +53,9 @@ import lombok.extern.slf4j.Slf4j;
  * <p>Node identity ({@link #nodeId}) is built from the hostname and a random suffix so that
  * multiple JVM instances on the same host are distinguishable in the {@code claimed_by} column.
  *
- * <p>Bind this class through {@link TransactionalMessagingPostgresqlModule} so that both
- * repository interfaces resolve to this implementation in the Dagger component.
+ * <p>This class is bound by {@link InboxPostgresqlModule}, which also binds {@link InboxRepository}
+ * to it. {@link TransactionalMessagingPostgresqlModule} includes that module and adds the
+ * {@link OutboxRepository} binding.
  */
 @Slf4j
 @Singleton
@@ -71,6 +73,8 @@ public class PgInboxOutboxRepository extends PgSqlRepository
 
     private final String sqlInboxTryInsert;
     private final String sqlInboxCleanup;
+    private final String sqlInboxSetResultId;
+    private final String sqlInboxFindResultId;
 
     // Outbox
 
@@ -165,6 +169,13 @@ public class PgInboxOutboxRepository extends PgSqlRepository
 
         this.sqlInboxTryInsert =
                 "INSERT INTO " + inbox + " (message_id, source) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+
+        // The stored value is returned so the caller can detect a value PostgreSQL changed on assignment: excess
+        // trailing spaces beyond the column length are cut without an error.
+        this.sqlInboxSetResultId = "UPDATE " + inbox + " SET result_id = $3"
+                + " WHERE message_id = $1 AND source = $2 AND result_id IS NULL RETURNING result_id";
+
+        this.sqlInboxFindResultId = "SELECT result_id FROM " + inbox + " WHERE message_id = $1 AND source = $2";
 
         this.sqlInboxCleanup = "WITH batch AS (SELECT message_id, source FROM " + inbox
                 + " WHERE processed_at < NOW() - ($1 * interval '1 day')"
@@ -320,6 +331,50 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 .execute(Tuple.of(retentionDays, batchSize))
                 .map(rs -> rs.rowCount())
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "inbox cleanup")));
+    }
+
+    // --- Inbox result references ---
+
+    /**
+     * Sets the identifier of the inbox row for the pair, on the given client, if the row has none yet.
+     *
+     * @param messageId the message identifier of the row
+     * @param source    the source of the row
+     * @param resultId  the identifier to store
+     * @param tx        the transaction client that inserted the row
+     * @return the identifiers as stored by the updated rows; empty when no row was updated
+     */
+    Future<List<String>> setInboxResultId(String messageId, String source, String resultId, SqlClient tx) {
+        return tx.preparedQuery(sqlInboxSetResultId)
+                .execute(Tuple.of(messageId, source, resultId))
+                .map(rs -> {
+                    List<String> stored = new ArrayList<>(1);
+                    for (Row row : rs) {
+                        stored.add(row.getString("result_id"));
+                    }
+                    return stored;
+                })
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "inbox setResultId")));
+    }
+
+    /**
+     * Reads the identifier of the inbox row for the pair, on the given client.
+     *
+     * @param messageId the message identifier of the row
+     * @param source    the source of the row
+     * @param tx        the transaction client to read on
+     * @return the row's identifier column, or an empty optional when no row exists
+     */
+    Future<Optional<InboxReference>> findInboxResultId(String messageId, String source, SqlClient tx) {
+        return tx.preparedQuery(sqlInboxFindResultId)
+                .execute(Tuple.of(messageId, source))
+                .map(rs -> {
+                    var rows = rs.iterator();
+                    return rows.hasNext()
+                            ? Optional.of(new InboxReference(rows.next().getString("result_id")))
+                            : Optional.<InboxReference>empty();
+                })
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "inbox findResultId")));
     }
 
     // --- OutboxRepository ---

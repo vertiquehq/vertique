@@ -3,53 +3,98 @@
 
 package dev.vertique.inboxoutbox.postgresql;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import dagger.BindsInstance;
+import dagger.Component;
+import dagger.Module;
+import dagger.Provides;
 import dev.vertique.db.exception.DataAccessException;
-import dev.vertique.inboxoutbox.InboxRepository;
+import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.inboxoutbox.InboxResult;
+import dev.vertique.inboxoutbox.InboxService;
 import dev.vertique.inboxoutbox.exception.InboxOutboxPersistenceException;
 import io.vertx.core.Future;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.Tuple;
+import jakarta.inject.Singleton;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
 
 /**
- * Tests for {@link DefaultInboxService} — deduplication routing, work invocation,
- * failure propagation, and exception-mapper boundary placement.
+ * Tests for the PostgreSQL {@link InboxService} binding with a stubbed SQL client — deduplication
+ * routing, work invocation, failure propagation, and exception-mapper boundary placement. The service is
+ * resolved through {@link InboxPostgresqlModule}, so the tests do not depend on how it is constructed.
  */
-@ExtendWith(MockitoExtension.class)
 class DefaultInboxServiceTest {
 
-    @Mock
-    InboxRepository repository;
+    InboxService service;
+    SqlClient tx;
+    PreparedQuery<RowSet<Row>> claim;
 
-    DefaultInboxService service;
+    @Singleton
+    @Component(modules = {InboxPostgresqlModule.class, MapperModule.class})
+    interface ServiceComponent {
 
+        InboxService inboxService();
+
+        @Component.Factory
+        interface Factory {
+            ServiceComponent create(@BindsInstance Pool pool);
+        }
+    }
+
+    @Module
+    abstract static class MapperModule {
+
+        @Provides
+        @Singleton
+        static PgDbExceptionMapper pgDbExceptionMapper() {
+            return new PgDbExceptionMapper();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     @BeforeEach
     void setUp() {
-        service = new DefaultInboxService(repository, new PgInboxOutboxExceptionMapper());
+        service = DaggerDefaultInboxServiceTest_ServiceComponent.factory()
+                .create(mock(Pool.class))
+                .inboxService();
+        tx = mock(SqlClient.class);
+        claim = mock(PreparedQuery.class);
+        when(tx.preparedQuery(anyString())).thenReturn(claim);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void claimAffects(int rows) {
+        RowSet<Row> result = mock(RowSet.class);
+        when(result.rowCount()).thenReturn(rows);
+        when(claim.execute(any(Tuple.class))).thenReturn(Future.succeededFuture(result));
     }
 
     @Nested
     class processOnce {
 
         @Test
-        @DisplayName("new message executes work and returns Processed")
+        @DisplayName("new message executes work and returns Processed without a result ID")
         void newMessageExecutesWorkAndReturnsProcessed() {
-            SqlClient tx = mock(SqlClient.class);
-            when(repository.tryInsert("msg-1", "source-a", tx)).thenReturn(Future.succeededFuture(true));
+            claimAffects(1);
 
             AtomicBoolean workCalled = new AtomicBoolean(false);
             Future<InboxResult<String>> future = service.processOnce("msg-1", "source-a", tx, () -> {
@@ -58,19 +103,17 @@ class DefaultInboxServiceTest {
             });
 
             assertTrue(future.succeeded(), "future should succeed");
-            InboxResult<String> result = future.result();
-            assertInstanceOf(InboxResult.Processed.class, result, "should be Processed");
+            assertInstanceOf(InboxResult.Processed.class, future.result(), "should be Processed");
             assertTrue(workCalled.get(), "work supplier should have been called");
-
-            InboxResult.Processed<String> processed = (InboxResult.Processed<String>) result;
-            org.junit.jupiter.api.Assertions.assertEquals("hello", processed.value());
+            assertEquals("hello", future.result().value());
+            assertEquals(new InboxResult.Processed<>("hello"), future.result());
+            verify(tx).preparedQuery(anyString());
         }
 
         @Test
-        @DisplayName("duplicate message skips work and returns Duplicate")
+        @DisplayName("duplicate message skips work and returns Duplicate without a lookup")
         void duplicateMessageSkipsWorkAndReturnsDuplicate() {
-            SqlClient tx = mock(SqlClient.class);
-            when(repository.tryInsert("msg-1", "source-a", tx)).thenReturn(Future.succeededFuture(false));
+            claimAffects(0);
 
             AtomicBoolean workCalled = new AtomicBoolean(false);
             Future<InboxResult<String>> future = service.processOnce("msg-1", "source-a", tx, () -> {
@@ -79,16 +122,16 @@ class DefaultInboxServiceTest {
             });
 
             assertTrue(future.succeeded(), "future should succeed");
-            assertInstanceOf(InboxResult.Duplicate.class, future.result(), "should be Duplicate");
-            org.junit.jupiter.api.Assertions.assertFalse(workCalled.get(), "work supplier must NOT be called");
+            assertEquals(new InboxResult.Duplicate<String>(), future.result());
+            assertFalse(workCalled.get(), "work supplier must NOT be called");
+            verify(tx).preparedQuery(anyString());
         }
 
         @Test
         @DisplayName("repository DataAccessException failure is wrapped as InboxOutboxPersistenceException")
         void repositoryDataAccessExceptionIsWrappedAsPersistenceException() {
-            SqlClient tx = mock(SqlClient.class);
             DataAccessException dbFailure = new DataAccessException("connection lost", null, null, null, null);
-            when(repository.tryInsert("msg-1", "source-a", tx)).thenReturn(Future.failedFuture(dbFailure));
+            when(claim.execute(any(Tuple.class))).thenReturn(Future.failedFuture(dbFailure));
 
             AtomicBoolean workCalled = new AtomicBoolean(false);
             Future<InboxResult<String>> future = service.processOnce("msg-1", "source-a", tx, () -> {
@@ -103,27 +146,37 @@ class DefaultInboxServiceTest {
                     "DataAccessException from repository must be wrapped in InboxOutboxPersistenceException");
             assertSame(
                     dbFailure, future.cause().getCause(), "original DataAccessException must be chained as the cause");
-            org.junit.jupiter.api.Assertions.assertFalse(workCalled.get(), "work supplier must NOT be called");
+            assertFalse(workCalled.get(), "work supplier must NOT be called");
         }
 
         @Test
         @DisplayName("work failure propagates UNCHANGED — not wrapped by exception mapper")
         void workFailurePropagatesUnchanged() {
-            SqlClient tx = mock(SqlClient.class);
-            when(repository.tryInsert("msg-2", "source-b", tx)).thenReturn(Future.succeededFuture(true));
+            claimAffects(1);
 
             RuntimeException workError = new RuntimeException("work exploded");
             Future<InboxResult<String>> future =
                     service.processOnce("msg-2", "source-b", tx, () -> Future.failedFuture(workError));
 
             assertTrue(future.failed(), "future should fail when work fails");
-            // The work supplier's exception must pass through UNCHANGED — the mapper applies only
-            // to the repository tryInsert failure, not to business logic failures inside compose.
             assertSame(
                     workError,
                     future.cause(),
                     "work failure must be the same instance — not wrapped by PgInboxOutboxExceptionMapper");
-            verify(repository).tryInsert("msg-2", "source-b", tx);
+            verify(tx).preparedQuery(anyString());
+        }
+
+        @Test
+        @DisplayName("a data-access failure raised by the work is not translated")
+        void workDataAccessFailurePropagatesUnchanged() {
+            claimAffects(1);
+
+            DataAccessException workError = new DataAccessException("domain store", null, null, null, null);
+            Future<InboxResult<String>> future =
+                    service.processOnce("msg-3", "source-b", tx, () -> Future.failedFuture(workError), value -> "id");
+
+            assertTrue(future.failed());
+            assertSame(workError, future.cause());
         }
     }
 }

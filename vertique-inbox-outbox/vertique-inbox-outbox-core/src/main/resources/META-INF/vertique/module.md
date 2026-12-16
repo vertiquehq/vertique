@@ -20,29 +20,76 @@ This module has no dependency on `services`, `job-delayed`, or `kafka` — those
 
 ### `InboxService`
 
-Deduplicates inbound messages within the caller's transaction. The dedup `INSERT` and the application work share the same `SqlClient` — if the outer transaction rolls back, both roll back together.
+Deduplicates inbound messages in the same transaction as the business work. The dedup `INSERT` and the application work share one `SqlClient` — if the transaction rolls back, both roll back together. Four overloads make two independent choices: who owns the transaction, and whether an identifier for the result is recorded.
 
 ```java
 public interface InboxService {
+    // Caller owns the transaction
     <T> Future<InboxResult<T>> processOnce(
-        String messageId,
-        String source,
-        SqlClient tx,
-        Supplier<Future<T>> work);
+        String messageId, String source, SqlClient tx, Supplier<Future<T>> work);
+
+    default <T> Future<InboxResult<T>> processOnce(
+        String messageId, String source, SqlClient tx, Supplier<Future<T>> work,
+        Function<? super T, String> referenceId);
+
+    // The service owns the transaction
+    default <T> Future<InboxResult<T>> processOnce(
+        String messageId, String source, Function<SqlClient, Future<T>> work);
+
+    default <T> Future<InboxResult<T>> processOnce(
+        String messageId, String source, Function<SqlClient, Future<T>> work,
+        Function<? super T, String> referenceId);
 }
 ```
+
+The three default methods return a future failed with `UnsupportedOperationException`, without claiming the message or calling either function, so an implementation that provides only the first method keeps linking. The PostgreSQL implementation supports all four.
 
 | Parameter | Description |
 |-----------|-------------|
 | `messageId` | Unique identifier for the inbound message, chosen by the application — for example an id the producer carries in its own message header. The framework supplies no message id header: relay control stays out of `headers` (see [Header model](#header-model)) |
 | `source` | Logical source name (e.g., `"payments"`, `"orders"`) |
-| `tx` | Caller-provided transaction; dedup insert participates in this transaction |
-| `work` | Business logic to execute only for new messages |
+| `tx` | Caller-provided transaction; dedup insert participates in this transaction. Omitted by the overloads where the service owns the transaction |
+| `work` | Business logic to execute only for new messages. In the overloads without `tx` it receives the transaction's client |
+| `referenceId` | Optional. Extracts the identifier to record from the successful work value; a later duplicate returns it |
 
 Processing steps:
 1. Attempt `INSERT INTO inbox (message_id, source)`.
-2. If the insert succeeds, execute `work` and return `InboxResult.Processed(value)`.
-3. If the message already exists (unique constraint), skip `work` and return `InboxResult.Duplicate()`.
+2. If the insert succeeds, execute `work`. Without `referenceId`, return `InboxResult.Processed(value)`. With it, apply it once to the value, store the returned identifier on the row and return `InboxResult.Processed(value, resultId)`.
+3. If the message already exists (unique constraint), skip `work` and `referenceId`. Without `referenceId`, return `InboxResult.Duplicate()` without reading the row. With it, read the row in a second statement on the same client and return `InboxResult.Duplicate(resultId)`.
+
+**Transaction ownership**
+
+- **With `tx`** the service never begins, commits or rolls back. Its result is provisional: propagate a failure out of the transaction and commit only after the returned future succeeded. Committing after a failure can leave a claimed message with no work done and no identifier.
+- **Without `tx`** the service opens one transaction, commits it (also for a duplicate) and completes successfully only after the commit is confirmed. On a processing failure it rolls back and fails with that failure; a rollback failure is logged separately. The work must return all of its asynchronous work in its future and must not commit, close or retain the client. Only operations on that client are part of the transaction.
+- **A lost commit confirmation** leaves the outcome unknown. Repeat the call with the same pair while the row is retained: a committed attempt comes back as a duplicate, a rolled-back one runs again. The service never retries by itself.
+- **External effects** (sends, calls to other systems) belong after the confirmed commit.
+
+**Recording an identifier**
+
+```java
+Future<InboxResult<Order>> result = inboxService.processOnce(
+    commandId, "shop.order.create.v1",
+    tx -> orders.create(order, tx),
+    saved -> saved.id().toString());
+// first delivery: Processed(order, id); a retry: Duplicate(id)
+```
+
+- **The keys** must each fit 255 PostgreSQL characters. The new overloads reject overlong keys before claiming, even if the excess characters are spaces. Use a typed `SqlClient` or callback when an untyped mock would match both four-argument overloads.
+- **The identifier** is nonempty and at most 255 characters, and is stored as given. The extractor must be synchronous and free of side effects.
+- **A duplicate can have no identifier**, because the original delivery used an overload without `referenceId` or predates the column. That never permits running the work again.
+- **The pair is the only key.** There is no scope, caller or payload comparison: different input under the same pair returns the first identifier. Authorize every attempt before calling the service, put tenant, operation and distinguishing parameters into an application-owned message id or source, and never take the source directly from a caller. Use identifiers that are not secrets; reading the resource they name needs its own access check, and the resource may no longer exist.
+- **The identifier lives as long as the inbox row.** Retention cleanup removes both together, after which the pair is new again. Keep the retention window longer than the retry interval.
+
+**Failures**
+
+| Failure | Outcome |
+|---------|---------|
+| `work` or `referenceId` throws, or the work future fails | The same failure, unwrapped. `referenceId` is not called after failed work |
+| New overload: the work returns a `null` future, or `referenceId` returns `null` or `""` | `IllegalStateException` |
+| Claim, identifier update or identifier read fails in the database, including an identifier that is too long | `InboxOutboxPersistenceException`. `work` is not called after a failed claim or read |
+| The row is deleted between the conflict and the identifier read | `InboxOutboxPersistenceException` with `retryable() == true`; `work` is not called |
+| The identifier update does not affect exactly one row, or the database would store a different value | `InboxOutboxTechnicalException` |
+| Without `tx`: connection acquisition, begin or commit fails | `InboxOutboxPersistenceException`; on an acquisition or begin failure neither function is called |
 
 ```java
 KafkaRecordContext record = KafkaRecordContext.current().orElseThrow();
@@ -70,12 +117,14 @@ pool.withTransaction(tx ->
 
 ### `InboxResult<T>`
 
-Sealed interface with two variants. Use `isDuplicate()` / `isProcessed()` or pattern match.
+Sealed interface with two variants. Use `isDuplicate()` / `isProcessed()` or pattern match. `resultId()` is available on both and is `null` when no identifier applies.
 
 | Variant | Description |
 |---------|-------------|
-| `Processed(T value)` | New message; `work` ran and returned `value` |
-| `Duplicate()` | Already-seen message; `work` was skipped |
+| `Processed(T value, @Nullable String resultId)` | New message; `work` ran and returned `value`. `Processed(value)` creates one without an identifier |
+| `Duplicate(@Nullable String resultId)` | Already-seen message; `work` was skipped. `Duplicate()` creates one without an identifier. `value()` throws `IllegalStateException` |
+
+Both records reject an empty `resultId` with `IllegalArgumentException`. Equality and hashing include `resultId`. `toString()` redacts the identifier and the work value. A record pattern that deconstructs a variant needs the trailing `resultId` component.
 
 ### `OutboxService`
 
@@ -419,7 +468,8 @@ A service may implement `OutboxPermanentFailure` on an exception to stop retries
 `OutboxOutcomeConsumer`, and `TransactionalMessagingModule` are public for the
 inbox-outbox adapters and sibling framework modules; their Javadoc marks them INTERNAL and they are
 outside this module's compatibility promise. Applications install the store adapter module
-(`TransactionalMessagingPostgresqlModule`), which includes the core wiring, alongside the
+(`TransactionalMessagingPostgresqlModule`, which includes the core wiring, or `InboxPostgresqlModule`
+when they use only the inbox), alongside the
 destination adapters they need (`TransactionalMessagingServiceModule`,
 `TransactionalMessagingKafkaModule`, `TransactionalMessagingDelayedJobModule`), and program against `OutboxService`, `InboxService`, `OutboxQueryService`, `OutboxOperations`, `OutboxOperationListener`, the
 record and result types, `ClaimScope`, `DestinationType`, `RelayCapabilities`, and the extension

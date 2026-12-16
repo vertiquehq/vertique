@@ -42,7 +42,10 @@ import io.vertx.core.DeploymentOptions;
 import io.vertx.core.json.JsonObject;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
+import jakarta.inject.Qualifier;
 import jakarta.inject.Singleton;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
@@ -53,15 +56,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Dagger module that wires the PostgreSQL-backed transactional messaging implementation.
  *
- * <p>Binds both repository interfaces to {@link PgInboxOutboxRepository}, registers the service
+ * <p>Includes {@link InboxPostgresqlModule} for the inbox service and the shared repository, binds
+ * the outbox repository interface to the same {@link PgInboxOutboxRepository}, registers the service
  * implementations, and contributes a set of {@link VerticleDeployment} descriptors for the
  * {@link OutboxRelay} verticle.
  *
  * <p>The repository is built with the optional {@link DbSchemas} placement, so the inbox and outbox
  * tables are read and written in the schema mapped for the {@code inbox-outbox} instance and resolve
- * through the connection's default schema when no mapping exists. The module also includes
- * {@link InboxOutboxMigrationsModule}, which contributes the inbox/outbox migration declaration,
- * and {@link DbSchemasModule}, which declares the optional {@link DbSchemas} binding.
+ * through the connection's default schema when no mapping exists. The module also includes,
+ * through {@link InboxPostgresqlModule}, {@link InboxOutboxMigrationsModule}, which contributes the
+ * inbox/outbox migration declaration, and it includes {@link DbSchemasModule}, which declares the optional {@link DbSchemas} binding.
  *
  * <p>Includes {@link TransactionalMessagingModule} so that the {@link OutboxDestinationHandler}
  * multibinding is available for adapter modules to contribute to. Each registered handler declares
@@ -87,42 +91,34 @@ import java.util.concurrent.atomic.AtomicInteger;
             TransactionalMessagingModule.class,
             dev.vertique.context.ContextRuntimeModule.class,
             LoggingContextModule.class,
-            InboxOutboxMigrationsModule.class,
+            InboxPostgresqlModule.class,
             DbSchemasModule.class
         })
 public abstract class TransactionalMessagingPostgresqlModule {
 
-    /**
-     * Provides the {@link PgInboxOutboxRepository}, applying the schema mapping for the
-     * {@code inbox-outbox} instance when a {@link DbSchemas} binding exists.
-     *
-     * <p>The {@link InboxRepository} and {@link OutboxRepository} bindings, the services, the
-     * maintenance cron and the relay deployments all resolve to this single scoped instance, so they
-     * share one {@code nodeId} as claim identity.
-     *
-     * @param pool    the PostgreSQL connection pool
-     * @param mapper  the PostgreSQL failure mapper
-     * @param schemas the optional schema placement; absent means unqualified table names
-     * @return the scoped PostgreSQL inbox/outbox repository
-     */
+    // Components compiled before the Inbox-only module call three generated factories by name.
+    // Keep their entry points without contributing duplicate unqualified bindings to new graphs.
+    @Qualifier
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface LegacyFactory {}
+
     @Provides
-    @Singleton
+    @LegacyFactory
     static PgInboxOutboxRepository pgInboxOutboxRepository(
             Pool pool, PgDbExceptionMapper mapper, Optional<DbSchemas> schemas) {
-        return new PgInboxOutboxRepository(pool, mapper, schemas.orElseGet(DbSchemas::empty));
+        return InboxPostgresqlModule.pgInboxOutboxRepository(pool, mapper, schemas);
     }
 
-    /**
-     * Provides the {@link InboxRepository} binding, delegating to the shared PostgreSQL
-     * repository implementation.
-     *
-     * @param impl the PostgreSQL inbox/outbox repository
-     * @return the {@link InboxRepository} to use throughout the application
-     */
     @Provides
-    @Singleton
+    @LegacyFactory
     static InboxRepository inboxRepository(PgInboxOutboxRepository impl) {
-        return impl;
+        return InboxPostgresqlModule.inboxRepository(impl);
+    }
+
+    @Provides
+    @LegacyFactory
+    static InboxService inboxService(DefaultInboxService impl) {
+        return InboxPostgresqlModule.inboxService(impl);
     }
 
     /**
@@ -216,18 +212,6 @@ public abstract class TransactionalMessagingPostgresqlModule {
     @Provides
     @Singleton
     static OutboxQueueProbe outboxQueueProbe(PgInboxOutboxRepository impl) {
-        return impl;
-    }
-
-    /**
-     * Provides the {@link InboxService} binding, delegating to the default implementation.
-     *
-     * @param impl the default inbox service
-     * @return the {@link InboxService} to use throughout the application
-     */
-    @Provides
-    @Singleton
-    static InboxService inboxService(DefaultInboxService impl) {
         return impl;
     }
 
