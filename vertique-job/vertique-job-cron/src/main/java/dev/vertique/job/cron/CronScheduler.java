@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
@@ -157,7 +158,7 @@ public class CronScheduler {
      * {@link #stop()}. Timers, misfire recovery and repository or store continuations capture it and do nothing
      * once it has moved on: their definitions are stale and {@link #stop()} has already reset their guards.
      */
-    private volatile long generation;
+    private final AtomicLong generation = new AtomicLong();
 
     /** Administration of selected jobs; {@code null} unless enabled before {@link #start()}. */
     private ManagedCronControl management;
@@ -400,7 +401,7 @@ public class CronScheduler {
             return Future.succeededFuture();
         }
         running = true;
-        long started = ++generation;
+        long started = generation.incrementAndGet();
         if (management == null) {
             armAndRecover();
             return Future.succeededFuture();
@@ -416,18 +417,18 @@ public class CronScheduler {
                     return Future.<Void>succeededFuture();
                 })
                 .onFailure(err -> {
-                    if (generation == started) {
+                    if (generation.get() == started) {
                         running = false;
                     }
                 });
     }
 
     private boolean isCurrent(long lifecycle) {
-        return running && generation == lifecycle;
+        return running && generation.get() == lifecycle;
     }
 
     private void armAndRecover() {
-        long lifecycle = generation;
+        long lifecycle = generation.get();
         for (CronJobDefinition job : jobs) {
             scheduleNext(lifecycle, job, null);
         }
@@ -475,7 +476,7 @@ public class CronScheduler {
      */
     public Future<Void> stop() {
         running = false;
-        generation++;
+        generation.incrementAndGet();
         // First, so no admission or late store answer can dispatch or release a guard while the rest is torn down.
         if (management != null) {
             management.close();
@@ -870,7 +871,7 @@ public class CronScheduler {
                 // registered after the try: dispatcher.dispatch() contains its own synchronous
                 // failures and releases through this same callback, so catching an inline handler's
                 // throw here would double-release.
-                final long lifecycle = generation;
+                final long lifecycle = generation.get();
                 final JobExecution queuedExecution;
                 final Future<UUID> saved;
                 try {

@@ -35,6 +35,8 @@ final class JobEventMeters {
     static final String TRANSITIONS = "vertique.job.transitions";
     static final String DEAD_LETTER = "vertique.job.dead.letter";
 
+    private static final Duration MAX_TIMER_INTERVAL = Duration.ofNanos(Long.MAX_VALUE);
+
     private final MeterRegistry registry;
     private final boolean enabled;
     private final JobMetricsConfig config;
@@ -120,12 +122,7 @@ final class JobEventMeters {
             return null;
         }
         Duration elapsed = Duration.between(start, end);
-        try {
-            elapsed.toNanos();
-        } catch (ArithmeticException e) {
-            return null;
-        }
-        return elapsed;
+        return elapsed.compareTo(MAX_TIMER_INTERVAL) <= 0 ? elapsed : null;
     }
 
     private void contain(Throwable failure, String category) {
