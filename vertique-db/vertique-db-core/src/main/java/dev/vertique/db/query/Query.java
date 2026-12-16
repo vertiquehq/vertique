@@ -429,6 +429,14 @@ public abstract class Query<T> {
          * Appends filters to a SELECT, combining them with AND at build time.
          * Requires a supporting adapter. Cannot be combined with batch execution.
          *
+         * <p>On PostgreSQL, supply a single {@code SELECT} with an optional existing
+         * {@code WHERE}. Joins and {@code SELECT} CTEs are supported. At build time, an outer
+         * {@code GROUP BY}, {@code HAVING}, {@code WINDOW}, {@code ORDER BY}, {@code LIMIT},
+         * {@code OFFSET}, {@code FETCH} or set operation causes an
+         * {@link InvalidDataAccessUsageException}. Use a paged query for ordering and limits.
+         * An outer row lock throws {@link IllegalArgumentException} at build time.
+         * Apply it through {@link #queryClause(QueryClause)} instead.
+         *
          * @param conditions one or more predicates, in binding order
          * @return this builder
          * @throws InvalidDataAccessUsageException for an empty list or a missing condition

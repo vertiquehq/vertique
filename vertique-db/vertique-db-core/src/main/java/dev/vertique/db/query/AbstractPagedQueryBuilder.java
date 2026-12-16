@@ -54,7 +54,7 @@ abstract class AbstractPagedQueryBuilder<T, B extends AbstractPagedQueryBuilder<
 
     /**
      * Appends filters to a SELECT, combining them with AND at build time.
-     * Requires a supporting adapter. Cannot be combined with batch execution.
+     * Requires a supporting adapter.
      *
      * @param conditions one or more predicates, in binding order
      * @return this builder
