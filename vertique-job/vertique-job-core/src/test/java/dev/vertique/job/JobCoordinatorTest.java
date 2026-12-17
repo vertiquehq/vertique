@@ -1883,6 +1883,23 @@ class JobCoordinatorTest {
         }
 
         @Test
+        @DisplayName("a heartbeat completed without a value cannot report loss or stall the next heartbeat")
+        void missingSnapshotDoesNotReportLoss() {
+            when(repository.serverHeartbeat(eq(SELF), eq(TIMEOUT), any()))
+                    .thenReturn(Future.succeededFuture())
+                    .thenReturn(Future.succeededFuture(known()));
+            track(token);
+
+            assertTrue(coordinator.start().succeeded());
+            assertEquals(1, confirmed.get());
+            assertEquals(0, missing.get());
+
+            assertTrue(coordinator.heartbeatTick().succeeded());
+            assertEquals(2, confirmed.get());
+            assertEquals(1, missing.get());
+        }
+
+        @Test
         @DisplayName("a token is reported once per answer, again on the next, and not after unregistering")
         void reportsOncePerAnswer() {
             combinedReturns(known());

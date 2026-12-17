@@ -598,10 +598,9 @@ public class JobCoordinator {
             }
             if (confirmed) {
                 notifyHeartbeatListeners(expectedEpoch);
-                Optional<Set<UUID>> remaining = result.result();
-                if (remaining != null && remaining.isPresent()) {
-                    notifyMissingCronOwners(tracked, remaining.get(), expectedEpoch, sentGeneration);
-                }
+                // A provider that completes without a value has not confirmed any ownership loss.
+                Optional<Set<UUID>> remaining = Objects.requireNonNullElse(result.result(), Optional.empty());
+                remaining.ifPresent(tokens -> notifyMissingCronOwners(tracked, tokens, expectedEpoch, sentGeneration));
             }
             settled.complete();
         });

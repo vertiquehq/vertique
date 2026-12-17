@@ -30,7 +30,7 @@ public record JobMetricsConfig(Set<String> queues) {
     /** The largest number of queues that can be listed by name. */
     static final int MAX_NAMED_QUEUES = 16;
 
-    private static final String QUEUES = "metrics.job.queues";
+    private static final String QUEUES_PROPERTY = "metrics.job.queues";
 
     /**
      * Validates the settings.
@@ -41,7 +41,7 @@ public record JobMetricsConfig(Set<String> queues) {
         try {
             queues = requireQueueNames(queues);
         } catch (IllegalArgumentException e) {
-            throw new ConfigurationException(QUEUES + " is invalid: " + e.getMessage());
+            throw new ConfigurationException(QUEUES_PROPERTY + " is invalid: " + e.getMessage());
         }
     }
 
@@ -75,11 +75,11 @@ public record JobMetricsConfig(Set<String> queues) {
             return Set.of();
         }
         if (!(value instanceof List<?> list) || !list.stream().allMatch(String.class::isInstance)) {
-            throw new ConfigurationException(QUEUES + " must be a list of strings");
+            throw new ConfigurationException(QUEUES_PROPERTY + " must be a list of strings");
         }
         Set<String> names = new HashSet<>(strings(list));
         if (names.size() != list.size()) {
-            throw new ConfigurationException(QUEUES + " must not contain duplicates");
+            throw new ConfigurationException(QUEUES_PROPERTY + " must not contain duplicates");
         }
         return names;
     }

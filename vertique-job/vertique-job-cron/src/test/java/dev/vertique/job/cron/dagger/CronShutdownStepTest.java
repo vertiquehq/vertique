@@ -109,8 +109,8 @@ class CronShutdownStepTest {
 
     @Test
     @DisplayName("does nothing when no cron verticle was deployed")
-    void noVerticle() throws Exception {
-        await(step.stop());
+    void noVerticle() {
+        assertTrue(step.stop().succeeded(), "without a deployment shutdown must succeed immediately");
     }
 
     @Test
