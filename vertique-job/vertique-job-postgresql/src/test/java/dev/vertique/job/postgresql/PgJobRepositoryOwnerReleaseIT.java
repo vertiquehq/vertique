@@ -226,6 +226,39 @@ class PgJobRepositoryOwnerReleaseIT {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"SHARE, false", "SHARE, true", "ACCESS EXCLUSIVE, false", "ACCESS EXCLUSIVE, true"})
+    @DisplayName("table contention never holds up a heartbeat and a read needs no write lock")
+    void tableLock(String mode, boolean release) throws Exception {
+        UUID token = own(JOB, NODE, false);
+        Map<UUID, String> finished = release ? Map.of(token, JOB) : Map.of();
+        SqlConnection holder = await(pool.getConnection());
+        try {
+            Transaction lock = await(holder.begin());
+            try {
+                await(holder.query("LOCK TABLE job_cron_owners IN " + mode + " MODE")
+                        .execute());
+                for (int attempt = 1; attempt <= 4; attempt++) {
+                    Duration timeout = TIMEOUT.plusSeconds(attempt);
+                    Optional<Set<UUID>> result = repository
+                            .serverHeartbeat(NODE, timeout, finished)
+                            .toCompletionStage()
+                            .toCompletableFuture()
+                            .get(3, TimeUnit.SECONDS);
+                    assertEquals(timeout.toMillis(), publishedTimeoutMs());
+                    assertEquals(
+                            !release && mode.equals("SHARE") ? Optional.of(Set.of(token)) : Optional.empty(), result);
+                }
+            } finally {
+                await(lock.rollback());
+            }
+        } finally {
+            await(holder.close());
+        }
+        assertEquals(Set.of(token), tokens());
+        assertEquals(Optional.of(Set.of()), heartbeat(Map.of(token, JOB)));
+    }
+
     // --- Failures ---
 
     @Test

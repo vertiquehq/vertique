@@ -647,7 +647,10 @@ public class PgCronOwnershipIT {
     @Test
     @DisplayName("owned executions are the node's reserved and running tokens, and no other node's")
     void ownedExecutions() throws Exception {
-        assertEquals(Set.of(), call(() -> store.ownedExecutions("node-a")));
+        assertEquals(
+                Set.of(),
+                await(repository.serverHeartbeat("node-a", Duration.ofHours(1), Map.of()))
+                        .orElseThrow());
         JobExecution running = nominal(JOB, 0);
         JobExecution reserved = nominal(OTHER_JOB, 0);
         JobExecution foreign = execution("foreign", TICK, "node-b");
@@ -657,12 +660,21 @@ public class PgCronOwnershipIT {
         assertEquals(TickOutcome.ELECTED, elect(reserved));
         assertEquals(TickOutcome.ELECTED, elect(foreign));
 
-        assertEquals(Set.of(running.id(), reserved.id()), call(() -> store.ownedExecutions("node-a")));
-        assertEquals(Set.of(foreign.id()), call(() -> store.ownedExecutions("node-b")));
+        assertEquals(
+                Set.of(running.id(), reserved.id()),
+                await(repository.serverHeartbeat("node-a", Duration.ofHours(1), Map.of()))
+                        .orElseThrow());
+        assertEquals(
+                Set.of(foreign.id()),
+                await(repository.serverHeartbeat("node-b", Duration.ofHours(1), Map.of()))
+                        .orElseThrow());
 
         call(() -> store.release(JOB, running.id()));
 
-        assertEquals(Set.of(reserved.id()), call(() -> store.ownedExecutions("node-a")));
+        assertEquals(
+                Set.of(reserved.id()),
+                await(repository.serverHeartbeat("node-a", Duration.ofHours(1), Map.of()))
+                        .orElseThrow());
     }
 
     private static long heartbeatCount(String serverId) throws Exception {

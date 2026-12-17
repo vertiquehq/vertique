@@ -392,7 +392,6 @@ class JobAdministrationPlacementIT {
     @DisplayName("cron owner recovery and idle removal of a node stay in the mapped schema")
     void nodeRecovery() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
-        var cron = new PgCronRepository(repository);
         String node = "placement-dead-node";
         Duration timeout = Duration.ofSeconds(30);
         execute("DELETE FROM ops.job_server_heartbeats WHERE server_id = '" + node + "'");
@@ -411,7 +410,9 @@ class JobAdministrationPlacementIT {
         try {
             assertTrue(call(() -> repository.recoverCronOwners(node, timeout, peerTimeout -> true))
                     .isEmpty());
-            assertEquals(Set.of(owned), call(() -> cron.ownedExecutions(node)));
+            assertEquals(
+                    owned.toString(),
+                    scalar("SELECT execution_id::text FROM ops.job_cron_owners WHERE node_id = '" + node + "'"));
 
             execute("INSERT INTO ops.job_server_heartbeats (server_id, last_heartbeat)" + " VALUES ('" + node
                     + "', NOW() - interval '1 hour')");
@@ -419,7 +420,7 @@ class JobAdministrationPlacementIT {
                     .orElseThrow();
 
             assertEquals(List.of(owned), changed.stream().map(JobExecution::id).toList());
-            assertEquals(Set.of(), call(() -> cron.ownedExecutions(node)));
+            assertEquals("0", scalar("SELECT COUNT(*)::text FROM ops.job_cron_owners WHERE node_id = '" + node + "'"));
             assertEquals("ABANDONED", scalar("SELECT state FROM ops.job_executions WHERE id = '" + owned + "'"));
             call(() -> repository.removeServerIfIdle(node, timeout));
 

@@ -221,7 +221,9 @@ commit, PostgreSQL can roll the transaction back and free the lock.
 #### Releasing finished work on a healthy worker
 
 When a worker tracks cron owners, the coordinator commits its heartbeat first. On the same connection
-a second autocommit statement releases only the supplied worker, job and execution matches. The worker
+a short transaction releases only the supplied worker, job and execution matches. It requests
+the necessary table lock without waiting and bounds statements at two seconds. An empty batch
+only reads the worker’s tokens. The worker
 supplies a token once release is safe and has been unconfirmed for two seconds. Cleanup uses
 `FOR UPDATE SKIP LOCKED` and reports skipped tokens as still owned. A cleanup error leaves the marker
 refreshed and ownership unknown. A later heartbeat tries again. A silent request still counts against

@@ -557,7 +557,7 @@ over the same store, schema placement and node identity**. Nothing checks the pa
 | Schedule rows | `saveSchedule(schedule)`, `updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt)` |
 | Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronJobSchedule>>` |
 | Ordinary election | `electTick(execution)` |
-| Single-instance ownership | `activate(jobId, executionId)`, `release(jobId, executionId)`, `revoke(jobId, executionId)`, `ownedExecutions(nodeId)` |
+| Single-instance ownership | `activate(jobId, executionId)`, `release(jobId, executionId)`, `revoke(jobId, executionId)` |
 | Managed state | `provision(schedules, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
 | Managed admission | `admitManagedTick(execution, timeout)`, `admitManual(execution, timeout)` |
 

@@ -75,9 +75,9 @@ final class SingleInstanceGuard implements InvocationGuard {
         REQUESTED,
         /** The activation is outstanding; the token may or may not be running. */
         ACTIVATING,
-        /** The scheduler received a grant. The service must still claim entry on its own context. */
+        /** Activation succeeded. The service or raw sender must still claim the grant. */
         GRANTED,
-        /** Activated for a send; no method has entered through the guard. */
+        /** The sender claimed the grant at the bus handoff. No method has entered through the guard. */
         PERMITTED,
         /** The underlying method has entered and has not settled. */
         ENTERED,
@@ -260,10 +260,10 @@ final class SingleInstanceGuard implements InvocationGuard {
      * closed, the activation is refused, or its outcome is unknown, which includes an activation that is not answered
      * within its deadline.
      *
-     * @param send    performs the single send; a throw means nothing was sent
+     * @param send    runs the supplied claim immediately before writing to the bus. A throw means nothing was sent
      * @param notSent called instead of, or after a throw from, {@code send}
      */
-    void activateThenSend(Runnable send, Consumer<Exception> notSent) {
+    void activateThenSend(Consumer<Runnable> send, Consumer<Exception> notSent) {
         boolean start;
         synchronized (this) {
             start = !closed && state == State.UNUSED;
@@ -277,16 +277,24 @@ final class SingleInstanceGuard implements InvocationGuard {
             return;
         }
         activate(
-                State.PERMITTED,
+                State.GRANTED,
                 () -> {
                     try {
-                        send.run();
+                        send.accept(this::claimSend);
                     } catch (RuntimeException e) {
                         replied();
                         notSent.accept(e);
                     }
                 },
                 notSent);
+    }
+
+    /** A stop or confirmed loss during dispatch preparation can still prevent the raw handoff. */
+    private synchronized void claimSend() {
+        if (state != State.GRANTED || closed) {
+            throw new EntryRefusedException();
+        }
+        state = State.PERMITTED;
     }
 
     /**

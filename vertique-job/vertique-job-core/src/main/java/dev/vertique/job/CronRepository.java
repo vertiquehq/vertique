@@ -8,7 +8,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -155,16 +154,6 @@ public interface CronRepository {
      * @return a future that completes when no reservation with that token remains
      */
     Future<Void> revoke(String jobId, UUID executionId);
-
-    /**
-     * Lists the tokens of all owners currently held by the given worker, reserved or running.
-     *
-     * <p>This is a diagnostic snapshot. The coordinator uses the combined heartbeat for reconciliation.
-     *
-     * @param nodeId the worker identity recorded as {@link JobExecution#lockedBy()}
-     * @return a future of the execution ids that own a job for that worker, possibly empty
-     */
-    Future<Set<UUID>> ownedExecutions(String nodeId);
 
     /**
      * Initializes the schedule row of every given registration as managed, in an idempotent upsert. A new row starts

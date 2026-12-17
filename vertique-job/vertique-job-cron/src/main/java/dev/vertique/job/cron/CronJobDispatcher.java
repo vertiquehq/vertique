@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
@@ -709,7 +710,7 @@ final class CronJobDispatcher {
             // receive-side ServiceMethodInvoker installs the envelope MDC into the unified holder on
             // its own duplicated context — this enrichment is purely for the scheduler-thread log
             // lines below.
-            Runnable send = () -> {
+            Consumer<Runnable> send = claim -> {
                 try (dev.vertique.job.SchedulerMdcScope scope = dev.vertique.job.SchedulerMdcScope.install(mdc)) {
                     JobInterceptors.fireOnDispatch(interceptors, dispatchCtx, log);
                     log.debug("Dispatching cron job '{}' execution {}", job.id(), executionId);
@@ -726,6 +727,8 @@ final class CronJobDispatcher {
                                             .setLocalOnly(true));
                     Future<Void> write;
                     try {
+                        // Raw activation precedes the interceptors. Loss during preparation must still bar delivery.
+                        claim.run();
                         write = producer.write(body);
                     } catch (RuntimeException failure) {
                         producer.close();
@@ -771,7 +774,7 @@ final class CronJobDispatcher {
                 }
             };
             if (guard == null || serviceTarget) {
-                send.run();
+                send.accept(() -> {});
             } else {
                 guard.activateThenSend(send, failure -> {
                     if (completionLatch.get()) {

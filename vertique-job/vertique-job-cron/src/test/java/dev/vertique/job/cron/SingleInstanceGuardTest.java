@@ -238,7 +238,12 @@ class SingleInstanceGuardTest {
 
         private SingleInstanceGuard activating() {
             SingleInstanceGuard guard = guard(false);
-            guard.activateThenSend(sends::incrementAndGet, notSent::add);
+            guard.activateThenSend(
+                    claim -> {
+                        claim.run();
+                        sends.incrementAndGet();
+                    },
+                    notSent::add);
             return guard;
         }
 
@@ -312,7 +317,8 @@ class SingleInstanceGuardTest {
             SingleInstanceGuard guard = guard(false);
             IllegalStateException failure = new IllegalStateException("no codec");
             guard.activateThenSend(
-                    () -> {
+                    claim -> {
+                        claim.run();
                         throw failure;
                     },
                     notSent::add);
@@ -464,7 +470,7 @@ class SingleInstanceGuardTest {
         @DisplayName("keeps a sent message outstanding until its reply and refuses a late entry")
         void whileSent() {
             SingleInstanceGuard guard = guard(false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             activation.complete(true);
 
             assertTrue(guard.ownershipLost());
@@ -552,7 +558,7 @@ class SingleInstanceGuardTest {
         @DisplayName("a sent message stays unsettled after a stop, until the raw reply releases it")
         void heldReply() {
             SingleInstanceGuard guard = guard(false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             activation.complete(true);
             guard.close();
             assertFalse(guard.settled().isComplete());
@@ -572,7 +578,12 @@ class SingleInstanceGuardTest {
 
         private SingleInstanceGuard sending() {
             SingleInstanceGuard guard = guard(false);
-            guard.activateThenSend(sends::incrementAndGet, notSent::add);
+            guard.activateThenSend(
+                    claim -> {
+                        claim.run();
+                        sends.incrementAndGet();
+                    },
+                    notSent::add);
             return guard;
         }
 
@@ -786,7 +797,12 @@ class SingleInstanceGuardTest {
             Future<Object> result = service.invoke(method);
             Handler<Long> serviceDeadline = timers.handlerOf(DEADLINE_MS);
             SingleInstanceGuard raw = new SingleInstanceGuard(vertx, repository, JOB, rawId, false);
-            raw.activateThenSend(sends::incrementAndGet, notSent::add);
+            raw.activateThenSend(
+                    claim -> {
+                        claim.run();
+                        sends.incrementAndGet();
+                    },
+                    notSent::add);
             assertEquals(List.of(DEADLINE_MS, DEADLINE_MS), timers.delays());
             Handler<Long> rawDeadline = timers.live.get(timers.lastId).handler();
 
@@ -967,7 +983,7 @@ class SingleInstanceGuardTest {
             Promise<Void> release = Promise.promise();
             when(repository.release(JOB, id)).thenReturn(release.future());
             SingleInstanceGuard guard = guard(false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             activation.complete(true);
             assertTrue(timers.isEmpty());
 
@@ -1342,7 +1358,7 @@ class SingleInstanceGuardTest {
         @DisplayName("is never due while the activation is pending")
         void notDueWhileActivating() {
             SingleInstanceGuard guard = token(id, false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             pass(10 * DEADLINE_MS);
 
             assertFalse(guard.releaseDue());
@@ -1371,7 +1387,7 @@ class SingleInstanceGuardTest {
         void notDueWhileSent() {
             activation.complete(true);
             SingleInstanceGuard guard = token(id, false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             guard.close();
             pass(10 * DEADLINE_MS);
 
@@ -1382,7 +1398,7 @@ class SingleInstanceGuardTest {
         @DisplayName("is due for an activation whose outcome is unknown, counted from its expiry")
         void dueAfterUnknownActivation() {
             SingleInstanceGuard guard = token(id, false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
             pass(10 * DEADLINE_MS);
             timers.fire(DEADLINE_MS);
 
@@ -1448,7 +1464,7 @@ class SingleInstanceGuardTest {
         void missingWhileSent() {
             activation.complete(true);
             SingleInstanceGuard guard = token(id, false);
-            guard.activateThenSend(() -> {}, failure -> {});
+            guard.activateThenSend(Runnable::run, failure -> {});
 
             assertTrue(guard.ownershipMissing());
 

@@ -1071,7 +1071,13 @@ class PgCronNodeRecoveryIT {
     }
 
     private static Set<UUID> owned(String node) throws Exception {
-        return call(() -> store.ownedExecutions(node));
+        return await(pool.preparedQuery("SELECT execution_id FROM job_cron_owners WHERE node_id = $1")
+                .execute(Tuple.of(node))
+                .map(rows -> {
+                    Set<UUID> result = new java.util.HashSet<>();
+                    rows.forEach(row -> result.add(row.getUUID(0)));
+                    return result;
+                }));
     }
 
     private static boolean registered(String node) throws Exception {

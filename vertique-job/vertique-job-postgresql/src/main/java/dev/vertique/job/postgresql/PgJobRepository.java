@@ -773,11 +773,9 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     /**
      * {@inheritDoc}
      *
-     * <p>Takes one connection and runs two autocommit statements on it. The heartbeat and its timeout are committed
-     * first; a failure to record them fails the future. One statement then deletes the owners that match
-     * {@code finished} by node, job and execution id, skipping rows another transaction holds, and reads the tokens the
-     * node still owns. If that statement fails, the heartbeat stays recorded and the result is
-     * {@link Optional#empty()}.
+     * <p>Commits the heartbeat first. A bounded transaction on the same connection then releases
+     * finished owners by node, job and execution id and returns the node's remaining tokens. A failed
+     * cleanup keeps the heartbeat committed and returns {@link Optional#empty()}.
      */
     @Override
     public Future<Optional<Set<UUID>>> serverHeartbeat(

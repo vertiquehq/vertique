@@ -100,6 +100,8 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private final String sqlActivate;
     private final String sqlRelease;
     private final String sqlRevoke;
+    private final String lockOwnersForRead;
+    private final String lockOwnersForCleanup;
     private final String sqlOwnedExecutions;
     private final String sqlReleaseFinished;
     private final String sqlHoldNode;
@@ -175,6 +177,8 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 """.formatted(owners);
         this.sqlRelease = "DELETE FROM " + owners + " WHERE job_id = $1 AND execution_id = $2";
         this.sqlRevoke = sqlRelease + " AND reserved_until IS NOT NULL";
+        this.lockOwnersForRead = "LOCK TABLE " + owners + " IN ACCESS SHARE MODE NOWAIT";
+        this.lockOwnersForCleanup = "LOCK TABLE " + owners + " IN ROW EXCLUSIVE MODE NOWAIT";
         this.sqlOwnedExecutions = "SELECT execution_id FROM " + owners + " WHERE node_id = $1";
         // A held row is skipped, never waited for. The outer read shares the statement's snapshot with the delete and
         // so still sees the deleted rows: they are excluded by what the delete returned, and a skipped row stays in.
@@ -312,29 +316,32 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .mapEmpty();
     }
 
-    @Override
-    public Future<Set<UUID>> ownedExecutions(String nodeId) {
-        return inTransaction(
-                "cron owner read", OWNERSHIP_TIMEOUT, (conn, deadline) -> conn.preparedQuery(sqlOwnedExecutions)
-                        .execute(Tuple.of(nodeId))
-                        .map(rows -> {
-                            Set<UUID> owned = new HashSet<>();
-                            rows.forEach(row -> owned.add(row.getUUID("execution_id")));
-                            return Set.copyOf(owned);
-                        }));
-    }
-
     /**
-     * Deletes the node's owners, reserved or running, that match a finished execution's job and token, in one
-     * autocommit statement on the caller's connection. An owner row another transaction holds is skipped and left for a
-     * later call.
-     *
-     * @param conn     a connection with no open transaction
-     * @param node     the node identity
-     * @param finished the finished executions, as execution id to job id; may be empty
-     * @return a future of the tokens the node still owns, including those of skipped rows
+     * Reads this worker's tokens after releasing exact finished matches. The heartbeat already committed
+     * on this connection. Bound the second transaction independently so a table lock cannot consume
+     * every heartbeat slot. SKIP LOCKED only protects against row locks.
      */
     Future<Set<UUID>> releaseFinished(SqlConnection conn, String node, Map<UUID, String> finished) {
+        long deadline = System.nanoTime() + OWNERSHIP_TIMEOUT.toNanos();
+        String lock = finished.isEmpty() ? lockOwnersForRead : lockOwnersForCleanup;
+        return conn.begin().compose(tx -> limitWait(conn, deadline)
+                .compose(ignored -> conn.query(lock).execute())
+                .compose(ignored -> readOwners(conn, node, finished))
+                .compose(tokens -> tx.commit().map(tokens), failure -> tx.rollback()
+                        .compose(ignored -> Future.failedFuture(failure))));
+    }
+
+    private Future<Set<UUID>> readOwners(SqlConnection conn, String node, Map<UUID, String> finished) {
+        String sql = finished.isEmpty() ? sqlOwnedExecutions : sqlReleaseFinished;
+        Tuple params = finished.isEmpty() ? Tuple.of(node) : cleanupParameters(node, finished);
+        return conn.preparedQuery(sql).execute(params).map(rows -> {
+            Set<UUID> owned = new HashSet<>();
+            rows.forEach(row -> owned.add(row.getUUID("execution_id")));
+            return Set.copyOf(owned);
+        });
+    }
+
+    private static Tuple cleanupParameters(String node, Map<UUID, String> finished) {
         UUID[] executionIds = new UUID[finished.size()];
         String[] jobIds = new String[finished.size()];
         int i = 0;
@@ -347,11 +354,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         params.addValue(node);
         params.addArrayOfUUID(executionIds);
         params.addArrayOfString(jobIds);
-        return conn.preparedQuery(sqlReleaseFinished).execute(params).map(rows -> {
-            Set<UUID> owned = new HashSet<>();
-            rows.forEach(row -> owned.add(row.getUUID("execution_id")));
-            return Set.copyOf(owned);
-        });
+        return params;
     }
 
     /**

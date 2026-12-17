@@ -3358,11 +3358,6 @@ class ManagedCronAdministrationTest {
         }
 
         @Override
-        public synchronized Future<Set<UUID>> ownedExecutions(String nodeId) {
-            return Future.succeededFuture(Set.copyOf(owners.values()));
-        }
-
-        @Override
         public synchronized Future<Boolean> activate(String jobId, UUID executionId) {
             activations.add(executionId);
             if (heldActivation != null) {

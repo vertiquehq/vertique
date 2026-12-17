@@ -25,7 +25,9 @@ import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.Result;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobDispatchContext;
 import dev.vertique.job.JobExecution;
+import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
@@ -89,6 +91,7 @@ class CronJobDispatcherShutdownTest {
     private MessageProducer<Object> producer;
     private MessageConsumer<Object> replyConsumer;
     private CronJobDispatcher dispatcher;
+    private final List<JobInterceptor> interceptors = new ArrayList<>();
 
     @BeforeEach
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -132,7 +135,7 @@ class CronJobDispatcherShutdownTest {
                 mock(EventBusClient.class),
                 repository,
                 cronRepository,
-                List.of(),
+                interceptors,
                 EXECUTION_TIMEOUT_MS,
                 0L,
                 "test-node",
@@ -158,6 +161,11 @@ class CronJobDispatcherShutdownTest {
     }
 
     private void dispatch(CronTargetReference target, Instant nominal) {
+        startDispatch(target, nominal);
+        verify(producer).write(any());
+    }
+
+    private void startDispatch(CronTargetReference target, Instant nominal) {
         CronJobDefinition job = new CronJobDefinition(
                 JOB,
                 new CronExpression("0 0 3 1 1 *"),
@@ -199,7 +207,31 @@ class CronJobDispatcherShutdownTest {
         verify(vertx.eventBus()).sender(eq(ADDRESS), delivery.capture());
         assertTrue(delivery.getValue().isLocalOnly());
         assertEquals("dispatch.envelope", delivery.getValue().getCodecName());
-        verify(producer).write(any());
+    }
+
+    @Test
+    @DisplayName("a heartbeat reporting loss during a dispatch interceptor bars the raw send")
+    void lossBeforeRawHandoff() {
+        List<Runnable> notifications = new ArrayList<>();
+        dispatcher.trackOwnersWith((job, token, releaseDue, missing) -> {
+            notifications.add(missing);
+            return () -> notifications.remove(missing);
+        });
+        interceptors.add(new JobInterceptor() {
+            @Override
+            public void onDispatch(JobDispatchContext ctx) {
+                notifications.getFirst().run();
+            }
+        });
+
+        startDispatch(new CronTargetReference.EventBusTarget(ADDRESS), Instant.now());
+
+        verify(producer, never()).write(any());
+        verify(producer).close();
+        verify(cronRepository, never()).release(JOB, id);
+        assertTrue(notifications.isEmpty());
+        assertEquals(1, completions.get());
+        assertTrue(stop().succeeded());
     }
 
     /** Ends the execution by its timeout, which leaves ownership outstanding and makes a later reply a late one. */
