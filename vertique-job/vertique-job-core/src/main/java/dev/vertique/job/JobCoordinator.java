@@ -10,14 +10,14 @@ import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -31,12 +31,15 @@ import lombok.extern.slf4j.Slf4j;
  * <ol>
  *   <li><b>Node heartbeat</b> — this node writes to {@code job_server_heartbeats} every
  *       {@link JobCoordinatorConfig#nodeHeartbeatIntervalMs()} milliseconds. The first write
- *       is issued immediately in {@link #start()}. At most one heartbeat write is awaited; a write
- *       unanswered for two heartbeat intervals counts as failed and its late answer is ignored.
+ *       is issued immediately in {@link #start()} and carries this node's heartbeat timeout, which is
+ *       the timeout other nodes judge this node by. At most one heartbeat write is awaited; a write not
+ *       answered within two heartbeat intervals of its send, on a monotonic clock, counts as failed
+ *       even if a success is delivered later. A timed-out write is not cancelled: further heartbeats
+ *       are written while it is outstanding, up to a small fixed number of unanswered writes.
  *   <li><b>Dead-node scan</b> — every {@link JobCoordinatorConfig#scanIntervalMs()} milliseconds
- *       the coordinator queries for other servers whose {@code last_heartbeat} is older than
- *       {@link JobCoordinatorConfig#nodeHeartbeatTimeoutMs()} milliseconds and recovers
- *       them. At most one scan is in flight, a scan is given up after one heartbeat timeout, and a
+ *       the coordinator queries for other servers whose {@code last_heartbeat} is older than the
+ *       timeout each of them wrote with it ({@link JobCoordinatorConfig#nodeHeartbeatTimeoutMs()} of
+ *       this node applies only to legacy rows without one) and recovers them. At most one scan is in flight, a scan is given up after one heartbeat timeout, and a
  *       coordinator never recovers its own server id.
  *   <li><b>Cooperative cancellation</b> — publishing on the event-bus address
  *       {@code job.cancel.<executionId>} signals in-process handlers to stop. The coordinator
@@ -90,6 +93,14 @@ public class JobCoordinator {
      */
     private static final int MAX_GAP_INTERVALS = 2;
 
+    /**
+     * How many heartbeat writes may be unanswered by the repository at once, including the awaited
+     * one. A write that never answers holds its slot, so the limit leaves room to keep heartbeating
+     * past two such writes while bounding what a hanging database can accumulate. When every slot is
+     * held, ticks write nothing until the repository answers one of them.
+     */
+    static final int MAX_OUTSTANDING_HEARTBEATS = 3;
+
     private final Vertx vertx;
     private final JobRepository repository;
     private final JobCoordinatorConfig config;
@@ -121,8 +132,20 @@ public class JobCoordinator {
     /** The awaited heartbeat write, settled by its answer or its deadline, or {@code null}. Never fails. */
     private Future<Void> heartbeatInFlight;
 
-    /** Heartbeat writes the repository has not answered, including timed-out ones that may still write. */
-    private final Set<Future<Void>> unansweredHeartbeats = new HashSet<>();
+    /**
+     * How many heartbeat writes the repository has not answered, including timed-out ones that may
+     * still write. Outlives stop and restart; only the repository's answer reduces it.
+     */
+    private int outstandingHeartbeats;
+
+    /** Completes when {@link #outstandingHeartbeats} next reaches zero; {@code null} while it is zero. */
+    private Promise<Void> heartbeatsDrained;
+
+    /**
+     * Changes whenever a removal of this node's row answers after its stop gave up waiting for it. A
+     * heartbeat sent under an earlier value may have been deleted and confirms nothing.
+     */
+    private long markerGeneration;
 
     /** Completes when the latest {@link #stop()} has finished with the heartbeat row. Never fails. */
     private Future<Void> stopping = Future.succeededFuture();
@@ -277,15 +300,21 @@ public class JobCoordinator {
      * deleted row would never let it find. {@link JobRepository#removeServer} also keeps the row while
      * this node holds cron job ownership. A no-op when the coordinator was never started.
      *
-     * <p>A heartbeat write still in flight is waited for, up to one heartbeat interval, so it cannot
-     * recreate the row after its removal. If it does not settle in that time, the row is left to expire.
+     * <p>Every heartbeat write still unanswered, including ones that already timed out, is waited for,
+     * up to one heartbeat interval in total, so none can recreate the row after its removal. If any
+     * remains, the row is left to expire. The claim check and the removal together are waited for up
+     * to one further heartbeat interval. A claim check answered after that removes nothing. A removal
+     * already sent is not cancelled and may still delete the row, including after a restart; when it
+     * answers, this node treats its heartbeats as unconfirmed until a later one succeeds.
      *
-     * @return a future completed when the claim check and any heartbeat removal have settled; the
-     *         future succeeds even if either fails (the row then expires and is handled by recovery)
+     * @return a future completed when the claim check and any heartbeat removal have settled or been
+     *         given up; the future succeeds even if either fails (the row then expires and is handled
+     *         by recovery)
      */
     public Future<Void> stop() {
         Promise<Void> stopped = Promise.promise();
-        Future<Void> inFlight;
+        Future<Void> drained;
+        Future<Void> previousStop;
         synchronized (lock) {
             if (!started) {
                 return Future.succeededFuture();
@@ -294,9 +323,8 @@ public class JobCoordinator {
             epoch++;
             continuous = false;
             initialHeartbeatPending = false;
-            inFlight = unansweredHeartbeats.isEmpty()
-                    ? null
-                    : Future.join(new ArrayList<>(unansweredHeartbeats)).mapEmpty();
+            drained = heartbeatsDrained == null ? null : heartbeatsDrained.future();
+            previousStop = stopping;
             stopping = stopped.future();
             if (heartbeatTimerId != -1) {
                 vertx.cancelTimer(heartbeatTimerId);
@@ -309,7 +337,7 @@ public class JobCoordinator {
         }
         log.info("Stopping JobCoordinator for server '{}'", serverId);
 
-        awaitHeartbeat(inFlight)
+        awaitHeartbeats(drained)
                 .compose(settled -> {
                     if (!settled) {
                         log.info(
@@ -320,33 +348,39 @@ public class JobCoordinator {
                     return removeOwnServer();
                 })
                 .onFailure(err -> log.warn("Failed to remove server heartbeat on shutdown: {}", err.getMessage()))
-                .onComplete(done -> stopped.complete());
+                // An earlier stop may still be working on the row; a restart waits for both
+                .onComplete(done -> previousStop.onComplete(previous -> stopped.complete()));
         return stopped.future();
     }
 
     /**
-     * Waits up to one heartbeat interval for the given heartbeat write.
+     * Waits up to one heartbeat interval for every unanswered heartbeat write.
      *
-     * @param inFlight the write in flight, or {@code null}
+     * @param drained completes when no write is unanswered, or {@code null} if none is
      * @return a future of {@code true} once no write remains, or {@code false} if the wait timed out
      */
-    private Future<Boolean> awaitHeartbeat(Future<Void> inFlight) {
-        if (inFlight == null || inFlight.isComplete()) {
+    private Future<Boolean> awaitHeartbeats(Future<Void> drained) {
+        if (drained == null || drained.isComplete()) {
             return Future.succeededFuture(true);
         }
         Promise<Boolean> result = Promise.promise();
-        // Shutdown drain: bounds the wait for a heartbeat write that may never answer
+        // Shutdown drain: bounds the wait for heartbeat writes that may never answer
         long timer = vertx.setTimer(config.nodeHeartbeatIntervalMs(), id -> result.tryComplete(false));
-        inFlight.onComplete(done -> {
+        drained.onComplete(done -> {
             vertx.cancelTimer(timer);
             result.tryComplete(true);
         });
         return result.future();
     }
 
-    /** Removes this node's heartbeat row unless it still holds {@code PROCESSING} claims. */
+    /**
+     * Removes this node's heartbeat row unless it still holds {@code PROCESSING} claims. The claim
+     * check and the removal share one heartbeat interval; no removal is sent after it has passed.
+     */
     private Future<Void> removeOwnServer() {
-        return call(() -> repository.findByLockedBy(serverId)).compose(claims -> {
+        long startNanos = nanoClock.getAsLong();
+        AtomicBoolean givenUp = new AtomicBoolean();
+        Future<Void> work = call(() -> repository.findByLockedBy(serverId)).compose(claims -> {
             if (!claims.isEmpty()) {
                 log.info(
                         "Keeping heartbeat of server '{}' on shutdown: {} execution(s) still PROCESSING;"
@@ -355,8 +389,31 @@ public class JobCoordinator {
                         claims.size());
                 return Future.<Void>succeededFuture();
             }
-            return repository.removeServer(serverId);
+            if (givenUp.get() || expired(startNanos, config.nodeHeartbeatIntervalMs())) {
+                return Future.<Void>failedFuture(timeout("Claim check on shutdown", config.nodeHeartbeatIntervalMs()));
+            }
+            Future<Void> removal = call(() -> repository.removeServer(serverId));
+            removal.onComplete(done -> {
+                if (givenUp.get()) {
+                    invalidateMarker();
+                }
+            });
+            return removal;
         });
+        return bounded(work, startNanos, config.nodeHeartbeatIntervalMs(), "Heartbeat removal on shutdown")
+                .onFailure(err -> {
+                    if (err instanceof TimeoutException) {
+                        givenUp.set(true);
+                    }
+                });
+    }
+
+    /** Forgets confirmed heartbeats, and any still in flight, after a late removal of the row. */
+    private void invalidateMarker() {
+        synchronized (lock) {
+            markerGeneration++;
+            continuous = false;
+        }
     }
 
     // --- Heartbeat ---
@@ -410,53 +467,82 @@ public class JobCoordinator {
     }
 
     /**
-     * Writes one heartbeat unless one is already in flight or {@code expectedEpoch} is stale.
+     * Writes one heartbeat unless one is already awaited, {@link #MAX_OUTSTANDING_HEARTBEATS} writes
+     * are unanswered or {@code expectedEpoch} is stale.
      *
      * @param expectedEpoch the epoch the heartbeat belongs to
      * @return a future that succeeds once the write has settled, whether it succeeded or failed
      */
     private Future<Void> heartbeat(long expectedEpoch) {
         Promise<Void> settled = Promise.promise();
-        Promise<Void> answered = Promise.promise();
-        long sentNanos;
+        long sentNanos = 0;
+        long generation = 0;
+        boolean saturated = false;
         synchronized (lock) {
             if (!started || epoch != expectedEpoch || heartbeatInFlight != null) {
                 return Future.succeededFuture();
             }
-            heartbeatInFlight = settled.future();
-            unansweredHeartbeats.add(answered.future());
-            sentNanos = nanoClock.getAsLong();
-        }
-        Future<Void> write = call(() -> repository.serverHeartbeat(serverId));
-        write.onComplete(done -> {
-            synchronized (lock) {
-                unansweredHeartbeats.remove(answered.future());
+            if (outstandingHeartbeats >= MAX_OUTSTANDING_HEARTBEATS) {
+                continuous = false;
+                saturated = true;
+            } else {
+                if (outstandingHeartbeats++ == 0) {
+                    heartbeatsDrained = Promise.promise();
+                }
+                heartbeatInFlight = settled.future();
+                generation = markerGeneration;
+                sentNanos = nanoClock.getAsLong();
             }
-            answered.complete();
+        }
+        if (saturated) {
+            log.warn(
+                    "Node heartbeat not written: {} earlier heartbeat writes are still unanswered",
+                    MAX_OUTSTANDING_HEARTBEATS);
+            return Future.succeededFuture();
+        }
+        long sentGeneration = generation;
+        long sent = sentNanos;
+        Future<Void> write = call(() -> repository.serverHeartbeat(serverId, heartbeatTimeout()));
+        // Registered first, so an answered write has released its slot before anything reacts to it
+        write.onComplete(done -> heartbeatAnswered());
+        Future<Void> outcome =
+                bounded(write, sent, config.nodeHeartbeatIntervalMs() * MAX_GAP_INTERVALS, "Node heartbeat");
+        outcome.onComplete(result -> {
+            boolean confirmed = false;
+            synchronized (lock) {
+                heartbeatInFlight = null;
+                if (epoch == expectedEpoch) {
+                    if (result.succeeded() && markerGeneration == sentGeneration) {
+                        confirmHeartbeat(sent);
+                        confirmed = true;
+                    } else {
+                        continuous = false;
+                    }
+                }
+            }
+            if (result.failed()) {
+                log.warn("Node heartbeat failed: {}", result.cause().getMessage());
+            }
+            if (confirmed) {
+                notifyHeartbeatListeners(expectedEpoch);
+            }
+            settled.complete();
         });
-        bounded(write, config.nodeHeartbeatIntervalMs() * MAX_GAP_INTERVALS, "Node heartbeat")
-                .onComplete(result -> {
-                    boolean confirmed = false;
-                    synchronized (lock) {
-                        heartbeatInFlight = null;
-                        if (epoch == expectedEpoch) {
-                            if (result.succeeded()) {
-                                confirmHeartbeat(sentNanos);
-                                confirmed = true;
-                            } else {
-                                continuous = false;
-                            }
-                        }
-                    }
-                    if (result.failed()) {
-                        log.warn("Node heartbeat failed: {}", result.cause().getMessage());
-                    }
-                    if (confirmed) {
-                        notifyHeartbeatListeners(expectedEpoch);
-                    }
-                    settled.complete();
-                });
         return settled.future();
+    }
+
+    /** Releases the slot of one answered heartbeat write and signals the drain with the last one. */
+    private void heartbeatAnswered() {
+        Promise<Void> drained = null;
+        synchronized (lock) {
+            if (--outstandingHeartbeats == 0) {
+                drained = heartbeatsDrained;
+                heartbeatsDrained = null;
+            }
+        }
+        if (drained != null) {
+            drained.complete();
+        }
     }
 
     /** Extends or restarts the run of confirmed heartbeats. Called with {@link #lock} held. */
@@ -505,27 +591,51 @@ public class JobCoordinator {
     }
 
     /**
-     * Bounds the wait for a repository call. The call itself is not cancelled; an answer after the
-     * deadline is dropped.
+     * Bounds the wait for a repository call by a deadline on the monotonic clock. The call itself is
+     * not cancelled; an answer after the deadline is dropped. A success is rejected once the deadline
+     * has passed, including when the call returned already complete and when its callback runs
+     * before the overdue timer.
+     *
+     * @param operation   the repository call
+     * @param startNanos  clock reading taken before the call was made
+     * @param timeoutMs   time allowed from {@code startNanos}
+     * @param description names the call in the timeout failure
+     * @return the call's outcome, or a {@link TimeoutException} failure
      */
-    private <T> Future<T> bounded(Future<T> operation, long timeoutMs, String description) {
+    private <T> Future<T> bounded(Future<T> operation, long startNanos, long timeoutMs, String description) {
         if (operation.isComplete()) {
-            return operation;
+            return operation.succeeded() && expired(startNanos, timeoutMs)
+                    ? Future.failedFuture(timeout(description, timeoutMs))
+                    : operation;
+        }
+        long remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs) - (nanoClock.getAsLong() - startNanos);
+        if (remainingNanos <= 0) {
+            return Future.failedFuture(timeout(description, timeoutMs));
         }
         Promise<T> result = Promise.promise();
+        // Framework scheduler implementation: deadline of one repository call, cancelled by its answer
         long timer = vertx.setTimer(
-                timeoutMs,
-                id -> result.tryFail(
-                        new TimeoutException(description + " did not answer within " + timeoutMs + " ms")));
+                Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos)),
+                id -> result.tryFail(timeout(description, timeoutMs)));
         operation.onComplete(done -> {
             vertx.cancelTimer(timer);
-            if (done.succeeded()) {
-                result.tryComplete(done.result());
-            } else {
+            if (done.failed()) {
                 result.tryFail(done.cause());
+            } else if (expired(startNanos, timeoutMs)) {
+                result.tryFail(timeout(description, timeoutMs));
+            } else {
+                result.tryComplete(done.result());
             }
         });
         return result.future();
+    }
+
+    private boolean expired(long startNanos, long timeoutMs) {
+        return nanoClock.getAsLong() - startNanos >= TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    }
+
+    private static TimeoutException timeout(String description, long timeoutMs) {
+        return new TimeoutException(description + " did not answer within " + timeoutMs + " ms");
     }
 
     // --- Cancellation ---
@@ -681,8 +791,10 @@ public class JobCoordinator {
         if (!mayRecover(scan)) {
             return Future.succeededFuture();
         }
+        long readStartNanos = nanoClock.getAsLong();
         return bounded(
                         call(() -> repository.findByLockedBy(deadServerId)),
+                        readStartNanos,
                         config.nodeHeartbeatIntervalMs(),
                         "Claim read for server '" + deadServerId + "'")
                 .transform(snapshot -> {
@@ -807,7 +919,9 @@ public class JobCoordinator {
     // --- Internal helpers ---
 
     /**
-     * Whether this worker can begin new single-instance admissions. A confirmed heartbeat
+     * INTERNAL framework seam — not an application contract and outside the maturity promise.
+     *
+     * <p>Whether this worker can begin new single-instance admissions. A confirmed heartbeat
      * is enough to start work locally. Scanning peers requires a longer healthy period.
      *
      * @return false before the first confirmation, after failure or expiry, and while stopped
@@ -831,8 +945,10 @@ public class JobCoordinator {
     }
 
     /**
-     * Returns the configuration this coordinator runs with, for a hand-wired scheduler that must use
-     * the same timings.
+     * INTERNAL framework seam — not an application contract and outside the maturity promise.
+     *
+     * <p>Returns the configuration this coordinator runs with, for a scheduler that must use the same
+     * timings.
      *
      * @return the coordinator configuration
      */

@@ -158,7 +158,24 @@ public class CronScheduler {
     /** Missed fires waiting for their job's in-flight guard; cancelled by {@link #stop()}. */
     private final Set<GuardWait> guardWaits = ConcurrentHashMap.newKeySet();
 
-    private final Set<String> busyJobs = ConcurrentHashMap.newKeySet();
+    /** Why a fire of a single-instance job was not admitted, for the reasons reported once per streak. */
+    private enum Blocked {
+        CLUSTER_OWNER("another execution owns the job"),
+        MEMBERSHIP("this node's heartbeat is not confirmed or the admission connection is unavailable"),
+        LOCAL_WORK("the job is in flight on this node or an earlier run has not ended");
+
+        private final String description;
+
+        Blocked(String description) {
+            this.description = description;
+        }
+    }
+
+    /** One job's run of refusals for one reason. A dropped timer tick and a deferred missed fire are tracked apart. */
+    private record Streak(String jobId, boolean catchUp, Blocked reason) {}
+
+    /** Streaks that have already logged their {@code WARN}; an entry is removed by what ends its streak. */
+    private final Set<Streak> reportedStreaks = ConcurrentHashMap.newKeySet();
 
     private LongSupplier nanoTime = System::nanoTime;
 
@@ -655,20 +672,53 @@ public class CronScheduler {
         if (!isCurrent(lifecycle)) {
             return Future.succeededFuture();
         }
-        Optional<Future<Void>> attempt = tryFireSingleInstance(lifecycle, job, scheduledAt);
+        Optional<Future<Void>> attempt = tryFireSingleInstance(lifecycle, job, scheduledAt, true);
         if (attempt.isEmpty()) {
             return new GuardWait(lifecycle, job, scheduledAt).start();
         }
-        return attempt.get()
-                .recover(err -> err instanceof AdmissionDeferredException
-                        ? new GuardWait(lifecycle, job, scheduledAt).startAfterClusterBusy()
-                        : Future.failedFuture(err));
+        return attempt.get().recover(err -> {
+            if (err instanceof AdmissionDeferredException deferred) {
+                reportDeferred(lifecycle, job, deferred);
+                return new GuardWait(lifecycle, job, scheduledAt).startAfterClusterBusy();
+            }
+            return Future.failedFuture(err);
+        });
     }
 
-    /** Cluster contention and a lapse in local membership both defer a missed fire. Live ticks skip. */
+    private void reportDeferred(long lifecycle, CronJobDefinition job, AdmissionDeferredException deferred) {
+        if (isCurrent(lifecycle) && reportedStreaks.add(new Streak(job.id(), true, deferred.reason))) {
+            log.warn(
+                    "SINGLE_INSTANCE cron '{}' catch-up fire deferred on node {} because {}",
+                    forLog(job.id()),
+                    forLog(nodeId),
+                    deferred.reason.description);
+        }
+    }
+
+    private void reportSkippedTick(long lifecycle, CronJobDefinition job, Blocked reason) {
+        if (isCurrent(lifecycle) && reportedStreaks.add(new Streak(job.id(), false, reason))) {
+            log.warn(
+                    "SINGLE_INSTANCE cron '{}' tick skipped on node {} because {}",
+                    forLog(job.id()),
+                    forLog(nodeId),
+                    reason.description);
+        }
+    }
+
+    private void endStreak(CronJobDefinition job, boolean catchUp, Blocked reason) {
+        reportedStreaks.remove(new Streak(job.id(), catchUp, reason));
+    }
+
+    /**
+     * Cluster contention and unconfirmed local membership both leave nothing written for the fire. They defer a missed
+     * fire; a live tick is skipped.
+     */
     private static final class AdmissionDeferredException extends RuntimeException {
-        private AdmissionDeferredException() {
+        private final Blocked reason;
+
+        private AdmissionDeferredException(Blocked reason) {
             super("Cron admission is temporarily unavailable", null, false, false);
+            this.reason = reason;
         }
     }
 
@@ -797,7 +847,7 @@ public class CronScheduler {
                 return;
             }
             try {
-                var attempt = tryFireSingleInstance(lifecycle, job, scheduledAt);
+                var attempt = tryFireSingleInstance(lifecycle, job, scheduledAt, true);
                 if (attempt.isEmpty()) {
                     awaitRelease();
                     return;
@@ -815,11 +865,12 @@ public class CronScheduler {
             if (ended) {
                 return;
             }
-            if (result.failed() && result.cause() instanceof AdmissionDeferredException) {
+            if (result.failed() && result.cause() instanceof AdmissionDeferredException deferred) {
                 if (!isCurrent(lifecycle)) {
                     cancel();
                     return;
                 }
+                reportDeferred(lifecycle, job, deferred);
                 clusterBusy();
                 if (deadlinePassed()) {
                     expire();
@@ -920,7 +971,7 @@ public class CronScheduler {
             }
         });
         undispatchedWinners.clear();
-        busyJobs.clear();
+        reportedStreaks.clear();
         Future<Void> cutoffFlushes = dispatcher.shutdown();
         concurrency.reset();
         jobs.clear();
@@ -1029,6 +1080,10 @@ public class CronScheduler {
      * the fire was skipped / abandoned without holding it), so callers such as {@link
      * MisfirePolicy#FIRE_ALL} recovery can admit the next catch-up fire only after this one.
      *
+     * <p>Local membership is checked before the guard is taken and again after resolution, before the store is called.
+     * A failed check and a {@link CronRepository.TickOutcome#NOT_READY} answer write nothing: they skip a live tick
+     * and defer a missed fire. A failed admission call is never deferred, because it may have committed.
+     *
      * <p>A guard that is already held skips the fire here; a missed fire of misfire recovery waits for it before
      * calling in (see {@link #fireMissed}). For a selected job the admission deadline starts at the session gate,
      * before target resolution.
@@ -1039,24 +1094,25 @@ public class CronScheduler {
      * @return a future that completes when this fire no longer blocks the next admission
      */
     private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
-        return tryFireSingleInstance(lifecycle, job, scheduledAt)
-                .map(attempt -> attempt.recover(err -> err instanceof AdmissionDeferredException
-                        ? Future.<Void>succeededFuture()
-                        : Future.failedFuture(err)))
+        return tryFireSingleInstance(lifecycle, job, scheduledAt, false)
+                .map(attempt -> attempt.recover(err -> {
+                    if (err instanceof AdmissionDeferredException deferred) {
+                        reportSkippedTick(lifecycle, job, deferred.reason);
+                        return Future.<Void>succeededFuture();
+                    }
+                    return Future.failedFuture(err);
+                }))
                 .orElseGet(() -> {
-                    log.debug(
-                            "SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node, or an earlier run has"
-                                    + " not ended",
-                            job.id());
+                    reportSkippedTick(lifecycle, job, Blocked.LOCAL_WORK);
                     return Future.succeededFuture();
                 });
     }
 
     /** Empty means busy. Only startup recovery waits and retries, with a fresh session and admission budget. */
-    private Optional<Future<Void>> tryFireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+    private Optional<Future<Void>> tryFireSingleInstance(
+            long lifecycle, CronJobDefinition job, Instant scheduledAt, boolean catchUp) {
         if (!canAdmit()) {
-            log.debug("Deferring cron job '{}' without a confirmed local heartbeat", forLog(job.id()));
-            return Optional.of(Future.failedFuture(new AdmissionDeferredException()));
+            return Optional.of(Future.failedFuture(new AdmissionDeferredException(Blocked.MEMBERSHIP)));
         }
         ManagedCronControl.Session admission = null;
         long startedNanos = 0;
@@ -1071,13 +1127,17 @@ public class CronScheduler {
         if (dispatcher.unsettledWork(job.id()) != null || !concurrency.tryAcquireInFlight(job.id())) {
             return Optional.empty();
         }
-        return Optional.of(fireSingleInstanceWithGuard(lifecycle, job, scheduledAt, admission, startedNanos));
+        if (!catchUp) {
+            endStreak(job, false, Blocked.LOCAL_WORK);
+        }
+        return Optional.of(fireSingleInstanceWithGuard(lifecycle, job, scheduledAt, catchUp, admission, startedNanos));
     }
 
     private Future<Void> fireSingleInstanceWithGuard(
             long lifecycle,
             CronJobDefinition job,
             Instant scheduledAt,
+            boolean catchUp,
             @Nullable ManagedCronControl.Session admission,
             long admissionStartedNanos) {
         String effectiveAddress = resolveEffectiveAddress(job);
@@ -1097,9 +1157,14 @@ public class CronScheduler {
         final Future<CronRepository.TickOutcome> insert;
         try {
             execution = buildExecution(job, scheduledAt, effectiveAddress);
-            insert = admission != null
-                    ? management.admitTick(admission, admissionStartedNanos, execution)
-                    : cronRepository.electTick(execution);
+            // Rechecked here: resolution and preparation take time, and membership can lapse during them.
+            if (!canAdmit()) {
+                insert = Future.succeededFuture(CronRepository.TickOutcome.NOT_READY);
+            } else if (admission != null) {
+                insert = management.admitTick(admission, admissionStartedNanos, execution);
+            } else {
+                insert = cronRepository.electTick(execution);
+            }
             java.util.Objects.requireNonNull(insert, "CronRepository.electTick must not return a null Future");
         } catch (Exception e) {
             concurrency.removeInFlight(job.id());
@@ -1125,8 +1190,13 @@ public class CronScheduler {
                         done.tryComplete();
                         return;
                     }
+                    if (outcome != CronRepository.TickOutcome.NOT_READY) {
+                        endStreak(job, catchUp, Blocked.MEMBERSHIP);
+                    }
+                    if (elected || outcome == CronRepository.TickOutcome.LOST) {
+                        endStreak(job, catchUp, Blocked.CLUSTER_OWNER);
+                    }
                     if (elected) {
-                        busyJobs.remove(job.id());
                         log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
                         undispatchedWinners.put(execution.id(), execution);
                         concurrency.acquireSlotAndRun(job.id(), () -> {
@@ -1147,15 +1217,13 @@ public class CronScheduler {
                                 throw e;
                             }
                         });
-                    } else if (outcome == CronRepository.TickOutcome.BUSY) {
-                        if (busyJobs.add(job.id())) {
-                            log.warn(
-                                    "SINGLE_INSTANCE cron '{}' skipped on node {} because another execution owns the job",
-                                    forLog(job.id()),
-                                    forLog(nodeId));
-                        }
+                    } else if (outcome == CronRepository.TickOutcome.BUSY
+                            || outcome == CronRepository.TickOutcome.NOT_READY) {
                         concurrency.removeInFlight(job.id());
-                        done.tryFail(new AdmissionDeferredException());
+                        done.tryFail(new AdmissionDeferredException(
+                                outcome == CronRepository.TickOutcome.BUSY
+                                        ? Blocked.CLUSTER_OWNER
+                                        : Blocked.MEMBERSHIP));
                     } else {
                         log.debug("SINGLE_INSTANCE cron '{}' skipped — tick lost or refused ({})", job.id(), outcome);
                         concurrency.removeInFlight(job.id());

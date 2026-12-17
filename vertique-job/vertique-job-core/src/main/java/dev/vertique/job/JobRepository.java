@@ -59,7 +59,9 @@ public interface JobRepository {
      * Claims the next available jobs from the given queue for processing.
      *
      * <p>Claiming atomically transitions matching executions from {@code ENQUEUED} to
-     * {@code PROCESSING} so no two workers process the same execution.
+     * {@code PROCESSING} so no two workers process the same execution. Coordinated claims must serialize
+     * with removal of this worker's heartbeat marker. If removal wins, leave the batch enqueued
+     * until membership is restored, even if a poller is still deployed during shutdown.
      *
      * @param queue     the queue name to poll
      * @param batchSize maximum number of executions to claim
@@ -275,12 +277,35 @@ public interface JobRepository {
     Future<Void> serverHeartbeat(String serverId);
 
     /**
-     * Finds server IDs whose {@code last_heartbeat} is older than the given timeout.
+     * Registers or updates this server's heartbeat timestamp together with the timeout after which
+     * the server is to be considered dead. This is the write {@link dev.vertique.job.JobCoordinator}
+     * uses.
+     *
+     * <p>An implementation must store {@code heartbeatTimeout} with the heartbeat, in the same atomic
+     * write. That writer-supplied duration decides when this server has expired, whatever timeout
+     * another node is configured with: in peer scans ({@link #findDeadServers}), in the recheck under
+     * the row lock ({@link #recoverCronOwners}) and in dead-server cleanup
+     * ({@link #removeServerIfIdle}). The timeout those methods receive applies only to legacy rows
+     * that carry no stored duration.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the unique identifier for this application instance
+     * @param heartbeatTimeout the age after which this server's heartbeat has expired; positive
+     * @return a succeeded future when the heartbeat and its timeout have been recorded
+     */
+    Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout);
+
+    /**
+     * Finds server IDs whose {@code last_heartbeat} is older than the timeout their own heartbeat
+     * recorded.
      *
      * <p>Used by the {@link dev.vertique.job.JobCoordinator} during periodic dead-node scans.
-     * A server is considered dead when no heartbeat update has arrived within the timeout window.
+     * A server is considered dead when no heartbeat update has arrived within the timeout it wrote
+     * through {@link #serverHeartbeat(String, Duration)}.
      *
-     * @param heartbeatTimeout the maximum age before a heartbeat is considered stale
+     * @param heartbeatTimeout the maximum age before a legacy heartbeat row, one with no stored
+     *                         timeout, is considered stale
      * @return a future of server IDs for nodes that are presumed dead
      */
     Future<List<String>> findDeadServers(Duration heartbeatTimeout);
@@ -290,8 +315,9 @@ public interface JobRepository {
      *
      * <p>The {@link dev.vertique.job.JobCoordinator} calls this after taking a snapshot of the server's claims
      * or after that snapshot failed. An implementation must do all of the following in one transaction: lock the server's heartbeat
-     * row, recheck that the scanner remains qualified and that the heartbeat is older than
-     * {@code heartbeatTimeout} by the database clock,
+     * row, recheck that the scanner remains qualified and that the heartbeat is older, by the database
+     * clock, than the timeout stored with it (or than {@code heartbeatTimeout} for a legacy row with no
+     * stored timeout),
      * remove every owner held by the server whether or not its execution history still exists, and mark
      * each matching {@link JobType#CRON} execution that is still {@link JobState#PROCESSING} as
      * {@link JobState#ABANDONED}. The heartbeat row is left in place.
@@ -299,7 +325,8 @@ public interface JobRepository {
      * <p>There is no default: a decorator must forward this call to its delegate.
      *
      * @param serverId         the identity of the server presumed dead
-     * @param heartbeatTimeout the age a heartbeat must exceed for the server to be recovered
+     * @param heartbeatTimeout the age a legacy heartbeat row with no stored timeout must exceed for the
+     *                         server to be recovered
      * @param qualified check this nonblocking predicate after locking the marker and before deciding to reclaim
      * @return {@link Optional#empty()} when no longer qualified or the marker is missing or fresh, in which case nothing
      *         was changed; otherwise the executions this call marked {@code ABANDONED}, which may be none
@@ -311,14 +338,16 @@ public interface JobRepository {
      * Removes a dead server's heartbeat row if the server is still expired and idle.
      *
      * <p>The {@link dev.vertique.job.JobCoordinator} calls this after every recovery step for the server
-     * has succeeded. An implementation must atomically recheck that the heartbeat is older than
-     * {@code heartbeatTimeout} and that the server holds no cron job ownership and no
+     * has succeeded. An implementation must atomically recheck that the heartbeat is older than the
+     * timeout stored with it (or than {@code heartbeatTimeout} for a legacy row with no stored timeout)
+     * and that the server holds no cron job ownership and no
      * {@link JobState#PROCESSING} execution. When any of these does not hold, the row is kept.
      *
      * <p>There is no default: a decorator must forward this call to its delegate.
      *
      * @param serverId         the identifier of the server whose heartbeat row should be removed
-     * @param heartbeatTimeout the age the heartbeat must exceed for the row to be removed
+     * @param heartbeatTimeout the age a legacy heartbeat row with no stored timeout must exceed for the
+     *                         row to be removed
      * @return a succeeded future when the row has been deleted, did not exist, or was kept
      */
     Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout);

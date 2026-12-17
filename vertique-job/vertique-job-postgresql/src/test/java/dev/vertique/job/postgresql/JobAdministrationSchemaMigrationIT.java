@@ -67,6 +67,7 @@ class JobAdministrationSchemaMigrationIT {
                 + " 'DEAD_LETTER')");
         execute("INSERT INTO job_schedules (job_id, cron_expression, enabled)"
                 + " VALUES ('nightly', '0 0 3 * * *', FALSE)");
+        execute("INSERT INTO job_server_heartbeats (server_id) VALUES ('legacy-node')");
         relfilenodeBefore = scalar("SELECT relfilenode FROM pg_class WHERE oid = 'job_executions'::regclass");
     }
 
@@ -108,6 +109,42 @@ class JobAdministrationSchemaMigrationIT {
                         + " AND is_nullable = 'YES' AND column_default IS NULL"
                         + " AND ((column_name = 'revision' AND data_type = 'bigint')"
                         + " OR (column_name = 'resumed_at' AND data_type = 'timestamp with time zone'))"));
+    }
+
+    @Test
+    @DisplayName("the heartbeat timeout is a nullable bigint without a default, and an existing row reads null")
+    void addsNullableHeartbeatTimeout() throws SQLException {
+        migrate();
+
+        assertEquals(
+                "1",
+                scalar("SELECT count(*) FROM information_schema.columns WHERE table_name = 'job_server_heartbeats'"
+                        + " AND column_name = 'heartbeat_timeout_ms' AND data_type = 'bigint'"
+                        + " AND is_nullable = 'YES' AND column_default IS NULL"));
+        assertEquals(
+                "1",
+                scalar("SELECT count(*) FROM job_server_heartbeats"
+                        + " WHERE server_id = 'legacy-node' AND heartbeat_timeout_ms IS NULL"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, -1L, Long.MIN_VALUE})
+    @DisplayName("a heartbeat timeout that is not positive is refused")
+    void nonPositiveHeartbeatTimeoutIsRefused(long timeoutMs) throws SQLException {
+        migrate();
+
+        assertSqlState("23514", "UPDATE job_server_heartbeats SET heartbeat_timeout_ms = " + timeoutMs);
+    }
+
+    @Test
+    @DisplayName("a rerun of the script keeps a published heartbeat timeout")
+    void rerunKeepsHeartbeatTimeout() throws SQLException {
+        migrate();
+        execute("UPDATE job_server_heartbeats SET heartbeat_timeout_ms = 30000");
+
+        execute(readMigrationScript());
+
+        assertEquals("30000", scalar("SELECT heartbeat_timeout_ms FROM job_server_heartbeats"));
     }
 
     @Test

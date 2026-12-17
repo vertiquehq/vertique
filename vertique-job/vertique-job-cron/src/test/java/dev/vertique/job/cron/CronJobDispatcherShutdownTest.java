@@ -10,15 +10,20 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.EventBusClient;
+import dev.vertique.core.eventbus.Result;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
@@ -35,6 +40,10 @@ import io.vertx.core.eventbus.EventBus;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.eventbus.MessageProducer;
+import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.junit5.VertxExtension;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -42,10 +51,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
 /**
  * Proofs for the bounded wait of {@link CronJobDispatcher#shutdown()} on single-instance ownership. Store answers are
@@ -64,7 +76,10 @@ class CronJobDispatcherShutdownTest {
     private final List<Handler<Long>> deadlines = new ArrayList<>();
     private final Promise<Void> release = Promise.promise();
 
+    private final AtomicInteger completions = new AtomicInteger();
+
     private Vertx vertx;
+    private JobRepository repository;
     private CronRepository cronRepository;
     private MessageProducer<Object> producer;
     private MessageConsumer<Object> replyConsumer;
@@ -98,7 +113,7 @@ class CronJobDispatcherShutdownTest {
         when(cronRepository.release(JOB, id)).thenReturn(release.future());
         when(cronRepository.revoke(JOB, id)).thenReturn(Future.succeededFuture());
         when(cronRepository.updateScheduleFireTimes(anyString(), any(), any())).thenReturn(Future.succeededFuture());
-        JobRepository repository = mock(JobRepository.class);
+        repository = mock(JobRepository.class);
         when(repository.completeExecution(any(), any(), any(), any(), any()))
                 .thenReturn(Future.succeededFuture(Optional.empty()));
         when(repository.saveLogs(any(), any())).thenReturn(Future.succeededFuture());
@@ -151,7 +166,7 @@ class CronJobDispatcherShutdownTest {
                 Map.of(),
                 Map.of(),
                 null);
-        dispatcher.dispatch(job, now, execution, ADDRESS, completed -> {});
+        dispatcher.dispatch(job, now, execution, ADDRESS, completed -> completions.incrementAndGet());
         ArgumentCaptor<DeliveryOptions> delivery = ArgumentCaptor.captor();
         verify(vertx.eventBus()).sender(eq(ADDRESS), delivery.capture());
         assertTrue(delivery.getValue().isLocalOnly());
@@ -168,13 +183,35 @@ class CronJobDispatcherShutdownTest {
         dispatch(new CronTargetReference.EventBusTarget(ADDRESS));
     }
 
-    @SuppressWarnings("unchecked")
     private void reply() {
+        reply(Result.success("done"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void reply(Result<?> result) {
         ArgumentCaptor<Handler<Message<Object>>> handler = ArgumentCaptor.forClass(Handler.class);
         verify(replyConsumer).handler(handler.capture());
         Message<Object> message = mock(Message.class);
-        when(message.body()).thenReturn(DispatchEnvelope.of("done"));
+        when(message.body()).thenReturn(DispatchEnvelope.of(result));
         handler.getValue().handle(message);
+    }
+
+    private static List<String> logsDuring(Runnable action) {
+        Logger logger = (Logger) LoggerFactory.getLogger(CronJobDispatcher.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            action.run();
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+        return appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+    }
+
+    private void verifyNoTerminalWrite() {
+        verify(repository, never()).completeExecution(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -303,6 +340,208 @@ class CronJobDispatcherShutdownTest {
 
         reply();
         verify(cronRepository, times(1)).release(JOB, id);
+        verifyNoTerminalWrite();
         release.complete();
+    }
+
+    @Test
+    @DisplayName("a successful reply within the grace period records SUCCEEDED and nothing else")
+    void successWithinGrace() {
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+        verifyNoTerminalWrite();
+
+        reply();
+        verify(repository).completeExecution(id, JobState.SUCCEEDED, null, null, ProgressSnapshot.EMPTY);
+        release.complete();
+
+        assertTrue(stopped.succeeded());
+        assertEquals(0, completions.get());
+        verify(cronRepository, never()).updateScheduleFireTimes(anyString(), any(), any());
+    }
+
+    @Test
+    @DisplayName("a failed reply within the grace period records FAILED with its message and type")
+    void failureWithinGrace() {
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply(Result.failure(new IllegalArgumentException("boom")));
+        verify(repository)
+                .completeExecution(
+                        id, JobState.FAILED, "boom", IllegalArgumentException.class.getName(), ProgressSnapshot.EMPTY);
+        release.complete();
+
+        assertTrue(stopped.succeeded());
+        assertEquals(0, completions.get());
+    }
+
+    @Test
+    @DisplayName("a confirmed release does not end the wait while the terminal write is pending")
+    void waitsForTerminalWrite() {
+        Promise<Optional<JobExecution>> write = Promise.promise();
+        when(repository.completeExecution(any(), any(), any(), any(), any())).thenReturn(write.future());
+        release.complete();
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply();
+        verify(cronRepository).release(JOB, id);
+        assertFalse(stopped.isComplete());
+
+        write.complete(Optional.empty());
+        assertTrue(stopped.succeeded());
+        verify(vertx).cancelTimer(DEADLINE_TIMER);
+    }
+
+    @Test
+    @DisplayName("a terminal write that never settles is bounded by the shared deadline")
+    void terminalWriteBounded() {
+        when(repository.completeExecution(any(), any(), any(), any(), any()))
+                .thenReturn(Promise.<Optional<JobExecution>>promise().future());
+        release.complete();
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+        reply();
+        assertFalse(stopped.isComplete());
+
+        assertEquals(1, deadlines.size());
+        List<String> logged = logsDuring(() -> deadlines.get(0).handle(1L));
+        assertTrue(stopped.succeeded());
+        assertTrue(logged.stream().anyMatch(message -> message.contains("was confirmed")));
+        assertFalse(logged.stream().anyMatch(message -> message.contains("may remain blocked")));
+    }
+
+    @Test
+    @DisplayName("a terminal write that fails ends the wait")
+    void terminalWriteFails() {
+        when(repository.completeExecution(any(), any(), any(), any(), any()))
+                .thenReturn(Future.failedFuture("unavailable"));
+        release.complete();
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply();
+        assertTrue(stopped.succeeded());
+    }
+
+    @Test
+    @DisplayName("a terminal write that throws is contained and ends the wait")
+    void terminalWriteThrows() {
+        when(repository.completeExecution(any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("pool closed"));
+        release.complete();
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply();
+        assertTrue(stopped.succeeded());
+        assertEquals(0, completions.get());
+    }
+
+    @Test
+    @DisplayName("a duplicate reply records and releases once")
+    void duplicateReply() {
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply();
+        reply(Result.failure(new IllegalStateException("second")));
+        release.complete();
+
+        assertTrue(stopped.succeeded());
+        verify(repository, times(1)).completeExecution(any(), any(), any(), any(), any());
+        verify(cronRepository, times(1)).release(JOB, id);
+        assertEquals(0, completions.get());
+    }
+
+    @Test
+    @DisplayName("a reply handled before the stop is not recorded again")
+    @ExtendWith(VertxExtension.class)
+    void replyBeforeStop(Vertx runtime) throws Exception {
+        dispatchToEventBus();
+        Promise<Void> delivered = Promise.promise();
+        ((ContextInternal) runtime.getOrCreateContext()).duplicate().runOnContext(ignored -> {
+            try {
+                reply();
+                delivered.complete();
+            } catch (Throwable failure) {
+                delivered.fail(failure);
+            }
+        });
+        delivered.future().toCompletionStage().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        release.complete();
+
+        assertTrue(dispatcher.shutdown().succeeded());
+        reply();
+
+        verify(repository, times(1)).completeExecution(any(), any(), any(), any(), any());
+        assertEquals(1, completions.get());
+    }
+
+    @Test
+    @DisplayName("a reply that lost to the execution timeout stays unrecorded, also during a stop")
+    void timedOutReplyDuringGrace() {
+        dispatchToEventBus();
+        timeOut();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        reply();
+        release.complete();
+
+        assertTrue(stopped.succeeded());
+        verify(repository)
+                .completeExecution(
+                        eq(id), eq(JobState.ABANDONED), anyString(), anyString(), any(ProgressSnapshot.class));
+        verify(repository, times(1)).completeExecution(any(), any(), any(), any(), any());
+        assertEquals(1, completions.get());
+    }
+
+    @Test
+    @DisplayName("a no-handler rejection within the grace period records FAILED")
+    void noHandlersWithinGrace() {
+        Promise<Void> write = Promise.promise();
+        when(producer.write(any())).thenReturn(write.future());
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        write.fail(new ReplyException(ReplyFailure.NO_HANDLERS, "no handlers"));
+        verify(repository)
+                .completeExecution(
+                        eq(id),
+                        eq(JobState.FAILED),
+                        eq("No local cron handler"),
+                        eq(IllegalStateException.class.getName()),
+                        any(ProgressSnapshot.class));
+        release.complete();
+
+        assertTrue(stopped.succeeded());
+        assertEquals(0, completions.get());
+    }
+
+    @Test
+    @DisplayName("without a reply nothing is recorded or released")
+    void noReply() {
+        dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+
+        List<String> logged = logsDuring(() -> deadlines.get(0).handle(1L));
+
+        assertTrue(logged.stream().anyMatch(message -> message.contains("SINGLE_INSTANCE jobs may remain blocked")));
+        assertTrue(stopped.succeeded());
+        verifyNoTerminalWrite();
+        verify(cronRepository, never()).release(JOB, id);
+        assertEquals(0, completions.get());
+    }
+
+    @Test
+    @DisplayName("a timeout with work outstanding logs that the job may remain blocked")
+    void timeoutLogsPossibleBlock() {
+        dispatchToEventBus();
+
+        assertTrue(logsDuring(this::timeOut).stream()
+                .anyMatch(message -> message.startsWith("SINGLE_INSTANCE cron job '" + JOB + "' may remain blocked")));
+        verify(repository).completeExecution(eq(id), eq(JobState.ABANDONED), any(), any(), any());
+        verify(repository, never()).completeExecution(eq(id), eq(JobState.SUCCEEDED), isNull(), isNull(), any());
     }
 }

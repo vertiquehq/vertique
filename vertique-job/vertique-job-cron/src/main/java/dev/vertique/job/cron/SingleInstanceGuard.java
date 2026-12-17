@@ -404,7 +404,10 @@ final class SingleInstanceGuard implements InvocationGuard {
             return;
         }
         Context target = context != null ? context : owner;
-        onContext(target, () -> attemptRelease(target, RELEASE_RETRY_INITIAL_MS));
+        // The first attempt stays where the work ended, so it is issued before the result is passed on. Retries
+        // belong to the scheduler: a timer on a service's context would be cancelled by that service's undeploy.
+        Context retries = owner != null ? owner : target;
+        onContext(target, () -> attemptRelease(retries, RELEASE_RETRY_INITIAL_MS));
     }
 
     private void attemptRelease(@Nullable Context context, long retryDelayMs) {
@@ -419,7 +422,8 @@ final class SingleInstanceGuard implements InvocationGuard {
             }
             long nextDelayMs = Math.min(retryDelayMs * 2, RELEASE_RETRY_MAX_MS);
             // Raw timer: transient retry backoff of this one execution's idempotent release. The execution timeout
-            // and scheduler stop do not cancel it; undeploying the verticle that owns the context does.
+            // and scheduler stop do not cancel it. It is armed on the scheduler's context, so undeploying the
+            // scheduler's verticle cancels it and undeploying the target service's verticle does not.
             onContext(context, () -> vertx.setTimer(retryDelayMs, id -> attemptRelease(context, nextDelayMs)));
         });
     }

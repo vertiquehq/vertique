@@ -98,6 +98,39 @@ public class PgCronRepositoryIT {
         store = new PgCronRepository(repository);
     }
 
+    @Test
+    void connectionRefusedBeforeWorkDefersTheNominalTick() throws Exception {
+        Pool unavailable = org.mockito.Mockito.mock(Pool.class);
+        org.mockito.Mockito.when(unavailable.withTransaction(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(Future.failedFuture(new java.net.ConnectException("refused")));
+        PgCronRepository isolated = new PgCronRepository(
+                new PgJobRepository(unavailable, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+        JobExecution candidate = nominal(JOB, tick());
+        assertEquals(TickOutcome.NOT_READY, call(() -> isolated.electTick(candidate)));
+        assertEquals(TickOutcome.NOT_READY, call(() -> isolated.admitManagedTick(candidate, TIMEOUT)));
+        assertEquals(0, executionCount());
+    }
+
+    @Test
+    void connectionLostAfterCommitDoesNotInviteAnotherAttempt() throws Exception {
+        Pool lost = org.mockito.Mockito.mock(Pool.class);
+        org.mockito.Mockito.when(lost.withTransaction(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(invocation -> {
+                    java.util.function.Function<SqlConnection, Future<Object>> work = invocation.getArgument(0);
+                    return pool.withTransaction(work)
+                            .compose(ignored ->
+                                    Future.failedFuture(new java.net.ConnectException("lost acknowledgement")));
+                });
+        PgCronRepository isolated = new PgCronRepository(
+                new PgJobRepository(lost, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+        JobExecution candidate = nominal(JOB, tick());
+        ExecutionException error =
+                assertThrows(ExecutionException.class, () -> call(() -> isolated.admitManagedTick(candidate, TIMEOUT)));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(
+                dev.vertique.db.exception.ConnectionException.class, error.getCause());
+        assertEquals(1, executionCount());
+    }
+
     @AfterAll
     static void tearDown() {
         if (pool != null) {
@@ -109,7 +142,7 @@ public class PgCronRepositoryIT {
     void reset() throws Exception {
         await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners CASCADE")
                 .execute());
-        await(repository.serverHeartbeat("test-node"));
+        await(repository.serverHeartbeat("test-node", Duration.ofHours(1)));
         provision(JOB);
     }
 
@@ -524,6 +557,33 @@ public class PgCronRepositoryIT {
         call(() -> store.updateScheduleFireTimes(JOB, newer, newer.plusSeconds(60)));
 
         call(() -> store.updateScheduleFireTimes(JOB, older, newer));
+
+        assertEquals(newer, find().lastFiredAt());
+        assertEquals(newer.plusSeconds(60), find().nextFireAt());
+    }
+
+    @Test
+    @DisplayName("a late fire time update for an older fire takes its next fire time when that one is later")
+    void lateFireTimeUpdateWithLaterNextFire() throws Exception {
+        Instant older = tick().minusSeconds(120);
+        Instant newer = older.plusSeconds(60);
+        Instant laterNext = newer.plusSeconds(600);
+        call(() -> store.updateScheduleFireTimes(JOB, newer, newer.plusSeconds(60)));
+
+        call(() -> store.updateScheduleFireTimes(JOB, older, laterNext));
+
+        assertEquals(newer, find().lastFiredAt());
+        assertEquals(laterNext, find().nextFireAt());
+    }
+
+    @Test
+    @DisplayName("a fire time update for a newer fire replaces the next fire time, even with an earlier one")
+    void newerFireTimeUpdateReplacesNextFire() throws Exception {
+        Instant older = tick().minusSeconds(120);
+        Instant newer = older.plusSeconds(60);
+        call(() -> store.updateScheduleFireTimes(JOB, older, newer.plusSeconds(600)));
+
+        call(() -> store.updateScheduleFireTimes(JOB, newer, newer.plusSeconds(60)));
 
         assertEquals(newer, find().lastFiredAt());
         assertEquals(newer.plusSeconds(60), find().nextFireAt());

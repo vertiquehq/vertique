@@ -93,7 +93,7 @@ public class PgJobRepositoryRetentionIT {
         pool.query("TRUNCATE TABLE job_executions, job_schedules CASCADE")
                 .execute()
                 // The cron election below is admitted only for a registered node.
-                .compose(v -> repository.serverHeartbeat("test-node"))
+                .compose(v -> repository.serverHeartbeat("test-node", Duration.ofHours(1)))
                 .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }

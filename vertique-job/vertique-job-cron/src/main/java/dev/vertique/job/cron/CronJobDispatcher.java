@@ -44,7 +44,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -71,6 +73,7 @@ import lombok.extern.slf4j.Slf4j;
  * cluster-wide ownership is released independently of those three events. For a message sent to an event bus
  * target, the dispatcher does not unregister the reply consumer on a timeout or shutdown before the reply
  * arrives, because that reply is what releases the ownership. Undeploying the owning verticle still removes it.
+ * A reply that arrives within the shutdown grace period additionally records the execution's terminal state.
  *
  * <p><b>Completion ownership:</b> exactly one of three sites ends an execution — the reply
  * consumer, the execution-timeout timer, or the synchronous-failure containment in
@@ -150,6 +153,7 @@ final class CronJobDispatcher {
      *                        queued on the event loop
      * @param replyConsumer   the execution's reply consumer
      * @param guard           the ownership guard of a {@code SINGLE_INSTANCE} execution, or {@code null}
+     * @param stopReply       the terminal write a reply may still owe after {@link #shutdown()} claimed the latch
      */
     private record ExecutionResources(
             long timeoutId,
@@ -158,7 +162,48 @@ final class CronJobDispatcher {
             JobLogFlusher logFlusher,
             AtomicBoolean completionLatch,
             MessageConsumer<?> replyConsumer,
-            SingleInstanceGuard guard) {}
+            SingleInstanceGuard guard,
+            StopReply stopReply) {}
+
+    /**
+     * The terminal write of one execution whose completion latch {@link #shutdown()} claimed while a sent message's
+     * reply was outstanding. Inactive unless that stop opens it, so a reply that lost to the execution timeout never
+     * writes. The first reply and the end of the grace period compete for it once.
+     */
+    private static final class StopReply {
+        private enum State {
+            INACTIVE,
+            OPEN,
+            CLAIMED,
+            EXPIRED
+        }
+
+        private final AtomicReference<State> state = new AtomicReference<>(State.INACTIVE);
+        private final Promise<Void> recorded = Promise.promise();
+
+        void open() {
+            state.compareAndSet(State.INACTIVE, State.OPEN);
+        }
+
+        void expire() {
+            if (state.compareAndSet(State.OPEN, State.EXPIRED)) {
+                recorded.tryComplete();
+            }
+        }
+
+        /** Runs {@code write} if this call claims the open obligation. Never throws for a failing repository. */
+        void record(UUID executionId, Supplier<Future<?>> write) {
+            if (!state.compareAndSet(State.OPEN, State.CLAIMED)) {
+                return;
+            }
+            try {
+                write.get().onComplete(ignored -> recorded.tryComplete());
+            } catch (RuntimeException e) {
+                log.warn("Failed to persist completion of cron execution {} during shutdown", executionId, e);
+                recorded.tryComplete();
+            }
+        }
+    }
 
     private final Vertx vertx;
     private final EventBusClient eventBusClient;
@@ -290,6 +335,7 @@ final class CronJobDispatcher {
         // CronConcurrencyManager.acquireSlotAndRun: it only ever sees an exception from *before*
         // this latch existed (i.e. one that released nothing), because the region never rethrows.
         final AtomicBoolean completionLatch = new AtomicBoolean();
+        final StopReply stopReply = new StopReply();
 
         final boolean singleInstance = job.mode() == ExecutionMode.SINGLE_INSTANCE;
         final boolean serviceTarget = job.target() instanceof CronTargetReference.ServiceTarget;
@@ -451,6 +497,14 @@ final class CronJobDispatcher {
                                         job.id(),
                                         executionId,
                                         executionTimeoutMs);
+                                if (guard != null && !guard.workEnded().isComplete()) {
+                                    log.warn(
+                                            "SINGLE_INSTANCE cron job '{}' may remain blocked after the timeout of"
+                                                    + " execution {}: its work has not ended, and ownership is kept"
+                                                    + " until it does",
+                                            CronScheduler.forLog(job.id()),
+                                            executionId);
+                                }
                                 if (execution != null && repository != null) {
                                     // Own try/catch: JobRepository is an application-implemented SPI
                                     // and may throw synchronously instead of returning a failed
@@ -506,7 +560,14 @@ final class CronJobDispatcher {
             activeExecutions.put(
                     executionId,
                     new ExecutionResources(
-                            timeoutId, progressFlushId, cancelConsumer, logFlusher, completionLatch, consumer, guard));
+                            timeoutId,
+                            progressFlushId,
+                            cancelConsumer,
+                            logFlusher,
+                            completionLatch,
+                            consumer,
+                            guard,
+                            stopReply));
             rollback.push(() -> activeExecutions.remove(executionId));
 
             // --- Completion consumer ---
@@ -521,10 +582,12 @@ final class CronJobDispatcher {
                         activeConsumers.remove(consumer);
                         consumer.unregister();
                     }
+                    // Only open when shutdown() claimed the latch and its grace period is still running.
+                    stopReply.record(executionId, () -> persistCompletion(job, execution, resultOf(msg.body())));
                     // The execution timeout (or shutdown()) already ended this execution and
-                    // released the guards; this reply lost the race and is dropped.
+                    // released the guards; nothing else is done for this reply.
                     log.debug(
-                            "Reply for cron job '{}' execution {} ignored — execution already completed",
+                            "Reply for cron job '{}' execution {} arrived after local completion handling ended",
                             job.id(),
                             executionId);
                     return;
@@ -557,11 +620,7 @@ final class CronJobDispatcher {
                         // the bind.
                         try (ContextHolder.Scope mdcScope = MDCContexts.bindAll(mdc)) {
                             // Extract result and fire interceptors
-                            Result<?> result = null;
-                            if (msg.body() instanceof DispatchEnvelope<?> replyBody
-                                    && replyBody.payload() instanceof Result<?> r) {
-                                result = r;
-                            }
+                            Result<?> result = resultOf(msg.body());
 
                             JobInterceptors.fireOnComplete(interceptors, dispatchCtx, result, startedAt, endTime, log);
 
@@ -640,6 +699,12 @@ final class CronJobDispatcher {
                             // Definite non-delivery. No consumer can enter or reply under this permit.
                             guard.replied();
                             if (completionLatch.get()) {
+                                stopReply.record(
+                                        executionId,
+                                        () -> persistCompletion(
+                                                job,
+                                                execution,
+                                                Result.failure(new IllegalStateException("No local cron handler"))));
                                 activeConsumers.remove(consumer);
                                 consumer.unregister();
                             } else {
@@ -883,6 +948,10 @@ final class CronJobDispatcher {
      * concurrently with the log drains, for outstanding replies and releases, because undeploying the owning verticle
      * removes reply consumers and release retry timers. Reaching the deadline releases nothing.
      *
+     * <p>A sent message's reply that arrives within that grace period also records the execution {@code SUCCEEDED} or
+     * {@code FAILED}, and the same bound covers that write. It does nothing else for the execution: the scheduler's
+     * guards were reset by the stop. A reply after the grace period only releases ownership.
+     *
      * @return a future that succeeds once every cutoff drain has settled or hit its per-execution
      *     timeout bound, and outstanding ownership has settled or hit the shared grace period; never fails
      */
@@ -908,6 +977,7 @@ final class CronJobDispatcher {
             }
         }
         activeConsumers.clear();
+        Map<UUID, StopReply> stopReplies = new java.util.HashMap<>();
         // Cancel per-execution resources (timeout timers, progress-flush timers, cancel consumers)
         // and drain each execution's buffered log entries one last time. The cancels stay in their
         // own loop so a cancelTimer/unregister throw still propagates rather than being swallowed
@@ -918,7 +988,13 @@ final class CronJobDispatcher {
             // the concurrency counters — that release would drive the active count negative. Before
             // the dedicated latch existed this was implicit in the activeConsumers.clear() above,
             // which the timeout handler used as its latch.
-            resources.completionLatch().set(true);
+            boolean claimed = resources.completionLatch().compareAndSet(false, true);
+            if (claimed && repository != null && awaitingReply.contains(resources.replyConsumer())) {
+                // Opened here rather than on the reply, so the wait below already includes the write: the reply's
+                // release can settle its guard before the write is issued.
+                resources.stopReply().open();
+                stopReplies.put(resources.guard().executionId(), resources.stopReply());
+            }
             if (resources.timeoutId() != -1L) {
                 vertx.cancelTimer(resources.timeoutId());
             }
@@ -938,21 +1014,28 @@ final class CronJobDispatcher {
                 pending,
                 resources -> resources.logFlusher().drain().timeout(SHUTDOWN_FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS),
                 (resources, err) -> log.warn("Shutdown job-log flush did not settle: {}", err.getMessage()));
-        return Future.join(drains, awaitOwnership(owned)).mapEmpty();
+        return Future.join(drains, awaitOwnership(owned, stopReplies)).mapEmpty();
     }
 
     /**
      * Waits, as one batch, until every given guard has settled or {@link #SHUTDOWN_OWNERSHIP_WAIT_MS} has passed. Arms
-     * no timer when nothing is outstanding. Only observes the guards: the deadline neither releases nor revokes.
+     * no timer when nothing is outstanding. Only observes the guards: the deadline neither releases nor revokes. It
+     * does close the window in which a late reply may still record a terminal state.
      *
-     * @param guards the guards taken over by this stop
+     * @param guards      the guards taken over by this stop
+     * @param stopReplies the terminal writes owed by replies to this stop, by execution id
      * @return a future that succeeds when the wait is over; never fails
      */
-    private Future<Void> awaitOwnership(Collection<SingleInstanceGuard> guards) {
+    private Future<Void> awaitOwnership(Collection<SingleInstanceGuard> guards, Map<UUID, StopReply> stopReplies) {
         Set<SingleInstanceGuard> remaining = ConcurrentHashMap.newKeySet();
+        Map<SingleInstanceGuard, Future<?>> waits = new java.util.HashMap<>();
         for (SingleInstanceGuard guard : guards) {
-            if (!guard.settled().isComplete()) {
+            StopReply reply = stopReplies.get(guard.executionId());
+            Future<?> outstanding =
+                    reply == null ? guard.settled() : Future.join(guard.settled(), reply.recorded.future());
+            if (!outstanding.isComplete()) {
                 remaining.add(guard);
+                waits.put(guard, outstanding);
             }
         }
         if (remaining.isEmpty()) {
@@ -961,7 +1044,7 @@ final class CronJobDispatcher {
         Promise<Void> allSettled = Promise.promise();
         for (SingleInstanceGuard guard : List.copyOf(remaining)) {
             // Captures only the shared set, which the deadline empties: a guard that never settles retains no other.
-            guard.settled().onComplete(ignored -> {
+            waits.get(guard).onComplete(ignored -> {
                 remaining.remove(guard);
                 if (remaining.isEmpty()) {
                     allSettled.tryComplete();
@@ -978,12 +1061,14 @@ final class CronJobDispatcher {
                 if (finished.compareAndSet(false, true)) {
                     warnUnsettledOwnership(remaining);
                     remaining.clear();
+                    stopReplies.values().forEach(StopReply::expire);
                     done.complete();
                 }
             });
         } catch (RuntimeException e) {
             warnUnsettledOwnership(remaining);
             remaining.clear();
+            stopReplies.values().forEach(StopReply::expire);
             return Future.succeededFuture();
         }
         allSettled.future().onComplete(ignored -> {
@@ -1005,7 +1090,19 @@ final class CronJobDispatcher {
     }
 
     private void warnUnsettledOwnership(Set<SingleInstanceGuard> remaining) {
-        List<SingleInstanceGuard> unsettled = List.copyOf(remaining);
+        // A guard that has settled is still here only for its reply's terminal write: its job is not blocked.
+        List<SingleInstanceGuard> unsettled = new ArrayList<>();
+        for (SingleInstanceGuard guard : remaining) {
+            if (guard.settled().isComplete()) {
+                log.warn(
+                        "Stopping node {} before the terminal state of cron job '{}' execution {} was confirmed",
+                        CronScheduler.forLog(nodeId),
+                        CronScheduler.forLog(guard.jobId()),
+                        guard.executionId());
+            } else {
+                unsettled.add(guard);
+            }
+        }
         if (unsettled.isEmpty()) {
             return;
         }
@@ -1014,7 +1111,8 @@ final class CronJobDispatcher {
                 .map(guard -> "job '" + CronScheduler.forLog(guard.jobId()) + "' execution " + guard.executionId())
                 .toList();
         log.warn(
-                "Stopping node {} with {} unsettled cron execution(s) after up to {} ms. Check ownership for {}",
+                "Stopping node {} with {} unsettled cron execution(s) after up to {} ms. Their SINGLE_INSTANCE jobs"
+                        + " may remain blocked. Check ownership and execution state for {}",
                 CronScheduler.forLog(nodeId),
                 unsettled.size(),
                 SHUTDOWN_OWNERSHIP_WAIT_MS,
@@ -1028,8 +1126,9 @@ final class CronJobDispatcher {
      * @param job       the cron job that completed
      * @param execution the persisted execution record
      * @param result    the dispatch result, or {@code null} if no reply body was received
+     * @return the repository write
      */
-    private void persistCompletion(CronJobDefinition job, JobExecution execution, Result<?> result) {
+    private Future<?> persistCompletion(CronJobDefinition job, JobExecution execution, Result<?> result) {
         JobState terminalState = (result != null && result.isFailure()) ? JobState.FAILED : JobState.SUCCEEDED;
         String errorMessage = (result != null && result.isFailure() && result.cause() != null)
                 ? result.cause().getMessage()
@@ -1037,9 +1136,16 @@ final class CronJobDispatcher {
         String errorType = (result != null && result.isFailure() && result.cause() != null)
                 ? result.cause().getClass().getName()
                 : null;
-        repository
+        return repository
                 .completeExecution(execution.id(), terminalState, errorMessage, errorType, ProgressSnapshot.EMPTY)
                 .onFailure(err -> log.warn("Failed to persist completion for '{}': {}", job.id(), err.getMessage()));
+    }
+
+    @Nullable
+    private static Result<?> resultOf(Object body) {
+        return body instanceof DispatchEnvelope<?> replyBody && replyBody.payload() instanceof Result<?> result
+                ? result
+                : null;
     }
 
     /**

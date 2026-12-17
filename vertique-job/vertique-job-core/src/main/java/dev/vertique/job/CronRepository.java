@@ -72,7 +72,9 @@ public interface CronRepository {
      *
      * @param jobId       the job identifier whose schedule to update
      * @param lastFiredAt the nominal tick time, retained only when later than the previous value
-     * @param nextFireAt  the computed next fire time
+     * @param nextFireAt  the computed next fire time. When {@code lastFiredAt} is older than the recorded value,
+     *                    because an older nominal tick completed late, the later of this value and the stored next
+     *                    fire time is kept, so a late completion cannot move the next fire time backwards
      * @return a succeeded future when the update is applied
      */
     Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt);
@@ -104,10 +106,13 @@ public interface CronRepository {
      * <p>This is the entry point for {@code SINGLE_INSTANCE} leader election: all nodes race to insert a row for the
      * same {@code (job_id, scheduled_at)}, and the node that inserted it must then obtain the job's ownership. It does
      * not consult control state; a managed job's ticks go through {@link #admitManagedTick}. Only
-     * {@link TickOutcome#ELECTED} leaves anything written.
+     * {@link TickOutcome#ELECTED} leaves anything written. {@link TickOutcome#NOT_READY} is returned, before any
+     * insert, when the heartbeat is missing, expired or has no published timeout, or when the connection fails
+     * before admission work starts.
      *
      * @param execution the execution to insert
-     * @return a future of {@link TickOutcome#ELECTED}, {@link TickOutcome#LOST} or {@link TickOutcome#BUSY}
+     * @return a future of {@link TickOutcome#ELECTED}, {@link TickOutcome#LOST}, {@link TickOutcome#BUSY} or
+     *         {@link TickOutcome#NOT_READY}
      */
     Future<TickOutcome> electTick(JobExecution execution);
 
@@ -186,8 +191,9 @@ public interface CronRepository {
 
     /**
      * Elects one nominal tick under the row lock: {@link TickOutcome#REFUSED} while the job is paused or when the tick
-     * is at or before the resume boundary, otherwise the same insert and reservation as {@link #electTick}, in the same
-     * transaction. The revision does not change. Only {@link TickOutcome#ELECTED} leaves anything written.
+     * is at or before the resume boundary, otherwise the same membership check, insert and reservation as
+     * {@link #electTick}, in the same transaction. The revision does not change. Only {@link TickOutcome#ELECTED} leaves
+     * anything written.
      *
      * @param execution the execution to insert; its {@code scheduledAt} is the nominal tick and is not {@code null}
      * @param timeout   time allowed for the call
@@ -196,8 +202,9 @@ public interface CronRepository {
     Future<TickOutcome> admitManagedTick(JobExecution execution, Duration timeout);
 
     /**
-     * Admits one manual run under the row lock of the candidate's job: refused while the job is paused or while
-     * another execution owns it, otherwise the candidate is inserted and reserves the job in the same transaction. The
+     * Admits one manual run under the row lock of the candidate's job: refused while the job is paused, while
+     * another execution owns it or when the worker's heartbeat is missing, expired or has no published timeout.
+     * Otherwise the candidate is inserted and reserves the job in the same transaction. The
      * revision does not change. Every call is a new admission.
      * No outcome other than {@link ManualOutcome.Admitted} leaves anything written.
      *
@@ -219,7 +226,13 @@ public interface CronRepository {
         /** The tick was free, but another execution owns the job. */
         BUSY,
         /** The managed job is paused, or the tick is at or before its resume boundary. */
-        REFUSED
+        REFUSED,
+        /**
+         * The heartbeat is missing, expired or has no published timeout, or the connection failed
+         * before admission work began. No insert was attempted. An uncertain commit
+         * must fail the future instead.
+         */
+        NOT_READY
     }
 
     /** Outcome of {@link CronRepository#change}. */
@@ -253,5 +266,10 @@ public interface CronRepository {
 
         /** Another execution owns the job. */
         record Busy() implements ManualOutcome {}
+
+        /**
+         * The heartbeat is missing, expired or lacks a published timeout. No insert was attempted.
+         */
+        record NotReady() implements ManualOutcome {}
     }
 }

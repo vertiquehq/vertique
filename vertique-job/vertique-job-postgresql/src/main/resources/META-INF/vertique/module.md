@@ -197,7 +197,9 @@ schedule lock is held only for the admission; exclusion of other runs comes from
 
 `job_cron_owners` holds at most one owner per job. Every `electTick`, `admitManagedTick` and `admitManual`
 holds its existing heartbeat row with `FOR KEY SHARE`, inserts its execution and reserves the job in one `READ COMMITTED` transaction, on one connection. If the
-job is owned, the execution is rolled back with it.
+job is owned, the execution is rolled back with it. A missing marker, a marker without a published timeout
+or an expired marker refuses admission before the insert. Ticks report `NOT_READY` and manual requests report
+`ManualOutcome.NotReady`. A connection failure before tick admission work begins also returns `NOT_READY`.
 
 - **Reserved** rows have a `reserved_until` 60 seconds ahead on the database clock. An admission replaces
   one only after that time. A node that died or lost the commit confirmation before starting the run
@@ -213,7 +215,9 @@ job is owned, the execution is rolled back with it.
 
 A coordinator with a full timeout of uninterrupted heartbeats locks an expired peer’s marker
 `FOR UPDATE`, rechecks expiry using the database clock and checks its own qualification. It removes
-all owners by node and marks processing cron rows abandoned in one transaction. Terminal or purged
+all owners by node and marks processing cron rows abandoned in one transaction. Discovery, recovery
+and idle cleanup use the timeout the worker published with its heartbeat. Only a legacy marker with
+a null timeout uses the scanner’s setting. Terminal or purged
 history cannot hide an owner. Peer cleanup rechecks expiry and idleness under lock. A worker that
 refreshes first defeats a stale observation. A process pause can still cause false takeover and
 concurrent effects. Use idempotent handlers or enforce fencing at the resource they modify.
@@ -283,7 +287,7 @@ Flyway migration:
 
   Every application that applies the migration gets all of it, whether or not it uses the administration modules.
 
-  **Plan a quiet upgrade window.** Before changing the schema, V005 requests all three table locks with `NOWAIT`. It excludes reads and writes on `job_executions` and `job_schedules`, and writes on `job_logs`. Replacing an invalid log index also excludes log readers. Conflicting activity aborts the migration immediately with SQLSTATE `55P03` and can prevent application startup. Roll back, let conflicting transactions finish and retry the whole migration. This avoids a lock cycle with logging, cascading deletes or schedule admission.
+  **Plan a quiet upgrade window.** Before changing the schema, V005 requests all four table locks with `NOWAIT`. It excludes reads and writes on `job_executions`, `job_server_heartbeats` and `job_schedules`, and writes on `job_logs`. Replacing an invalid log index also excludes log readers. Conflicting activity aborts the migration immediately with SQLSTATE `55P03` and can prevent application startup. Roll back, let conflicting transactions finish and retry the whole migration. This avoids a lock cycle with logging, cascading deletes or schedule admission.
 
   **Plan for the index builds.** The column changes rewrite no row. The script holds the locks until commit. Without prebuilt indexes, enqueue, claim, completion, logging and schedule access therefore stop for as long as the builds take. On a large installation build all three ahead of the upgrade, outside a transaction, one at a time, in the job schema:
 
@@ -388,7 +392,7 @@ Registration updates cron definitions. Managed rows also carry operator state, p
 | `overlap_policy` | `VARCHAR(20)` | `SKIP` or `QUEUE_ONE` |
 | `tracked` | `BOOLEAN` | Whether executions are persisted |
 | `last_fired_at` | `TIMESTAMPTZ` | Last fire instant (for misfire detection) |
-| `next_fire_at` | `TIMESTAMPTZ` | Next computed fire instant; stored by the startup upsert and refreshed after each tracked fire |
+| `next_fire_at` | `TIMESTAMPTZ` | Next computed fire instant. A late completion of an older fire keeps the later of the stored and supplied next instants. |
 | `created_at` | `TIMESTAMPTZ` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ` | Last update time |
 
@@ -411,7 +415,8 @@ One row per live application instance. Used by `JobCoordinator` for dead-node de
 | Column | Type | Description |
 |--------|------|-------------|
 | `server_id` | `VARCHAR(255) PK` | Unique node identifier (`hostname-<suffix>`) |
-| `last_heartbeat` | `TIMESTAMPTZ` | Last heartbeat update (expires after `nodeHeartbeatTimeoutMs`) |
+| `last_heartbeat` | `TIMESTAMPTZ` | Last heartbeat update on the database clock |
+| `heartbeat_timeout_ms` | `BIGINT` | Positive expiry interval published by this worker. V005 adds this nullable column for existing rows. |
 | `started_at` | `TIMESTAMPTZ` | When this node registered |
 
 ---

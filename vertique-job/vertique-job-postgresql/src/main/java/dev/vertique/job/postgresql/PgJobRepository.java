@@ -82,6 +82,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private final String sqlInsertKeyed;
     private final String sqlFindUnfinishedByKey;
     private final String sqlServerHeartbeat;
+    private final String sqlServerHeartbeatWithTimeout;
     private final String sqlFindDeadServers;
     private final String sqlFindByLockedBy;
     private final String sqlPurgeTerminal;
@@ -238,12 +239,21 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + " WHERE handler = $1 AND scope_key = $2 AND idempotency_key = $3"
                 + " AND state NOT IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')";
 
+        // The update leaves heartbeat_timeout_ms alone: a write without a timeout must not erase a published one.
         this.sqlServerHeartbeat = "INSERT INTO " + heartbeats + " (server_id, last_heartbeat, started_at) "
-                + "VALUES ($1, NOW(), NOW()) "
+                + "VALUES ($1, clock_timestamp(), clock_timestamp()) "
                 + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp()";
 
+        this.sqlServerHeartbeatWithTimeout = "INSERT INTO " + heartbeats
+                + " (server_id, last_heartbeat, started_at, heartbeat_timeout_ms) "
+                + "VALUES ($1, clock_timestamp(), clock_timestamp(), $2) "
+                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp(),"
+                + " heartbeat_timeout_ms = EXCLUDED.heartbeat_timeout_ms";
+
+        // A row expires by the timeout its writer published. $1 judges only a row without one.
         this.sqlFindDeadServers = "SELECT server_id FROM " + heartbeats
-                + " WHERE last_heartbeat < clock_timestamp() - ($1::bigint * interval '1 millisecond')";
+                + " WHERE last_heartbeat < clock_timestamp()"
+                + " - (COALESCE(heartbeat_timeout_ms, $1::bigint) * interval '1 millisecond')";
 
         this.sqlFindByLockedBy = sqlSelectAllCols + "WHERE locked_by = $1 AND state = 'PROCESSING'";
 
@@ -713,19 +723,51 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
 
     // --- Node heartbeat ---
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Publishes no timeout: a new row has none, and an existing row keeps the one it has.
+     */
     @Override
     public Future<Void> serverHeartbeat(String serverId) {
-        if (nodeId.equals(serverId)) {
-            coordinated = true;
-        }
+        noteHeartbeat(serverId);
         return this.<Void>query(sqlServerHeartbeat)
                 .params(Tuple.of(serverId))
                 .execute()
                 .mapEmpty();
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Stores {@code heartbeatTimeout}, in whole milliseconds, with the heartbeat. A value shorter than one
+     * millisecond fails the future with {@link IllegalArgumentException}.
+     */
+    @Override
+    public Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout) {
+        long timeoutMs = heartbeatTimeout.toMillis();
+        if (timeoutMs <= 0) {
+            return Future.failedFuture(new IllegalArgumentException("heartbeatTimeout must be at least 1 ms"));
+        }
+        noteHeartbeat(serverId);
+        return this.<Void>query(sqlServerHeartbeatWithTimeout)
+                .params(Tuple.of(serverId, timeoutMs))
+                .execute()
+                .mapEmpty();
+    }
+
+    private void noteHeartbeat(String serverId) {
+        if (nodeId.equals(serverId)) {
+            coordinated = true;
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A row is judged by the timeout its writer published; {@code heartbeatTimeout} applies only to a row without
+     * one.
+     */
     @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return this.<String>query(sqlFindDeadServers)
@@ -738,7 +780,8 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * {@inheritDoc}
      *
      * <p>The heartbeat row is locked {@code FOR UPDATE}, its expiry is rechecked after the lock, and the cron owners
-     * and {@code PROCESSING} cron executions of the node change in the same short transaction.
+     * and {@code PROCESSING} cron executions of the node change in the same short transaction. Expiry is judged by the
+     * timeout the row's writer published; {@code heartbeatTimeout} applies only to a row without one.
      */
     @Override
     public Future<Optional<List<JobExecution>>> recoverCronOwners(
@@ -750,7 +793,8 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * {@inheritDoc}
      *
      * <p>Under the row's lock, rechecks that the heartbeat has expired and that no cron owner and no
-     * {@code PROCESSING} execution names the server; otherwise the row is kept.
+     * {@code PROCESSING} execution names the server; otherwise the row is kept. Expiry is judged by the timeout the
+     * row's writer published; {@code heartbeatTimeout} applies only to a row without one.
      */
     @Override
     public Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout) {

@@ -285,12 +285,12 @@ class JobCoordinatorRecoveryFenceIT {
         JobRepository decorated = decoratedRepository();
         JobRepository failing = mock(JobRepository.class, withSettings().defaultAnswer(delegatesTo(decorated)));
         AtomicInteger attempts = new AtomicInteger();
-        doAnswer(invocation -> {
-                    attempts.incrementAndGet();
-                    return Future.failedFuture(new IllegalStateException("injected heartbeat failure"));
-                })
-                .when(failing)
-                .serverHeartbeat(anyString());
+        org.mockito.stubbing.Answer<Future<Void>> failure = invocation -> {
+            attempts.incrementAndGet();
+            return Future.failedFuture(new IllegalStateException("injected heartbeat failure"));
+        };
+        doAnswer(failure).when(failing).serverHeartbeat(anyString());
+        doAnswer(failure).when(failing).serverHeartbeat(anyString(), any(Duration.class));
 
         JobCoordinator coordinator = coordinator(vertx, failing, "unhealthy-node", 2_000);
         await(coordinator.start());
@@ -322,6 +322,7 @@ class JobCoordinatorRecoveryFenceIT {
         JobRepository decorated = decoratedRepository();
         JobRepository frozen = mock(JobRepository.class, withSettings().defaultAnswer(delegatesTo(decorated)));
         doAnswer(invocation -> Future.succeededFuture()).when(frozen).serverHeartbeat(self);
+        doAnswer(invocation -> Future.succeededFuture()).when(frozen).serverHeartbeat(eq(self), any(Duration.class));
 
         JobCoordinator coordinator = coordinator(vertx, frozen, self, 2_000);
         await(coordinator.start());
@@ -355,6 +356,18 @@ class JobCoordinatorRecoveryFenceIT {
 
         assertTrue(heartbeatServers().contains(self));
         assertEquals(1, ownerCount(self));
+    }
+
+    @Test
+    @DisplayName("the production repository graph forwards the writer's heartbeat timeout to the stored row")
+    void heartbeatTimeoutIsForwarded() throws Exception {
+        await(decoratedRepository().serverHeartbeat("publishing-node", Duration.ofMillis(1_234)));
+
+        Long stored = await(pool.query("SELECT heartbeat_timeout_ms FROM job_server_heartbeats"
+                        + " WHERE server_id = 'publishing-node'")
+                .execute()
+                .map(rows -> rows.iterator().next().getLong(0)));
+        assertEquals(1_234L, stored);
     }
 
     // --- Scenario ---

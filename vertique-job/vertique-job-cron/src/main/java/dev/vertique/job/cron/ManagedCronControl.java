@@ -444,6 +444,12 @@ final class ManagedCronControl implements CronAdministration {
             return Future.failedFuture(new CronControlUnavailableException());
         }
 
+        // Rechecked here: resolution and preparation take time, and membership can lapse during them.
+        if (!scheduler.canAdmit()) {
+            release(current, job);
+            return Future.failedFuture(new CronControlUnavailableException());
+        }
+
         // The bounded future settles once. A repository answer that arrives after the deadline or after stop is
         // dropped,
         // so exactly one of the branches below runs and only the confirmed admission dispatches.
@@ -517,6 +523,9 @@ final class ManagedCronControl implements CronAdministration {
             return Future.succeededFuture(admitted.executionId());
         }
         release(current, job);
+        if (outcome instanceof ManualOutcome.NotReady) {
+            return Future.failedFuture(new CronControlUnavailableException());
+        }
         return Future.failedFuture(
                 new CronControlConflictException(outcome instanceof ManualOutcome.Busy ? Reason.BUSY : Reason.PAUSED));
     }

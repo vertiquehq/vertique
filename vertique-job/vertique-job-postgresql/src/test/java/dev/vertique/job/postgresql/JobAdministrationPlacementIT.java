@@ -302,7 +302,7 @@ class JobAdministrationPlacementIT {
     void cronControl() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
         var store = new PgCronRepository(repository);
-        call(() -> repository.serverHeartbeat("placement-node"));
+        call(() -> repository.serverHeartbeat("placement-node", Duration.ofHours(1)));
         var definition = new CronJobSchedule(
                 CRON_JOB,
                 "0 0 2 * * *",
@@ -362,7 +362,7 @@ class JobAdministrationPlacementIT {
     void schedulePersistence() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
         var cron = new PgCronRepository(repository);
-        call(() -> repository.serverHeartbeat("placement-node"));
+        call(() -> repository.serverHeartbeat("placement-node", Duration.ofHours(1)));
 
         var unmanaged = call(() -> cron.findSchedule(CRON_JOB)).orElseThrow();
         assertEquals("0 0 1 * * *", unmanaged.cronExpression());

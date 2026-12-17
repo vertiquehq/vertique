@@ -2065,8 +2065,11 @@ class ManagedCronAdministrationTest {
                 assertEquals(
                         1,
                         logs.warnings().stream()
-                                .filter(event -> event.getFormattedMessage().contains("another execution owns the job"))
+                                .filter(event -> event.getFormattedMessage()
+                                        .contains("catch-up fire deferred on node test-node because another execution"
+                                                + " owns the job"))
                                 .count());
+                assertFalse(describe(logs.warnings()).contains("tick skipped"), describe(logs.warnings()));
             }
 
             nanos.addAndGet(Duration.ofMinutes(5).toNanos());
@@ -2625,6 +2628,331 @@ class ManagedCronAdministrationTest {
                         .anyMatch(event -> event.getFormattedMessage().contains("misfire catch-up abandoned")));
             }
             assertTrue(dispatchContexts.isEmpty());
+        }
+    }
+
+    @Nested
+    @DisplayName("admission while local membership is not confirmed")
+    class MembershipLapse {
+
+        private final java.util.concurrent.atomic.AtomicBoolean fresh =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        private final AtomicInteger refusedChecks = new AtomicInteger();
+        private final AtomicInteger resolutions = new AtomicInteger();
+        private final AtomicInteger plans = new AtomicInteger();
+
+        private void startWith(boolean managed, CronJobDefinition job, CronTickPlanner planner, long timeoutMs)
+                throws Exception {
+            scheduler = buildUnwired(1, planner, timeoutMs);
+            JobCoordinator coordinator = mock(JobCoordinator.class);
+            when(coordinator.serverId()).thenReturn("test-node");
+            when(coordinator.config()).thenReturn(JobCoordinatorConfig.builder().build());
+            when(coordinator.hasFreshHeartbeat()).thenAnswer(call -> {
+                if (fresh.get()) {
+                    return true;
+                }
+                refusedChecks.incrementAndGet();
+                return false;
+            });
+            when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+            scheduler.enableOwnershipRecovery(coordinator);
+            if (managed) {
+                scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
+            }
+            scheduler.register(job);
+            await(scheduler.start());
+        }
+
+        private void lapseDuringFirstResolution() {
+            when(resolver.resolve(anyString())).thenAnswer(call -> {
+                if (resolutions.getAndIncrement() == 0) {
+                    fresh.set(false);
+                }
+                return resolvedTo(ADDRESS);
+            });
+        }
+
+        /** Ticks continuously; every call after the first one follows a timer that fired. */
+        private CronTickPlanner ticking() {
+            return (job, previous, now) ->
+                    new CronTickPlanner.Tick(ONE_TICK_NOMINAL.plusSeconds(plans.incrementAndGet()), 25L);
+        }
+
+        private long count(CapturedLogs logs, String text) {
+            return logs.warnings().stream()
+                    .filter(event -> event.getFormattedMessage().contains(text))
+                    .count();
+        }
+
+        @Test
+        @DisplayName("a manual run whose membership lapses during resolution never reaches the store")
+        void manualLapseInsideResolver() throws Exception {
+            startWith(true, definition(JOB), oneTick(null, 0L), 0L);
+            lapseDuringFirstResolution();
+
+            assertInstanceOf(
+                    CronControlUnavailableException.class,
+                    failureOf(scheduler.administration().trigger(JOB)));
+
+            assertEquals(1, resolutions.get());
+            assertEquals(0, store.manualCalls);
+            assertTrue(store.revoked.isEmpty());
+            fresh.set(true);
+            assertAdmits(scheduler.administration());
+        }
+
+        @Test
+        @DisplayName("a manual run the store refuses as not ready is unavailable and releases its guard and slot")
+        void manualStoreRefusal() throws Exception {
+            startWith(true, definition(JOB), oneTick(null, 0L), 0L);
+            Promise<CronRepository.ManualOutcome> refused = Promise.promise();
+            refused.complete(new CronRepository.ManualOutcome.NotReady());
+            store.heldManual = refused;
+
+            assertInstanceOf(
+                    CronControlUnavailableException.class,
+                    failureOf(scheduler.administration().trigger(JOB)));
+
+            assertEquals(1, store.manualCalls);
+            assertTrue(dispatched.isEmpty());
+            assertTrue(store.revoked.isEmpty());
+            store.heldManual = null;
+            assertAdmits(scheduler.administration());
+        }
+
+        @Test
+        @DisplayName("a live managed tick whose membership lapses during resolution is skipped before the store")
+        void liveManagedLapseInsideResolver() throws Exception {
+            lapseDuringFirstResolution();
+            store.tickWins = true;
+            startWith(true, definition(JOB), oneTick(JOB, 20L), 0L);
+
+            eventually(() -> resolutions.get() == 1 && refusedChecks.get() >= 1);
+            drainSchedulerContext();
+
+            assertTrue(store.ticks.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+            fresh.set(true);
+            assertAdmits(scheduler.administration());
+        }
+
+        @Test
+        @DisplayName("a live ordinary tick whose membership lapses during resolution is skipped before the store")
+        void liveOrdinaryLapseInsideResolver() throws Exception {
+            lapseDuringFirstResolution();
+            startWith(false, definition(JOB), oneTick(JOB, 20L), 0L);
+
+            eventually(() -> resolutions.get() == 1 && refusedChecks.get() >= 1);
+            drainSchedulerContext();
+
+            assertTrue(store.electionExecutions.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+        }
+
+        @Test
+        @DisplayName("a managed missed fire whose membership lapses during resolution runs later at the same tick")
+        void managedCatchUpLapseInsideResolver() throws Exception {
+            catchUpAcrossResolverLapse(true);
+        }
+
+        @Test
+        @DisplayName("an ordinary missed fire whose membership lapses during resolution runs later at the same tick")
+        void ordinaryCatchUpLapseInsideResolver() throws Exception {
+            catchUpAcrossResolverLapse(false);
+        }
+
+        private void catchUpAcrossResolverLapse(boolean managed) throws Exception {
+            lapseDuringFirstResolution();
+            store.tickWins = true;
+            if (!managed) {
+                store.tickAnswer = TickOutcome.ELECTED;
+            }
+            Instant missed = Instant.now().truncatedTo(ChronoUnit.HOURS);
+            store.row = firedAt(missed.minus(1, ChronoUnit.HOURS));
+            startWith(managed, hourly(MisfirePolicy.FIRE_NOW), oneTick(null, 0L), 0L);
+
+            eventually(() -> resolutions.get() == 1 && refusedChecks.get() >= 1);
+            drainSchedulerContext();
+            List<JobExecution> attempts = managed ? store.tickExecutions : store.electionExecutions;
+            assertTrue(attempts.isEmpty());
+
+            fresh.set(true);
+            eventually(() -> dispatchContexts.size() == 1);
+            assertEquals(
+                    List.of(missed),
+                    attempts.stream().map(JobExecution::scheduledAt).toList());
+            assertEquals(missed, dispatchContexts.get(0).scheduledAt());
+        }
+
+        @Test
+        @DisplayName("a managed missed fire the store refuses as not ready is retried at the same tick")
+        void managedCatchUpStoreRefusal() throws Exception {
+            catchUpAcrossStoreRefusal(true);
+        }
+
+        @Test
+        @DisplayName("an ordinary missed fire the store refuses as not ready is retried at the same tick")
+        void ordinaryCatchUpStoreRefusal() throws Exception {
+            catchUpAcrossStoreRefusal(false);
+        }
+
+        private void catchUpAcrossStoreRefusal(boolean managed) throws Exception {
+            store.tickAnswers.add(TickOutcome.NOT_READY);
+            store.tickWins = true;
+            if (!managed) {
+                store.tickAnswer = TickOutcome.ELECTED;
+            }
+            Instant missed = Instant.now().truncatedTo(ChronoUnit.HOURS);
+            store.row = firedAt(missed.minus(1, ChronoUnit.HOURS));
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(managed, hourly(MisfirePolicy.FIRE_NOW), oneTick(null, 0L), 0L);
+
+                eventually(() -> dispatchContexts.size() == 1);
+                List<JobExecution> attempts = List.copyOf(managed ? store.tickExecutions : store.electionExecutions);
+                assertEquals(
+                        List.of(missed, missed),
+                        attempts.stream().map(JobExecution::scheduledAt).toList());
+                assertFalse(attempts.get(0).id().equals(attempts.get(1).id()));
+                assertFalse(store.revoked.contains(attempts.get(0).id()));
+                assertEquals(
+                        1,
+                        count(logs, "catch-up fire deferred on node test-node because this node's heartbeat is not"),
+                        describe(logs.warnings()));
+                assertEquals(0, count(logs, "tick skipped"), describe(logs.warnings()));
+            }
+        }
+
+        @Test
+        @DisplayName("a missed fire whose admission call failed is not retried, because it may have committed")
+        void ambiguousFailureIsNotRetried() throws Exception {
+            store.tickWins = true;
+            store.tickFailures = 1;
+            store.row = firedAt(Instant.now().truncatedTo(ChronoUnit.HOURS).minus(1, ChronoUnit.HOURS));
+            startWith(true, hourly(MisfirePolicy.FIRE_NOW), oneTick(null, 0L), 0L);
+
+            eventually(() -> store.ticks.size() == 1);
+            Thread.sleep(800);
+            drainSchedulerContext();
+
+            assertEquals(1, store.ticks.size());
+            assertTrue(dispatchContexts.isEmpty());
+        }
+
+        @Test
+        @DisplayName("a live tick the store refuses as not ready is skipped, not retried")
+        void liveStoreRefusalSkips() throws Exception {
+            store.tickAnswers.add(TickOutcome.NOT_READY);
+            store.tickWins = true;
+            startWith(true, definition(JOB), oneTick(JOB, 20L), 0L);
+
+            eventually(() -> store.ticks.size() == 1);
+            Thread.sleep(800);
+            drainSchedulerContext();
+
+            assertEquals(List.of(ONE_TICK_NOMINAL), List.copyOf(store.ticks));
+            assertTrue(dispatchContexts.isEmpty());
+            assertAdmits(scheduler.administration());
+        }
+
+        @Test
+        @DisplayName("live ticks skipped without a confirmed heartbeat warn once for the whole lapse")
+        void lapsedTicksWarnOnce() throws Exception {
+            fresh.set(false);
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(false, definition(JOB), ticking(), 0L);
+
+                eventually(() -> plans.get() >= 6);
+                drainSchedulerContext();
+
+                assertTrue(store.electionExecutions.isEmpty());
+                assertEquals(
+                        1,
+                        count(
+                                logs,
+                                "tick skipped on node test-node because this node's heartbeat is not confirmed or the admission connection is unavailable"),
+                        describe(logs.warnings()));
+                assertEquals(0, count(logs, "catch-up fire deferred"), describe(logs.warnings()));
+            }
+        }
+
+        @Test
+        @DisplayName("a not-ready streak at the store warns once, and again only after another answer ended it")
+        void storeRefusalStreakResets() throws Exception {
+            store.tickAnswers.addAll(List.of(
+                    TickOutcome.NOT_READY,
+                    TickOutcome.NOT_READY,
+                    TickOutcome.LOST,
+                    TickOutcome.NOT_READY,
+                    TickOutcome.NOT_READY));
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(false, definition(JOB), ticking(), 0L);
+
+                eventually(() -> store.electionExecutions.size() >= 7);
+                drainSchedulerContext();
+
+                assertEquals(2, count(logs, "heartbeat is not confirmed"), describe(logs.warnings()));
+            }
+        }
+
+        @Test
+        @DisplayName("a lost election ends the busy streak, so the next busy refusal warns again")
+        void lostEndsBusyStreak() throws Exception {
+            store.tickAnswers.addAll(
+                    List.of(TickOutcome.BUSY, TickOutcome.BUSY, TickOutcome.LOST, TickOutcome.BUSY, TickOutcome.BUSY));
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(false, definition(JOB), ticking(), 0L);
+
+                eventually(() -> store.electionExecutions.size() >= 7);
+                drainSchedulerContext();
+
+                assertEquals(
+                        2,
+                        count(logs, "tick skipped on node test-node because another execution owns the job"),
+                        describe(logs.warnings()));
+            }
+        }
+
+        @Test
+        @DisplayName("a won election ends the busy streak")
+        void winEndsBusyStreak() throws Exception {
+            store.tickAnswers.addAll(
+                    List.of(TickOutcome.BUSY, TickOutcome.BUSY, TickOutcome.ELECTED, TickOutcome.BUSY));
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(false, definition(JOB), ticking(), 0L);
+
+                eventually(() -> store.electionExecutions.size() >= 6);
+                drainSchedulerContext();
+
+                assertEquals(2, count(logs, "because another execution owns the job"), describe(logs.warnings()));
+            }
+        }
+
+        @Test
+        @DisplayName("ticks skipped behind a handler that is still running after its timeout warn once")
+        void stuckHandlerWarnsOnce() throws Exception {
+            reply = false;
+            store.tickAnswers.add(TickOutcome.ELECTED);
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWith(false, definition(JOB), ticking(), 150L);
+
+                eventually(() -> handlerEntries.get() == 1);
+                verify(repository, timeout(5000))
+                        .completeExecution(any(), argThat(state -> state == JobState.ABANDONED), any(), any(), any());
+                int plansAtTimeout = plans.get();
+                eventually(() -> plans.get() >= plansAtTimeout + 6);
+                drainSchedulerContext();
+
+                assertEquals(1, store.electionExecutions.size());
+                assertEquals(
+                        1,
+                        count(
+                                logs,
+                                "tick skipped on node test-node because the job is in flight on this node or an"
+                                        + " earlier run has not ended"),
+                        describe(logs.warnings()));
+            } finally {
+                work.forEach(run -> run.tryComplete("done"));
+            }
         }
     }
 

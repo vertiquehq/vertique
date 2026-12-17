@@ -232,6 +232,12 @@ final class NotifyingJobRepository implements JobRepository {
 
     /** {@inheritDoc} */
     @Override
+    public Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout) {
+        return delegate.serverHeartbeat(serverId, heartbeatTimeout);
+    }
+
+    /** {@inheritDoc} */
+    @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return delegate.findDeadServers(heartbeatTimeout);
     }

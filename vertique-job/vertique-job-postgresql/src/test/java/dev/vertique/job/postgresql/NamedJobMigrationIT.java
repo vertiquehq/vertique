@@ -651,7 +651,7 @@ class NamedJobMigrationIT {
         CronRepository cronRepository = runtime.cronRepository();
         String cronJobId = "cron-" + UUID.randomUUID();
         Instant fireTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
-        await(repository.serverHeartbeat(CRON_NODE));
+        await(repository.serverHeartbeat(CRON_NODE, Duration.ofHours(1)));
         JobExecution cronWinner = cron(cronJobId, fireTime);
         assertEquals(TickOutcome.ELECTED, await(elect(vertx, cronRepository, cronWinner)));
         assertEquals(TickOutcome.LOST, await(elect(vertx, cronRepository, cron(cronJobId, fireTime))));

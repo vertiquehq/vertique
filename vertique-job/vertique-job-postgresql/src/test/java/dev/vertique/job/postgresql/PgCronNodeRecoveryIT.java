@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -115,8 +116,8 @@ class PgCronNodeRecoveryIT {
     void reset() throws Exception {
         execute("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners, job_server_heartbeats CASCADE");
         call(() -> store.provision(List.of(definition(JOB), definition(OTHER_JOB)), TIMEOUT));
-        await(repository.serverHeartbeat(NODE));
-        await(repository.serverHeartbeat(OTHER_NODE));
+        await(repository.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
+        await(repository.serverHeartbeat(OTHER_NODE, HEARTBEAT_TIMEOUT));
     }
 
     // --- The registration an admission needs ---
@@ -124,17 +125,32 @@ class PgCronNodeRecoveryIT {
     private enum Admission {
         UNMANAGED_TICK {
             @Override
+            Object notReady() {
+                return TickOutcome.NOT_READY;
+            }
+
+            @Override
             Future<Object> start(JobExecution execution) {
                 return store.electTick(execution).map(Object.class::cast);
             }
         },
         MANAGED_TICK {
             @Override
+            Object notReady() {
+                return TickOutcome.NOT_READY;
+            }
+
+            @Override
             Future<Object> start(JobExecution execution) {
                 return store.admitManagedTick(execution, TIMEOUT).map(Object.class::cast);
             }
         },
         MANUAL {
+            @Override
+            Object notReady() {
+                return new ManualOutcome.NotReady();
+            }
+
             @Override
             Future<Object> start(JobExecution execution) {
                 return store.admitManual(execution, TIMEOUT).map(Object.class::cast);
@@ -143,6 +159,9 @@ class PgCronNodeRecoveryIT {
 
         abstract Future<Object> start(JobExecution execution);
 
+        /** The outcome of an admission whose node has no fresh heartbeat. */
+        abstract Object notReady();
+
         JobExecution candidate() {
             return execution(JOB, this == MANUAL ? null : TICK, NODE);
         }
@@ -150,12 +169,12 @@ class PgCronNodeRecoveryIT {
 
     @ParameterizedTest
     @EnumSource(Admission.class)
-    @DisplayName("an admission by a node without a heartbeat row fails, stores nothing and does not register the node")
+    @DisplayName("an admission by a node without a heartbeat row is not ready, stores nothing and registers nothing")
     void missingRegistration(Admission admission) throws Exception {
         deleteHeartbeat(NODE);
         JobExecution execution = admission.candidate();
 
-        assertThrows(ExecutionException.class, () -> call(() -> admission.start(execution)));
+        assertEquals(admission.notReady(), call(() -> admission.start(execution)));
 
         assertEquals(0, count("job_executions"));
         assertEquals(0, count("job_cron_owners"));
@@ -170,14 +189,14 @@ class PgCronNodeRecoveryIT {
         assertTrue(registered(OTHER_NODE));
         JobExecution execution = admission.candidate();
 
-        assertThrows(ExecutionException.class, () -> call(() -> admission.start(execution)));
+        assertEquals(admission.notReady(), call(() -> admission.start(execution)));
 
         assertEquals(0, count("job_executions"));
     }
 
     @ParameterizedTest
     @EnumSource(Admission.class)
-    @DisplayName("an admission waiting behind a removal of its node fails once the removal commits")
+    @DisplayName("an admission waiting behind a removal of its node is not ready once the removal commits")
     void admissionLosesToRemoval(Admission admission) throws Exception {
         JobExecution execution = admission.candidate();
         Held held = begin();
@@ -192,7 +211,7 @@ class PgCronNodeRecoveryIT {
             held.commit();
         }
 
-        assertThrows(ExecutionException.class, () -> await(attempt));
+        assertEquals(admission.notReady(), await(attempt));
         assertEquals(0, count("job_executions"));
         assertEquals(0, count("job_cron_owners"));
     }
@@ -228,7 +247,7 @@ class PgCronNodeRecoveryIT {
                     .execute(Tuple.of(NODE)));
 
             assertDoesNotThrow(() -> repository
-                    .serverHeartbeat(NODE)
+                    .serverHeartbeat(NODE, HEARTBEAT_TIMEOUT)
                     .toCompletionStage()
                     .toCompletableFuture()
                     .get(2, TimeUnit.SECONDS));
@@ -446,7 +465,7 @@ class PgCronNodeRecoveryIT {
     @Test
     void delayedClaimWaitsForMembershipAndSkipsAfterRemoval() throws Exception {
         PgJobRepository worker = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), NODE);
-        await(worker.serverHeartbeat(NODE));
+        await(worker.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
         await(pool.preparedQuery("INSERT INTO job_executions (id,job_id,job_type,handler,queue,state,scheduled_at)"
                         + " VALUES ($1,'delayed','DELAYED','service','urgent','ENQUEUED',now())")
                 .execute(Tuple.of(UUID.randomUUID())));
@@ -462,7 +481,7 @@ class PgCronNodeRecoveryIT {
             held.commit();
         }
         assertTrue(await(claim).isEmpty());
-        await(worker.serverHeartbeat(NODE));
+        await(worker.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
         assertEquals(1, await(worker.claimNextJob("urgent", 1)).size());
         makeStale(NODE);
         call(() -> worker.removeServerIfIdle(NODE, HEARTBEAT_TIMEOUT));
@@ -511,7 +530,7 @@ class PgCronNodeRecoveryIT {
         Held held = holdHeartbeat(NODE);
         Future<Void> renewal;
         try {
-            renewal = start(() -> repository.serverHeartbeat(NODE));
+            renewal = start(() -> repository.serverHeartbeat(NODE, Duration.ofMillis(450)));
             awaitLockWaiters(1);
             Thread.sleep(600);
         } finally {
@@ -606,14 +625,14 @@ class PgCronNodeRecoveryIT {
     @DisplayName("recovery waits for an admission of the node that has not committed, and revokes what it admitted")
     void recoveryWaitsForAdmission(Admission admission) throws Exception {
         JobExecution execution = admission.candidate();
-        makeStale(NODE);
         Held blocker = blockReservation(JOB);
         Future<Object> attempt;
         Future<Optional<List<JobExecution>>> recovery;
         try {
-            // The admission has taken its hold on the heartbeat row and now waits for the owner key.
+            // The admission has found the heartbeat fresh, holds its row and now waits for the owner key.
             attempt = start(() -> admission.start(execution));
             awaitLockWaiters(1);
+            makeStale(NODE);
             recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true));
             awaitLockWaiters(2);
             assertFalse(recovery.isComplete());
@@ -631,18 +650,18 @@ class PgCronNodeRecoveryIT {
     @EnumSource(Admission.class)
     @DisplayName("idle removal waits for an admission of the node that has not committed, and keeps the row")
     void idleRemovalWaitsForAdmission(Admission admission) throws Exception {
-        makeStale(NODE);
-        assertRemovalWaitsForAdmission(admission, () -> repository.removeServerIfIdle(NODE, HEARTBEAT_TIMEOUT));
+        assertRemovalWaitsForAdmission(admission, true, () -> repository.removeServerIfIdle(NODE, HEARTBEAT_TIMEOUT));
     }
 
     @ParameterizedTest
     @EnumSource(Admission.class)
     @DisplayName("shutdown removal waits for an admission of the node that has not committed, and keeps the row")
     void shutdownRemovalWaitsForAdmission(Admission admission) throws Exception {
-        assertRemovalWaitsForAdmission(admission, () -> repository.removeServer(NODE));
+        assertRemovalWaitsForAdmission(admission, false, () -> repository.removeServer(NODE));
     }
 
-    private void assertRemovalWaitsForAdmission(Admission admission, Supplier<Future<Void>> remove) throws Exception {
+    private void assertRemovalWaitsForAdmission(Admission admission, boolean stale, Supplier<Future<Void>> remove)
+            throws Exception {
         JobExecution execution = admission.candidate();
         Held blocker = blockReservation(JOB);
         Future<Object> attempt;
@@ -650,6 +669,9 @@ class PgCronNodeRecoveryIT {
         try {
             attempt = start(() -> admission.start(execution));
             awaitLockWaiters(1);
+            if (stale) {
+                makeStale(NODE);
+            }
             removal = start(remove);
             awaitLockWaiters(2);
             assertFalse(removal.isComplete());
@@ -661,6 +683,148 @@ class PgCronNodeRecoveryIT {
         await(removal);
         assertTrue(registered(NODE));
         assertEquals(Set.of(execution.id()), owned(NODE));
+    }
+
+    // --- The writer's timeout ---
+
+    @ParameterizedTest
+    @EnumSource(Admission.class)
+    @DisplayName("an admission by a node whose published timeout has passed is not ready and stores nothing")
+    void expiredRegistration(Admission admission) throws Exception {
+        setHeartbeatAgeMs(NODE, HEARTBEAT_TIMEOUT.plusMinutes(1).toMillis());
+        JobExecution execution = admission.candidate();
+
+        assertEquals(admission.notReady(), call(() -> admission.start(execution)));
+
+        assertEquals(0, count("job_executions"));
+        assertEquals(0, count("job_cron_owners"));
+        assertTrue(registered(NODE));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Admission.class)
+    @DisplayName("a refused admission succeeds when repeated after the node's next heartbeat")
+    void admissionAfterRenewal(Admission admission) throws Exception {
+        makeStale(NODE);
+        JobExecution execution = admission.candidate();
+        assertEquals(admission.notReady(), call(() -> admission.start(execution)));
+
+        await(repository.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
+        call(() -> admission.start(execution));
+
+        assertEquals(Set.of(execution.id()), owned(NODE));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Admission.class)
+    @DisplayName(
+            "freshness is judged after the lock wait: a heartbeat that expires while an admission waits refuses it")
+    void freshnessIsJudgedAfterLockWait(Admission admission) throws Exception {
+        setHeartbeatAgeMs(NODE, HEARTBEAT_TIMEOUT.toMillis() - 700);
+        JobExecution execution = admission.candidate();
+        // The holder changes nothing, so no newer row version prompts a recheck of the row.
+        Held held = holdHeartbeat(NODE);
+        Future<Object> attempt;
+        try {
+            attempt = start(() -> admission.start(execution));
+            awaitLockWaiters(1);
+            await(held.connection.query("SELECT pg_sleep(0.9)").execute());
+        } finally {
+            held.rollback();
+        }
+
+        assertEquals(admission.notReady(), await(attempt));
+        assertEquals(0, count("job_executions"));
+        assertEquals(0, count("job_cron_owners"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Admission.class)
+    @DisplayName("a legacy marker cannot establish freshness for a new admission")
+    void legacyRegistrationNeedsRenewal(Admission admission) throws Exception {
+        registerLegacy(NODE);
+        JobExecution execution = admission.candidate();
+        assertEquals(admission.notReady(), call(() -> admission.start(execution)));
+        assertEquals(0, count("job_executions"));
+        await(repository.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
+        call(() -> admission.start(execution));
+        assertEquals(Set.of(execution.id()), owned(NODE));
+    }
+
+    @Test
+    @DisplayName("a writer's longer timeout protects its node from a scanner with a shorter one")
+    void writersLongerTimeoutWins() throws Exception {
+        await(repository.serverHeartbeat(NODE, Duration.ofHours(1)));
+        setHeartbeatAgeMs(NODE, Duration.ofMinutes(10).toMillis());
+
+        assertFalse(await(repository.findDeadServers(HEARTBEAT_TIMEOUT)).contains(NODE));
+        assertTrue(recover(NODE).isEmpty());
+        remove(false);
+        assertTrue(registered(NODE));
+    }
+
+    @Test
+    @DisplayName("a writer's shorter timeout lets a scanner with a longer one recover and remove its node")
+    void writersShorterTimeoutWins() throws Exception {
+        Duration scanner = Duration.ofHours(1);
+        setHeartbeatAgeMs(NODE, Duration.ofMinutes(10).toMillis());
+
+        assertTrue(await(repository.findDeadServers(scanner)).contains(NODE));
+        assertEquals(Optional.of(List.of()), call(() -> repository.recoverCronOwners(NODE, scanner, () -> true)));
+        call(() -> repository.removeServerIfIdle(NODE, scanner));
+        assertFalse(registered(NODE));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a row without a published timeout is judged by the scanner's timeout")
+    void legacyRowUsesScannersTimeout(boolean expired) throws Exception {
+        registerLegacy(NODE);
+        setHeartbeatAgeMs(NODE, Duration.ofMinutes(10).toMillis());
+        Duration scanner = expired ? HEARTBEAT_TIMEOUT : Duration.ofHours(1);
+
+        assertEquals(expired, await(repository.findDeadServers(scanner)).contains(NODE));
+        assertEquals(
+                expired,
+                call(() -> repository.recoverCronOwners(NODE, scanner, () -> true))
+                        .isPresent());
+        call(() -> repository.removeServerIfIdle(NODE, scanner));
+        assertEquals(!expired, registered(NODE));
+    }
+
+    @Test
+    @DisplayName("a heartbeat without a timeout inserts none and keeps a published one on refresh")
+    void heartbeatWithoutTimeout() throws Exception {
+        setHeartbeatAgeMs(NODE, Duration.ofMinutes(10).toMillis());
+        await(repository.serverHeartbeat(NODE));
+
+        assertEquals(HEARTBEAT_TIMEOUT.toMillis(), publishedTimeoutMs(NODE));
+        assertFalse(await(repository.findDeadServers(HEARTBEAT_TIMEOUT)).contains(NODE));
+
+        deleteHeartbeat(NODE);
+        await(repository.serverHeartbeat(NODE));
+        assertNull(publishedTimeoutMs(NODE));
+    }
+
+    @Test
+    @DisplayName("a later heartbeat replaces the published timeout")
+    void heartbeatReplacesTimeout() throws Exception {
+        await(repository.serverHeartbeat(NODE, Duration.ofSeconds(90)));
+
+        assertEquals(90_000L, publishedTimeoutMs(NODE));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, -1_000_000_000L, 999_999L})
+    @DisplayName("a heartbeat timeout under one millisecond is rejected and writes nothing")
+    void timeoutUnderOneMillisecond(long nanos) throws Exception {
+        deleteHeartbeat(NODE);
+
+        ExecutionException failure = assertThrows(
+                ExecutionException.class, () -> await(repository.serverHeartbeat(NODE, Duration.ofNanos(nanos))));
+
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+        assertFalse(registered(NODE));
     }
 
     // --- After recovery ---
@@ -866,6 +1030,18 @@ class PgCronNodeRecoveryIT {
                         .execute(Tuple.of(node))
                         .map(rows -> rows.size()))
                 == 1;
+    }
+
+    /** Replaces the node's row with one that has no published timeout. */
+    private static void registerLegacy(String node) throws Exception {
+        deleteHeartbeat(node);
+        await(repository.serverHeartbeat(node));
+    }
+
+    private static Long publishedTimeoutMs(String node) throws Exception {
+        return await(pool.preparedQuery("SELECT heartbeat_timeout_ms FROM job_server_heartbeats WHERE server_id = $1")
+                .execute(Tuple.of(node))
+                .map(rows -> rows.iterator().next().getLong(0)));
     }
 
     private static void deleteHeartbeat(String node) throws Exception {

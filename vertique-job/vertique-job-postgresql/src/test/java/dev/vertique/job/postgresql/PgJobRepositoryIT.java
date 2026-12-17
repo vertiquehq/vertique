@@ -98,7 +98,10 @@ public class PgJobRepositoryIT {
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
         cronRepository = new PgCronRepository(repository);
         context = vertx.getOrCreateContext();
-        repository.serverHeartbeat(CRON_NODE).onSuccess(v -> ctx.completeNow()).onFailure(ctx::failNow);
+        repository
+                .serverHeartbeat(CRON_NODE, Duration.ofHours(1))
+                .onSuccess(v -> ctx.completeNow())
+                .onFailure(ctx::failNow);
     }
 
     @AfterAll

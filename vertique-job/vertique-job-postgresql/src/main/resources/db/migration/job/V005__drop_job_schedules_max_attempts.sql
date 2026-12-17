@@ -13,6 +13,8 @@
 --     foreign key: purging an execution must not release its job.
 --   * Three indexes serve keyset reads, in either direction: executions of one scope by creation, executions of all
 --     scopes by creation, and the newest logs of one execution.
+--   * job_server_heartbeats.heartbeat_timeout_ms holds the heartbeat timeout of the node that writes the row, in
+--     milliseconds. It is nullable and existing rows read NULL: a reader judges a NULL row by its own timeout.
 --   * job_schedules.max_attempts is dropped. Cron never retries, so the limit was always 1 and nothing reads it: an
 --     execution records its own limit in job_executions.max_attempts, which this migration does not touch.
 --
@@ -22,6 +24,8 @@
 -- Every table lock is taken before the first DDL statement, with NOWAIT, and held until the script commits:
 --   * job_executions is locked against every read and write.
 --   * job_schedules is locked against every read and write.
+--   * job_server_heartbeats is locked against every read and write. An admission or a node recovery holds a
+--     heartbeat row and then needs job_executions.
 --   * job_logs is locked against every write. If idx_job_logs_execution_id was left invalid it is locked against reads
 --     too, because dropping that index needs the stronger lock.
 -- NOWAIT is what keeps the migration out of deadlocks. No order of waiting locks is safe here: a log insert holds
@@ -29,17 +33,17 @@
 -- job_logs for its cascade, and a managed admission holds job_schedules and then needs job_executions.
 --
 -- Operational consequences:
---   * If another session holds a conflicting lock on any of the three tables at that moment, the migration fails at
+--   * If another session holds a conflicting lock on any of the four tables at that moment, the migration fails at
 --     once with SQLSTATE 55P03, is rolled back as a whole and applies nothing. A migration run at startup aborts the
 --     startup. Run it again when the other work has finished.
---   * A conflicting lock is held by any open transaction that wrote to one of the tables or read job_executions or
---     job_schedules, however short or idle, by a concurrent index build, and by autovacuum or ANALYZE. A NOWAIT request
---     does not make autovacuum yield. On a busy installation quiesce job processing for the migration, or expect to
---     retry.
+--   * A conflicting lock is held by any open transaction that wrote to one of the tables or read job_executions,
+--     job_schedules or job_server_heartbeats, however short or idle, by a concurrent index build, and by autovacuum or
+--     ANALYZE. A NOWAIT request does not make autovacuum yield. On a busy installation quiesce job processing for the
+--     migration, or expect to retry.
 --   * The migration never queues for a table lock, so a refused attempt does not hold up job traffic behind it.
---   * Once the locks are granted, and without prebuilt indexes, enqueue, claim, completion, logging and schedule access
---     stop for the duration of the builds. lock_timeout is only a backstop for incidental locks and does not bound a
---     build.
+--   * Once the locks are granted, and without prebuilt indexes, enqueue, claim, completion, logging, schedule access,
+--     cron admission and node heartbeats stop for the duration of the builds, so a node can look expired when the
+--     migration commits. lock_timeout is only a backstop for incidental locks and does not bound a build.
 --
 -- On a large installation build the indexes ahead of the upgrade, outside this transaction, one statement at a time.
 -- They use only columns that already exist, and the migration then builds nothing:
@@ -62,7 +66,7 @@ DO $$
 DECLARE
     index_name TEXT;
 BEGIN
-    LOCK TABLE job_executions, job_schedules IN ACCESS EXCLUSIVE MODE NOWAIT;
+    LOCK TABLE job_executions, job_schedules, job_server_heartbeats IN ACCESS EXCLUSIVE MODE NOWAIT;
     LOCK TABLE job_logs IN SHARE MODE NOWAIT;
     -- Checked under the SHARE lock, which excludes a concurrent build that would still be completing the index.
     IF EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('idx_job_logs_execution_id') AND NOT indisvalid) THEN
@@ -89,6 +93,10 @@ ALTER TABLE job_schedules
     ADD COLUMN IF NOT EXISTS revision BIGINT
         CONSTRAINT job_schedules_revision_check CHECK (revision >= 0),
     ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
+
+ALTER TABLE job_server_heartbeats
+    ADD COLUMN IF NOT EXISTS heartbeat_timeout_ms BIGINT
+        CONSTRAINT job_server_heartbeats_timeout_check CHECK (heartbeat_timeout_ms > 0);
 
 CREATE TABLE IF NOT EXISTS job_cron_owners (
     job_id         VARCHAR(255) PRIMARY KEY,

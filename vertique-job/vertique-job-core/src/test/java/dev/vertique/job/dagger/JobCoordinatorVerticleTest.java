@@ -29,7 +29,8 @@ class JobCoordinatorVerticleTest {
     @Test
     @DisplayName("the coordinator deploys in SERVICES below the pollers' and cron scheduler's priority 100")
     void deploymentRunsBeforeClaimersAndStopsAfterThem() {
-        VerticleDeployment deployment = JobCoordinatorVerticle.deployment(mock(JobCoordinator.class));
+        VerticleDeployment deployment =
+                JobCoordinatorVerticle.deployment(mock(JobCoordinator.class), new JobCoordinatorShutdownStep());
 
         assertEquals("job-coordinator", deployment.name());
         assertEquals(LifecyclePhase.SERVICES, deployment.phase());
@@ -44,7 +45,7 @@ class JobCoordinatorVerticleTest {
         when(coordinator.start()).thenReturn(Future.succeededFuture());
         when(coordinator.stop()).thenReturn(Future.succeededFuture());
 
-        vertx.deployVerticle(new JobCoordinatorVerticle(coordinator))
+        vertx.deployVerticle(new JobCoordinatorVerticle(coordinator, new JobCoordinatorShutdownStep()))
                 .compose(id -> {
                     ctx.verify(() -> {
                         verify(coordinator).start();

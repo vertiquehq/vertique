@@ -252,7 +252,12 @@ constructors the same way (see `vertique-job-postgresql` and `vertique-job-cron`
 | `cancelExecution(UUID)` | Publishes on `job.cancel.<executionId>` and marks a `PROCESSING` execution `CANCELLED` at once; the future completes when the repository write has finished, not when the handler stops. There is no grace period and no `ABANDONED` step |
 | `serverId()` | This node's identity, `<hostname>-<8-char suffix>` |
 
-**Breaking change for repository providers.** Implement `recoverCronOwners(serverId, heartbeatTimeout, qualified)` and
+**Breaking change for repository providers.** Implement `serverHeartbeat(serverId, heartbeatTimeout)`
+to write the current timestamp and this worker’s timeout together. A heartbeat without a timeout
+must preserve any published value. Discovery, locked recovery and cleanup use the worker’s timeout.
+Use the scanner’s timeout only for legacy rows with no value.
+
+Also implement `recoverCronOwners(serverId, heartbeatTimeout, qualified)` and
 `removeServerIfIdle(serverId, heartbeatTimeout)`. The first operation locks the marker, checks the
 nonblocking qualification callback and rechecks expiry against database time before removing owners
 by node and abandoning that worker's processing cron rows atomically. Return an empty optional if the
@@ -260,11 +265,14 @@ check fails. Otherwise return the changed executions, even if the list is empty.
 locks and checks expiry again before deleting idle membership. Local `removeServer` also keeps a marker
 with ownership or processing work. Forward these operations through decorators.
 
-Use `config()` for the coordinator's timing configuration and `hasFreshHeartbeat()` to check local
-admission readiness. The first successful write allows local admissions. A failed or expired heartbeat
+The scheduler uses the internal `config()` and `hasFreshHeartbeat()` hooks to assess local readiness. The first successful write allows local admissions. A failed or expired heartbeat
 suspends them. A write is given two heartbeat intervals, a claim snapshot one interval and a scan one
 heartbeat timeout. These limits prevent a single unanswered call from disabling later ticks. They do
-not cancel database operations. Shutdown waits up to one interval for outstanding heartbeat writes.
+not cancel database operations. A delayed callback cannot confirm a write past its deadline.
+At most three unanswered writes can be outstanding. If all three are stuck, the node suspends
+heartbeats until one settles and peers may recover its jobs. Shutdown waits up to one interval for outstanding heartbeat writes and one more for the claim
+check and idle removal. A late claim read cannot initiate removal. A removal already in progress
+can still commit after restart. A late answer invalidates local readiness until the next confirmation.
 
 The scanner excludes itself and needs continuous confirmed heartbeats for one full timeout before it
 can recover peers. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After an outage this
@@ -316,7 +324,7 @@ Parsed from `job.coordinator`. Every field has a default, so the section may be 
 |---|---|---|
 | `enabled` | `true` | When `false`, no timers start and no background work runs |
 | `nodeHeartbeatIntervalMs` | `10000` | How often this node writes its heartbeat |
-| `nodeHeartbeatTimeoutMs` | `60000` | Age at which a heartbeat is treated as expired |
+| `nodeHeartbeatTimeoutMs` | `60000` | Age at which peers can treat this worker’s marker as expired |
 | `scanIntervalMs` | `30000` | Interval between dead-node scans |
 | `executionTimeoutMs` | `120000` | Per-execution reply timeout; `0` disables |
 | `progressFlushIntervalMs` | `10000` | Interval for flushing changed progress snapshots; `0` disables |
@@ -558,14 +566,14 @@ Obligations an implementation must honour:
 - `electTick` serves `SINGLE_INSTANCE` jobs that are not managed. It inserts the execution if no execution
   holds `(jobId, scheduledAt)` and reserves the job for it in the same transaction. It reads no control
   state. It returns a `TickOutcome`: `ELECTED`, `LOST` when the tick is already taken, or `BUSY` when the
-  tick is free but another execution owns the job.
+  tick is free but another execution owns the job. A missing marker, a marker with no published timeout or an expired marker returns `NOT_READY` before insertion. A connection failure before tick admission work begins also returns `NOT_READY`.
 - `admitManagedTick` locks the job's row and, in the same transaction, returns `REFUSED` while the job is
   paused or for a tick at or before the resume boundary, and otherwise performs the same insert and
   reservation. No outcome advances the revision. Only `ELECTED` leaves anything written.
 - `change` returns `ChangeOutcome.Applied(schedule)` with the full schedule even on a no-op (only a
   change advances the revision), or `ChangeOutcome.Stale` on a revision conflict. `admitManual`
-  returns `ManualOutcome.Admitted(executionId, admittedAt)`, `ManualOutcome.Paused` or `ManualOutcome.Busy`;
-  only `Admitted` leaves anything written, and a failed `admitManual` says nothing about whether the run
+  returns `ManualOutcome.Admitted(executionId, admittedAt)`, `ManualOutcome.Paused`, `ManualOutcome.Busy` or `ManualOutcome.NotReady` for a missing marker, a marker with no published timeout or an expired marker.
+  Only `Admitted` leaves anything written, and a failed `admitManual` says nothing about whether the run
   committed.
 - Every writing managed operation serializes on the job's row in one short `READ COMMITTED`
   transaction. A timeout covers connection acquisition and lock waits; after it the implementation
@@ -591,7 +599,7 @@ owner's token is the execution id and its worker is `execution.lockedBy()`, whic
   cannot establish that by itself.
 - `release` and `revoke` match the token, so repeating them is safe and a late call cannot clear a
   successor.
-- Hold the worker’s existing heartbeat row through admission. A missing marker refuses admission.
+- Hold the worker’s existing heartbeat row through admission. Check freshness under the lock before inserting.
   After a confirmed heartbeat, compare unfinished invocations with `ownedExecutions(nodeId)`. Only
   reconcile tokens outstanding before lookup. A confirmed loss requests cooperative cancellation.
   Never change the execution to CANCELLED because of a lost token.
@@ -724,9 +732,10 @@ however many modules include it) whose verticle calls `start()` when it deploys 
 undeploys. It deploys in the `SERVICES` phase at priority 50, below the priority 100 of the delayed-job
 pollers and the cron scheduler. Verticles deploy in ascending and undeploy in descending priority, so
 the claimers deploy only after the initial heartbeat write has settled (when that write fails, the next
-periodic heartbeat writes the row), heartbeats continue until
-every claimer has stopped, and the shutdown claim check sees the claims they made last. A host that
-does not deploy the `Set<VerticleDeployment>` must call `start()` and `stop()` itself, in that order
+periodic heartbeat writes the row). Heartbeats continue through the scheduler drain. The coordinator’s shutdown step runs after service shutdown and before
+the database pool closes. An idle node can then remove its marker. Unfinished work keeps the marker
+available for recovery. Delayed pollers may still be deployed. A coordinated claim must hold the
+worker’s marker until commit and yield no work when it is absent. A host that does not deploy the `Set<VerticleDeployment>` must call `start()` and `stop()` itself, in that order
 around its claimers.
 
 ```java

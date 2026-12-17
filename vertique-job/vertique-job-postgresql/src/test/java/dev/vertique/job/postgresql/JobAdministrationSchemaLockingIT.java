@@ -120,6 +120,27 @@ class JobAdministrationSchemaLockingIT {
     }
 
     @Test
+    @DisplayName("an admission that holds its heartbeat row refuses the migration and still inserts its execution")
+    void heartbeatHolder() throws SQLException {
+        execute("INSERT INTO job_server_heartbeats (server_id) VALUES ('node-a')");
+        installDdlProbe();
+        try (Connection admission = transaction()) {
+            execute(admission, "SELECT 1 FROM job_server_heartbeats WHERE server_id = 'node-a' FOR KEY SHARE");
+
+            assertRefusedBeforeDdl("job_server_heartbeats");
+
+            execute(
+                    admission,
+                    "INSERT INTO job_executions (job_id, job_type, handler, state)"
+                            + " VALUES ('nightly', 'CRON', 'job.cron.nightly', 'PROCESSING')");
+            admission.commit();
+        }
+
+        assertRetrySucceeds();
+        assertEquals("1", scalar("SELECT count(*) FROM job_executions WHERE job_id = 'nightly'"));
+    }
+
+    @Test
     @DisplayName("a log reader refuses the migration while the logs index is invalid, before the index is dropped")
     void logReaderWithAnInvalidIndex() throws SQLException {
         execute("CREATE INDEX idx_job_logs_execution_id ON job_logs (execution_id, id DESC)");

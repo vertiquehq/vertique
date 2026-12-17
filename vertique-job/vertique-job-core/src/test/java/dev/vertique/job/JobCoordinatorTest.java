@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 
 import dev.vertique.core.exception.ConfigurationException;
 import io.vertx.core.Future;
+import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
@@ -35,7 +36,9 @@ import io.vertx.junit5.VertxTestContext;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -115,7 +118,7 @@ class JobCoordinatorTest {
     }
 
     private void heartbeatsSucceed() {
-        when(repository.serverHeartbeat(SELF)).thenReturn(Future.succeededFuture());
+        when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.succeededFuture());
     }
 
     private void startHealthy() {
@@ -237,14 +240,15 @@ class JobCoordinatorTest {
             assertTrue(coordinator.start().succeeded());
 
             assertEquals(SELF, coordinator.serverId());
-            verify(repository).serverHeartbeat(SELF);
+            verify(repository).serverHeartbeat(SELF, TIMEOUT);
+            verify(repository, never()).serverHeartbeat(anyString());
         }
 
         @Test
         @DisplayName("start completes only when the initial heartbeat has settled")
         void startWaitsForInitialHeartbeat() {
             Promise<Void> write = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(write.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(write.future());
 
             Future<Void> start = coordinator.start();
             assertFalse(start.isComplete());
@@ -269,27 +273,27 @@ class JobCoordinatorTest {
         @Test
         @DisplayName("a failed initial heartbeat does not fail start, and the next tick retries")
         void failedInitialHeartbeatIsRetried() {
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenReturn(Future.failedFuture("db down"))
                     .thenReturn(Future.succeededFuture());
 
             assertTrue(coordinator.start().succeeded());
             coordinator.heartbeatTick();
 
-            verify(repository, times(2)).serverHeartbeat(SELF);
+            verify(repository, times(2)).serverHeartbeat(eq(SELF), any());
         }
 
         @Test
         @DisplayName("a synchronously throwing heartbeat does not leave the in-flight guard set")
         void throwingHeartbeatReleasesGuard() {
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenThrow(new IllegalStateException("closed"))
                     .thenReturn(Future.succeededFuture());
 
             assertTrue(coordinator.start().succeeded());
             coordinator.heartbeatTick();
 
-            verify(repository, times(2)).serverHeartbeat(SELF);
+            verify(repository, times(2)).serverHeartbeat(eq(SELF), any());
         }
 
         @Test
@@ -298,23 +302,23 @@ class JobCoordinatorTest {
             startHealthy();
             coordinator.start();
 
-            verify(repository, times(1)).serverHeartbeat(SELF);
+            verify(repository, times(1)).serverHeartbeat(eq(SELF), any());
         }
 
         @Test
         @DisplayName("ticks do not overlap a heartbeat in flight")
         void heartbeatsDoNotOverlap() {
             Promise<Void> write = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(write.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(write.future());
 
             coordinator.start();
             coordinator.heartbeatTick();
             coordinator.heartbeatTick();
-            verify(repository, times(1)).serverHeartbeat(SELF);
+            verify(repository, times(1)).serverHeartbeat(eq(SELF), any());
 
             write.complete();
             coordinator.heartbeatTick();
-            verify(repository, times(2)).serverHeartbeat(SELF);
+            verify(repository, times(2)).serverHeartbeat(eq(SELF), any());
         }
 
         @Test
@@ -328,7 +332,7 @@ class JobCoordinatorTest {
 
             real.start();
 
-            verify(repository, timeout(5_000).atLeast(2)).serverHeartbeat(SELF);
+            verify(repository, timeout(5_000).atLeast(2)).serverHeartbeat(eq(SELF), any());
             verify(repository, timeout(10_000).atLeastOnce()).findDeadServers(Duration.ofMillis(300));
         }
 
@@ -356,7 +360,7 @@ class JobCoordinatorTest {
         @Test
         @DisplayName("runs after every confirmed heartbeat, including the first one after an outage")
         void runsAfterEverySuccess() {
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenReturn(Future.succeededFuture())
                     .thenReturn(Future.failedFuture("db down"))
                     .thenReturn(Future.succeededFuture());
@@ -402,7 +406,7 @@ class JobCoordinatorTest {
         @DisplayName("does not run for a heartbeat that completes after stop")
         void silentAfterStop() {
             Promise<Void> write = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(write.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(write.future());
             when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
             when(repository.removeServer(SELF)).thenReturn(Future.succeededFuture());
             coordinator.onHeartbeat(calls::incrementAndGet);
@@ -470,7 +474,7 @@ class JobCoordinatorTest {
         @DisplayName("removal waits for the heartbeat write in flight")
         void removalWaitsForHeartbeatInFlight() {
             Promise<Void> write = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(write.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(write.future());
             cleanRemoval();
 
             coordinator.start();
@@ -484,7 +488,7 @@ class JobCoordinatorTest {
         @Test
         @DisplayName("a heartbeat write that does not settle leaves the row in place and lets stop finish")
         void stopGivesUpOnHungHeartbeat(Vertx vertx, VertxTestContext ctx) {
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenReturn(Promise.<Void>promise().future());
             JobCoordinator hung = newCoordinator(vertx, config(true, 20, 60_000, 60_000));
 
@@ -509,12 +513,12 @@ class JobCoordinatorTest {
             clearInvocations(repository);
             Future<Void> restart = coordinator.start();
             coordinator.heartbeatTick();
-            verify(repository, never()).serverHeartbeat(anyString());
+            verify(repository, never()).serverHeartbeat(anyString(), any());
             assertFalse(restart.isComplete());
 
             removal.complete();
             assertTrue(restart.succeeded());
-            verify(repository).serverHeartbeat(SELF);
+            verify(repository).serverHeartbeat(eq(SELF), any());
         }
     }
 
@@ -553,7 +557,7 @@ class JobCoordinatorTest {
         @Test
         @DisplayName("elapsed time without any confirmed heartbeat does not qualify")
         void requiresConfirmation() {
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             coordinator.start();
             heartbeatFor(10);
             assertDoesNotScan();
@@ -563,7 +567,7 @@ class JobCoordinatorTest {
         @DisplayName("a failed heartbeat begins the period again")
         void failureResets() {
             becomeEligible();
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
             assertDoesNotScan();
 
@@ -602,7 +606,7 @@ class JobCoordinatorTest {
             startHealthy();
             for (int i = 0; i < 4; i++) {
                 Promise<Void> slow = Promise.promise();
-                when(repository.serverHeartbeat(SELF)).thenReturn(slow.future());
+                when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(slow.future());
                 advanceMs(INTERVAL_MS - 1);
                 coordinator.heartbeatTick();
                 advanceMs(INTERVAL_MS + 1);
@@ -616,7 +620,7 @@ class JobCoordinatorTest {
         void slowAnswerResets() {
             becomeEligible();
             Promise<Void> slow = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(slow.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(slow.future());
             heartbeatFor(1);
             advanceMs(INTERVAL_MS + 1);
             slow.complete();
@@ -650,7 +654,9 @@ class JobCoordinatorTest {
         @DisplayName("a heartbeat from before a restart does not count towards the new period")
         void staleHeartbeatDoesNotQualify() {
             Promise<Void> old = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(old.future()).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any()))
+                    .thenReturn(old.future())
+                    .thenReturn(Future.failedFuture("db down"));
             when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
             when(repository.removeServer(SELF)).thenReturn(Future.succeededFuture());
             AtomicInteger calls = new AtomicInteger();
@@ -942,7 +948,7 @@ class JobCoordinatorTest {
             when(repository.recoverCronOwners(eq(DEAD), eq(TIMEOUT), any())).thenReturn(reclaim.future());
 
             coordinator.scanTick();
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
             reclaim.complete(Optional.of(List.of()));
 
@@ -983,7 +989,7 @@ class JobCoordinatorTest {
                     .thenReturn(write.future());
 
             coordinator.scanTick();
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
             write.complete(Optional.of(job));
 
@@ -1000,7 +1006,7 @@ class JobCoordinatorTest {
             when(repository.recoverCronOwners(eq(DEAD), eq(TIMEOUT), any())).thenReturn(reclaim.future());
 
             coordinator.scanTick();
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
             heartbeatsSucceed();
             heartbeatFor(5);
@@ -1025,7 +1031,7 @@ class JobCoordinatorTest {
 
             coordinator.scanTick();
             assertTrue(qualified.get().getAsBoolean());
-            when(repository.serverHeartbeat(SELF)).thenReturn(Future.failedFuture("db down"));
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
 
             assertFalse(qualified.get().getAsBoolean());
@@ -1085,7 +1091,7 @@ class JobCoordinatorTest {
         @DisplayName("a heartbeat times out, later ticks write again and its late answer is dropped")
         void heartbeatTimesOut() throws Exception {
             Promise<Void> hung = Promise.promise();
-            when(repository.serverHeartbeat(SELF)).thenReturn(hung.future());
+            when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(hung.future());
             AtomicInteger confirmed = new AtomicInteger();
             quick.onHeartbeat(confirmed::incrementAndGet);
 
@@ -1102,7 +1108,7 @@ class JobCoordinatorTest {
         @DisplayName("a timed-out heartbeat invalidates scan eligibility")
         void heartbeatTimeoutInvalidatesEligibility() throws Exception {
             makeEligible();
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenReturn(Promise.<Void>promise().future())
                     .thenReturn(Future.succeededFuture());
 
@@ -1116,7 +1122,7 @@ class JobCoordinatorTest {
         @Test
         @DisplayName("stop keeps the heartbeat row while a timed-out heartbeat may still write")
         void stopKeepsRowAfterTimedOutHeartbeat() throws Exception {
-            when(repository.serverHeartbeat(SELF))
+            when(repository.serverHeartbeat(eq(SELF), any()))
                     .thenReturn(Promise.<Void>promise().future());
 
             quick.start().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -1185,6 +1191,429 @@ class JobCoordinatorTest {
         void exposesConfig(Vertx vertx) {
             JobCoordinatorConfig own = config(true, SHORT_INTERVAL_MS, SHORT_TIMEOUT_MS, SHORT_INTERVAL_MS);
             assertSame(own, newCoordinator(vertx, own).config());
+        }
+    }
+
+    // --- Deadlines and unanswered writes ---
+
+    /**
+     * Every timer is captured and fired by hand, so each test chooses whether a deadline is reached by
+     * its timer, by the clock or by neither.
+     */
+    @Nested
+    @DisplayName("deadlines and unanswered writes")
+    class Deadlines {
+
+        private static final long HEARTBEAT_LIMIT_MS = 2 * INTERVAL_MS;
+
+        private final Map<Long, Handler<Long>> timers = new HashMap<>();
+        private final List<Promise<Void>> writes = new ArrayList<>();
+        private final AtomicInteger confirmed = new AtomicInteger();
+
+        @BeforeEach
+        void createManualCoordinator(Vertx vertx) {
+            Vertx manual = mock(Vertx.class, delegatesTo(vertx));
+            AtomicLong ids = new AtomicLong();
+            lenient().doReturn(-2L).when(manual).setPeriodic(anyLong(), any());
+            lenient()
+                    .doAnswer(call -> {
+                        long id = ids.incrementAndGet();
+                        timers.put(id, call.getArgument(1));
+                        return id;
+                    })
+                    .when(manual)
+                    .setTimer(anyLong(), any());
+            lenient()
+                    .doAnswer(call -> timers.remove(call.<Long>getArgument(0)) != null)
+                    .when(manual)
+                    .cancelTimer(anyLong());
+            coordinator = newCoordinator(manual, config(true, INTERVAL_MS, TIMEOUT_MS, INTERVAL_MS));
+            coordinator.onHeartbeat(confirmed::incrementAndGet);
+        }
+
+        /** Fires every armed timer once. */
+        private void fireTimers() {
+            Map<Long, Handler<Long>> due = new HashMap<>(timers);
+            timers.clear();
+            due.forEach((id, handler) -> handler.handle(id));
+        }
+
+        private void heartbeatsHang() {
+            when(repository.serverHeartbeat(SELF, TIMEOUT)).thenAnswer(call -> {
+                Promise<Void> write = Promise.promise();
+                writes.add(write);
+                return write.future();
+            });
+        }
+
+        private void heartbeatAnswersAfterNanos(long nanos) {
+            when(repository.serverHeartbeat(SELF, TIMEOUT)).thenAnswer(call -> {
+                clock.addAndGet(nanos);
+                return Future.succeededFuture();
+            });
+        }
+
+        private long nanos(long millis) {
+            return TimeUnit.MILLISECONDS.toNanos(millis);
+        }
+
+        @Test
+        @DisplayName("a heartbeat that returns already complete after its deadline confirms nothing")
+        void synchronousLateSuccessIsRejected() {
+            heartbeatAnswersAfterNanos(nanos(HEARTBEAT_LIMIT_MS));
+
+            assertTrue(coordinator.start().succeeded());
+
+            assertEquals(0, confirmed.get());
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("a heartbeat that returns already complete just inside its deadline is confirmed")
+        void synchronousSuccessInsideDeadline() {
+            heartbeatAnswersAfterNanos(nanos(HEARTBEAT_LIMIT_MS) - 1);
+
+            coordinator.start();
+
+            assertEquals(1, confirmed.get());
+            assertTrue(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("time spent inside the repository call counts against the deadline")
+        void timeInsideTheCallCounts() {
+            when(repository.serverHeartbeat(SELF, TIMEOUT)).thenAnswer(call -> {
+                advanceMs(HEARTBEAT_LIMIT_MS);
+                Promise<Void> write = Promise.promise();
+                writes.add(write);
+                return write.future();
+            });
+
+            assertTrue(coordinator.start().succeeded());
+            writes.get(0).complete();
+
+            assertEquals(0, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("a success callback that beats the overdue timer is rejected")
+        void lateCallbackBeatingTimerIsRejected() {
+            heartbeatsHang();
+            Future<Void> start = coordinator.start();
+
+            advanceMs(HEARTBEAT_LIMIT_MS);
+            writes.get(0).complete();
+
+            assertTrue(start.succeeded());
+            assertEquals(0, confirmed.get());
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("a success callback one nanosecond before the deadline is confirmed")
+        void callbackInsideDeadline() {
+            heartbeatsHang();
+            coordinator.start();
+
+            clock.addAndGet(nanos(HEARTBEAT_LIMIT_MS) - 1);
+            writes.get(0).complete();
+
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("a late success ends the current run of confirmed heartbeats")
+        void lateSuccessBreaksContinuity() {
+            heartbeatsSucceed();
+            coordinator.start();
+            heartbeatFor(4);
+            heartbeatsHang();
+            heartbeatFor(1);
+
+            advanceMs(HEARTBEAT_LIMIT_MS);
+            writes.get(0).complete();
+
+            coordinator.scanTick();
+            verify(repository, never()).findDeadServers(any());
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("repeated timeouts stop issuing writes once every slot is unanswered")
+        void repeatedTimeoutsAreBounded() {
+            heartbeatsHang();
+            coordinator.start();
+            for (int i = 0; i < 20; i++) {
+                fireTimers();
+                coordinator.heartbeatTick();
+            }
+
+            assertEquals(JobCoordinator.MAX_OUTSTANDING_HEARTBEATS, writes.size());
+        }
+
+        @Test
+        @DisplayName("an answer to any unanswered write lets heartbeats resume")
+        void anyAnswerFreesASlot() {
+            heartbeatsHang();
+            coordinator.start();
+            for (int i = 1; i < JobCoordinator.MAX_OUTSTANDING_HEARTBEATS; i++) {
+                fireTimers();
+                coordinator.heartbeatTick();
+            }
+            fireTimers();
+            coordinator.heartbeatTick();
+            int saturated = writes.size();
+
+            writes.get(1).fail("connection reset");
+            coordinator.heartbeatTick();
+
+            assertEquals(saturated + 1, writes.size());
+            writes.get(saturated).complete();
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("one write that never answers does not stop fresh heartbeats")
+        void oneHungWriteLeavesHeartbeatsRunning() {
+            when(repository.serverHeartbeat(SELF, TIMEOUT))
+                    .thenReturn(Promise.<Void>promise().future())
+                    .thenReturn(Future.succeededFuture());
+            coordinator.start();
+            fireTimers();
+
+            heartbeatFor(20);
+
+            assertEquals(20, confirmed.get());
+            assertTrue(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("stop removes the row only after the last unanswered write has answered")
+        void removalWaitsForEveryOutstandingWrite() {
+            heartbeatsHang();
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
+            when(repository.removeServer(SELF)).thenReturn(Future.succeededFuture());
+            coordinator.start();
+            fireTimers();
+            coordinator.heartbeatTick();
+            assertEquals(2, writes.size());
+
+            Future<Void> stop = coordinator.stop();
+            writes.get(1).complete();
+            verify(repository, never()).findByLockedBy(anyString());
+            verify(repository, never()).removeServer(anyString());
+            assertFalse(stop.isComplete());
+
+            writes.get(0).complete();
+            verify(repository).removeServer(SELF);
+            assertTrue(stop.succeeded());
+        }
+
+        @Test
+        @DisplayName("a drain that times out keeps the row even when the writes answer afterwards")
+        void drainTimeoutKeepsRow() {
+            heartbeatsHang();
+            coordinator.start();
+
+            Future<Void> stop = coordinator.stop();
+            fireTimers();
+            assertTrue(stop.succeeded());
+
+            writes.get(0).complete();
+            verify(repository, never()).findByLockedBy(anyString());
+            verify(repository, never()).removeServer(anyString());
+        }
+
+        @Test
+        @DisplayName("a write left unanswered by an earlier run still blocks removal after a restart")
+        void outstandingWriteSurvivesRestart() {
+            when(repository.serverHeartbeat(SELF, TIMEOUT))
+                    .thenReturn(Promise.<Void>promise().future())
+                    .thenReturn(Future.succeededFuture());
+            coordinator.start();
+            Future<Void> firstStop = coordinator.stop();
+            fireTimers();
+            assertTrue(firstStop.succeeded());
+            coordinator.start();
+            fireTimers();
+            coordinator.heartbeatTick();
+
+            Future<Void> secondStop = coordinator.stop();
+            assertFalse(secondStop.isComplete());
+            fireTimers();
+
+            assertTrue(secondStop.succeeded());
+            verify(repository, never()).removeServer(anyString());
+        }
+
+        @Test
+        @DisplayName("stop gives up on a claim check that does not answer, and sends no removal later")
+        void hungClaimCheckIsBounded() {
+            heartbeatsSucceed();
+            Promise<List<JobExecution>> claims = Promise.promise();
+            when(repository.findByLockedBy(SELF)).thenReturn(claims.future());
+            coordinator.start();
+
+            Future<Void> stop = coordinator.stop();
+            assertFalse(stop.isComplete());
+            fireTimers();
+            assertTrue(stop.succeeded());
+
+            claims.complete(List.of());
+            verify(repository, never()).removeServer(anyString());
+        }
+
+        @Test
+        @DisplayName("a claim check that answers after its deadline, ahead of the timer, sends no removal")
+        void lateClaimCheckSendsNoRemoval() {
+            heartbeatsSucceed();
+            Promise<List<JobExecution>> claims = Promise.promise();
+            when(repository.findByLockedBy(SELF)).thenReturn(claims.future());
+            coordinator.start();
+
+            Future<Void> stop = coordinator.stop();
+            advanceMs(INTERVAL_MS);
+            claims.complete(List.of());
+
+            assertTrue(stop.succeeded());
+            verify(repository, never()).removeServer(anyString());
+        }
+
+        @Test
+        @DisplayName("stop gives up on a removal that does not answer")
+        void hungRemovalIsBounded() {
+            heartbeatsSucceed();
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
+            when(repository.removeServer(SELF))
+                    .thenReturn(Promise.<Void>promise().future());
+            coordinator.start();
+
+            Future<Void> stop = coordinator.stop();
+            assertFalse(stop.isComplete());
+            fireTimers();
+
+            assertTrue(stop.succeeded());
+        }
+
+        @Test
+        @DisplayName("a given-up removal that lands after a restart unconfirms the node until the next heartbeat")
+        void lateRemovalAfterRestart() {
+            heartbeatsSucceed();
+            Promise<Void> removal = Promise.promise();
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
+            when(repository.removeServer(SELF)).thenReturn(removal.future());
+            coordinator.start();
+            coordinator.stop();
+            fireTimers();
+            coordinator.start();
+            assertTrue(coordinator.hasFreshHeartbeat());
+
+            removal.complete();
+            assertFalse(coordinator.hasFreshHeartbeat());
+
+            coordinator.heartbeatTick();
+            assertTrue(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("a heartbeat sent before a given-up removal landed does not confirm the node")
+        void heartbeatOverlappingLateRemoval() {
+            heartbeatsSucceed();
+            Promise<Void> removal = Promise.promise();
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
+            when(repository.removeServer(SELF)).thenReturn(removal.future());
+            coordinator.start();
+            coordinator.stop();
+            fireTimers();
+            heartbeatsHang();
+            coordinator.start();
+
+            removal.complete();
+            writes.get(0).complete();
+
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("a restart waits for an earlier stop that is still working on the row")
+        void restartWaitsForEveryStop() {
+            when(repository.serverHeartbeat(SELF, TIMEOUT)).thenReturn(Future.succeededFuture());
+            Promise<List<JobExecution>> claims = Promise.promise();
+            List<JobExecution> held = List.of(execution(JobType.DELAYED, 0, 3));
+            when(repository.findByLockedBy(SELF)).thenReturn(claims.future()).thenReturn(Future.succeededFuture(held));
+            coordinator.start();
+            Future<Void> firstStop = coordinator.stop();
+            coordinator.start();
+            Future<Void> secondStop = coordinator.stop();
+            Future<Void> restart = coordinator.start();
+
+            verify(repository, times(2)).findByLockedBy(SELF);
+            assertFalse(secondStop.isComplete());
+            assertFalse(restart.isComplete());
+            verify(repository, times(1)).serverHeartbeat(SELF, TIMEOUT);
+
+            claims.complete(held);
+            assertTrue(firstStop.succeeded());
+            assertTrue(secondStop.succeeded());
+            assertTrue(restart.succeeded());
+            verify(repository, times(2)).serverHeartbeat(SELF, TIMEOUT);
+        }
+
+        // --- Claim read of a dead server ---
+
+        private void scanFindsDeadServer() {
+            heartbeatsSucceed();
+            coordinator.start();
+            heartbeatFor(4);
+            deadServers(DEAD);
+            cronRecoveryReturns(List.of());
+        }
+
+        @Test
+        @DisplayName("a claim read that returns already complete after one interval keeps the row")
+        void synchronousLateSnapshotIsRejected() {
+            scanFindsDeadServer();
+            when(repository.findByLockedBy(DEAD)).thenAnswer(call -> {
+                advanceMs(INTERVAL_MS);
+                return Future.succeededFuture(List.of());
+            });
+
+            coordinator.scanTick();
+
+            verify(repository).recoverCronOwners(eq(DEAD), eq(TIMEOUT), any());
+            verify(repository, never()).removeServerIfIdle(anyString(), any());
+        }
+
+        @Test
+        @DisplayName("a claim read whose answer beats the overdue timer is rejected")
+        void lateSnapshotBeatingTimerIsRejected() {
+            scanFindsDeadServer();
+            Promise<List<JobExecution>> read = Promise.promise();
+            when(repository.findByLockedBy(DEAD)).thenReturn(read.future());
+
+            coordinator.scanTick();
+            advanceMs(INTERVAL_MS);
+            read.complete(List.of(execution(JobType.DELAYED, 0, 3)));
+
+            verify(repository).recoverCronOwners(eq(DEAD), eq(TIMEOUT), any());
+            verify(repository, never())
+                    .abandonClaimedAndScheduleRetry(any(), any(), anyInt(), any(), any(), any(), any(), anyInt());
+            verify(repository, never()).removeServerIfIdle(anyString(), any());
+        }
+
+        @Test
+        @DisplayName("a claim read answered one nanosecond before its deadline is used")
+        void snapshotInsideDeadline() {
+            scanFindsDeadServer();
+            removalSucceeds();
+            Promise<List<JobExecution>> read = Promise.promise();
+            when(repository.findByLockedBy(DEAD)).thenReturn(read.future());
+
+            coordinator.scanTick();
+            clock.addAndGet(nanos(INTERVAL_MS) - 1);
+            read.complete(List.of());
+
+            verify(repository).removeServerIfIdle(DEAD, TIMEOUT);
         }
     }
 

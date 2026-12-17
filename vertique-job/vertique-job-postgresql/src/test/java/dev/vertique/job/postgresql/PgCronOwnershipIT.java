@@ -99,7 +99,7 @@ public class PgCronOwnershipIT {
         await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners, job_server_heartbeats CASCADE")
                 .execute());
         // An admission needs the heartbeat row of the node it names as owner.
-        await(repository.serverHeartbeat("node-a"));
+        await(repository.serverHeartbeat("node-a", Duration.ofHours(1)));
         call(() -> store.provision(List.of(definition(JOB), definition(OTHER_JOB)), TIMEOUT));
     }
 
@@ -649,7 +649,7 @@ public class PgCronOwnershipIT {
         JobExecution running = nominal(JOB, 0);
         JobExecution reserved = nominal(OTHER_JOB, 0);
         JobExecution foreign = execution("foreign", TICK, "node-b");
-        await(repository.serverHeartbeat("node-b"));
+        await(repository.serverHeartbeat("node-b", Duration.ofHours(1)));
         assertEquals(TickOutcome.ELECTED, elect(running));
         assertTrue(activate(running));
         assertEquals(TickOutcome.ELECTED, elect(reserved));
