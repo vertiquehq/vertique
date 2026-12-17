@@ -173,9 +173,13 @@ public class PgJobRepositoryCronHeartbeatIT {
     }
 
     @Test
-    @DisplayName("a flush for an execution that no longer exists succeeds")
+    @DisplayName("a flush for a missing execution succeeds without recreating it")
     void missingExecutionIsNotAnError() throws Exception {
-        await(repository.heartbeat(UUID.randomUUID(), STALE));
+        UUID id = UUID.randomUUID();
+
+        await(repository.heartbeat(id, STALE));
+
+        assertTrue(await(repository.findById(id)).isEmpty());
     }
 
     // --- Helpers ---
