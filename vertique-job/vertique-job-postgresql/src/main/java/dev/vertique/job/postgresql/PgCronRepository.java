@@ -15,11 +15,11 @@ import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
-import dev.vertique.job.control.CronControlState;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
+import jakarta.annotation.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -46,7 +46,9 @@ import java.util.function.Function;
  */
 final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
-    private static final String COLUMNS = "enabled, revision, resumed_at";
+    private static final String CONTROL_COLUMNS = "enabled, revision, resumed_at";
+    private static final String SCHEDULE_COLUMNS = "job_id, cron_expression, handler, target, execution_mode, timezone,"
+            + " overlap_policy, tracked, last_fired_at, next_fire_at, " + CONTROL_COLUMNS;
 
     // LEAST ignores NULL, so an unset (0) server limit yields the remaining time and a shorter limit is kept.
     private static final String SQL_TIMEOUTS = """
@@ -61,7 +63,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private final String sqlUpdateScheduleFireTimes;
     private final String sqlFindSchedule;
     private final String sqlProvision;
-    private final String sqlSelect;
+    private final String sqlSelectControl;
     private final String sqlPause;
     private final String sqlResume;
     private static final String SQL_NOW = "SELECT clock_timestamp() AS admitted_at";
@@ -88,21 +90,20 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         this.sqlUpdateScheduleFireTimes = "UPDATE " + table
                 + " SET last_fired_at = GREATEST(COALESCE(last_fired_at, $2), $2), next_fire_at = $3,"
                 + " updated_at = NOW() WHERE job_id = $1";
-        this.sqlFindSchedule = "SELECT job_id, cron_expression, handler, target, execution_mode, timezone,"
-                + " overlap_policy, tracked, last_fired_at, next_fire_at, " + COLUMNS + " FROM " + table;
+        this.sqlFindSchedule = "SELECT " + SCHEDULE_COLUMNS + " FROM " + table;
         // A new row starts active. An unmanaged row is promoted with the flag it has, and a managed row is not touched.
         this.sqlProvision = "INSERT INTO " + table + " AS s (job_id, cron_expression, handler, target, execution_mode,"
                 + " timezone, enabled, overlap_policy, tracked, next_fire_at, revision)"
                 + " VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9, 0)"
                 + " ON CONFLICT (job_id) DO UPDATE SET revision = 0, updated_at = NOW() WHERE s.revision IS NULL";
-        this.sqlSelect = "SELECT " + COLUMNS + " FROM " + table;
+        this.sqlSelectControl = "SELECT " + CONTROL_COLUMNS + " FROM " + table;
         this.sqlPause = "UPDATE " + table + " SET enabled = FALSE, revision = revision + 1, updated_at = NOW()"
-                + " WHERE job_id = $1 RETURNING " + COLUMNS;
+                + " WHERE job_id = $1 RETURNING " + SCHEDULE_COLUMNS;
         // clock_timestamp(), not NOW(): NOW() is the transaction's start, which precedes the wait for the row lock.
         // GREATEST ignores NULL and keeps the boundary from moving backwards.
         this.sqlResume = "UPDATE " + table + " SET enabled = TRUE, revision = revision + 1,"
                 + " resumed_at = GREATEST(resumed_at, clock_timestamp()), updated_at = NOW()"
-                + " WHERE job_id = $1 RETURNING " + COLUMNS;
+                + " WHERE job_id = $1 RETURNING " + SCHEDULE_COLUMNS;
     }
 
     /**
@@ -141,16 +142,16 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     }
 
     @Override
-    public Future<Optional<Schedule>> findSchedule(String jobId) {
-        return this.<Schedule>query(sqlFindSchedule)
+    public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
+        return this.<CronJobSchedule>query(sqlFindSchedule)
                 .where(eq("job_id", jobId))
                 .mapping(PgCronRepository::toSchedule)
                 .one();
     }
 
     @Override
-    public Future<Optional<Schedule>> findSchedule(String jobId, Duration timeout) {
-        return inTransaction("cron schedule read", timeout, conn -> this.<Schedule>query(sqlFindSchedule)
+    public Future<Optional<CronJobSchedule>> findSchedule(String jobId, Duration timeout) {
+        return inTransaction("cron schedule read", timeout, conn -> this.<CronJobSchedule>query(sqlFindSchedule)
                 .on(conn)
                 .where(eq("job_id", jobId))
                 .mapping(PgCronRepository::toSchedule)
@@ -183,49 +184,41 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private Future<Void> verifyProvisioning(SqlConnection conn, Collection<CronJobSchedule> schedules) {
         List<String> ids =
                 schedules.stream().map(CronJobSchedule::jobId).distinct().toList();
-        return this.<Optional<CronControlState>>query(sqlSelect)
+        return this.<AdmissionRow>query(sqlSelectControl)
                 .on(conn)
                 .where(in("job_id", ids))
-                .mapping(PgCronRepository::toState)
+                .mapping(PgCronRepository::toAdmissionRow)
                 .list()
                 .compose(
-                        states -> states.size() == ids.size() && states.stream().allMatch(Optional::isPresent)
+                        states -> states.size() == ids.size() && states.stream().allMatch(AdmissionRow::managed)
                                 ? Future.succeededFuture()
                                 : Future.failedFuture(
                                         new ConfigurationException("Incomplete managed cron schedule initialization")));
     }
 
     @Override
-    public Future<CronControlState> findControl(String jobId, Duration timeout) {
-        return inTransaction("cron control read", timeout, conn -> this.<Optional<CronControlState>>query(sqlSelect)
-                .on(conn)
-                .where(eq("job_id", jobId))
-                .mapping(PgCronRepository::toState)
-                .one()
-                .compose(PgCronRepository::requireManaged));
-    }
-
-    @Override
     public Future<ChangeOutcome> change(String jobId, long expectedRevision, boolean paused, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
-        return inTransaction(
-                "cron control change", timeout, conn -> lock(conn, jobId).compose(state -> {
-                    if (state.revision() != expectedRevision) {
+        return inTransaction("cron control change", timeout, conn -> lockSchedule(conn, jobId)
+                .compose(schedule -> {
+                    long revision = schedule.revision();
+                    if (revision != expectedRevision) {
                         return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Stale());
                     }
-                    if (state.paused() == paused) {
-                        return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Applied(state, false));
+                    boolean alreadyPaused = !schedule.enabled();
+                    if (alreadyPaused == paused) {
+                        return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Applied(schedule, false));
                     }
-                    if (state.revision() == Long.MAX_VALUE) {
+                    if (revision == Long.MAX_VALUE) {
                         return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Stale());
                     }
                     return limitWait(conn, deadline)
-                            .compose(ignored -> this.<Optional<CronControlState>>query(paused ? sqlPause : sqlResume)
+                            .compose(ignored -> this.<CronJobSchedule>query(paused ? sqlPause : sqlResume)
                                     .on(conn)
                                     .params(Tuple.of(jobId))
-                                    .mapping(PgCronRepository::toState)
+                                    .mapping(PgCronRepository::toSchedule)
                                     .returning()
-                                    .compose(updated -> requireManaged(Optional.of(updated))))
+                                    .compose(updated -> requireManagedSchedule(Optional.of(updated))))
                             .<ChangeOutcome>map(updated -> new ChangeOutcome.Applied(updated, true));
                 }));
     }
@@ -237,7 +230,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         return inTransaction("cron tick admission", timeout, conn -> lock(conn, execution.jobId())
                 .compose(state -> {
                     boolean belowBoundary = state.resumedAt() != null && !tick.isAfter(state.resumedAt());
-                    if (state.paused() || belowBoundary) {
+                    if (!state.enabled() || belowBoundary) {
                         return Future.succeededFuture(Optional.<UUID>empty());
                     }
                     return limitWait(conn, deadline).compose(ignored -> executions.tryInsert(execution, conn));
@@ -249,7 +242,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         long deadline = System.nanoTime() + timeout.toNanos();
         return inTransaction("cron manual admission", timeout, conn -> lock(conn, execution.jobId())
                 .compose(state -> {
-                    if (state.paused()) {
+                    if (!state.enabled()) {
                         return Future.<ManualOutcome>succeededFuture(new ManualOutcome.Paused());
                     }
                     // A keyed save can return another execution's id, and a tick would occupy a nominal slot.
@@ -273,7 +266,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         return instant != null ? instant.atOffset(ZoneOffset.UTC) : null;
     }
 
-    private static Schedule toSchedule(Row row) {
+    private static CronJobSchedule toSchedule(Row row) {
         OffsetDateTime lastFiredAt = row.getOffsetDateTime("last_fired_at");
         OffsetDateTime nextFireAt = row.getOffsetDateTime("next_fire_at");
         String handler = row.getString("handler");
@@ -281,20 +274,21 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         // For legacy rows written before the target column was added, derive
         // the canonical eventbus: form from the handler address.
         String resolvedTarget = (target != null) ? target : ("eventbus:" + handler);
-        return new Schedule(
-                new CronJobSchedule(
-                        row.getString("job_id"),
-                        row.getString("cron_expression"),
-                        handler,
-                        resolvedTarget,
-                        row.getString("execution_mode"),
-                        row.getString("timezone"),
-                        row.getBoolean("enabled"),
-                        row.getString("overlap_policy"),
-                        row.getBoolean("tracked"),
-                        lastFiredAt != null ? lastFiredAt.toInstant() : null,
-                        nextFireAt != null ? nextFireAt.toInstant() : null),
-                toState(row));
+        Long revision = row.getLong("revision");
+        return new CronJobSchedule(
+                row.getString("job_id"),
+                row.getString("cron_expression"),
+                handler,
+                resolvedTarget,
+                row.getString("execution_mode"),
+                row.getString("timezone"),
+                row.getBoolean("enabled"),
+                row.getString("overlap_policy"),
+                row.getBoolean("tracked"),
+                lastFiredAt != null ? lastFiredAt.toInstant() : null,
+                nextFireAt != null ? nextFireAt.toInstant() : null,
+                revision,
+                revision == null ? null : resumeTime(row));
     }
 
     private static Tuple provisionParams(CronJobSchedule schedule) {
@@ -311,14 +305,25 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 nextFireAt != null ? nextFireAt.atOffset(ZoneOffset.UTC) : null);
     }
 
-    private Future<CronControlState> lock(SqlConnection conn, String jobId) {
-        return this.<Optional<CronControlState>>query(sqlSelect)
+    private Future<AdmissionRow> lock(SqlConnection conn, String jobId) {
+        return this.<AdmissionRow>query(sqlSelectControl)
                 .on(conn)
                 .where(eq("job_id", jobId))
-                .mapping(PgCronRepository::toState)
+                .mapping(PgCronRepository::toAdmissionRow)
                 .queryClause(PgLockMode.FOR_UPDATE)
                 .one()
                 .compose(PgCronRepository::requireManaged);
+    }
+
+    // A change returns the schedule it locked when nothing changes, so it locks the full row.
+    private Future<CronJobSchedule> lockSchedule(SqlConnection conn, String jobId) {
+        return this.<CronJobSchedule>query(sqlFindSchedule)
+                .on(conn)
+                .where(eq("job_id", jobId))
+                .mapping(PgCronRepository::toSchedule)
+                .queryClause(PgLockMode.FOR_UPDATE)
+                .one()
+                .compose(PgCronRepository::requireManagedSchedule);
     }
 
     private <T> Future<T> inTransaction(String operation, Duration timeout, Function<SqlConnection, Future<T>> work) {
@@ -344,23 +349,38 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .mapEmpty();
     }
 
-    private static Future<CronControlState> requireManaged(Optional<Optional<CronControlState>> row) {
+    private static Future<AdmissionRow> requireManaged(Optional<AdmissionRow> row) {
         if (row.isEmpty()) {
-            return Future.failedFuture(new IllegalStateException("The cron schedule row is missing"));
+            return Future.failedFuture(missingRow());
         }
-        return row.get()
-                .map(Future::succeededFuture)
-                .orElseGet(() -> Future.failedFuture(new IllegalStateException("The cron schedule is not managed")));
+        return row.get().managed() ? Future.succeededFuture(row.get()) : Future.failedFuture(unmanagedRow());
     }
 
-    /** Maps a schedule row to its control state, or to empty when the row is unmanaged. */
-    private static Optional<CronControlState> toState(Row row) {
-        Long revision = row.getLong("revision");
-        if (revision == null) {
-            return Optional.empty();
+    private static Future<CronJobSchedule> requireManagedSchedule(Optional<CronJobSchedule> row) {
+        if (row.isEmpty()) {
+            return Future.failedFuture(missingRow());
         }
-        OffsetDateTime resumedAt = row.getOffsetDateTime("resumed_at");
-        return Optional.of(new CronControlState(
-                !row.getBoolean("enabled"), revision, resumedAt != null ? resumedAt.toInstant() : null));
+        return row.get().managed() ? Future.succeededFuture(row.get()) : Future.failedFuture(unmanagedRow());
     }
+
+    private static IllegalStateException missingRow() {
+        return new IllegalStateException("The cron schedule row is missing");
+    }
+
+    private static IllegalStateException unmanagedRow() {
+        return new IllegalStateException("The cron schedule is not managed");
+    }
+
+    private static @Nullable Instant resumeTime(Row row) {
+        OffsetDateTime resumedAt = row.getOffsetDateTime("resumed_at");
+        return resumedAt != null ? resumedAt.toInstant() : null;
+    }
+
+    private static AdmissionRow toAdmissionRow(Row row) {
+        return new AdmissionRow(row.getLong("revision") != null, row.getBoolean("enabled"), resumeTime(row));
+    }
+
+    // Admission needs only the gate and resume boundary. Keep definitions and history off the tick path.
+    private record AdmissionRow(
+            boolean managed, boolean enabled, @Nullable Instant resumedAt) {}
 }

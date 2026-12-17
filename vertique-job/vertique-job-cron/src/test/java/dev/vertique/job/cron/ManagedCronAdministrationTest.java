@@ -36,7 +36,6 @@ import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
-import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.job.cron.admin.CronChange;
 import dev.vertique.job.cron.admin.CronControl;
@@ -233,6 +232,8 @@ class ManagedCronAdministrationTest {
             assertTrue(schedule.enabled());
             assertTrue(schedule.tracked());
             assertNull(schedule.lastFiredAt());
+            assertNull(schedule.revision());
+            assertNull(schedule.resumedAt());
             assertTrue(schedule.nextFireAt().isAfter(Instant.now()));
         }
 
@@ -339,9 +340,42 @@ class ManagedCronAdministrationTest {
         @DisplayName("a failing control store is unavailable")
         void storeFailure() throws Exception {
             CronAdministration admin = start(true, 10);
-            store.findFailure = new IllegalStateException("connection refused");
+            store.readFailure = new IllegalStateException("connection refused");
 
             assertInstanceOf(CronControlUnavailableException.class, failureOf(admin.get(JOB)));
+        }
+
+        @Test
+        @DisplayName("status of a selected job whose schedule is absent is unavailable")
+        void absentSchedule() throws Exception {
+            CronAdministration admin = start(true, 10);
+            store.rowAbsent = true;
+
+            assertInstanceOf(CronControlUnavailableException.class, failureOf(admin.get(JOB)));
+        }
+
+        @Test
+        @DisplayName("status of a selected job whose schedule is not managed is unavailable")
+        void unmanagedSchedule() throws Exception {
+            CronAdministration admin = start(true, 10);
+            store.controlAbsent = true;
+
+            assertInstanceOf(CronControlUnavailableException.class, failureOf(admin.get(JOB)));
+        }
+
+        @Test
+        @DisplayName("status is one read within the admission deadline")
+        void boundedStatus() throws Exception {
+            AtomicLong nanos = new AtomicLong();
+            scheduler = build(10);
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))), nanos::get);
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+
+            await(scheduler.administration().get(JOB));
+
+            assertEquals(List.of(ManagedCronControl.DEADLINE), List.copyOf(store.managedReads));
+            assertTrue(store.plainReads.isEmpty());
         }
 
         @Test
@@ -384,6 +418,23 @@ class ManagedCronAdministrationTest {
             CronChange repeated = await(admin.pause(JOB, 1));
             assertFalse(repeated.changed());
             assertEquals(1, repeated.control().revision());
+        }
+
+        @Test
+        @DisplayName("a resume reports the new revision and boundary, and a repeat changes nothing")
+        void resumeThenUnchanged() throws Exception {
+            CronAdministration admin = start(true, 10);
+            await(admin.pause(JOB, 0));
+
+            CronChange resumed = await(admin.resume(JOB, 1));
+            assertTrue(resumed.changed());
+            assertFalse(resumed.control().paused());
+            assertEquals(2, resumed.control().revision());
+            assertEquals(store.state.resumedAt(), resumed.control().resumedAt());
+
+            CronChange repeated = await(admin.resume(JOB, 2));
+            assertFalse(repeated.changed());
+            assertEquals(resumed.control(), repeated.control());
         }
 
         @Test
@@ -735,7 +786,7 @@ class ManagedCronAdministrationTest {
         @Test
         @DisplayName("recovery of a paused job admits nothing")
         void recoveryWhilePaused() throws Exception {
-            store.state = new CronControlState(true, 1, null);
+            store.state = new ControlState(true, 1, null);
             scheduleFiredHoursAgo();
             scheduler = buildForRecovery();
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))));
@@ -766,7 +817,7 @@ class ManagedCronAdministrationTest {
         @DisplayName("recovery considers only the ticks after the resume boundary, in order, past a failed one")
         void recoveryAfterResume() throws Exception {
             Instant boundary = Instant.now().minus(3, ChronoUnit.HOURS);
-            store.state = new CronControlState(false, 2, boundary);
+            store.state = new ControlState(false, 2, boundary);
             store.tickFailures = 1;
             store.row = firedAt(Instant.now().minus(Duration.ofDays(30)));
             scheduler = buildForRecovery();
@@ -794,7 +845,6 @@ class ManagedCronAdministrationTest {
             eventually(() -> !store.ticks.isEmpty());
             assertEquals(List.of(Duration.ofSeconds(2)), List.copyOf(store.managedReads));
             assertTrue(store.plainReads.isEmpty());
-            assertEquals(0, store.findCalls);
         }
 
         @Test
@@ -814,11 +864,26 @@ class ManagedCronAdministrationTest {
         }
 
         @Test
+        @DisplayName("recovery of a selected job whose schedule is absent admits nothing")
+        void recoveryWithoutSchedule() throws Exception {
+            store.rowAbsent = true;
+            scheduler = buildForRecovery();
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))));
+            scheduler.register(hourly(MisfirePolicy.FIRE_ALL));
+            await(scheduler.start());
+
+            eventually(() -> !store.managedReads.isEmpty());
+            Thread.sleep(200);
+            assertTrue(store.ticks.isEmpty());
+            assertTrue(store.elected.isEmpty());
+        }
+
+        @Test
         @DisplayName("a recovery read answered past the deadline admits nothing")
         void recoveryReadPastDeadline() throws Exception {
             AtomicLong nanos = new AtomicLong();
             scheduleFiredHoursAgo();
-            Promise<Optional<CronRepository.Schedule>> held = Promise.promise();
+            Promise<Optional<CronJobSchedule>> held = Promise.promise();
             store.heldRead = held;
             scheduler = buildForRecovery();
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))), nanos::get);
@@ -827,7 +892,7 @@ class ManagedCronAdministrationTest {
             eventually(() -> store.managedReads.size() == 1);
 
             nanos.addAndGet(ManagedCronControl.DEADLINE.toNanos());
-            held.complete(Optional.of(new CronRepository.Schedule(store.row, Optional.of(store.state))));
+            held.complete(Optional.of(withControl(store.row, store.state)));
 
             Thread.sleep(200);
             assertTrue(store.ticks.isEmpty());
@@ -838,7 +903,7 @@ class ManagedCronAdministrationTest {
         void recoveredTickIsRecheckedAtAdmission() throws Exception {
             store.tickWins = true;
             scheduleFiredHoursAgo();
-            Promise<Optional<CronRepository.Schedule>> held = Promise.promise();
+            Promise<Optional<CronJobSchedule>> held = Promise.promise();
             store.heldRead = held;
             scheduler = buildForRecovery();
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))));
@@ -846,9 +911,9 @@ class ManagedCronAdministrationTest {
             await(scheduler.start());
             eventually(() -> store.managedReads.size() == 1);
 
-            CronControlState read = store.state;
-            store.state = new CronControlState(true, 1, null);
-            held.complete(Optional.of(new CronRepository.Schedule(store.row, Optional.of(read))));
+            ControlState read = store.state;
+            store.state = new ControlState(true, 1, null);
+            held.complete(Optional.of(withControl(store.row, read)));
 
             eventually(() -> store.ticks.size() == 1);
             Thread.sleep(200);
@@ -859,7 +924,7 @@ class ManagedCronAdministrationTest {
         @Test
         @DisplayName("an unselected job recovers through the ordinary read, whatever the control state says")
         void unselectedRecoveryIgnoresControl() throws Exception {
-            store.state = new CronControlState(true, 1, null);
+            store.state = new ControlState(true, 1, null);
             scheduleFiredHoursAgo();
             scheduler = buildForRecovery();
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))));
@@ -871,7 +936,6 @@ class ManagedCronAdministrationTest {
             eventually(() -> store.elected.contains("unselected"));
             assertEquals(List.of("unselected"), List.copyOf(store.plainReads));
             assertTrue(store.managedReads.isEmpty());
-            assertEquals(0, store.findCalls);
             assertTrue(store.ticks.isEmpty());
         }
 
@@ -972,7 +1036,7 @@ class ManagedCronAdministrationTest {
         @DisplayName("a store failure is logged without its message or cause")
         void storeFailureLog() throws Exception {
             CronAdministration admin = startWithClock();
-            store.findFailure = new IllegalStateException("password=hunter2");
+            store.readFailure = new IllegalStateException("password=hunter2");
             Logger logger = (Logger) LoggerFactory.getLogger(ManagedCronControl.class);
             ListAppender<ILoggingEvent> appender = new ListAppender<>();
             appender.start();
@@ -1002,7 +1066,7 @@ class ManagedCronAdministrationTest {
         @DisplayName("a schedule read resolved after stop, re-registration and start admits nothing")
         void delayedScheduleRead() throws Exception {
             store.tickWins = true;
-            Promise<Optional<CronRepository.Schedule>> held = Promise.promise();
+            Promise<Optional<CronJobSchedule>> held = Promise.promise();
             store.heldRead = held;
             scheduler = build(10);
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB))));
@@ -1011,7 +1075,7 @@ class ManagedCronAdministrationTest {
             eventually(() -> store.managedReads.size() == 1);
 
             restartWith(definition(JOB));
-            held.complete(Optional.of(new CronRepository.Schedule(firedHoursAgo(), Optional.of(store.state))));
+            held.complete(Optional.of(withControl(firedHoursAgo(), store.state)));
             drainContext();
 
             assertTrue(store.ticks.isEmpty());
@@ -1021,7 +1085,7 @@ class ManagedCronAdministrationTest {
         @Test
         @DisplayName("an ordinary schedule read resolved after stop, re-registration and start elects nothing")
         void delayedOrdinaryScheduleRead() throws Exception {
-            Promise<Optional<CronRepository.Schedule>> held = Promise.promise();
+            Promise<Optional<CronJobSchedule>> held = Promise.promise();
             store.heldPlainRead = held;
             scheduler = build(10);
             scheduler.register(hourly(MisfirePolicy.FIRE_NOW));
@@ -1029,7 +1093,7 @@ class ManagedCronAdministrationTest {
             eventually(() -> store.plainReads.size() == 1);
 
             restartWith(definition(JOB));
-            held.complete(Optional.of(new CronRepository.Schedule(firedHoursAgo(), Optional.empty())));
+            held.complete(Optional.of(firedHoursAgo()));
             drainContext();
 
             assertTrue(store.elected.isEmpty());
@@ -1085,7 +1149,29 @@ class ManagedCronAdministrationTest {
                 "SKIP",
                 true,
                 lastFiredAt,
+                null,
+                null,
                 null);
+    }
+
+    /** Control state the fake store keeps beside its schedule definition and fire times. */
+    private record ControlState(boolean paused, long revision, Instant resumedAt) {}
+
+    private static CronJobSchedule withControl(CronJobSchedule row, ControlState state) {
+        return new CronJobSchedule(
+                row.jobId(),
+                row.cronExpression(),
+                row.handler(),
+                row.target(),
+                row.executionMode(),
+                row.timezone(),
+                !state.paused(),
+                row.overlapPolicy(),
+                row.tracked(),
+                row.lastFiredAt(),
+                row.nextFireAt(),
+                state.revision(),
+                state.resumedAt());
     }
 
     private Context contextFromNewThread() throws Exception {
@@ -1224,11 +1310,12 @@ class ManagedCronAdministrationTest {
 
     /** In-memory {@link CronRepository} with one shared state and injectable failures and held answers. */
     private static final class FakeStore implements CronRepository {
-        volatile CronControlState state = new CronControlState(false, 0, null);
+        volatile ControlState state = new ControlState(false, 0, null);
         volatile boolean controlAbsent;
+        volatile boolean rowAbsent;
         volatile CronJobSchedule row;
-        volatile Promise<Optional<Schedule>> heldRead;
-        volatile Promise<Optional<Schedule>> heldPlainRead;
+        volatile Promise<Optional<CronJobSchedule>> heldRead;
+        volatile Promise<Optional<CronJobSchedule>> heldPlainRead;
         volatile RuntimeException readFailure;
         volatile Promise<Optional<UUID>> heldElection;
         final List<String> plainReads = new CopyOnWriteArrayList<>();
@@ -1236,13 +1323,11 @@ class ManagedCronAdministrationTest {
         final List<String> elected = new CopyOnWriteArrayList<>();
         final List<String> fireTimeUpdates = new CopyOnWriteArrayList<>();
         volatile Promise<Void> provisionGate;
-        volatile RuntimeException findFailure;
         volatile RuntimeException manualFailure;
         volatile RuntimeException manualThrow;
         volatile Promise<ManualOutcome> heldManual;
         volatile boolean tickWins;
         volatile int tickFailures;
-        volatile int findCalls;
         volatile int manualCalls;
         volatile Duration manualTimeout;
         volatile Runnable beforeTickAnswer;
@@ -1270,13 +1355,13 @@ class ManagedCronAdministrationTest {
         }
 
         @Override
-        public Future<Optional<Schedule>> findSchedule(String jobId) {
+        public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
             plainReads.add(jobId);
             return heldPlainRead != null ? heldPlainRead.future() : Future.succeededFuture(current());
         }
 
         @Override
-        public Future<Optional<Schedule>> findSchedule(String jobId, Duration timeout) {
+        public Future<Optional<CronJobSchedule>> findSchedule(String jobId, Duration timeout) {
             managedReads.add(timeout);
             if (readFailure != null) {
                 return Future.failedFuture(readFailure);
@@ -1284,24 +1369,20 @@ class ManagedCronAdministrationTest {
             return heldRead != null ? heldRead.future() : Future.succeededFuture(current());
         }
 
-        private Optional<Schedule> current() {
-            return Optional.ofNullable(row)
-                    .map(found -> new Schedule(found, controlAbsent ? Optional.empty() : Optional.of(state)));
+        private Optional<CronJobSchedule> current() {
+            if (rowAbsent) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(row).map(found -> controlAbsent ? found : withControl(found, state));
         }
 
         @Override
         public Future<Void> provision(Collection<CronJobSchedule> schedules, Duration timeout) {
             provisioned.addAll(schedules);
-            return provisionGate != null ? provisionGate.future() : Future.succeededFuture();
-        }
-
-        @Override
-        public Future<CronControlState> findControl(String jobId, Duration timeout) {
-            findCalls++;
-            if (findFailure != null) {
-                return Future.failedFuture(findFailure);
+            if (row == null) {
+                row = firedAt(null);
             }
-            return Future.succeededFuture(state);
+            return provisionGate != null ? provisionGate.future() : Future.succeededFuture();
         }
 
         @Override
@@ -1311,10 +1392,10 @@ class ManagedCronAdministrationTest {
                 return Future.succeededFuture(new ChangeOutcome.Stale());
             }
             if (state.paused() == paused) {
-                return Future.succeededFuture(new ChangeOutcome.Applied(state, false));
+                return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state), false));
             }
-            state = new CronControlState(paused, state.revision() + 1, paused ? state.resumedAt() : Instant.now());
-            return Future.succeededFuture(new ChangeOutcome.Applied(state, true));
+            state = new ControlState(paused, state.revision() + 1, paused ? state.resumedAt() : Instant.now());
+            return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state), true));
         }
 
         @Override

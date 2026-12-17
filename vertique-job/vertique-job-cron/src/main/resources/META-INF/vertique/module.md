@@ -110,7 +110,7 @@ Supported syntax: `*` (all), `N` (specific), `A-B` (range), `A,B,C` (list), `*/N
 
 Applied at startup during misfire recovery, which runs only for `SINGLE_INSTANCE` jobs. Requires the persistence-backed repositories and a persisted schedule with `last_fired_at` data; jobs without repositories or with `tracked=false` always behave as `SKIP`.
 
-A managed job's recovery reads its schedule and control state together with `CronRepository.findSchedule(jobId, timeout)`, within the 2-second admission limit. It is skipped when the read fails or is late, when the row has no managed state, when the job is paused, or when the scheduler stopped in the meantime; otherwise missed ticks start after the later of `last_fired_at` and `resumed_at`. That read only plans the catch-up: every tick is checked again for pause and resume boundary under the row lock when it is admitted.
+Live status and managed recovery use `CronRepository.findSchedule(jobId, timeout)` to read one `CronJobSchedule` within two seconds. A missing row or null revision makes status unavailable. For a selected job, recovery skips a failed or late read, a missing or unmanaged row, a paused job or a stopped scheduler. Otherwise missed ticks start after the later of `last_fired_at` and `resumed_at`. Ordinary recovery uses only the last fire time. That read only plans the catch-up: every tick is checked again for pause and resume boundary under the row lock when it is admitted.
 
 | Constant | Description |
 |----------|-------------|

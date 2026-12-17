@@ -3,6 +3,7 @@
 
 package dev.vertique.job.cron;
 
+import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import io.vertx.core.Future;
 import java.time.Instant;
@@ -79,9 +80,7 @@ final class CronMisfireRecovery {
      * @return the last fire time, or empty when no schedule is persisted or the job has never fired
      */
     Future<Optional<Instant>> lastFiredAt(CronJobDefinition job) {
-        return repository
-                .findSchedule(job.id())
-                .map(found -> found.map(row -> row.schedule().lastFiredAt()));
+        return repository.findSchedule(job.id()).map(found -> found.map(CronJobSchedule::lastFiredAt));
     }
 
     /**

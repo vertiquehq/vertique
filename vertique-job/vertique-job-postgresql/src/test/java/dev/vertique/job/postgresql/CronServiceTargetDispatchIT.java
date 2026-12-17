@@ -220,6 +220,8 @@ public class CronServiceTargetDispatchIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
         cronRepository

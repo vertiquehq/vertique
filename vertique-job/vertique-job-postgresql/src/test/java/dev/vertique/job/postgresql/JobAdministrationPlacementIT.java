@@ -5,6 +5,7 @@ package dev.vertique.job.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -23,7 +24,6 @@ import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
-import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.operations.JobCancellation;
 import dev.vertique.job.operations.JobRetry;
@@ -313,10 +313,16 @@ class JobAdministrationPlacementIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
         call(() -> store.provision(List.of(definition), TIMEOUT));
-        assertEquals(new CronControlState(false, 0, null), call(() -> store.findControl(CRON_JOB, TIMEOUT)));
+        CronJobSchedule provisioned =
+                call(() -> store.findSchedule(CRON_JOB, TIMEOUT)).orElseThrow();
+        assertTrue(provisioned.enabled());
+        assertEquals(0L, provisioned.revision());
+        assertNull(provisioned.resumedAt());
 
         assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 0, true, TIMEOUT)));
         call(() -> store.saveSchedule(definition));
@@ -352,14 +358,14 @@ class JobAdministrationPlacementIT {
         var cron = new PgCronRepository(new PgJobRepository(pool, mapper, PLACEMENT, "placement-node"));
 
         var unmanaged = call(() -> cron.findSchedule(CRON_JOB)).orElseThrow();
-        assertEquals("0 0 1 * * *", unmanaged.schedule().cronExpression());
-        assertEquals(Optional.empty(), unmanaged.control());
+        assertEquals("0 0 1 * * *", unmanaged.cronExpression());
+        assertNull(unmanaged.revision());
+        assertNull(unmanaged.resumedAt());
 
         Instant fired = created;
         Instant next = created.plusSeconds(3600);
         call(() -> cron.updateScheduleFireTimes(CRON_JOB, fired, next));
-        var updated =
-                call(() -> cron.findSchedule(CRON_JOB, TIMEOUT)).orElseThrow().schedule();
+        var updated = call(() -> cron.findSchedule(CRON_JOB, TIMEOUT)).orElseThrow();
         assertEquals(fired, updated.lastFiredAt());
         assertEquals(next, updated.nextFireAt());
 

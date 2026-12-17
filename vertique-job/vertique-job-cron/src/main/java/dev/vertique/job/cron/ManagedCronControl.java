@@ -9,7 +9,6 @@ import dev.vertique.job.CronRepository;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.JobExecution;
-import dev.vertique.job.control.CronControlState;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.job.cron.admin.CronChange;
 import dev.vertique.job.cron.admin.CronControl;
@@ -191,7 +190,9 @@ final class ManagedCronControl implements CronAdministration {
                 job.overlapPolicy().name(),
                 job.tracked(),
                 null,
-                nextFire);
+                nextFire,
+                null,
+                null);
     }
 
     /** Closes the current session: no new admissions, pending repository calls fail, late callbacks are fenced. */
@@ -231,13 +232,13 @@ final class ManagedCronControl implements CronAdministration {
     }
 
     /**
-     * Returns the instant misfire recovery of a selected job computes missed ticks after. The schedule and its
-     * control state come from one bounded read. The answer only selects candidates: each recovered tick is still
+     * Returns the instant misfire recovery of a selected job computes missed ticks after. The schedule, including its
+     * managed state, comes from one bounded read. The answer only selects candidates: each recovered tick is still
      * admitted through {@link #admitTick}, which rechecks pause and resume state under the job's row lock.
      *
      * @param job the selected job being recovered
      * @return the later of the persisted last fire time and the resume boundary; empty when the job has no schedule,
-     *         has never fired, has no control state or is paused, when the read fails or times out, or when no
+     *         has never fired, is not managed or is paused, when the read fails or times out, or when no
      *         session is admitting
      */
     Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
@@ -250,15 +251,13 @@ final class ManagedCronControl implements CronAdministration {
                 .otherwise(Optional.empty());
     }
 
-    private static Optional<Instant> recoveryBound(CronRepository.Schedule found) {
-        Instant lastFiredAt = found.schedule().lastFiredAt();
-        if (lastFiredAt == null) {
+    private static Optional<Instant> recoveryBound(CronJobSchedule found) {
+        Instant lastFiredAt = found.lastFiredAt();
+        if (lastFiredAt == null || !found.managed() || !found.enabled()) {
             return Optional.empty();
         }
-        return found.control().filter(state -> !state.paused()).map(state -> {
-            Instant boundary = state.resumedAt();
-            return boundary != null && boundary.isAfter(lastFiredAt) ? boundary : lastFiredAt;
-        });
+        Instant boundary = found.resumedAt();
+        return Optional.of(boundary != null && boundary.isAfter(lastFiredAt) ? boundary : lastFiredAt);
     }
 
     // --- CronAdministration ---
@@ -268,7 +267,7 @@ final class ManagedCronControl implements CronAdministration {
         if (!ManagedCronJob.isValidJobId(jobId)) {
             return invalid("jobId is not a valid job id");
         }
-        return onOwner(jobId, (current, managed) -> read(current, managed).map(state -> toControl(managed, state)));
+        return onOwner(jobId, (current, managed) -> read(current, managed).compose(found -> toControl(managed, found)));
     }
 
     @Override
@@ -311,8 +310,8 @@ final class ManagedCronControl implements CronAdministration {
                             timeout -> repository.change(jobId, expectedRevision, paused, timeout))
                     .compose(outcome -> {
                         if (outcome instanceof ChangeOutcome.Applied applied) {
-                            return Future.succeededFuture(
-                                    new CronChange(toControl(managed, applied.state()), applied.changed()));
+                            return toControl(managed, applied.schedule())
+                                    .map(control -> new CronChange(control, applied.changed()));
                         }
                         return Future.<CronChange>failedFuture(new CronControlConflictException(Reason.STALE));
                     })
@@ -409,12 +408,14 @@ final class ManagedCronControl implements CronAdministration {
 
     // --- Helpers ---
 
-    private Future<CronControlState> read(Session current, Managed managed) {
+    private Future<CronJobSchedule> read(Session current, Managed managed) {
         return bounded(
-                current,
-                nanoTime.getAsLong(),
-                DEADLINE,
-                timeout -> repository.findControl(managed.job().id(), timeout));
+                        current,
+                        nanoTime.getAsLong(),
+                        DEADLINE,
+                        timeout -> repository.findSchedule(managed.job().id(), timeout))
+                .compose(found -> found.map(Future::succeededFuture)
+                        .orElseGet(() -> Future.failedFuture(new CronControlUnavailableException())));
     }
 
     @FunctionalInterface
@@ -543,13 +544,18 @@ final class ManagedCronControl implements CronAdministration {
         return Future.failedFuture(new ValidationException(message));
     }
 
-    private static CronControl toControl(Managed managed, CronControlState state) {
-        return new CronControl(
+    /** Maps a stored schedule to the job's control; a schedule that is not managed has none and is unavailable. */
+    private static Future<CronControl> toControl(Managed managed, CronJobSchedule schedule) {
+        Long revision = schedule.revision();
+        if (revision == null) {
+            return Future.failedFuture(new CronControlUnavailableException());
+        }
+        return Future.succeededFuture(new CronControl(
                 managed.job().id(),
                 SCOPE_KEY,
-                state.paused(),
-                state.revision(),
+                !schedule.enabled(),
+                revision,
                 managed.allowTrigger(),
-                state.resumedAt());
+                schedule.resumedAt()));
     }
 }

@@ -1019,10 +1019,10 @@ class CronSchedulerTest {
                     "SKIP",
                     true,
                     lastFiredAt,
+                    null,
+                    null,
                     null);
-            when(cronRepo.findSchedule(anyString()))
-                    .thenReturn(Future.succeededFuture(
-                            Optional.of(new CronRepository.Schedule(schedule, Optional.empty()))));
+            when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
             when(cronRepo.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
@@ -1166,10 +1166,10 @@ class CronSchedulerTest {
                     "SKIP",
                     true,
                     threeHoursAgo,
+                    null,
+                    null,
                     null);
-            when(cronRepo.findSchedule(anyString()))
-                    .thenReturn(Future.succeededFuture(
-                            Optional.of(new CronRepository.Schedule(schedule, Optional.empty()))));
+            when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenAnswer(inv -> Future.succeededFuture(Optional.of(UUID.randomUUID())));
             when(cronRepo.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
@@ -1265,10 +1265,10 @@ class CronSchedulerTest {
                     "SKIP",
                     true,
                     null, // lastFiredAt = null (never fired)
+                    null,
+                    null,
                     null);
-            when(cronRepo.findSchedule(anyString()))
-                    .thenReturn(Future.succeededFuture(
-                            Optional.of(new CronRepository.Schedule(schedule, Optional.empty()))));
+            when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
 
             scheduler = new CronScheduler(
                     vertx,

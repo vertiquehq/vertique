@@ -141,10 +141,10 @@ class CronMisfireRecoveryTest {
                 "SKIP",
                 true,
                 lastFiredAt,
+                null,
+                null,
                 null);
-        when(repo.findSchedule(anyString()))
-                .thenReturn(
-                        Future.succeededFuture(Optional.of(new CronRepository.Schedule(schedule, Optional.empty()))));
+        when(repo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
         return repo;
     }
 

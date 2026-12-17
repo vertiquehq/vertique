@@ -37,7 +37,6 @@ import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import jakarta.inject.Singleton;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
@@ -177,9 +176,8 @@ public class OutboxMaintenanceSchedulePersistenceIT {
     private static void pollOnce(
             Vertx vertx, String jobId, int attempts, io.vertx.core.Promise<CronJobSchedule> promise) {
         cronRepository.findSchedule(jobId).onFailure(promise::fail).onSuccess(opt -> {
-            Optional<CronJobSchedule> result = opt.map(CronRepository.Schedule::schedule);
-            if (result.isPresent()) {
-                promise.complete(result.get());
+            if (opt.isPresent()) {
+                promise.complete(opt.get());
                 return;
             }
             if (attempts >= 100) {

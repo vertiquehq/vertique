@@ -345,10 +345,6 @@ framework implementations behind the contracts above, and their Javadoc marks th
 are outside this module's compatibility promise: an application receives a `JobContext` (and its
 `JobLogger` and `ProgressReporter`) from the framework and never constructs one.
 
-The package `dev.vertique.job.control` holds `CronControlState`, the stored control state of a managed
-cron job that [`CronRepository`](#cronrepository) reads and writes. Applications use the
-administration API of `vertique-job-cron` rather than calling the control operations themselves.
-
 ## Administration
 
 `JobExecutionQueryService` and `JobOperations` sit alongside `JobRepository`. Custom worker stores
@@ -496,8 +492,10 @@ The records `JobExecution` (both repositories) and `CronJobSchedule` (`CronRepos
   Copy-on-write helpers (each carries both): `withState`, `withProgress`, `withPayload`,
   `withLockedBy`, `withError`, `withStarted(Instant, String)`, `withCompleted(Instant)`.
 - `CronJobSchedule(jobId, cronExpression, handler, target, executionMode, timezone, enabled,
-  overlapPolicy, tracked, lastFiredAt, nextFireAt)` — 11 components, persisted for
-  dashboard visibility. `executionMode` is `"EVERY_INSTANCE"` or `"SINGLE_INSTANCE"`;
+  overlapPolicy, tracked, lastFiredAt, nextFireAt, revision, resumedAt)` — 13 components.
+  `managed()` tests whether `revision` is present. Zero is the first managed revision. A managed job
+  is paused when `enabled` is false. `resumedAt` is the latest resume time, or null until the first resume.
+  Use the administration API in `vertique-job-cron` to change this state. `executionMode` is `"EVERY_INSTANCE"` or `"SINGLE_INSTANCE"`;
   `overlapPolicy` is `"SKIP"` or `"QUEUE_ONE"`. `handler` may be `null` for `service:` targets, and
   `target` is `null` on rows written before that component existed — derive it as
   `"eventbus:" + handler` in that case.
@@ -512,9 +510,9 @@ over the same store, schema placement and node identity**. Nothing checks the pa
 | Concern | Methods |
 |---|---|
 | Schedule rows | `saveSchedule(schedule)`, `updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt)` |
-| Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronRepository.Schedule>>` |
+| Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronJobSchedule>>` |
 | Ordinary election | `electTick(execution)` |
-| Managed state | `provision(schedules, timeout)`, `findControl(jobId, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
+| Managed state | `provision(schedules, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
 | Managed admission | `admitManagedTick(execution, timeout)`, `admitManual(execution, timeout)` |
 
 Obligations an implementation must honour:
@@ -522,12 +520,14 @@ Obligations an implementation must honour:
 - `saveSchedule` is an upsert of the definition and is called best-effort. It must preserve a managed
   row's enabled flag, revision and resume boundary, even when the save finishes late.
 - `provision` is the required initialization of managed rows: it is idempotent, fails if any row could
-  not be initialized, and is the only operation that may create a missing control row. A new row starts
+  not be initialized, and is the only operation that can make a schedule managed. A new row starts
   active at revision 0; an unmanaged row is promoted at revision 0 with its current enabled flag; an
   already managed row keeps its enabled flag, revision and resume boundary.
-- `findSchedule` returns `Schedule(CronJobSchedule schedule, Optional<CronControlState> control)` from
-  **one read**. `control` is present for a managed row and empty for an unmanaged one; the outer
-  `Optional` is empty when there is no row.
+- Both lookups return the complete `CronJobSchedule` in **one read**. An empty result means the
+  row is missing. A row with a null revision is present and unmanaged. Live status and managed
+  recovery use the timed lookup and require a managed row.
+- Registration passes null for both trailing fields. Both `saveSchedule` and `provision` ignore
+  caller-supplied revision and resume time, even when the caller passes a previously read schedule.
 - All successful admissions and elections persist and return the supplied `execution.id()`. The
   dispatcher and completion callback use this ID.
 - `electTick` is an insert-if-absent for `SINGLE_INSTANCE` jobs that are not managed: all nodes race on
@@ -536,7 +536,8 @@ Obligations an implementation must honour:
 - `admitManagedTick` locks the job's row and, in the same transaction, refuses a tick while the job is
   paused or at or before the resume boundary and otherwise performs the same conflict insert. A refused
   or lost tick returns `Optional.empty()`; neither advances the revision.
-- `change` returns `ChangeOutcome.Applied(state, changed)` or `ChangeOutcome.Stale`. `admitManual`
+- `change` returns `ChangeOutcome.Applied(schedule, changed)` with the full schedule even on a no-op,
+  or `ChangeOutcome.Stale` on a revision conflict. `admitManual`
   returns `ManualOutcome.Admitted(executionId, admittedAt)` or `ManualOutcome.Paused`; a failed
   `admitManual` says nothing about whether the run committed.
 - Every writing managed operation serializes on the job's row in one short `READ COMMITTED`
@@ -551,8 +552,9 @@ compatibility layer. To migrate:
 |---|---|
 | `JobRepository.saveSchedule`, `JobRepository.updateScheduleFireTimes` | Same signatures on `CronRepository` |
 | `JobRepository.tryInsert(execution)` | `CronRepository.electTick(execution)` |
-| `JobRepository.findSchedule(jobId)` returning `Optional<CronJobSchedule>` | `CronRepository.findSchedule(jobId)` returning `Optional<CronRepository.Schedule>`; read the definition with `schedule()` |
-| `CronControlStore.find` | `CronRepository.findControl` |
+| `JobRepository.findSchedule(jobId)` returning `Optional<CronJobSchedule>` | `CronRepository.findSchedule(jobId)` returning `Optional<CronJobSchedule>` |
+| Schedule constructors and record patterns | Append `revision` and `resumedAt`. Pass `null, null` for registration. Recompile callers. |
+| `CronControlStore.find` | `CronRepository.findSchedule(jobId, timeout)`, then require a present, managed schedule |
 | `CronControlStore.admitTick` | `CronRepository.admitManagedTick` |
 | `CronControlStore.provision`, `change`, `admitManual` and their outcome types | Same names on, and nested in, `CronRepository` |
 | `CronControlStore.isBoundTo` | Removed; pair the repositories when wiring |

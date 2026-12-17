@@ -3,7 +3,6 @@
 
 package dev.vertique.job;
 
-import dev.vertique.job.control.CronControlState;
 import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
@@ -18,14 +17,13 @@ import java.util.UUID;
  * recovers them through. A successful election or admission must persist and return the supplied
  * {@link JobExecution#id()}. Dispatch and completion use that same execution ID.
  *
- * <p>The managed control operations ({@link #provision}, {@link #findControl}, {@link #change},
- * {@link #admitManagedTick} and {@link #admitManual}) read or write the job's control state, which lives on its
- * schedule row. Each write serializes on the schedule row in one short {@code READ COMMITTED} transaction
- * owned by the implementation. These operations, and {@link #findSchedule(String, Duration)}, take a positive timeout
- * that covers connection acquisition and lock waits; after it, the implementation must not start further work for the
- * call, although a commit already sent may still take effect. They must be called on a Vert.x context. A job without a
- * control row fails a managed operation other than {@link #provision}: the repository never recreates a row outside
- * {@link #provision}.
+ * <p>The managed control operations ({@link #provision}, {@link #change}, {@link #admitManagedTick} and
+ * {@link #admitManual}) read or write the job's control state, which lives on its schedule row. Each write serializes
+ * on the schedule row in one short {@code READ COMMITTED} transaction owned by the implementation. These
+ * operations, and {@link #findSchedule(String, Duration)}, take a positive timeout that covers connection acquisition
+ * and lock waits; after it, the implementation must not start further work for the call, although a commit already sent
+ * may still take effect. They must be called on a Vert.x context. Only {@link #provision} can make a schedule
+ * managed. Changes and managed admissions fail if the schedule is missing or unmanaged.
  */
 public interface CronRepository {
 
@@ -35,7 +33,8 @@ public interface CronRepository {
      *
      * <p>This is an UPSERT: if a row for {@code schedule.jobId()} already exists, it is updated
      * with the latest definition. For managed jobs the store preserves the operator's enabled
-     * flag, revision and resume boundary, including when a registration save finishes late.
+     * flag, revision and resume boundary, including when a registration save finishes late. The
+     * {@code revision} and {@code resumedAt} of the given schedule are ignored.
      *
      * @param schedule the schedule definition to persist
      * @return a succeeded future when the upsert is applied
@@ -54,24 +53,24 @@ public interface CronRepository {
     Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt);
 
     /**
-     * Loads a cron job schedule by job ID, together with its control state when the job is managed, in one read.
+     * Loads a cron job schedule by job ID, including its control state when the job is managed, in one read.
      *
      * @param jobId the job identifier to look up
      * @return a future of the schedule wrapped in {@link Optional}, or {@code Optional.empty()}
      *         if no schedule row has been persisted for this job yet
      */
-    Future<Optional<Schedule>> findSchedule(String jobId);
+    Future<Optional<CronJobSchedule>> findSchedule(String jobId);
 
     /**
-     * Loads a cron job schedule as {@link #findSchedule(String)} does, within the given time. Used by the recovery of
-     * managed jobs.
+     * Loads a cron job schedule as {@link #findSchedule(String)} does, within the given time. Live status and
+     * managed recovery require a present schedule whose {@link CronJobSchedule#managed()} returns true.
      *
      * @param jobId   the job identifier to look up
      * @param timeout time allowed for the call
      * @return a future of the schedule wrapped in {@link Optional}, or {@code Optional.empty()}
      *         if no schedule row has been persisted for this job yet
      */
-    Future<Optional<Schedule>> findSchedule(String jobId, Duration timeout);
+    Future<Optional<CronJobSchedule>> findSchedule(String jobId, Duration timeout);
 
     /**
      * Attempts to insert a {@link JobExecution} row for one nominal tick, returning the supplied ID on success or
@@ -91,22 +90,14 @@ public interface CronRepository {
     /**
      * Initializes the schedule row of every given registration as managed, in an idempotent upsert. A new row starts
      * active at revision 0, an unmanaged row is promoted at revision 0 with its then-current enabled flag, and a row
-     * that is already managed keeps its enabled flag, revision and resume boundary.
+     * that is already managed keeps its enabled flag, revision and resume boundary. The {@code revision} and
+     * {@code resumedAt} of the given schedules are ignored.
      *
      * @param schedules the definitions of the managed registrations
      * @param timeout   time allowed for the call
      * @return a future that completes when every job has a managed row; failed if any could not be initialized
      */
     Future<Void> provision(Collection<CronJobSchedule> schedules, Duration timeout);
-
-    /**
-     * Reads a job's control state without locking it.
-     *
-     * @param jobId   the job id
-     * @param timeout time allowed for the call
-     * @return the state; a failed future if the job has no row
-     */
-    Future<CronControlState> findControl(String jobId, Duration timeout);
 
     /**
      * Sets the job's paused flag if the revision is current. Setting the flag it already has changes nothing.
@@ -146,24 +137,16 @@ public interface CronRepository {
      */
     Future<ManualOutcome> admitManual(JobExecution execution, Duration timeout);
 
-    /**
-     * A stored schedule row.
-     *
-     * @param schedule the schedule definition and fire times
-     * @param control  the control state read with it, or empty when the job is not managed
-     */
-    record Schedule(CronJobSchedule schedule, Optional<CronControlState> control) {}
-
     /** Outcome of {@link CronRepository#change}. */
     sealed interface ChangeOutcome {
 
         /**
          * The command was accepted.
          *
-         * @param state   the state after the command
-         * @param changed {@code false} if the job already had the desired flag
+         * @param schedule the stored schedule after the command
+         * @param changed  {@code false} if the job already had the desired flag
          */
-        record Applied(CronControlState state, boolean changed) implements ChangeOutcome {}
+        record Applied(CronJobSchedule schedule, boolean changed) implements ChangeOutcome {}
 
         /** The expected revision is not current or cannot advance. */
         record Stale() implements ChangeOutcome {}

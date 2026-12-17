@@ -195,6 +195,8 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
     }
 
@@ -809,12 +811,24 @@ public class PgJobRepositoryIT {
         Instant next = later.plusSeconds(60);
         cronRepository
                 .saveSchedule(new CronJobSchedule(
-                        jobId, "0 * * * * *", "h", null, "SINGLE_INSTANCE", "UTC", true, "SKIP", true, null, null))
+                        jobId,
+                        "0 * * * * *",
+                        "h",
+                        null,
+                        "SINGLE_INSTANCE",
+                        "UTC",
+                        true,
+                        "SKIP",
+                        true,
+                        null,
+                        null,
+                        null,
+                        null))
                 .compose(v -> cronRepository.updateScheduleFireTimes(jobId, later, next))
                 .compose(v -> cronRepository.updateScheduleFireTimes(jobId, earlier, next))
                 .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(schedule -> ctx.verify(() -> {
-                    assertEquals(later, schedule.orElseThrow().schedule().lastFiredAt());
+                    assertEquals(later, schedule.orElseThrow().lastFiredAt());
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -956,6 +970,8 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
+                null,
+                null,
                 null);
 
         cronRepository
@@ -1004,14 +1020,15 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                nextFireAt);
+                nextFireAt,
+                null,
+                null);
 
         cronRepository
                 .saveSchedule(schedule)
                 .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(found -> ctx.verify(() -> {
-                    assertEquals(
-                            nextFireAt, found.orElseThrow().schedule().nextFireAt(), "next_fire_at should be stored");
+                    assertEquals(nextFireAt, found.orElseThrow().nextFireAt(), "next_fire_at should be stored");
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -1034,7 +1051,9 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                first);
+                first,
+                null,
+                null);
         CronJobSchedule refreshed = new CronJobSchedule(
                 jobId,
                 base.cronExpression(),
@@ -1046,7 +1065,9 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                second);
+                second,
+                null,
+                null);
         CronJobSchedule withoutInstant = new CronJobSchedule(
                 jobId,
                 base.cronExpression(),
@@ -1058,6 +1079,8 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
+                null,
+                null,
                 null);
 
         cronRepository
@@ -1065,12 +1088,11 @@ public class PgJobRepositoryIT {
                 .compose(v -> cronRepository.saveSchedule(refreshed))
                 .compose(v -> cronRepository.findSchedule(jobId))
                 .compose(found -> {
-                    ctx.verify(() ->
-                            assertEquals(second, found.orElseThrow().schedule().nextFireAt(), "new instant replaces"));
+                    ctx.verify(() -> assertEquals(second, found.orElseThrow().nextFireAt(), "new instant replaces"));
                     return cronRepository.saveSchedule(withoutInstant).compose(v -> cronRepository.findSchedule(jobId));
                 })
                 .onSuccess(found -> ctx.verify(() -> {
-                    assertEquals(second, found.orElseThrow().schedule().nextFireAt(), "null keeps the stored instant");
+                    assertEquals(second, found.orElseThrow().nextFireAt(), "null keeps the stored instant");
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -1120,6 +1142,8 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
         cronRepository
@@ -1153,6 +1177,8 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
         cronRepository
@@ -1160,7 +1186,7 @@ public class PgJobRepositoryIT {
                 .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(opt -> ctx.verify(() -> {
                     assertTrue(opt.isPresent(), "schedule must be found");
-                    CronJobSchedule found = opt.get().schedule();
+                    CronJobSchedule found = opt.get();
                     assertNull(found.handler(), "handler must be null for service: targets");
                     assertEquals("service:maintenance.cleanup.users", found.target());
                     ctx.completeNow();

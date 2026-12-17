@@ -612,7 +612,9 @@ public class CronJobRegistrar {
                 def.overlapPolicy().name(),
                 def.tracked(),
                 null,
-                nextFire);
+                nextFire,
+                null,
+                null);
         repository
                 .saveSchedule(schedule)
                 .onFailure(err -> log.warn("Failed to persist schedule for '{}': {}", def.id(), err.getMessage()));

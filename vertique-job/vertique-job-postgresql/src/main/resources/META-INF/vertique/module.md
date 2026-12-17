@@ -180,8 +180,11 @@ sees a duplicate binding. The schema is unchanged.
 
 For managed jobs the repository locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
 Each operation has a 2 s deadline. A managed job is paused when its persisted `enabled` flag is false.
-Routine definition saves preserve that flag and the managed revision and resume boundary. Only a pause or
-a resume advances the revision.
+Both `findSchedule` methods return a `CronJobSchedule` containing the stored revision and resume time.
+A missing revision means the row is unmanaged. Registration and provisioning ignore both input fields.
+A definition refresh preserves a managed row's enabled flag, revision and resume time. Only a pause or
+resume that changes the flag advances the revision. The result includes the full schedule from the locked
+read or update, so callers need no follow-up read.
 
 **Manual admission** needs no other module or table. One transaction locks the job's schedule row, refuses
 the run while the job is paused, inserts the execution without a nominal tick and reads the admission time

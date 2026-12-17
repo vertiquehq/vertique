@@ -18,14 +18,12 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
-import dev.vertique.job.CronRepository;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
-import dev.vertique.job.control.CronControlState;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -61,7 +59,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Integration tests for {@link PgCronRepository} against PostgreSQL: promotion of schedule rows, revision-checked
- * changes, the resume boundary, the combined definition and control read, definition saves against managed rows, nominal and manual admission under the schedule
+ * changes and the schedules they return, the resume boundary, schedule reads with their control fields, ownership of those fields against supplied values, nominal and manual admission under the schedule
  * row lock and lock timeouts. Races are made deterministic by holding the row lock on a
  * second connection.
  */
@@ -74,6 +72,7 @@ public class PgCronRepositoryIT {
 
     private static final String JOB = "a/b";
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    private static final Instant FABRICATED_BOUNDARY = Instant.parse("2099-01-01T00:00:00Z");
 
     static Pool pool;
     static Context context;
@@ -139,7 +138,7 @@ public class PgCronRepositoryIT {
     @Test
     @DisplayName("a new schedule is provisioned active at revision 0 with no resume boundary")
     void provisionedState() throws Exception {
-        assertEquals(new CronControlState(false, 0, null), find());
+        assertControl(true, 0L, null, find());
         assertTrue(scheduleRow(JOB).getBoolean("enabled"));
     }
 
@@ -150,7 +149,7 @@ public class PgCronRepositoryIT {
 
         provision("legacy");
 
-        assertEquals(new CronControlState(true, 0, null), call(() -> store.findControl("legacy", TIMEOUT)));
+        assertControl(false, 0L, null, find("legacy"));
         assertFalse(scheduleRow("legacy").getBoolean("enabled"));
     }
 
@@ -174,7 +173,7 @@ public class PgCronRepositoryIT {
 
         provision(JOB);
 
-        assertEquals(new CronControlState(true, 1, null), find());
+        assertControl(false, 1L, null, find());
     }
 
     @Test
@@ -182,7 +181,7 @@ public class PgCronRepositoryIT {
     void provisioningPreservesResumeBoundary() throws Exception {
         change(0, true);
         change(1, false);
-        CronControlState resumed = find();
+        CronJobSchedule resumed = find();
 
         provision(JOB);
 
@@ -219,13 +218,12 @@ public class PgCronRepositoryIT {
         held.commit();
 
         await(promotion);
-        assertEquals(new CronControlState(true, 1, null), call(() -> store.findControl("legacy", TIMEOUT)));
+        assertControl(false, 1L, null, find("legacy"));
     }
 
     @Test
     @DisplayName("a job without a schedule row fails closed")
     void missingRow() {
-        assertThrows(ExecutionException.class, () -> call(() -> store.findControl("unknown", TIMEOUT)));
         assertThrows(ExecutionException.class, () -> call(() -> store.change("unknown", 0, true, TIMEOUT)));
         assertThrows(
                 ExecutionException.class,
@@ -237,7 +235,6 @@ public class PgCronRepositoryIT {
     void unmanagedRow() throws Exception {
         call(() -> store.saveSchedule(definition("unmanaged", "0 0 1 * * *", true, null)));
 
-        assertThrows(ExecutionException.class, () -> call(() -> store.findControl("unmanaged", TIMEOUT)));
         assertThrows(ExecutionException.class, () -> call(() -> store.change("unmanaged", 0, true, TIMEOUT)));
         assertThrows(
                 ExecutionException.class,
@@ -250,83 +247,98 @@ public class PgCronRepositoryIT {
         assertEquals(0, executionCount());
     }
 
-    // --- Combined definition and control read ---
+    // --- Schedule reads ---
 
     @Test
-    @DisplayName("a managed schedule is read with its definition, fire times and control state")
-    void combinedReadManaged() throws Exception {
+    @DisplayName("a managed schedule is read with its definition, fire times and control fields")
+    void readManaged() throws Exception {
         Instant fired = tick();
         Instant next = fired.plusSeconds(60);
         call(() -> store.updateScheduleFireTimes(JOB, fired, next));
 
-        CronRepository.Schedule expected = new CronRepository.Schedule(
-                new CronJobSchedule(
-                        JOB,
-                        "0 0 1 * * *",
-                        null,
-                        "service:test.op",
-                        "SINGLE_INSTANCE",
-                        "UTC",
-                        true,
-                        "SKIP",
-                        true,
-                        fired,
-                        next),
-                Optional.of(new CronControlState(false, 0, null)));
+        CronJobSchedule expected = new CronJobSchedule(
+                JOB,
+                "0 0 1 * * *",
+                null,
+                "service:test.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                true,
+                "SKIP",
+                true,
+                fired,
+                next,
+                0L,
+                null);
 
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB)));
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB, TIMEOUT)));
     }
 
     @Test
-    @DisplayName("the combined read reports a pause together with the disabled definition")
-    void combinedReadPaused() throws Exception {
+    @DisplayName("a paused schedule is read as disabled at its advanced revision")
+    void readPaused() throws Exception {
         change(0, true);
 
-        CronRepository.Schedule read = call(() -> store.findSchedule(JOB)).orElseThrow();
+        CronJobSchedule read = call(() -> store.findSchedule(JOB)).orElseThrow();
 
-        assertFalse(read.schedule().enabled());
-        assertEquals(Optional.of(new CronControlState(true, 1, null)), read.control());
+        assertTrue(read.managed());
+        assertControl(false, 1L, null, read);
         assertEquals(Optional.of(read), call(() -> store.findSchedule(JOB, TIMEOUT)));
     }
 
     @Test
-    @DisplayName("the combined read carries the resume boundary of a resumed schedule")
-    void combinedReadResumed() throws Exception {
+    @DisplayName("a resumed schedule is read as enabled with its stored resume boundary")
+    void readResumed() throws Exception {
         change(0, true);
-        ChangeOutcome.Applied resumed = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
+        change(1, false);
+        Instant stored = scheduleRow(JOB).getOffsetDateTime("resumed_at").toInstant();
 
-        CronRepository.Schedule read = call(() -> store.findSchedule(JOB)).orElseThrow();
+        CronJobSchedule read = call(() -> store.findSchedule(JOB)).orElseThrow();
 
-        assertTrue(read.schedule().enabled());
-        assertNotNull(resumed.state().resumedAt());
-        assertEquals(Optional.of(resumed.state()), read.control());
+        assertControl(true, 2L, stored, read);
         assertEquals(Optional.of(read), call(() -> store.findSchedule(JOB, TIMEOUT)));
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    @DisplayName("an unmanaged schedule is read without control state, whatever its enabled flag")
-    void combinedReadUnmanaged(boolean enabled) throws Exception {
+    @DisplayName("an unmanaged schedule is read with null control fields, whatever its enabled flag")
+    void readUnmanaged(boolean enabled) throws Exception {
         call(() -> store.saveSchedule(definition("unmanaged", "0 0 1 * * *", enabled, null)));
 
-        CronRepository.Schedule expected =
-                new CronRepository.Schedule(definition("unmanaged", "0 0 1 * * *", enabled, null), Optional.empty());
+        CronJobSchedule expected = definition("unmanaged", "0 0 1 * * *", enabled, null);
 
+        assertFalse(expected.managed());
         assertEquals(Optional.of(expected), call(() -> store.findSchedule("unmanaged")));
         assertEquals(Optional.of(expected), call(() -> store.findSchedule("unmanaged", TIMEOUT)));
     }
 
     @Test
-    @DisplayName("a job without a schedule row reads as empty, unlike its control state")
-    void combinedReadMissing() throws Exception {
+    @DisplayName("revision zero is managed, while the same definition without a revision is not")
+    void revisionZeroIsManaged() throws Exception {
+        call(() -> store.saveSchedule(definition("unmanaged", "0 0 1 * * *", true, null)));
+
+        CronJobSchedule unmanaged = find("unmanaged");
+        assertNull(unmanaged.revision());
+        assertFalse(unmanaged.managed());
+
+        provision("unmanaged");
+
+        CronJobSchedule promoted = find("unmanaged");
+        assertEquals(0L, promoted.revision());
+        assertTrue(promoted.managed());
+    }
+
+    @Test
+    @DisplayName("a job without a schedule row reads as empty")
+    void readMissing() throws Exception {
         assertTrue(call(() -> store.findSchedule("unknown")).isEmpty());
         assertTrue(call(() -> store.findSchedule("unknown", TIMEOUT)).isEmpty());
     }
 
     @Test
-    @DisplayName("a bounded combined read blocked past its timeout fails")
-    void combinedReadLockTimeout() throws Exception {
+    @DisplayName("a bounded schedule read blocked past its timeout fails")
+    void readLockTimeout() throws Exception {
         SqlConnection connection = await(pool.getConnection());
         Held held = new Held(connection, await(connection.begin()));
         try {
@@ -346,11 +358,11 @@ public class PgCronRepositoryIT {
     void pause() throws Exception {
         ChangeOutcome.Applied paused = assertInstanceOf(ChangeOutcome.Applied.class, change(0, true));
         assertTrue(paused.changed());
-        assertEquals(1, paused.state().revision());
+        assertEquals(1L, paused.schedule().revision());
 
         ChangeOutcome.Applied again = assertInstanceOf(ChangeOutcome.Applied.class, change(1, true));
         assertFalse(again.changed());
-        assertEquals(1, again.state().revision());
+        assertEquals(1L, again.schedule().revision());
     }
 
     @Test
@@ -386,8 +398,8 @@ public class PgCronRepositoryIT {
         held.commit();
 
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, await(resume));
-        assertFalse(applied.state().paused());
-        assertFalse(applied.state().resumedAt().isBefore(beforeRelease));
+        assertTrue(applied.schedule().enabled());
+        assertFalse(applied.schedule().resumedAt().isBefore(beforeRelease));
     }
 
     @Test
@@ -400,7 +412,110 @@ public class PgCronRepositoryIT {
 
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
 
-        assertEquals(future, applied.state().resumedAt());
+        assertEquals(future, applied.schedule().resumedAt());
+    }
+
+    // --- Schedules returned by a change ---
+
+    @Test
+    @DisplayName("a pause returns the full stored schedule, including definition and fire times")
+    void pauseReturnsStoredSchedule() throws Exception {
+        Instant fired = tick();
+        Instant next = fired.plusSeconds(60);
+        call(() -> store.updateScheduleFireTimes(JOB, fired, next));
+
+        ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(0, true));
+
+        CronJobSchedule expected = new CronJobSchedule(
+                JOB,
+                "0 0 1 * * *",
+                null,
+                "service:test.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                false,
+                "SKIP",
+                true,
+                fired,
+                next,
+                1L,
+                null);
+        assertTrue(applied.changed());
+        assertEquals(expected, applied.schedule());
+        assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB)));
+        assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB, TIMEOUT)));
+    }
+
+    @Test
+    @DisplayName("a resume returns the full stored schedule with the boundary it wrote")
+    void resumeReturnsStoredSchedule() throws Exception {
+        Instant fired = tick();
+        Instant next = fired.plusSeconds(60);
+        call(() -> store.updateScheduleFireTimes(JOB, fired, next));
+        change(0, true);
+
+        ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
+
+        Instant boundary = scheduleRow(JOB).getOffsetDateTime("resumed_at").toInstant();
+        CronJobSchedule expected = new CronJobSchedule(
+                JOB,
+                "0 0 1 * * *",
+                null,
+                "service:test.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                true,
+                "SKIP",
+                true,
+                fired,
+                next,
+                2L,
+                boundary);
+        assertTrue(applied.changed());
+        assertEquals(expected, applied.schedule());
+        assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB)));
+        assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB, TIMEOUT)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a change to the flag already stored returns the full schedule and writes nothing")
+    void noOpReturnsStoredSchedule(boolean paused) throws Exception {
+        Instant fired = tick();
+        call(() -> store.updateScheduleFireTimes(JOB, fired, fired.plusSeconds(60)));
+        change(0, true);
+        if (!paused) {
+            change(1, false);
+        }
+        CronJobSchedule before = find();
+        Object updatedAt = scheduleRow(JOB).getOffsetDateTime("updated_at");
+
+        ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(paused ? 1 : 2, paused));
+
+        assertFalse(applied.changed());
+        assertEquals(before, applied.schedule());
+        assertEquals(before, find());
+        assertEquals(updatedAt, scheduleRow(JOB).getOffsetDateTime("updated_at"));
+    }
+
+    @Test
+    @DisplayName("pause disables and keeps the resume boundary, and only a resume advances it")
+    void enabledAndResumeBoundary() throws Exception {
+        ChangeOutcome.Applied paused = assertInstanceOf(ChangeOutcome.Applied.class, change(0, true));
+        assertControl(false, 1L, null, paused.schedule());
+
+        ChangeOutcome.Applied resumed = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
+        Instant firstBoundary = resumed.schedule().resumedAt();
+        assertNotNull(firstBoundary);
+        assertControl(true, 2L, firstBoundary, resumed.schedule());
+
+        ChangeOutcome.Applied pausedAgain = assertInstanceOf(ChangeOutcome.Applied.class, change(2, true));
+        assertControl(false, 3L, firstBoundary, pausedAgain.schedule());
+
+        ChangeOutcome.Applied resumedAgain = assertInstanceOf(ChangeOutcome.Applied.class, change(3, false));
+        assertTrue(resumedAgain.schedule().enabled());
+        assertEquals(4L, resumedAgain.schedule().revision());
+        assertFalse(resumedAgain.schedule().resumedAt().isBefore(firstBoundary));
     }
 
     // --- Nominal admission ---
@@ -416,7 +531,7 @@ public class PgCronRepositoryIT {
                 call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)).isEmpty());
 
         assertEquals(1, executionCount());
-        assertEquals(0, find().revision());
+        assertEquals(0L, find().revision());
     }
 
     @Test
@@ -434,7 +549,7 @@ public class PgCronRepositoryIT {
     void resumeFloor() throws Exception {
         change(0, true);
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
-        Instant boundary = applied.state().resumedAt();
+        Instant boundary = applied.schedule().resumedAt();
 
         assertTrue(call(() -> store.admitManagedTick(nominal(JOB, boundary), TIMEOUT))
                 .isEmpty());
@@ -481,7 +596,7 @@ public class PgCronRepositoryIT {
                 .next();
         assertEquals(execution.id(), stored.getUUID("id"));
         assertNull(stored.getOffsetDateTime("scheduled_at"));
-        assertEquals(new CronControlState(false, 0, null), find());
+        assertControl(true, 0L, null, find());
         assertEquals(schedule.getOffsetDateTime("updated_at"), scheduleRow(JOB).getOffsetDateTime("updated_at"));
     }
 
@@ -492,7 +607,7 @@ public class PgCronRepositoryIT {
         assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
 
         assertEquals(2, executionCount());
-        assertEquals(new CronControlState(false, 0, null), find());
+        assertControl(true, 0L, null, find());
     }
 
     @Test
@@ -513,7 +628,7 @@ public class PgCronRepositoryIT {
         assertInstanceOf(ManualOutcome.Paused.class, admit(manual()));
 
         assertEquals(0, executionCount());
-        assertEquals(new CronControlState(true, 1, null), find());
+        assertControl(false, 1L, null, find());
     }
 
     @Test
@@ -583,7 +698,7 @@ public class PgCronRepositoryIT {
 
         call(() -> store.saveSchedule(definition(JOB)));
 
-        assertEquals(new CronControlState(true, 1, null), find());
+        assertControl(false, 1L, null, find());
     }
 
     @Test
@@ -591,7 +706,7 @@ public class PgCronRepositoryIT {
     void lateSaveKeepsActive() throws Exception {
         call(() -> store.saveSchedule(definition(JOB, "0 0 1 * * *", false, null)));
 
-        assertEquals(new CronControlState(false, 0, null), find());
+        assertControl(true, 0L, null, find());
     }
 
     @Test
@@ -599,7 +714,7 @@ public class PgCronRepositoryIT {
     void lateSaveKeepsResumeBoundary() throws Exception {
         change(0, true);
         change(1, false);
-        CronControlState resumed = find();
+        CronJobSchedule resumed = find();
 
         call(() -> store.saveSchedule(definition(JOB)));
 
@@ -648,8 +763,95 @@ public class PgCronRepositoryIT {
         held.commit();
 
         await(save);
-        assertEquals(new CronControlState(true, 1, null), find());
+        assertControl(false, 1L, null, find());
         assertEquals("0 30 4 * * *", scheduleRow(JOB).getString("cron_expression"));
+    }
+
+    // --- Supplied control fields ---
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a save that inserts a row ignores a supplied revision and resume boundary")
+    void saveInsertIgnoresSuppliedControl(boolean enabled) throws Exception {
+        call(() -> store.saveSchedule(withControl("fabricated", enabled, 42L, FABRICATED_BOUNDARY)));
+
+        assertControl(enabled, null, null, find("fabricated"));
+        Row row = scheduleRow("fabricated");
+        assertNull(row.getLong("revision"));
+        assertNull(row.getOffsetDateTime("resumed_at"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a save that updates an unmanaged row takes the enabled flag but no revision or resume boundary")
+    void saveUpdateOfUnmanagedIgnoresSuppliedControl(boolean enabled) throws Exception {
+        call(() -> store.saveSchedule(definition("unmanaged", "0 0 1 * * *", !enabled, null)));
+
+        call(() -> store.saveSchedule(withControl("unmanaged", enabled, 42L, FABRICATED_BOUNDARY)));
+
+        assertControl(enabled, null, null, find("unmanaged"));
+        Row row = scheduleRow("unmanaged");
+        assertNull(row.getLong("revision"));
+        assertNull(row.getOffsetDateTime("resumed_at"));
+    }
+
+    @Test
+    @DisplayName("a save that updates a paused row keeps its stored control fields over supplied ones")
+    void saveUpdateOfPausedIgnoresSuppliedControl() throws Exception {
+        change(0, true);
+        change(1, false);
+        change(2, true);
+        CronJobSchedule stored = find();
+
+        call(() -> store.saveSchedule(withControl(JOB, true, 42L, FABRICATED_BOUNDARY)));
+
+        assertEquals(stored, find());
+    }
+
+    @Test
+    @DisplayName("a save of a stale schedule read before a pause and resume does not roll either back")
+    void saveOfStaleReadKeepsControl() throws Exception {
+        CronJobSchedule stale = find();
+        change(0, true);
+        change(1, false);
+        CronJobSchedule stored = find();
+
+        call(() -> store.saveSchedule(stale));
+
+        assertEquals(stored, find());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("provisioning a new row starts it active at revision 0, whatever control fields are supplied")
+    void provisionInsertIgnoresSuppliedControl(boolean enabled) throws Exception {
+        call(() -> store.provision(List.of(withControl("fabricated", enabled, 42L, FABRICATED_BOUNDARY)), TIMEOUT));
+
+        assertControl(true, 0L, null, find("fabricated"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("promotion keeps the stored enabled flag and starts at revision 0, whatever is supplied")
+    void promotionIgnoresSuppliedControl(boolean storedEnabled) throws Exception {
+        call(() -> store.saveSchedule(definition("legacy", "0 0 1 * * *", storedEnabled, null)));
+
+        call(() -> store.provision(List.of(withControl("legacy", !storedEnabled, 42L, FABRICATED_BOUNDARY)), TIMEOUT));
+
+        assertControl(storedEnabled, 0L, null, find("legacy"));
+    }
+
+    @Test
+    @DisplayName("provisioning a managed row changes nothing, whatever control fields are supplied")
+    void provisionOfManagedIgnoresSuppliedControl() throws Exception {
+        change(0, true);
+        change(1, false);
+        change(2, true);
+        CronJobSchedule stored = find();
+
+        call(() -> store.provision(List.of(withControl(JOB, true, 42L, FABRICATED_BOUNDARY)), TIMEOUT));
+
+        assertEquals(stored, find());
     }
 
     // --- Deadlines ---
@@ -665,7 +867,7 @@ public class PgCronRepositoryIT {
             held.commit();
         }
 
-        assertEquals(new CronControlState(false, 0, null), find());
+        assertControl(true, 0L, null, find());
     }
 
     @Test
@@ -822,7 +1024,32 @@ public class PgCronRepositoryIT {
                 "SKIP",
                 true,
                 null,
-                nextFireAt);
+                nextFireAt,
+                null,
+                null);
+    }
+
+    private static CronJobSchedule withControl(String jobId, boolean enabled, Long revision, Instant resumedAt) {
+        return new CronJobSchedule(
+                jobId,
+                "0 0 1 * * *",
+                null,
+                "service:test.op",
+                "SINGLE_INSTANCE",
+                "UTC",
+                enabled,
+                "SKIP",
+                true,
+                null,
+                null,
+                revision,
+                resumedAt);
+    }
+
+    private static void assertControl(boolean enabled, Long revision, Instant resumedAt, CronJobSchedule schedule) {
+        assertEquals(enabled, schedule.enabled(), "enabled");
+        assertEquals(revision, schedule.revision(), "revision");
+        assertEquals(resumedAt, schedule.resumedAt(), "resumedAt");
     }
 
     private static Row scheduleRow(String jobId) throws Exception {
@@ -831,8 +1058,12 @@ public class PgCronRepositoryIT {
                 .map(rows -> rows.iterator().next()));
     }
 
-    private static CronControlState find() throws Exception {
-        return call(() -> store.findControl(JOB, TIMEOUT));
+    private static CronJobSchedule find() throws Exception {
+        return find(JOB);
+    }
+
+    private static CronJobSchedule find(String jobId) throws Exception {
+        return call(() -> store.findSchedule(jobId, TIMEOUT)).orElseThrow();
     }
 
     private static ChangeOutcome change(long expectedRevision, boolean paused) throws Exception {

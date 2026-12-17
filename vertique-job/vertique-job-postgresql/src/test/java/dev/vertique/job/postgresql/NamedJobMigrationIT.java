@@ -653,14 +653,14 @@ class NamedJobMigrationIT {
         // saveSchedule, findSchedule, updateScheduleFireTimes
         await(cronRepository.saveSchedule(schedule(cronJobId)));
         CronJobSchedule savedSchedule =
-                await(cronRepository.findSchedule(cronJobId)).orElseThrow().schedule();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow();
         assertEquals("0 0 8 * * *", savedSchedule.cronExpression());
         assertNull(savedSchedule.lastFiredAt());
         Instant lastFired = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant nextFire = lastFired.plusSeconds(3600);
         await(cronRepository.updateScheduleFireTimes(cronJobId, lastFired, nextFire));
         CronJobSchedule firedSchedule =
-                await(cronRepository.findSchedule(cronJobId)).orElseThrow().schedule();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow();
         assertEquals(lastFired, firedSchedule.lastFiredAt());
         assertEquals(nextFire, firedSchedule.nextFireAt());
 
@@ -911,6 +911,8 @@ class NamedJobMigrationIT {
                 true,
                 "SKIP",
                 true,
+                null,
+                null,
                 null,
                 null);
     }
