@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -135,6 +136,9 @@ public class CronScheduler {
     /** Delay between checks of whether the work of an earlier run of a missed fire's job has ended on this node. */
     private static final long RECOVERY_UNSETTLED_POLL_MS = 100L;
 
+    /** How long the election of a tick of a job outside administration may go unanswered. */
+    private static final long ELECTION_DEADLINE_MS = 2_000L;
+
     private final Vertx vertx;
     private final int maxConcurrentJobs;
 
@@ -225,6 +229,12 @@ public class CronScheduler {
      * once it has moved on: their definitions are stale and {@link #stop()} has already reset their guards.
      */
     private final AtomicLong generation = new AtomicLong();
+
+    /**
+     * The context of the current lifecycle, captured by {@link #start()}. Ordinary election and recovery answers can
+     * arrive on any context and are handled on this one.
+     */
+    private Context owner;
 
     /** Administration of selected jobs; {@code null} unless enabled before {@link #start()}. */
     private ManagedCronControl management;
@@ -572,6 +582,7 @@ public class CronScheduler {
         }
         running = true;
         long started = generation.incrementAndGet();
+        owner = vertx.getOrCreateContext();
         if (management == null) {
             startup = Future.succeededFuture();
             armAndRecover();
@@ -611,7 +622,7 @@ public class CronScheduler {
     private void armAndRecover() {
         long lifecycle = generation.get();
         // Register before testing readiness so a racing first confirmation cannot be missed.
-        var catchUpStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        var catchUpStarted = new AtomicBoolean();
         Runnable catchUp = () -> {
             if (canAdmit() && catchUpStarted.compareAndSet(false, true)) {
                 recoverMissed(lifecycle);
@@ -619,12 +630,12 @@ public class CronScheduler {
         };
         if (ownershipRecovery != null && ownershipRecovery.coordinatorEnabled()) {
             // Heartbeats arrive on the coordinator's context; scheduler state is only touched on this one.
-            Context owner = vertx.getOrCreateContext();
+            Context context = owner;
             heartbeatRegistration = ownershipRecovery
                     .heartbeats()
-                    .apply(() -> owner.runOnContext(ignored -> {
+                    .apply(() -> context.runOnContext(ignored -> {
                         if (isCurrent(lifecycle)) {
-                            dispatcher.reconcileOwnership(owner, () -> isCurrent(lifecycle));
+                            dispatcher.reconcileOwnership(context, () -> isCurrent(lifecycle));
                             catchUp.run();
                         }
                     }));
@@ -658,9 +669,30 @@ public class CronScheduler {
     }
 
     private Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
-        return management != null && management.isSelected(job.id())
-                ? management.recoverAfter(job)
-                : misfireRecovery.lastFiredAt(job);
+        if (management != null && management.isSelected(job.id())) {
+            return management.recoverAfter(job);
+        }
+        // Handed over before recovery looks at the answer, so its lifecycle check and its fires run on the owner.
+        Context context = owner;
+        Promise<Optional<Instant>> handled = Promise.promise();
+        misfireRecovery.lastFiredAt(job).onComplete(ar -> onContext(context, () -> settle(handled, ar)));
+        return handled.future();
+    }
+
+    private static void onContext(Context context, Runnable action) {
+        if (Vertx.currentContext() == context) {
+            action.run();
+        } else {
+            context.runOnContext(ignored -> action.run());
+        }
+    }
+
+    private static <T> void settle(Promise<T> promise, AsyncResult<T> result) {
+        if (result.succeeded()) {
+            promise.complete(result.result());
+        } else {
+            promise.fail(result.cause());
+        }
     }
 
     /**
@@ -1082,7 +1114,8 @@ public class CronScheduler {
      *
      * <p>Local membership is checked before the guard is taken and again after resolution, before the store is called.
      * A failed check and a {@link CronRepository.TickOutcome#NOT_READY} answer write nothing: they skip a live tick
-     * and defer a missed fire. A failed admission call is never deferred, because it may have committed.
+     * and defer a missed fire. A failed admission call is never deferred, because it may have committed. For a job
+     * outside administration that includes an election left unanswered; see {@link #electWithinDeadline}.
      *
      * <p>A guard that is already held skips the fire here; a missed fire of misfire recovery waits for it before
      * calling in (see {@link #fireMissed}). For a selected job the admission deadline starts at the session gate,
@@ -1163,7 +1196,7 @@ public class CronScheduler {
             } else if (admission != null) {
                 insert = management.admitTick(admission, admissionStartedNanos, execution);
             } else {
-                insert = cronRepository.electTick(execution);
+                insert = electWithinDeadline(execution);
             }
             java.util.Objects.requireNonNull(insert, "CronRepository.electTick must not return a null Future");
         } catch (Exception e) {
@@ -1199,24 +1232,32 @@ public class CronScheduler {
                     if (elected) {
                         log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
                         undispatchedWinners.put(execution.id(), execution);
-                        concurrency.acquireSlotAndRun(job.id(), () -> {
-                            undispatchedWinners.remove(execution.id());
-                            try {
-                                dispatcher.dispatch(job, scheduledAt, execution, effectiveAddress, completedJob -> {
-                                    // SINGLE_INSTANCE requires SKIP, so markCompleted always
-                                    // releases the in-flight guard (QUEUE_ONE never arms).
-                                    // Complete only after that release so FIRE_ALL can admit
-                                    // the next catch-up fire.
-                                    markCompleted(completedJob);
-                                    done.tryComplete();
-                                });
-                            } catch (RuntimeException e) {
-                                // runContained also releases the guards on a sync throw; fail the
-                                // admission future so FIRE_ALL sequencing cannot hang.
-                                done.tryFail(e);
-                                throw e;
-                            }
-                        });
+                        Context context = owner;
+                        concurrency.acquireSlotAndRun(
+                                job.id(),
+                                () -> onContext(context, () -> {
+                                    if (!isCurrent(lifecycle) || undispatchedWinners.remove(execution.id()) == null) {
+                                        // stop() revoked this win and reset the guards.
+                                        done.tryComplete();
+                                        return;
+                                    }
+                                    try {
+                                        dispatcher.dispatch(
+                                                job, scheduledAt, execution, effectiveAddress, completedJob -> {
+                                                    // SINGLE_INSTANCE requires SKIP, so markCompleted always
+                                                    // releases the in-flight guard (QUEUE_ONE never arms).
+                                                    // Complete only after that release so FIRE_ALL can admit
+                                                    // the next catch-up fire.
+                                                    markCompleted(completedJob);
+                                                    done.tryComplete();
+                                                });
+                                    } catch (RuntimeException e) {
+                                        // A slot handed over from another context can outlive runContained's stack.
+                                        // Release here once in either case, then let FIRE_ALL advance.
+                                        concurrency.dispatchFailed(job.id(), e);
+                                        done.tryFail(e);
+                                    }
+                                }));
                     } else if (outcome == CronRepository.TickOutcome.BUSY
                             || outcome == CronRepository.TickOutcome.NOT_READY) {
                         concurrency.removeInFlight(job.id());
@@ -1244,12 +1285,65 @@ public class CronScheduler {
                     // failure, so the message alone names the statement but not the constraint or
                     // SQL state that actually rejected it — which is the only thing that tells an
                     // operator whether the leader election is failing on data or on the schema.
-                    if (admission == null) {
+                    if (err instanceof ElectionUnansweredException) {
+                        logNotDispatched(execution, "unconfirmed-timeout");
+                    } else if (admission == null) {
                         log.warn("SINGLE_INSTANCE insert failed for '{}'", forLog(job.id()), err);
                     }
                     done.tryFail(err);
                 });
         return done.future();
+    }
+
+    /**
+     * Elects a tick of a job outside administration, waiting at most {@link #ELECTION_DEADLINE_MS} for the answer. The
+     * answer and the deadline compete once, when the answer arrives. The outcome is delivered on the lifecycle's
+     * context, inline when the answer is already there. It may belong to a lifecycle that has ended by then.
+     *
+     * <p>If the deadline wins, the future fails with {@link ElectionUnansweredException} and the answer is not passed
+     * on. A late win or a late failure is revoked here, because the revoke made on expiry may have preceded its commit.
+     *
+     * @param execution the candidate execution
+     * @return the election's outcome
+     */
+    private Future<CronRepository.TickOutcome> electWithinDeadline(JobExecution execution) {
+        Context context = owner;
+        long startedNanos = nanoTime.getAsLong();
+        Future<CronRepository.TickOutcome> answer = java.util.Objects.requireNonNull(
+                cronRepository.electTick(execution), "CronRepository.electTick must not return a null Future");
+        Promise<CronRepository.TickOutcome> outcome = Promise.promise();
+        AtomicBoolean decided = new AtomicBoolean();
+        Runnable expire = () -> onContext(context, () -> outcome.fail(new ElectionUnansweredException()));
+        // Raw timer: deadline bound to this one election, cancelled when its answer arrives.
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - startedNanos);
+        long timerId = vertx.setTimer(Math.max(1L, ELECTION_DEADLINE_MS - elapsedMs), id -> {
+            if (decided.compareAndSet(false, true)) {
+                expire.run();
+            }
+        });
+        answer.onComplete(ar -> {
+            long arrived = nanoTime.getAsLong();
+            if (decided.compareAndSet(false, true)) {
+                vertx.cancelTimer(timerId);
+                // The deadline timer may be overdue without having run yet, so the clock decides.
+                if (arrived - startedNanos < TimeUnit.MILLISECONDS.toNanos(ELECTION_DEADLINE_MS)) {
+                    onContext(context, () -> settle(outcome, ar));
+                    return;
+                }
+                expire.run();
+            }
+            if (ar.failed() || ar.result() == CronRepository.TickOutcome.ELECTED) {
+                onContext(context, () -> SingleInstanceGuard.revoke(cronRepository, execution.jobId(), execution.id()));
+            }
+        });
+        return outcome.future();
+    }
+
+    /** An election that was not answered in time. It may or may not have committed. */
+    private static final class ElectionUnansweredException extends RuntimeException {
+        private ElectionUnansweredException() {
+            super("Cron election was not answered in time", null, false, false);
+        }
     }
 
     /** Reports a nominal admission that will not be dispatched by this lifecycle. Log only: no guard is touched. */

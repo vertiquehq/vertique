@@ -608,8 +608,11 @@ owner's token is the execution id and its worker is `execution.lockedBy()`, whic
   After a confirmed heartbeat, compare unfinished invocations with `ownedExecutions(nodeId)`. Only
   reconcile tokens outstanding before lookup. A confirmed loss requests cooperative cancellation.
   Never change the execution to CANCELLED because of a lost token.
-- `electTick` and these three operations take no timeout. The implementation bounds them, and they must
-  be called on a Vert.x context.
+- Call `electTick`, `activate`, `release` and `revoke` on a Vert.x context. The scheduler accepts
+  answers from another context. It waits two seconds for an ordinary election, activation or each
+  release attempt. Store calls can outlive this wait. Return a release future that settles with the
+  actual request so the scheduler can limit outstanding calls to three per token. Revocation of an
+  unused reservation is best effort. The reservation also expires in the database.
 
 A worker displaced during a pause or partition can still run concurrently with its successor. It is not exactly-once delivery and does not
 cancel or fence work that a handler leaves running after it replied.

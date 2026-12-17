@@ -39,8 +39,10 @@ import java.util.UUID;
  * all deliveries and policy attempts.
  *
  * <p>Ownership operations, {@link #electTick} and the managed operations below must be called on a Vert.x context.
- * {@link #electTick}, {@link #activate}, {@link #release} and {@link #revoke} are bounded by the implementation. A
- * failed future from any of them carries no information about whether the change committed.
+ * Answers can arrive on another context. The scheduler waits up to two seconds for an ordinary election,
+ * activation or release attempt. A store operation can outlive that wait. Keep each release future pending
+ * until its store request settles so the scheduler can count unanswered attempts. Revocation is best effort.
+ * A failed future carries no information about whether the change committed.
  *
  * <p>The managed control operations ({@link #provision}, {@link #change}, {@link #admitManagedTick} and
  * {@link #admitManual}) read or write the job's control state, which lives on its schedule row. Each write serializes

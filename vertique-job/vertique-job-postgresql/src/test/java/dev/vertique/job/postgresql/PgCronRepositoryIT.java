@@ -47,6 +47,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -104,6 +105,27 @@ public class PgCronRepositoryIT {
 
     @Test
     void saturatedPoolRefusesBeforeManagedDeadlineAndLateConnectionCannotElect(Vertx vertx) throws Exception {
+        assertLateConnectionCannotElect(
+                vertx,
+                (isolated, candidate) -> isolated.admitManagedTick(candidate, Duration.ofSeconds(2)),
+                (isolated, candidate) -> isolated.admitManagedTick(candidate, TIMEOUT));
+    }
+
+    @Test
+    @DisplayName("an ordinary election behind a saturated pool is refused, and its late connection cannot elect")
+    void saturatedPoolRefusesBeforeOrdinaryDeadlineAndLateConnectionCannotElect(Vertx vertx) throws Exception {
+        assertLateConnectionCannotElect(vertx, PgCronRepository::electTick, PgCronRepository::electTick);
+    }
+
+    /**
+     * Holds the pool's only connection until {@code refused} has answered, and returns it at once, while part of the
+     * two-second budget is still left. {@code elected} then admits the same candidate on the free pool.
+     */
+    private static void assertLateConnectionCannotElect(
+            Vertx vertx,
+            BiFunction<PgCronRepository, JobExecution, Future<TickOutcome>> refused,
+            BiFunction<PgCronRepository, JobExecution, Future<TickOutcome>> elected)
+            throws Exception {
         Pool one = openPool(vertx, new PoolOptions().setMaxSize(1));
         try {
             PgCronRepository isolated = new PgCronRepository(
@@ -111,7 +133,7 @@ public class PgCronRepositoryIT {
             JobExecution candidate = nominal(JOB, tick());
             SqlConnection held = await(one.getConnection());
             try {
-                Future<TickOutcome> attempt = start(() -> isolated.admitManagedTick(candidate, Duration.ofSeconds(2)));
+                Future<TickOutcome> attempt = start(() -> refused.apply(isolated, candidate));
                 assertEquals(
                         TickOutcome.NOT_READY,
                         attempt.toCompletionStage().toCompletableFuture().get(3, TimeUnit.SECONDS));
@@ -121,10 +143,19 @@ public class PgCronRepositoryIT {
             // The one connection serializes this query behind the expired attempt.
             await(one.query("SELECT 1").execute());
             assertEquals(0, executionCount());
-            assertEquals(TickOutcome.ELECTED, call(() -> isolated.admitManagedTick(candidate, TIMEOUT)));
+            assertEquals(0, ownerCount());
+            assertEquals(TickOutcome.ELECTED, call(() -> elected.apply(isolated, candidate)));
+            assertEquals(1, executionCount());
+            assertEquals(1, ownerCount());
         } finally {
             await(one.close());
         }
+    }
+
+    private static long ownerCount() throws Exception {
+        return await(pool.query("SELECT COUNT(*) FROM job_cron_owners")
+                .execute()
+                .map(rows -> rows.iterator().next().getLong(0)));
     }
 
     @Test

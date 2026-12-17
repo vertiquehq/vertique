@@ -4,8 +4,12 @@
 package dev.vertique.job.cron;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.job.CronRepository;
@@ -17,6 +21,7 @@ import io.vertx.core.Vertx;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,9 +30,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * Proofs on real deployments that a failed ownership release keeps being retried after the service verticle it
- * started on is undeployed. Every release fails until the undeploy has completed, so a retry timer owned by the
- * service cannot succeed early.
+ * Proofs on real deployments that ownership cleanup outlives the service verticle it started on: a failed or
+ * unanswered release keeps being retried after the undeploy, and an unanswered activation is still ended. No retry
+ * succeeds until the undeploy has completed, so a timer owned by the service cannot succeed early.
  */
 @DisplayName("SingleInstanceGuard across a service redeploy")
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -81,6 +86,59 @@ class SingleInstanceGuardRedeployTest {
     void unconfirmedActivationFromService() throws Exception {
         when(repository.activate(JOB, id)).thenReturn(Future.failedFuture("commit reply lost"));
         assertRetrySurvivesUndeploy();
+    }
+
+    @Test
+    @DisplayName("a release the store never answers on the service's context is retried after the undeploy")
+    void unansweredReleaseFromService() throws Exception {
+        when(repository.activate(JOB, id)).thenReturn(Future.succeededFuture(true));
+        Deployed scheduler = deploy();
+        Deployed service = deploy();
+        SingleInstanceGuard guard =
+                await(on(scheduler.context(), () -> new SingleInstanceGuard(vertx, repository, JOB, id, true)));
+
+        // Returns after the invoking task has finished, so any deadline it arms is armed before the undeploy begins.
+        await(on(service.context(), () -> guard.invoke(() -> Future.succeededFuture("done"))));
+        assertEquals(
+                service.id(), await(firstReleaseOn.future()), "the first attempt is issued where the invocation ended");
+
+        await(vertx.undeploy(service.id()));
+        serviceUndeployed.set(true);
+
+        await(guard.settled());
+        assertTrue(guard.settled().succeeded());
+        assertEquals(scheduler.id(), confirmedOn.get(), "the deadline and the retry run on the scheduler's context");
+        assertFalse(firstRelease.future().isComplete(), "the first attempt was never answered");
+    }
+
+    @Test
+    @DisplayName("an activation the store never answers is ended and released after the service is undeployed")
+    void unansweredActivationFromService() throws Exception {
+        Promise<Boolean> activation = Promise.promise();
+        when(repository.activate(JOB, id)).thenReturn(activation.future());
+        // Not when(...): stubbing that way would run the default answer on this thread, which has no context.
+        doReturn(Future.succeededFuture()).when(repository).release(JOB, id);
+        AtomicInteger entries = new AtomicInteger();
+        Deployed scheduler = deploy();
+        Deployed service = deploy();
+        SingleInstanceGuard guard =
+                await(on(scheduler.context(), () -> new SingleInstanceGuard(vertx, repository, JOB, id, true)));
+
+        await(on(
+                service.context(),
+                () -> guard.invoke(() -> {
+                    entries.incrementAndGet();
+                    return Future.succeededFuture("done");
+                })));
+        await(vertx.undeploy(service.id()));
+
+        await(guard.settled());
+        assertTrue(guard.settled().succeeded());
+        assertEquals(0, entries.get());
+        verify(repository, times(1)).release(JOB, id);
+
+        await(on(scheduler.context(), () -> activation.tryComplete(true)));
+        assertEquals(0, entries.get(), "a late grant does not enter");
     }
 
     private void assertRetrySurvivesUndeploy() throws Exception {

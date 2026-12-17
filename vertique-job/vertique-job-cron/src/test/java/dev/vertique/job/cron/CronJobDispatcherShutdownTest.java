@@ -47,11 +47,13 @@ import io.vertx.junit5.VertxExtension;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -61,7 +63,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Proofs for the bounded wait of {@link CronJobDispatcher#shutdown()} on single-instance ownership. Store answers are
- * promises the test settles and the deadline timer is captured, so nothing waits on a clock.
+ * promises the test settles. Every timer is captured under its own id, and the deadline of a stop is the one armed
+ * while {@link CronJobDispatcher#shutdown()} runs, which tells it apart from store deadlines of the same delay.
  */
 @DisplayName("CronJobDispatcher shutdown")
 class CronJobDispatcherShutdownTest {
@@ -69,11 +72,13 @@ class CronJobDispatcherShutdownTest {
     private static final String JOB = "owned-job";
     private static final String ADDRESS = "owned.address";
     private static final long EXECUTION_TIMEOUT_MS = 60_000L;
-    private static final long DEADLINE_TIMER = 99L;
 
     private final UUID id = UUID.randomUUID();
-    private final List<Handler<Long>> timeouts = new ArrayList<>();
-    private final List<Handler<Long>> deadlines = new ArrayList<>();
+    private final AtomicLong timerIds = new AtomicLong();
+    private final List<Handler<Long>> timeouts = Collections.synchronizedList(new ArrayList<>());
+    private final List<Handler<Long>> deadlines = Collections.synchronizedList(new ArrayList<>());
+    private final List<Long> deadlineIds = Collections.synchronizedList(new ArrayList<>());
+    private volatile boolean stopping;
     private final Promise<Void> release = Promise.promise();
 
     private final AtomicInteger completions = new AtomicInteger();
@@ -99,13 +104,17 @@ class CronJobDispatcherShutdownTest {
         when(producer.write(any())).thenReturn(Future.succeededFuture());
         when(vertx.setTimer(anyLong(), any())).thenAnswer(call -> {
             long delay = call.<Long>getArgument(0);
-            if (delay == EXECUTION_TIMEOUT_MS) {
+            long timerId = timerIds.incrementAndGet();
+            if (stopping) {
+                assertTrue(delay > 0 && delay <= CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS);
+                deadlines.add(call.getArgument(1));
+                deadlineIds.add(timerId);
+            } else if (delay == EXECUTION_TIMEOUT_MS) {
                 timeouts.add(call.getArgument(1));
-                return 1L;
+            } else {
+                assertEquals(SingleInstanceGuard.STORE_DEADLINE_MS, delay);
             }
-            assertTrue(delay > 0 && delay <= CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS);
-            deadlines.add(call.getArgument(1));
-            return DEADLINE_TIMER;
+            return timerId;
         });
 
         cronRepository = mock(CronRepository.class);
@@ -128,6 +137,20 @@ class CronJobDispatcherShutdownTest {
                 0L,
                 "test-node",
                 DispatchEnvelopeBuilder.forTesting());
+    }
+
+    private Future<Void> stop() {
+        stopping = true;
+        try {
+            return dispatcher.shutdown();
+        } finally {
+            stopping = false;
+        }
+    }
+
+    private void verifyDeadlineCancelled() {
+        assertEquals(1, deadlineIds.size());
+        verify(vertx).cancelTimer(deadlineIds.get(0));
     }
 
     private void dispatch(CronTargetReference target) {
@@ -222,7 +245,7 @@ class CronJobDispatcherShutdownTest {
     @Test
     @DisplayName("with nothing dispatched it completes at once and arms no timer")
     void idle() {
-        assertTrue(dispatcher.shutdown().succeeded());
+        assertTrue(stop().succeeded());
         assertTrue(deadlines.isEmpty());
     }
 
@@ -234,7 +257,7 @@ class CronJobDispatcherShutdownTest {
         reply();
         release.complete();
 
-        assertTrue(dispatcher.shutdown().succeeded());
+        assertTrue(stop().succeeded());
         assertTrue(deadlines.isEmpty());
     }
 
@@ -243,7 +266,7 @@ class CronJobDispatcherShutdownTest {
     void heldReply() {
         dispatchToEventBus();
 
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         assertFalse(stopped.isComplete());
         verify(replyConsumer, never()).unregister();
         verify(cronRepository, never()).release(JOB, id);
@@ -254,7 +277,7 @@ class CronJobDispatcherShutdownTest {
 
         release.complete();
         assertTrue(stopped.succeeded());
-        verify(vertx).cancelTimer(DEADLINE_TIMER);
+        verifyDeadlineCancelled();
     }
 
     @Test
@@ -265,12 +288,12 @@ class CronJobDispatcherShutdownTest {
         reply();
         verify(cronRepository).release(JOB, id);
 
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         assertFalse(stopped.isComplete());
 
         release.complete();
         assertTrue(stopped.succeeded());
-        verify(vertx).cancelTimer(DEADLINE_TIMER);
+        verifyDeadlineCancelled();
     }
 
     @Test
@@ -288,7 +311,7 @@ class CronJobDispatcherShutdownTest {
         timeOut();
         reply();
 
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         assertFalse(stopped.isComplete());
         verify(cronRepository, never()).release(JOB, id);
 
@@ -305,7 +328,7 @@ class CronJobDispatcherShutdownTest {
     void neverActivated() {
         dispatch(new CronTargetReference.ServiceTarget("owned-service.run"));
 
-        assertTrue(dispatcher.shutdown().succeeded());
+        assertTrue(stop().succeeded());
         assertTrue(deadlines.isEmpty());
         verify(cronRepository).revoke(JOB, id);
     }
@@ -317,7 +340,7 @@ class CronJobDispatcherShutdownTest {
         dispatchToEventBus();
         verify(producer).close();
         timeOut();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         assertFalse(stopped.isComplete());
         verify(cronRepository, never()).release(JOB, id);
         reply();
@@ -331,7 +354,7 @@ class CronJobDispatcherShutdownTest {
     void deadline() {
         dispatchToEventBus();
 
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         assertEquals(1, deadlines.size());
         deadlines.get(0).handle(1L);
 
@@ -340,7 +363,7 @@ class CronJobDispatcherShutdownTest {
         verify(cronRepository, never()).revoke(JOB, id);
         verify(replyConsumer, never()).unregister();
 
-        assertTrue(dispatcher.shutdown().succeeded());
+        assertTrue(stop().succeeded());
         assertEquals(1, deadlines.size());
 
         reply();
@@ -357,7 +380,7 @@ class CronJobDispatcherShutdownTest {
         when(cronRepository.updateScheduleFireTimes(eq(JOB), eq(nominal), any()))
                 .thenReturn(update.future());
         dispatch(new CronTargetReference.EventBusTarget(ADDRESS), nominal);
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         reply();
         release.complete();
         assertFalse(stopped.isComplete());
@@ -370,7 +393,7 @@ class CronJobDispatcherShutdownTest {
     @Test
     void overdueDrainDoesNotRecordEvenWhenTheTimerIsStillQueued() throws Exception {
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         Thread.sleep(CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS + 10);
         reply();
         release.complete();
@@ -383,7 +406,7 @@ class CronJobDispatcherShutdownTest {
     @DisplayName("a manual reply within the grace period records SUCCEEDED without changing fire times")
     void successWithinGrace() {
         dispatch(new CronTargetReference.EventBusTarget(ADDRESS), null);
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         verifyNoTerminalWrite();
 
         reply();
@@ -399,7 +422,7 @@ class CronJobDispatcherShutdownTest {
     @DisplayName("a failed reply within the grace period records FAILED with its message and type")
     void failureWithinGrace() {
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply(Result.failure(new IllegalArgumentException("boom")));
         verify(repository)
@@ -418,7 +441,7 @@ class CronJobDispatcherShutdownTest {
         when(repository.completeExecution(any(), any(), any(), any(), any())).thenReturn(write.future());
         release.complete();
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply();
         verify(cronRepository).release(JOB, id);
@@ -426,7 +449,7 @@ class CronJobDispatcherShutdownTest {
 
         write.complete(Optional.empty());
         assertTrue(stopped.succeeded());
-        verify(vertx).cancelTimer(DEADLINE_TIMER);
+        verifyDeadlineCancelled();
     }
 
     @Test
@@ -436,7 +459,7 @@ class CronJobDispatcherShutdownTest {
                 .thenReturn(Promise.<Optional<JobExecution>>promise().future());
         release.complete();
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
         reply();
         assertFalse(stopped.isComplete());
 
@@ -454,7 +477,7 @@ class CronJobDispatcherShutdownTest {
                 .thenReturn(Future.failedFuture("unavailable"));
         release.complete();
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply();
         assertTrue(stopped.succeeded());
@@ -467,7 +490,7 @@ class CronJobDispatcherShutdownTest {
                 .thenThrow(new IllegalStateException("pool closed"));
         release.complete();
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply();
         assertTrue(stopped.succeeded());
@@ -478,7 +501,7 @@ class CronJobDispatcherShutdownTest {
     @DisplayName("a duplicate reply records and releases once")
     void duplicateReply() {
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply();
         reply(Result.failure(new IllegalStateException("second")));
@@ -507,7 +530,7 @@ class CronJobDispatcherShutdownTest {
         delivered.future().toCompletionStage().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
         release.complete();
 
-        assertTrue(dispatcher.shutdown().succeeded());
+        assertTrue(stop().succeeded());
         reply();
 
         verify(repository, times(1)).completeExecution(any(), any(), any(), any(), any());
@@ -519,7 +542,7 @@ class CronJobDispatcherShutdownTest {
     void timedOutReplyDuringGrace() {
         dispatchToEventBus();
         timeOut();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         reply();
         release.complete();
@@ -538,7 +561,7 @@ class CronJobDispatcherShutdownTest {
         Promise<Void> write = Promise.promise();
         when(producer.write(any())).thenReturn(write.future());
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         write.fail(new ReplyException(ReplyFailure.NO_HANDLERS, "no handlers"));
         verify(repository)
@@ -558,7 +581,7 @@ class CronJobDispatcherShutdownTest {
     @DisplayName("without a reply nothing is recorded or released")
     void noReply() {
         dispatchToEventBus();
-        Future<Void> stopped = dispatcher.shutdown();
+        Future<Void> stopped = stop();
 
         List<String> logged = logsDuring(() -> deadlines.get(0).handle(1L));
 

@@ -226,16 +226,21 @@ final class CronConcurrencyManager {
         try {
             dispatchAction.run();
         } catch (Exception e) {
-            // Both guards are held at this point and the only path that would otherwise release them
-            // is the dispatcher's completion callback — which a synchronous throw never reaches.
-            log.error(
-                    "Cron job '{}' dispatch threw synchronously — releasing its in-flight guard and"
-                            + " concurrency slot so a later fire can run",
-                    CronScheduler.forLog(jobId),
-                    e);
-            removeInFlight(jobId);
-            releaseSlot();
+            dispatchFailed(jobId, e);
         }
+    }
+
+    /** Releases both guards after a synchronous dispatch failure, including after a context handoff. */
+    void dispatchFailed(String jobId, Exception e) {
+        // Both guards are held at this point and the only path that would otherwise release them
+        // is the dispatcher's completion callback — which a synchronous throw never reaches.
+        log.error(
+                "Cron job '{}' dispatch threw synchronously — releasing its in-flight guard and"
+                        + " concurrency slot so a later fire can run",
+                CronScheduler.forLog(jobId),
+                e);
+        removeInFlight(jobId);
+        releaseSlot();
     }
 
     /**

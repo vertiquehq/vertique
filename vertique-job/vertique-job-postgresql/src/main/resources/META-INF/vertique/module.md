@@ -207,9 +207,12 @@ or an expired marker refuses admission before the insert. Ticks report `NOT_READ
 - **Running** rows have `reserved_until = NULL`. Activation locks the row before it reads the clock, so a
   reservation that expired during a lock wait is refused. Normal release matches the execution token.
   A peer can also reclaim an expired worker. There is no foreign key to `job_executions`.
-- **Bounds.** `admitManagedTick` and `admitManual` use the caller's timeout. `electTick`, `activate`,
-  `release` and `revoke` allow 2 s for connection acquisition and lock waits. A shorter `lock_timeout` or
-  `statement_timeout` on the connection is kept. All of them must run on a Vert.x context.
+- **Bounds.** Call these operations on a Vert.x context. `admitManagedTick` and `admitManual` use
+  the caller's timeout. `electTick`, `activate`, `release` and `revoke` have a two-second SQL budget
+  that includes time spent acquiring the connection. A late acquisition cannot start the operation.
+  Shorter `lock_timeout` and `statement_timeout` settings still apply. The pool wait, rollback or
+  commit acknowledgement can outlast this budget. Configure a finite pool wait. The scheduler
+  separately bounds its wait for election, activation and each release. Revocation is best effort.
 
 #### Recovering a stranded owner
 
@@ -217,7 +220,7 @@ Tick admission arms a timer at 90% of the supplied budget (1.8 s with the defaul
 and the start of admission compete for the same permit. A timer win returns `NOT_READY`, and any
 late connection rolls back without inserting. A full connection wait queue gives the same refusal.
 Once admission starts, the transaction keeps its original deadline. A lost commit reply remains
-uncertain. The timer does not cancel a queued pool request. Configure a finite pool wait.
+uncertain. The timer does not cancel a queued pool request.
 
 A coordinator with a full local timeout of uninterrupted heartbeats locks an expired peer’s marker
 `FOR UPDATE`, rechecks expiry using the database clock and verifies that its uninterrupted heartbeat period also covers the locked peer’s timeout. It removes

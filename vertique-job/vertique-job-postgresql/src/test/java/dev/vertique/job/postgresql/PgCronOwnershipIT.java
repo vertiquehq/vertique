@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.vertique.core.context.DurableMetadata;
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
+import dev.vertique.db.exception.TransactionDeadlineExceededException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
@@ -46,6 +47,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -739,6 +741,45 @@ public class PgCronOwnershipIT {
 
         call(() -> store.release(JOB, execution.id()));
         assertEquals(0, ownerCount());
+    }
+
+    @Test
+    @DisplayName("release waiting for a connection stays unanswered past its bound, then fails with its token intact")
+    void releasePoolWait(Vertx vertx) throws Exception {
+        JobExecution execution = nominal(JOB, 0);
+        assertEquals(TickOutcome.ELECTED, elect(execution));
+        assertTrue(activate(execution));
+        Pool single = pool(vertx, 1);
+        try {
+            var narrow = new PgCronRepository(
+                    new PgJobRepository(single, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+            SqlConnection held = await(single.getConnection());
+            Future<Void> release;
+            try {
+                long started = System.nanoTime();
+                release = start(() -> narrow.release(JOB, execution.id()));
+                // The bound is measured from the call, but nothing enforces it until a connection is acquired.
+                Thread.sleep(PgCronRepository.OWNERSHIP_TIMEOUT.plusMillis(500).toMillis());
+                assertFalse(
+                        release.isComplete(),
+                        "answered without a connection after " + Duration.ofNanos(System.nanoTime() - started));
+            } finally {
+                await(held.close());
+            }
+
+            ExecutionException failure = assertThrows(ExecutionException.class, () -> await(release));
+            TimeoutException timeout = assertInstanceOf(TimeoutException.class, failure.getCause());
+            assertInstanceOf(TransactionDeadlineExceededException.class, timeout.getCause());
+            // The one connection serializes this query behind the failed attempt's rollback.
+            await(single.query("SELECT 1").execute());
+            assertEquals(execution.id(), owner(JOB).getUUID("execution_id"));
+            assertNull(owner(JOB).getOffsetDateTime("reserved_until"));
+
+            call(() -> narrow.release(JOB, execution.id()));
+            assertEquals(0, ownerCount());
+        } finally {
+            await(single.close());
+        }
     }
 
     @Test
