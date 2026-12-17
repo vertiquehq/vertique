@@ -7,6 +7,7 @@ import dev.vertique.job.cron.exception.CronControlConflictException;
 import dev.vertique.job.cron.exception.CronControlNotFoundException;
 import dev.vertique.job.cron.exception.CronControlUnavailableException;
 import io.vertx.core.Future;
+import java.util.UUID;
 
 /**
  * Controls the registered cron jobs an application selected with {@link ManagedCronJob}.
@@ -40,38 +41,40 @@ public interface CronAdministration {
      * Stops new admissions of the job on every node. Work admitted before the pause committed may still start.
      *
      * <p>The revision is compared first. A job that is already paused at {@code expectedRevision} is returned
-     * unchanged; otherwise the revision advances by one. A stale revision conflicts. After an unavailable outcome,
-     * reconcile with {@link #get}.
+     * unchanged; otherwise the revision advances by one, so a successful result carries {@code expectedRevision}
+     * exactly when nothing changed. A stale revision conflicts. After an unavailable outcome, reconcile with
+     * {@link #get}.
      *
      * @param jobId            the exact job id
      * @param expectedRevision the revision the caller observed; not negative
-     * @return the resulting control state and whether it changed
+     * @return the resulting control state
      */
-    Future<CronChange> pause(String jobId, long expectedRevision);
+    Future<CronControl> pause(String jobId, long expectedRevision);
 
     /**
      * Allows admissions of the job again and raises the resume boundary to the database time of the change, so no
      * tick at or before that time runs, live or through misfire recovery.
      *
      * <p>The revision is compared first. A job that is already active at {@code expectedRevision} is returned
-     * unchanged; otherwise the revision advances by one. A stale revision conflicts.
+     * unchanged; otherwise the revision advances by one, so a successful result carries {@code expectedRevision}
+     * exactly when nothing changed. A stale revision conflicts.
      *
      * @param jobId            the exact job id
      * @param expectedRevision the revision the caller observed; not negative
-     * @return the resulting control state and whether it changed
+     * @return the resulting control state
      */
-    Future<CronChange> resume(String jobId, long expectedRevision);
+    Future<CronControl> resume(String jobId, long expectedRevision);
 
     /**
      * Admits and dispatches one tracked manual execution of the job.
      *
-     * <p>Every call is a new request: a repeated call can admit another run. A receipt acknowledges a durable
+     * <p>Every call is a new request: a repeated call can admit another run. A successful result acknowledges a durable
      * admission; it does not certify delivery to the handler. After an unavailable outcome the admission may have
      * committed without being dispatched, so establish what happened before calling again. Manual runs do not change
      * the control revision.
      *
      * @param jobId the exact job id
-     * @return the admission receipt
+     * @return the id of the admitted execution; the execution row may since have been purged
      */
-    Future<CronTriggerReceipt> trigger(String jobId);
+    Future<UUID> trigger(String jobId);
 }

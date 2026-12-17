@@ -10,9 +10,7 @@ import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.cron.admin.CronAdministration;
-import dev.vertique.job.cron.admin.CronChange;
 import dev.vertique.job.cron.admin.CronControl;
-import dev.vertique.job.cron.admin.CronTriggerReceipt;
 import dev.vertique.job.cron.admin.ManagedCronJob;
 import dev.vertique.job.cron.exception.CronControlConflictException;
 import dev.vertique.job.cron.exception.CronControlConflictException.Reason;
@@ -271,17 +269,17 @@ final class ManagedCronControl implements CronAdministration {
     }
 
     @Override
-    public Future<CronChange> pause(String jobId, long expectedRevision) {
+    public Future<CronControl> pause(String jobId, long expectedRevision) {
         return change(jobId, expectedRevision, true);
     }
 
     @Override
-    public Future<CronChange> resume(String jobId, long expectedRevision) {
+    public Future<CronControl> resume(String jobId, long expectedRevision) {
         return change(jobId, expectedRevision, false);
     }
 
     @Override
-    public Future<CronTriggerReceipt> trigger(String jobId) {
+    public Future<UUID> trigger(String jobId) {
         if (!ManagedCronJob.isValidJobId(jobId)) {
             return invalid("jobId is not a valid job id");
         }
@@ -293,7 +291,7 @@ final class ManagedCronControl implements CronAdministration {
         });
     }
 
-    private Future<CronChange> change(String jobId, long expectedRevision, boolean paused) {
+    private Future<CronControl> change(String jobId, long expectedRevision, boolean paused) {
         if (!ManagedCronJob.isValidJobId(jobId)) {
             return invalid("jobId is not a valid job id");
         }
@@ -310,16 +308,15 @@ final class ManagedCronControl implements CronAdministration {
                             timeout -> repository.change(jobId, expectedRevision, paused, timeout))
                     .compose(outcome -> {
                         if (outcome instanceof ChangeOutcome.Applied applied) {
-                            return toControl(managed, applied.schedule())
-                                    .map(control -> new CronChange(control, applied.changed()));
+                            return toControl(managed, applied.schedule());
                         }
-                        return Future.<CronChange>failedFuture(new CronControlConflictException(Reason.STALE));
+                        return Future.<CronControl>failedFuture(new CronControlConflictException(Reason.STALE));
                     })
                     .onComplete(ar -> logCommand(operation, jobId, ar, startedNanos));
         });
     }
 
-    private Future<CronTriggerReceipt> admitManual(Session current, Managed managed) {
+    private Future<UUID> admitManual(Session current, Managed managed) {
         CronJobDefinition job = managed.job();
         if (!scheduler.tryReserve(job)) {
             return Future.failedFuture(new CronControlConflictException(Reason.BUSY));
@@ -368,7 +365,7 @@ final class ManagedCronControl implements CronAdministration {
                 });
     }
 
-    private Future<CronTriggerReceipt> settle(
+    private Future<UUID> settle(
             Session current,
             CronJobDefinition job,
             JobExecution execution,
@@ -394,7 +391,7 @@ final class ManagedCronControl implements CronAdministration {
                     admitted.executionId());
             // From here the dispatcher's completion latch owns the guard and the slot.
             scheduler.dispatchManual(job, admitted.admittedAt(), execution, address);
-            return Future.succeededFuture(new CronTriggerReceipt(job.id(), SCOPE_KEY, admitted.executionId()));
+            return Future.succeededFuture(admitted.executionId());
         }
         release(current, job);
         return Future.failedFuture(new CronControlConflictException(Reason.PAUSED));

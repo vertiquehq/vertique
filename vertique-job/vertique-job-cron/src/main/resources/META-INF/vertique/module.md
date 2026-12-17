@@ -246,9 +246,9 @@ Pause, resume and manually run selected cron jobs from application code. Nothing
 | Method on `CronAdministration` | Result | Effect |
 |---|---|---|
 | `get(jobId)` | `Future<CronControl>` | Reads `paused`, `revision`, `resumedAt` and `triggerEnabled` |
-| `pause(jobId, expectedRevision)` | `Future<CronChange>` | Stops new timer, misfire and manual admissions on every node |
-| `resume(jobId, expectedRevision)` | `Future<CronChange>` | Admits ticks strictly after the recorded `resumedAt` |
-| `trigger(jobId)` | `Future<CronTriggerReceipt>` | Admits and dispatches one tracked run on this node and returns its `executionId` |
+| `pause(jobId, expectedRevision)` | `Future<CronControl>` | Stops new timer, misfire and manual admissions on every node and returns the resulting state |
+| `resume(jobId, expectedRevision)` | `Future<CronControl>` | Admits ticks strictly after the recorded `resumedAt` and returns the resulting state |
+| `trigger(jobId)` | `Future<UUID>` | Admits and dispatches one tracked run on this node and returns the id of the admitted execution |
 
 **Outcomes.** Failures are reported through the returned future. The three `CronControl*Exception` types are in
 `dev.vertique.job.cron.exception`:
@@ -264,8 +264,9 @@ Pause, resume and manually run selected cron jobs from application code. Nothing
 | `CronControlUnavailableException` | The scheduler is not running, the target cannot be resolved, or the store failed, or the admission did not complete within 2 seconds (for a manual run this includes target resolution) |
 
 **Revisions.** A pause or resume that changes the job's state advances the revision by one. Asking for the state a
-job already has, at the current revision, succeeds with `changed = false` and does not advance it. Manual runs do not
-change the revision.
+job already has, at the current revision, succeeds with the unchanged state and does not advance it. A successful
+command therefore changed the job exactly when the returned `revision` differs from `expectedRevision`. Manual runs
+do not change the revision.
 
 **What pause does not do.** Executions admitted before the pause keep running; pause does not cancel or interrupt
 them. Ticks that fall into the paused period are not caught up after `resume`, whatever the misfire policy.

@@ -37,9 +37,7 @@ import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.cron.admin.CronAdministration;
-import dev.vertique.job.cron.admin.CronChange;
 import dev.vertique.job.cron.admin.CronControl;
-import dev.vertique.job.cron.admin.CronTriggerReceipt;
 import dev.vertique.job.cron.admin.ManagedCronJob;
 import dev.vertique.job.cron.exception.CronControlConflictException;
 import dev.vertique.job.cron.exception.CronControlConflictException.Reason;
@@ -406,45 +404,59 @@ class ManagedCronAdministrationTest {
     class PauseAndResume {
 
         @Test
-        @DisplayName("a change advances the revision once and a repeat at the new revision changes nothing")
+        @DisplayName("a pause advances the revision once and a repeat at the new revision returns it unchanged")
         void changeThenUnchanged() throws Exception {
             CronAdministration admin = start(true, 10);
 
-            CronChange paused = await(admin.pause(JOB, 0));
-            assertTrue(paused.changed());
-            assertTrue(paused.control().paused());
-            assertEquals(1, paused.control().revision());
+            CronControl paused = await(admin.pause(JOB, 0));
+            assertEquals(new CronControl(JOB, "default", true, 1, true, null), paused);
+            assertEquals(paused, await(admin.get(JOB)));
 
-            CronChange repeated = await(admin.pause(JOB, 1));
-            assertFalse(repeated.changed());
-            assertEquals(1, repeated.control().revision());
+            CronControl repeated = await(admin.pause(JOB, 1));
+            assertEquals(paused, repeated);
+            assertEquals(paused, await(admin.get(JOB)));
         }
 
         @Test
-        @DisplayName("a resume reports the new revision and boundary, and a repeat changes nothing")
+        @DisplayName("a resume advances the revision once with its boundary, and a repeat returns it unchanged")
         void resumeThenUnchanged() throws Exception {
             CronAdministration admin = start(true, 10);
             await(admin.pause(JOB, 0));
 
-            CronChange resumed = await(admin.resume(JOB, 1));
-            assertTrue(resumed.changed());
-            assertFalse(resumed.control().paused());
-            assertEquals(2, resumed.control().revision());
-            assertEquals(store.state.resumedAt(), resumed.control().resumedAt());
+            CronControl resumed = await(admin.resume(JOB, 1));
+            assertFalse(resumed.paused());
+            assertEquals(2, resumed.revision());
+            assertEquals(store.state.resumedAt(), resumed.resumedAt());
+            assertEquals(resumed, await(admin.get(JOB)));
 
-            CronChange repeated = await(admin.resume(JOB, 2));
-            assertFalse(repeated.changed());
-            assertEquals(resumed.control(), repeated.control());
+            CronControl repeated = await(admin.resume(JOB, 2));
+            assertEquals(resumed, repeated);
+            assertEquals(resumed, await(admin.get(JOB)));
         }
 
         @Test
-        @DisplayName("a stale revision conflicts even when the desired state already holds")
+        @DisplayName("an active job resumed at its current revision is returned unchanged")
+        void resumeNeverPaused() throws Exception {
+            CronAdministration admin = start(true, 10);
+
+            assertEquals(new CronControl(JOB, "default", false, 0, true, null), await(admin.resume(JOB, 0)));
+        }
+
+        @Test
+        @DisplayName("a stale revision conflicts even when the desired state already holds, and changes nothing")
         void stale() throws Exception {
             CronAdministration admin = start(true, 10);
-            await(admin.pause(JOB, 0));
+            CronControl paused = await(admin.pause(JOB, 0));
 
             assertReason(Reason.STALE, admin.pause(JOB, 0));
             assertReason(Reason.STALE, admin.resume(JOB, 0));
+            assertEquals(paused, await(admin.get(JOB)));
+
+            CronControl resumed = await(admin.resume(JOB, 1));
+
+            assertReason(Reason.STALE, admin.resume(JOB, 1));
+            assertReason(Reason.STALE, admin.pause(JOB, 1));
+            assertEquals(resumed, await(admin.get(JOB)));
         }
     }
 
@@ -457,10 +469,10 @@ class ManagedCronAdministrationTest {
         void admitsAndDispatches() throws Exception {
             CronAdministration admin = start(true, 10);
 
-            CronTriggerReceipt receipt = await(admin.trigger(JOB));
+            UUID executionId = await(admin.trigger(JOB));
 
             JobExecution admitted = store.manual.get(0);
-            assertEquals(new CronTriggerReceipt(JOB, "default", admitted.id()), receipt);
+            assertEquals(admitted.id(), executionId);
             assertEquals(7, admitted.id().version());
             assertNull(admitted.scheduledAt());
             assertEquals(JobType.CRON, admitted.jobType());
@@ -490,11 +502,10 @@ class ManagedCronAdministrationTest {
         void completionSkipsFireTimes() throws Exception {
             CronAdministration admin = start(true, 10);
 
-            CronTriggerReceipt receipt = await(admin.trigger(JOB));
+            UUID executionId = await(admin.trigger(JOB));
 
             verify(repository, timeout(2000))
-                    .completeExecution(
-                            argThat(receipt.executionId()::equals), any(JobState.class), any(), any(), any());
+                    .completeExecution(argThat(executionId::equals), any(JobState.class), any(), any(), any());
             Thread.sleep(100);
             assertTrue(store.fireTimeUpdates.isEmpty());
         }
@@ -608,7 +619,7 @@ class ManagedCronAdministrationTest {
             CronAdministration admin = start(true, 10);
             Promise<CronRepository.ManualOutcome> held = Promise.promise();
             store.heldManual = held;
-            Future<CronTriggerReceipt> pending = admin.trigger(JOB);
+            Future<UUID> pending = admin.trigger(JOB);
             eventually(() -> store.manualCalls == 1);
 
             await(scheduler.stop());
@@ -770,7 +781,7 @@ class ManagedCronAdministrationTest {
             Promise<CronRepository.ManualOutcome> held = Promise.promise();
             store.heldManual = held;
             await(scheduler.start());
-            Future<CronTriggerReceipt> pending = scheduler.administration().trigger(JOB);
+            Future<UUID> pending = scheduler.administration().trigger(JOB);
             eventually(() -> store.manualCalls == 1);
 
             int ticksDuringReservation = store.ticks.size();
@@ -995,7 +1006,7 @@ class ManagedCronAdministrationTest {
             CronAdministration admin = startWithClock();
             Promise<CronRepository.ManualOutcome> held = Promise.promise();
             store.heldManual = held;
-            Future<CronTriggerReceipt> pending = admin.trigger(JOB);
+            Future<UUID> pending = admin.trigger(JOB);
             eventually(() -> store.manualCalls == 1);
 
             nanos.addAndGet(Duration.ofSeconds(2).toNanos());
@@ -1200,8 +1211,8 @@ class ManagedCronAdministrationTest {
     }
 
     private void assertAdmits(CronAdministration admin) throws Exception {
-        CronTriggerReceipt receipt = await(admin.trigger(JOB));
-        assertEquals(store.manual.get(store.manual.size() - 1).id(), receipt.executionId());
+        UUID executionId = await(admin.trigger(JOB));
+        assertEquals(store.manual.get(store.manual.size() - 1).id(), executionId);
     }
 
     private static void assertReason(Reason expected, Future<?> outcome) {
