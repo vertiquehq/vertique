@@ -44,36 +44,6 @@ import java.util.List;
 public record PagedResult<T>(List<T> items, String nextCursorToken, String previousCursorToken) implements Page<T> {
 
     /**
-     * Returns {@code true} if there are more items after this page.
-     *
-     * @return true if a next page exists
-     */
-    @Override
-    public boolean hasMore() {
-        return Page.super.hasMore();
-    }
-
-    /**
-     * Returns {@code true} if there are items before this page.
-     *
-     * @return true if a previous page exists
-     */
-    @Override
-    public boolean hasPrevious() {
-        return Page.super.hasPrevious();
-    }
-
-    /**
-     * Returns the number of items on this page.
-     *
-     * @return the item count
-     */
-    @Override
-    public int size() {
-        return Page.super.size();
-    }
-
-    /**
      * Returns an empty result with no cursor tokens.
      *
      * @param <T> the domain type

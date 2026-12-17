@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.db.query.OffsetPagedResult;
 import java.util.ArrayList;
@@ -24,6 +25,25 @@ import org.junit.jupiter.api.Test;
  * copying behaviour.
  */
 class OffsetPagedResultTest {
+
+    // --- JSON representation ---
+
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test
+    @DisplayName("serializes the components and empty=false for a non-empty page")
+    void json_nonEmpty() throws Exception {
+        var result = new OffsetPagedResult<>(List.of("a", "b"), 25L, 1, 2);
+        assertEquals("""
+                {"items":["a","b"],"totalItems":25,"page":1,"pageSize":2,"empty":false}""", mapper.writeValueAsString(result));
+    }
+
+    @Test
+    @DisplayName("serializes the components and empty=true for an empty page")
+    void json_empty() throws Exception {
+        assertEquals("""
+                {"items":[],"totalItems":0,"page":0,"pageSize":10,"empty":true}""", mapper.writeValueAsString(OffsetPagedResult.empty(0, 10)));
+    }
 
     // --- Backend-neutral view ---
 

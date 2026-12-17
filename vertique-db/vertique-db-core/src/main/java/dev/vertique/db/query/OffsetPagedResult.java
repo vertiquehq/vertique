@@ -53,62 +53,6 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
         }
     }
 
-    // --- Derived navigation methods ---
-
-    /**
-     * Returns the total number of pages. Computed as {@code ceil(totalItems / pageSize)}, returning
-     * 0 when {@code totalItems == 0}. Clamped to {@link Integer#MAX_VALUE} for extremely large
-     * total item counts.
-     *
-     * @return the total number of pages
-     */
-    @Override
-    public int totalPages() {
-        return OffsetResult.super.totalPages();
-    }
-
-    /**
-     * Returns {@code true} if this is the first page (page index 0).
-     *
-     * @return true when page is 0
-     */
-    @Override
-    public boolean first() {
-        return OffsetResult.super.first();
-    }
-
-    /**
-     * Returns {@code true} if this is the last page (no further pages exist).
-     *
-     * @return true when page &gt;= totalPages - 1, or when totalItems is 0
-     */
-    @Override
-    public boolean last() {
-        return OffsetResult.super.last();
-    }
-
-    // --- Convenience methods ---
-
-    /**
-     * Returns the number of items on this page.
-     *
-     * @return the item count
-     */
-    @Override
-    public int size() {
-        return OffsetResult.super.size();
-    }
-
-    /**
-     * Returns {@code true} if this page contains no items.
-     *
-     * @return true if the items list is empty
-     */
-    @Override
-    public boolean isEmpty() {
-        return OffsetResult.super.isEmpty();
-    }
-
     // --- Factory methods ---
 
     /**

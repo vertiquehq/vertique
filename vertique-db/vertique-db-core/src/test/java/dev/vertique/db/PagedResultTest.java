@@ -8,11 +8,31 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.db.query.PagedResult;
 import java.util.List;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+/** Verifies {@link PagedResult} derived accessors and its JSON representation. */
 class PagedResultTest {
+
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test
+    @DisplayName("serializes items and both cursor tokens, without derived accessors")
+    void json_withTokens() throws Exception {
+        var result = new PagedResult<>(List.of("a", "b"), "next-token", "prev-token");
+        assertEquals("""
+                {"items":["a","b"],"nextCursorToken":"next-token","previousCursorToken":"prev-token"}""", mapper.writeValueAsString(result));
+    }
+
+    @Test
+    @DisplayName("omits null cursor tokens from JSON")
+    void json_withoutTokens() throws Exception {
+        assertEquals("""
+                {"items":[]}""", mapper.writeValueAsString(PagedResult.empty()));
+    }
 
     @Test
     void empty_returnsEmptyResult() {
