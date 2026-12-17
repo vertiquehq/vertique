@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -161,22 +162,22 @@ public final class OutboxMaintenanceService {
         report(context, c -> c.progress().setTotal(LABELS.length));
         AtomicInteger settled = new AtomicInteger();
         Future<Integer> published = tracked(
-                outboxRepository.cleanupPublished(
+                () -> outboxRepository.cleanupPublished(
                         cleanupConfig.publishedRetentionDays(), cleanupConfig.cleanupBatchSize()),
                 context,
                 settled);
         Future<Integer> deadLetter = tracked(
-                outboxRepository.cleanupDeadLetter(
+                () -> outboxRepository.cleanupDeadLetter(
                         cleanupConfig.deadLetterRetentionDays(), cleanupConfig.cleanupBatchSize()),
                 context,
                 settled);
         Future<Integer> discarded = tracked(
-                outboxRepository.cleanupDiscarded(
+                () -> outboxRepository.cleanupDiscarded(
                         cleanupConfig.discardedRetentionDays(), cleanupConfig.cleanupBatchSize()),
                 context,
                 settled);
         Future<Integer> inbox = tracked(
-                inboxRepository.cleanup(cleanupConfig.inboxRetentionDays(), cleanupConfig.cleanupBatchSize()),
+                () -> inboxRepository.cleanup(cleanupConfig.inboxRetentionDays(), cleanupConfig.cleanupBatchSize()),
                 context,
                 settled);
 
@@ -228,7 +229,14 @@ public final class OutboxMaintenanceService {
     }
 
     /** Counts one cleanup operation into the execution's progress when it settles; the outcome is unchanged. */
-    private static Future<Integer> tracked(Future<Integer> operation, JobContext context, AtomicInteger settled) {
+    private static Future<Integer> tracked(Supplier<Future<Integer>> start, JobContext context, AtomicInteger settled) {
+        // A synchronous throw must not bypass the join or prevent another cleanup from starting.
+        Future<Integer> operation;
+        try {
+            operation = start.get();
+        } catch (RuntimeException failure) {
+            operation = Future.failedFuture(failure);
+        }
         return operation.andThen(ar -> report(context, c -> {
             if (ar.succeeded()) {
                 c.progress().incrementSucceeded();

@@ -590,10 +590,13 @@ run has no fire time, is not held back by this rule, and ages out like any other
 The scheduled purge checks cancellation before each batch and reports the number of deleted executions.
 A cancellation lets the current batch finish. The next run continues from the oldest remaining eligible
 rows. Each purge transaction limits its statement to 60 seconds and its idle time to 10 seconds,
-keeping shorter server limits. A statement timeout fails that batch. The limits do not bound pool waits.
+keeping shorter server limits. A statement timeout rolls back that batch. If this keeps happening, lower
+`job.retention.batchSize` so the oldest executions and their logs can be deleted within the limit.
+The limits do not bound pool waits.
 
 For tracked cron jobs, a progress heartbeat updates only a PROCESSING row. An older periodic write
-therefore cannot replace the progress recorded on completion or timeout.
+therefore cannot replace the progress recorded on completion or timeout. The adapter strips NUL
+characters from progress status messages before storing them because PostgreSQL rejects them in JSONB.
 
 **Batching.** One run deletes batch after batch until a batch comes back short, up to 100 batches (100 000
 executions at the default batch size). A batch limits executions, not logs: the logs of each deleted execution go

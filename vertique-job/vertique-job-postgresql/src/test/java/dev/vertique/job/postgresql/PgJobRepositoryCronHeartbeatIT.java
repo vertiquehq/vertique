@@ -127,6 +127,16 @@ public class PgJobRepositoryCronHeartbeatIT {
     }
 
     @Test
+    void nulInStatusCannotPreventCompletion() throws Exception {
+        UUID id = seed("CRON", JobState.PROCESSING);
+        ProgressSnapshot progress = new ProgressSnapshot(2, 2, 0, "do\0ne");
+        await(repository.completeExecution(id, JobState.SUCCEEDED, null, null, progress));
+        assertEquals("done", progress(id).getString("status"));
+        await(repository.heartbeat(id, STALE));
+        assertEquals("done", progress(id).getString("status"));
+    }
+
+    @Test
     @DisplayName("an abandoned cron execution keeps its progress as well")
     void abandonedCronExecutionKeepsItsProgress() throws Exception {
         UUID id = seed("CRON", JobState.PROCESSING);

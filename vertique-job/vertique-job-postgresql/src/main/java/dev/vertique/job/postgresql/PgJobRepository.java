@@ -1041,6 +1041,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 "Job payload of type " + payload.getClass().getName() + " does not serialize to a JSON value");
     }
 
+    /** PostgreSQL jsonb rejects NUL even when escaped. A status message must not prevent completion. */
+    private static JsonObject toJsonObject(ProgressSnapshot progress) {
+        JsonObject json = toJsonObject((Object) progress);
+        if (progress != null && progress.status() != null && progress.status().indexOf('\0') >= 0) {
+            json.put("status", progress.status().replace("\0", ""));
+        }
+        return json;
+    }
+
     /**
      * Converts an arbitrary object to a {@link JsonObject} suitable for JSONB columns. Returns
      * {@code null} when {@code value} is {@code null}.

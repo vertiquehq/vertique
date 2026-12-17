@@ -100,6 +100,22 @@ class OutboxMaintenanceJobContextTest {
     }
 
     @Test
+    void synchronousFailureStillWaitsForEveryCleanup() {
+        Promise<Integer> first = Promise.promise();
+        RuntimeException failure = new IllegalStateException("before returning a future");
+        stubCleanups(first.future(), Future.succeededFuture(0), Future.succeededFuture(1), Future.succeededFuture(2));
+        when(outbox.cleanupDeadLetter(anyInt(), anyInt())).thenThrow(failure);
+
+        Future<Void> result = service.cleanup(context);
+        assertFalse(result.isComplete());
+        first.complete(3);
+        assertInstanceOf(OutboxMaintenanceException.class, result.cause());
+        assertSame(failure, result.cause().getCause());
+        assertEquals(3, context.progress().snapshot().succeeded());
+        assertEquals(1, context.progress().snapshot().failed());
+    }
+
+    @Test
     @DisplayName("progress counts each cleanup as it settles and the result waits for every started operation")
     void cleanupReportsProgressAsOperationsSettleAndAwaitsAll() {
         Promise<Integer> published = Promise.promise();

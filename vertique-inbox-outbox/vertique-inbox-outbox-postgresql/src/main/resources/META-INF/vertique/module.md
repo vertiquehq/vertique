@@ -254,7 +254,8 @@ this module's compile dependency on `dev.vertique:vertique-job-cron`); it delega
 `PgInboxOutboxRepository`; a failure message says how many of the four failed. `OutboxMaintenanceContract` is the service contract the cron target
 resolves.
 
-Scheduled maintenance checks cancellation before starting. The cleanups run concurrently and the job
+Scheduled maintenance fails with `CancellationException` if it observes cancellation before starting.
+A deadline that already recorded `ABANDONED` keeps that result. The cleanups run concurrently and the job
 awaits all four once launched. Progress counts settled operations, including failures. Stale lease
 recovery reports one operation. Each job writes a summary to the execution log.
 

@@ -15,6 +15,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import dev.vertique.core.eventbus.Result;
 import dev.vertique.job.JobState;
@@ -24,6 +25,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -140,6 +142,34 @@ class CronExecutionTimeoutTest {
             assertFalse(
                     afterEnd.stream().anyMatch(message -> message.contains(JOB)),
                     "no warning may follow the end of the work, got " + afterEnd);
+        }
+
+        @Test
+        void shutdownWhilePersistingTimeoutPreventsALateAlert(Vertx vertx) {
+            CronDispatchFixture fixture = new CronDispatchFixture(vertx, TIMEOUT_MS, 0L);
+            fixture.dispatch(definition(JOB, ExecutionMode.SINGLE_INSTANCE));
+            when(fixture.repository.completeExecution(any(), any(), any(), any(), any()))
+                    .thenAnswer(call -> {
+                        fixture.dispatcher.shutdown();
+                        return Future.succeededFuture();
+                    });
+            fixture.fire(TIMEOUT_MS);
+            assertFalse(fixture.isArmed(STUCK_WARNING_INTERVAL_MS));
+        }
+
+        @Test
+        void confirmedLossEndsTheAlert(Vertx vertx) {
+            CronDispatchFixture fixture = new CronDispatchFixture(vertx, TIMEOUT_MS, 0L);
+            AtomicReference<Runnable> loss = new AtomicReference<>();
+            fixture.dispatcher.trackOwnersWith((job, id, due, missing) -> {
+                loss.set(missing);
+                return () -> {};
+            });
+            fixture.dispatch(definition(JOB, ExecutionMode.SINGLE_INSTANCE));
+            fixture.fire(TIMEOUT_MS);
+            assertTrue(fixture.isArmed(STUCK_WARNING_INTERVAL_MS));
+            loss.get().run();
+            assertFalse(fixture.isArmed(STUCK_WARNING_INTERVAL_MS));
         }
 
         @Test

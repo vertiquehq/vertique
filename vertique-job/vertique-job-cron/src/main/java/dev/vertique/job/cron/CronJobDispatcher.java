@@ -267,7 +267,6 @@ final class CronJobDispatcher {
                 // Raw timer: bound to this one execution's blocked work; cancelled when that work ends, on a confirmed
                 // loss, and on shutdown().
                 timerId = vertx.setPeriodic(BLOCKED_WORK_ALERT_INTERVAL_MS, id -> tick());
-                blockedAlerts.put(guard.executionId(), this);
             }
         }
 
@@ -336,7 +335,7 @@ final class CronJobDispatcher {
      */
     private final Map<UUID, SingleInstanceGuard> unsettledWork = new ConcurrentHashMap<>();
 
-    /** Running warnings about timed-out work that has not ended, by execution id. An alert removes itself on ending. */
+    /** Pending or active warnings for single-instance work, by execution id. An alert removes itself on ending. */
     private final Map<UUID, BlockedWorkAlert> blockedAlerts = new ConcurrentHashMap<>();
 
     /** Release calls in flight, by job id: the tokens of one job share one limit. */
@@ -484,6 +483,9 @@ final class CronJobDispatcher {
             DefaultJobContext jobContext = new DefaultJobContext(job.id(), executionId, 0, JobType.CRON);
             createdJobContext = jobContext;
             if (guard != null) {
+                // Register before arming the deadline. Shutdown may run between the timeout
+                // removing the active execution and starting the warning timer.
+                blockedAlerts.put(executionId, blockedAlert);
                 unsettledWork.put(executionId, guard);
                 guard.workEnded().onComplete(ignored -> {
                     unsettledWork.remove(executionId);
