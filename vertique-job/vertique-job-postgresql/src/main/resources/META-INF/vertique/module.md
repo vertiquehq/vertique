@@ -199,7 +199,7 @@ schedule lock is held only for the admission; exclusion of other runs comes from
 holds its existing heartbeat row with `FOR KEY SHARE`, inserts its execution and reserves the job in one `READ COMMITTED` transaction, on one connection. If the
 job is owned, the execution is rolled back with it. A missing marker, a marker without a published timeout
 or an expired marker refuses admission before the insert. Ticks report `NOT_READY` and manual requests report
-`ManualOutcome.NotReady`. A connection failure before tick admission work begins also returns `NOT_READY`.
+`ManualOutcome.NotReady`. A transient connection failure or timeout before tick admission work starts also returns `NOT_READY`. After reserving the job, the store checks freshness again. Expiry during a lock wait rolls back the insert and reservation and reports the same refusal for the tick or manual call.
 
 - **Reserved** rows have a `reserved_until` 60 seconds ahead on the database clock. An admission replaces
   one only after that time. A node that died or lost the commit confirmation before starting the run
@@ -213,8 +213,8 @@ or an expired marker refuses admission before the insert. Ticks report `NOT_READ
 
 #### Recovering a stranded owner
 
-A coordinator with a full timeout of uninterrupted heartbeats locks an expired peer’s marker
-`FOR UPDATE`, rechecks expiry using the database clock and checks its own qualification. It removes
+A coordinator with a full local timeout of uninterrupted heartbeats locks an expired peer’s marker
+`FOR UPDATE`, rechecks expiry using the database clock and verifies that its uninterrupted heartbeat period also covers the locked peer’s timeout. It removes
 all owners by node and marks processing cron rows abandoned in one transaction. Discovery, recovery
 and idle cleanup use the timeout the worker published with its heartbeat. Only a legacy marker with
 a null timeout uses the scanner’s setting. Terminal or purged
@@ -224,6 +224,8 @@ concurrent effects. Use idempotent handlers or enforce fencing at the resource t
 
 Drain old handlers and upgrade **all** coordinators sharing the schema, including delayed-only nodes.
 Resolve any pre-existing owners without a heartbeat row before rollout. The scanner cannot find them.
+A coordinated worker also holds its marker while inserting a tracked `EVERY_INSTANCE` processing row. This serializes the insert with idle marker removal at shutdown. These jobs never reserve ownership.
+
 A lost reply or hung handler on a healthy node can also leave a job blocked. For manual recovery,
 never delete by age or job ID alone. Use the following procedure only with independent proof of exit.
 

@@ -13,6 +13,7 @@ import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
+import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
 import io.vertx.core.Future;
@@ -32,8 +33,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -318,6 +319,17 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     @Override
     public Future<UUID> save(JobExecution execution) {
+        // Tracked EVERY_INSTANCE fires have no owner. Serialize their processing row with idle
+        // removal so shutdown cannot leave an invisible orphan if this save answers after stop.
+        if (coordinated
+                && execution.jobType() == JobType.CRON
+                && execution.state() == JobState.PROCESSING
+                && nodeId.equals(execution.lockedBy())) {
+            return transaction().execute(conn -> cron.holdMembership(conn, nodeId)
+                    .compose(held -> held
+                            ? save(execution, conn)
+                            : Future.failedFuture(new IllegalStateException("Cron worker membership is missing"))));
+        }
         if (execution.idempotencyKey() != null) {
             return saveKeyed(execution, null);
         }
@@ -785,7 +797,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     @Override
     public Future<Optional<List<JobExecution>>> recoverCronOwners(
-            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified) {
         return cron.recoverOwners(serverId, heartbeatTimeout, qualified);
     }
 

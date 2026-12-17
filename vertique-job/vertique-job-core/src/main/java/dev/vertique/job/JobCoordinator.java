@@ -129,8 +129,10 @@ public class JobCoordinator {
     /** Set from {@link #start()} until the initial heartbeat is issued; timer ticks wait for it. */
     private boolean initialHeartbeatPending;
 
-    /** The awaited heartbeat write, settled by its answer or its deadline, or {@code null}. Never fails. */
-    private Future<Void> heartbeatInFlight;
+    /** Only the current deployment can settle this attempt. Older writes still count against the cap. */
+    private boolean heartbeatInFlight;
+
+    private long heartbeatSentNanos;
 
     /**
      * How many heartbeat writes the repository has not answered, including timed-out ones that may
@@ -260,7 +262,6 @@ public class JobCoordinator {
         }
         long current;
         Future<Void> previousStop;
-        Future<Void> previousHeartbeat;
         synchronized (lock) {
             if (started) {
                 return Future.succeededFuture();
@@ -270,7 +271,6 @@ public class JobCoordinator {
             continuous = false;
             initialHeartbeatPending = true;
             previousStop = stopping;
-            previousHeartbeat = heartbeatInFlight != null ? heartbeatInFlight : Future.succeededFuture();
             // Framework scheduler implementation: both timers are cancelled by stop()
             heartbeatTimerId = vertx.setPeriodic(config.nodeHeartbeatIntervalMs(), id -> heartbeatTick());
             scanTimerId = vertx.setPeriodic(config.scanIntervalMs(), id -> scanTick());
@@ -280,7 +280,7 @@ public class JobCoordinator {
 
         // Issue the initial heartbeat immediately (do not wait for the first timer tick) and complete
         // once it settles, so the node's row exists before the claimers deploy
-        return previousStop.transform(stopped -> previousHeartbeat).transform(settled -> {
+        return previousStop.transform(settled -> {
             synchronized (lock) {
                 if (epoch == current) {
                     initialHeartbeatPending = false;
@@ -323,6 +323,9 @@ public class JobCoordinator {
             epoch++;
             continuous = false;
             initialHeartbeatPending = false;
+            // Undeploy may cancel watchdogs on this context. A new deployment must not wait on them.
+            heartbeatInFlight = false;
+            activeScan = null;
             drained = heartbeatsDrained == null ? null : heartbeatsDrained.future();
             previousStop = stopping;
             stopping = stopped.future();
@@ -363,12 +366,14 @@ public class JobCoordinator {
         if (drained == null || drained.isComplete()) {
             return Future.succeededFuture(true);
         }
+        long start = nanoClock.getAsLong();
         Promise<Boolean> result = Promise.promise();
         // Shutdown drain: bounds the wait for heartbeat writes that may never answer
         long timer = vertx.setTimer(config.nodeHeartbeatIntervalMs(), id -> result.tryComplete(false));
         drained.onComplete(done -> {
             vertx.cancelTimer(timer);
-            result.tryComplete(true);
+            result.tryComplete(
+                    nanoClock.getAsLong() - start < TimeUnit.MILLISECONDS.toNanos(config.nodeHeartbeatIntervalMs()));
         });
         return result.future();
     }
@@ -479,7 +484,7 @@ public class JobCoordinator {
         long generation = 0;
         boolean saturated = false;
         synchronized (lock) {
-            if (!started || epoch != expectedEpoch || heartbeatInFlight != null) {
+            if (!started || epoch != expectedEpoch || heartbeatInFlight) {
                 return Future.succeededFuture();
             }
             if (outstandingHeartbeats >= MAX_OUTSTANDING_HEARTBEATS) {
@@ -489,9 +494,10 @@ public class JobCoordinator {
                 if (outstandingHeartbeats++ == 0) {
                     heartbeatsDrained = Promise.promise();
                 }
-                heartbeatInFlight = settled.future();
+                heartbeatInFlight = true;
                 generation = markerGeneration;
                 sentNanos = nanoClock.getAsLong();
+                heartbeatSentNanos = sentNanos;
             }
         }
         if (saturated) {
@@ -510,8 +516,8 @@ public class JobCoordinator {
         outcome.onComplete(result -> {
             boolean confirmed = false;
             synchronized (lock) {
-                heartbeatInFlight = null;
                 if (epoch == expectedEpoch) {
+                    heartbeatInFlight = false;
                     if (result.succeeded() && markerGeneration == sentGeneration) {
                         confirmHeartbeat(sent);
                         confirmed = true;
@@ -751,6 +757,10 @@ public class JobCoordinator {
 
     /** Whether a recovery begun by the given scan may take its next step. */
     private boolean mayRecover(Scan scan) {
+        return mayRecover(scan, heartbeatTimeout());
+    }
+
+    private boolean mayRecover(Scan scan, Duration peerTimeout) {
         synchronized (lock) {
             return activeScan == scan
                     && nanoClock.getAsLong() - scan.startNanos
@@ -758,7 +768,11 @@ public class JobCoordinator {
                     && started
                     && epoch == scan.epoch
                     && continuityRun == scan.run
-                    && eligibleToScan();
+                    && eligibleToScan()
+                    // After a shared outage a slower peer must also have had time to renew.
+                    && Duration.ofNanos(nanoClock.getAsLong() - healthySinceNanos)
+                                    .compareTo(peerTimeout)
+                            >= 0;
         }
     }
 
@@ -802,7 +816,7 @@ public class JobCoordinator {
                         return Future.<Void>succeededFuture();
                     }
                     return call(() -> repository.recoverCronOwners(
-                                    deadServerId, heartbeatTimeout(), () -> mayRecover(scan)))
+                                    deadServerId, heartbeatTimeout(), peerTimeout -> mayRecover(scan, peerTimeout)))
                             .compose(reclaimed -> {
                                 if (reclaimed.isEmpty() || !mayRecover(scan)) {
                                     return Future.<Void>succeededFuture();
@@ -928,10 +942,11 @@ public class JobCoordinator {
      */
     public boolean hasFreshHeartbeat() {
         synchronized (lock) {
+            long now = nanoClock.getAsLong();
             return started
                     && continuous
-                    && nanoClock.getAsLong() - lastConfirmedSendNanos
-                            < heartbeatTimeout().toNanos();
+                    && (!heartbeatInFlight || now - heartbeatSentNanos < maxGapNanos())
+                    && now - lastConfirmedSendNanos < heartbeatTimeout().toNanos();
         }
     }
 

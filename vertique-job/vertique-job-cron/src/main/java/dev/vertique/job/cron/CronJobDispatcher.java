@@ -181,7 +181,10 @@ final class CronJobDispatcher {
         private final AtomicReference<State> state = new AtomicReference<>(State.INACTIVE);
         private final Promise<Void> recorded = Promise.promise();
 
-        void open() {
+        private long openedNanos;
+
+        void open(long startedNanos) {
+            openedNanos = startedNanos;
             state.compareAndSet(State.INACTIVE, State.OPEN);
         }
 
@@ -194,6 +197,10 @@ final class CronJobDispatcher {
         /** Runs {@code write} if this call claims the open obligation. Never throws for a failing repository. */
         void record(UUID executionId, Supplier<Future<?>> write) {
             if (!state.compareAndSet(State.OPEN, State.CLAIMED)) {
+                return;
+            }
+            if (System.nanoTime() - openedNanos >= TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_OWNERSHIP_WAIT_MS)) {
+                recorded.tryComplete();
                 return;
             }
             try {
@@ -583,7 +590,14 @@ final class CronJobDispatcher {
                         consumer.unregister();
                     }
                     // Only open when shutdown() claimed the latch and its grace period is still running.
-                    stopReply.record(executionId, () -> persistCompletion(job, execution, resultOf(msg.body())));
+                    stopReply.record(executionId, () -> {
+                        Result<?> result = resultOf(msg.body());
+                        try (var scope = dev.vertique.job.SchedulerMdcScope.install(mdc)) {
+                            JobInterceptors.fireOnComplete(
+                                    interceptors, dispatchCtx, result, startedAt, Instant.now(), log);
+                        }
+                        return persistReply(job, execution, result);
+                    });
                     // The execution timeout (or shutdown()) already ended this execution and
                     // released the guards; nothing else is done for this reply.
                     log.debug(
@@ -626,11 +640,7 @@ final class CronJobDispatcher {
 
                             // Persist completion and update fire times if tracked
                             if (execution != null && repository != null) {
-                                persistCompletion(job, execution, result);
-                                // A manual run has no nominal tick and leaves the schedule's fire times alone.
-                                if (execution.scheduledAt() != null) {
-                                    updateFireTimes(job, scheduledAt);
-                                }
+                                persistReply(job, execution, result);
                             }
 
                             // Log the completion result
@@ -956,6 +966,7 @@ final class CronJobDispatcher {
      *     timeout bound, and outstanding ownership has settled or hit the shared grace period; never fails
      */
     Future<Void> shutdown() {
+        long startedNanos = System.nanoTime();
         List<ExecutionResources> pending = new ArrayList<>(activeExecutions.values());
         Set<MessageConsumer<?>> awaitingReply = ConcurrentHashMap.newKeySet();
         for (ExecutionResources resources : pending) {
@@ -992,7 +1003,7 @@ final class CronJobDispatcher {
             if (claimed && repository != null && awaitingReply.contains(resources.replyConsumer())) {
                 // Opened here rather than on the reply, so the wait below already includes the write: the reply's
                 // release can settle its guard before the write is issued.
-                resources.stopReply().open();
+                resources.stopReply().open(startedNanos);
                 stopReplies.put(resources.guard().executionId(), resources.stopReply());
             }
             if (resources.timeoutId() != -1L) {
@@ -1014,7 +1025,8 @@ final class CronJobDispatcher {
                 pending,
                 resources -> resources.logFlusher().drain().timeout(SHUTDOWN_FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS),
                 (resources, err) -> log.warn("Shutdown job-log flush did not settle: {}", err.getMessage()));
-        return Future.join(drains, awaitOwnership(owned, stopReplies)).mapEmpty();
+        return Future.join(drains, awaitOwnership(owned, stopReplies, startedNanos))
+                .mapEmpty();
     }
 
     /**
@@ -1022,11 +1034,13 @@ final class CronJobDispatcher {
      * no timer when nothing is outstanding. Only observes the guards: the deadline neither releases nor revokes. It
      * does close the window in which a late reply may still record a terminal state.
      *
+     * @param startedNanos monotonic start of this stop
      * @param guards      the guards taken over by this stop
      * @param stopReplies the terminal writes owed by replies to this stop, by execution id
      * @return a future that succeeds when the wait is over; never fails
      */
-    private Future<Void> awaitOwnership(Collection<SingleInstanceGuard> guards, Map<UUID, StopReply> stopReplies) {
+    private Future<Void> awaitOwnership(
+            Collection<SingleInstanceGuard> guards, Map<UUID, StopReply> stopReplies, long startedNanos) {
         Set<SingleInstanceGuard> remaining = ConcurrentHashMap.newKeySet();
         Map<SingleInstanceGuard, Future<?>> waits = new java.util.HashMap<>();
         for (SingleInstanceGuard guard : guards) {
@@ -1057,7 +1071,9 @@ final class CronJobDispatcher {
         final long timerId;
         try {
             // Raw timer: deadline of this one stop's wait, cancelled when the last guard settles first.
-            timerId = vertx.setTimer(SHUTDOWN_OWNERSHIP_WAIT_MS, id -> {
+            long remainingMs =
+                    SHUTDOWN_OWNERSHIP_WAIT_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            timerId = vertx.setTimer(Math.max(1L, remainingMs), id -> {
                 if (finished.compareAndSet(false, true)) {
                     warnUnsettledOwnership(remaining);
                     remaining.clear();
@@ -1119,6 +1135,14 @@ final class CronJobDispatcher {
                 named);
     }
 
+    private Future<?> persistReply(CronJobDefinition job, JobExecution execution, Result<?> result) {
+        Future<?> terminal = persistCompletion(job, execution, result);
+        // Manual runs have no nominal fire. A scheduled reply during the drain still advances recovery.
+        return execution.scheduledAt() == null
+                ? terminal
+                : Future.join(terminal, updateFireTimes(job, execution.scheduledAt()));
+    }
+
     /**
      * Persists the terminal state of a tracked execution to the repository. Failures are logged as
      * warnings — completion persistence is best-effort and does not affect job cleanup.
@@ -1155,17 +1179,18 @@ final class CronJobDispatcher {
      * @param job     the cron job that just fired
      * @param firedAt the instant at which the job fired
      */
-    private void updateFireTimes(CronJobDefinition job, Instant firedAt) {
+    private Future<?> updateFireTimes(CronJobDefinition job, Instant firedAt) {
         if (cronRepository == null) {
-            return;
+            return Future.succeededFuture();
         }
         try {
             Instant nextFire = job.cronExpression().computeNextFireTime(Instant.now(), job.timezone());
-            cronRepository
+            return cronRepository
                     .updateScheduleFireTimes(job.id(), firedAt, nextFire)
                     .onFailure(err -> log.debug("Failed to update fire times for '{}': {}", job.id(), err));
         } catch (Exception e) {
             log.debug("Failed to compute next fire time for '{}': {}", job.id(), e.getMessage());
+            return Future.failedFuture(e);
         }
     }
 }

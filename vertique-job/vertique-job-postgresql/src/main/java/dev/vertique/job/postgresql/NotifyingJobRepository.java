@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -250,7 +250,7 @@ final class NotifyingJobRepository implements JobRepository {
      */
     @Override
     public Future<Optional<List<JobExecution>>> recoverCronOwners(
-            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified) {
         return delegate.recoverCronOwners(serverId, heartbeatTimeout, qualified)
                 .onSuccess(recovered -> recovered.ifPresent(changed -> changed.forEach(this::notifyListeners)));
     }

@@ -259,7 +259,7 @@ Use the scanner’s timeout only for legacy rows with no value.
 
 Also implement `recoverCronOwners(serverId, heartbeatTimeout, qualified)` and
 `removeServerIfIdle(serverId, heartbeatTimeout)`. The first operation locks the marker, checks the
-nonblocking qualification callback and rechecks expiry against database time before removing owners
+nonblocking qualification predicate with the locked worker’s effective timeout and rechecks expiry against database time before removing owners
 by node and abandoning that worker's processing cron rows atomically. Return an empty optional if the
 check fails. Otherwise return the changed executions, even if the list is empty. The second operation
 locks and checks expiry again before deleting idle membership. Local `removeServer` also keeps a marker
@@ -274,15 +274,15 @@ heartbeats until one settles and peers may recover its jobs. Shutdown waits up t
 check and idle removal. A late claim read cannot initiate removal. A removal already in progress
 can still commit after restart. A late answer invalidates local readiness until the next confirmation.
 
-The scanner excludes itself and needs continuous confirmed heartbeats for one full timeout before it
-can recover peers. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After an outage this
+The scanner excludes itself and needs continuous confirmed heartbeats for the longer of its own timeout and the
+peer’s effective timeout before it can recover that peer. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After an outage this
 gives healthy workers time to refresh their markers. A worker returning later can still overlap a successor.
 The coordinator snapshots claims before the locked recheck. Cron recovery never depends on reading
 a processing execution, and no cron command is replayed. A failed snapshot keeps the marker for retry.
 `onHeartbeat(listener)` registers a callback for confirmed writes and returns a deregistration action.
 
 It heartbeats every `nodeHeartbeatIntervalMs`, scans every `scanIntervalMs` for nodes whose heartbeat
-is older than `nodeHeartbeatTimeoutMs`, and recovers each orphan it finds: a `DELAYED` execution with
+is older than the timeout each node published, and recovers each orphan it finds: a `DELAYED` execution with
 attempts remaining is atomically abandoned and re-enqueued, an exhausted one is dead-lettered, and
 any other type (`CRON`) is marked `ABANDONED` so its schedule re-fires normally. Cancellation is
 immediate and the handler is not awaited: the repository write marks the execution `CANCELLED`
@@ -566,7 +566,7 @@ Obligations an implementation must honour:
 - `electTick` serves `SINGLE_INSTANCE` jobs that are not managed. It inserts the execution if no execution
   holds `(jobId, scheduledAt)` and reserves the job for it in the same transaction. It reads no control
   state. It returns a `TickOutcome`: `ELECTED`, `LOST` when the tick is already taken, or `BUSY` when the
-  tick is free but another execution owns the job. A missing marker, a marker with no published timeout or an expired marker returns `NOT_READY` before insertion. A connection failure before tick admission work begins also returns `NOT_READY`.
+  tick is free but another execution owns the job. A missing marker, a marker with no published timeout or an expired marker returns `NOT_READY` before insertion. A transient connection failure or timeout before tick admission work starts also returns `NOT_READY`. After reserving the job, the store checks freshness again. Expiry during a lock wait rolls back the insert and reservation and reports the same refusal for the tick or manual call.
 - `admitManagedTick` locks the job's row and, in the same transaction, returns `REFUSED` while the job is
   paused or for a tick at or before the resume boundary, and otherwise performs the same insert and
   reservation. No outcome advances the revision. Only `ELECTED` leaves anything written.

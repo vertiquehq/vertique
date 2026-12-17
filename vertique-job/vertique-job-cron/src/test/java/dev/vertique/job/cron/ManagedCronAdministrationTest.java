@@ -2869,7 +2869,7 @@ class ManagedCronAdministrationTest {
                         1,
                         count(
                                 logs,
-                                "tick skipped on node test-node because this node's heartbeat is not confirmed or the admission connection is unavailable"),
+                                "tick skipped on node test-node because this node's heartbeat is not confirmed or admission is temporarily unavailable"),
                         describe(logs.warnings()));
                 assertEquals(0, count(logs, "catch-up fire deferred"), describe(logs.warnings()));
             }

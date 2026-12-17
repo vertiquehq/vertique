@@ -9,7 +9,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /**
  * SPI for persisting job execution state.
@@ -327,12 +327,12 @@ public interface JobRepository {
      * @param serverId         the identity of the server presumed dead
      * @param heartbeatTimeout the age a legacy heartbeat row with no stored timeout must exceed for the
      *                         server to be recovered
-     * @param qualified check this nonblocking predicate after locking the marker and before deciding to reclaim
+     * @param qualified pass the effective peer timeout to this nonblocking predicate under the lock before reclaiming
      * @return {@link Optional#empty()} when no longer qualified or the marker is missing or fresh, in which case nothing
      *         was changed; otherwise the executions this call marked {@code ABANDONED}, which may be none
      */
     Future<Optional<List<JobExecution>>> recoverCronOwners(
-            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified);
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified);
 
     /**
      * Removes a dead server's heartbeat row if the server is still expired and idle.

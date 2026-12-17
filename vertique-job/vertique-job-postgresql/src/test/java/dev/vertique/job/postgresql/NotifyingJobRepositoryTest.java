@@ -240,7 +240,7 @@ class NotifyingJobRepositoryTest {
     class NodeRecovery {
 
         private final Duration timeout = Duration.ofSeconds(30);
-        private final java.util.function.BooleanSupplier qualified = () -> true;
+        private final java.util.function.Predicate<java.time.Duration> qualified = peer -> true;
         private final List<JobExecutionStateTransitionEvent> received = new ArrayList<>();
 
         private NotifyingJobRepository repo() {

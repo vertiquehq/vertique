@@ -409,13 +409,13 @@ class JobAdministrationPlacementIT {
         // The fixture already holds exclusive locks on the decoy owners and executions.
         // Its snapshot checks both tables through the connection that owns those locks.
         try {
-            assertTrue(call(() -> repository.recoverCronOwners(node, timeout, () -> true))
+            assertTrue(call(() -> repository.recoverCronOwners(node, timeout, peerTimeout -> true))
                     .isEmpty());
             assertEquals(Set.of(owned), call(() -> cron.ownedExecutions(node)));
 
             execute("INSERT INTO ops.job_server_heartbeats (server_id, last_heartbeat)" + " VALUES ('" + node
                     + "', NOW() - interval '1 hour')");
-            List<JobExecution> changed = call(() -> repository.recoverCronOwners(node, timeout, () -> true))
+            List<JobExecution> changed = call(() -> repository.recoverCronOwners(node, timeout, peerTimeout -> true))
                     .orElseThrow();
 
             assertEquals(List.of(owned), changed.stream().map(JobExecution::id).toList());

@@ -407,7 +407,9 @@ final class SingleInstanceGuard implements InvocationGuard {
         // The first attempt stays where the work ended, so it is issued before the result is passed on. Retries
         // belong to the scheduler: a timer on a service's context would be cancelled by that service's undeploy.
         Context retries = owner != null ? owner : target;
-        onContext(target, () -> attemptRelease(retries, RELEASE_RETRY_INITIAL_MS));
+        // Avoid posting to a service context that may already have been undeployed.
+        Context first = target == Vertx.currentContext() ? target : retries;
+        onContext(first, () -> attemptRelease(retries, RELEASE_RETRY_INITIAL_MS));
     }
 
     private void attemptRelease(@Nullable Context context, long retryDelayMs) {

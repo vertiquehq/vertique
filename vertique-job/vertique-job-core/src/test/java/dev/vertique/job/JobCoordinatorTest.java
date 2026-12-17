@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -1023,18 +1023,18 @@ class JobCoordinatorTest {
             becomeEligible();
             deadServers(DEAD);
             orphans();
-            AtomicReference<BooleanSupplier> qualified = new AtomicReference<>();
+            AtomicReference<Predicate<Duration>> qualified = new AtomicReference<>();
             when(repository.recoverCronOwners(eq(DEAD), eq(TIMEOUT), any())).thenAnswer(call -> {
                 qualified.set(call.getArgument(2));
                 return Promise.<Optional<List<JobExecution>>>promise().future();
             });
 
             coordinator.scanTick();
-            assertTrue(qualified.get().getAsBoolean());
+            assertTrue(qualified.get().test(TIMEOUT));
             when(repository.serverHeartbeat(eq(SELF), any())).thenReturn(Future.failedFuture("db down"));
             heartbeatFor(1);
 
-            assertFalse(qualified.get().getAsBoolean());
+            assertFalse(qualified.get().test(TIMEOUT));
         }
 
         @Test
@@ -1043,7 +1043,7 @@ class JobCoordinatorTest {
             becomeEligible();
             deadServers(DEAD);
             orphans();
-            AtomicReference<BooleanSupplier> qualified = new AtomicReference<>();
+            AtomicReference<Predicate<Duration>> qualified = new AtomicReference<>();
             when(repository.recoverCronOwners(eq(DEAD), eq(TIMEOUT), any())).thenAnswer(call -> {
                 qualified.set(call.getArgument(2));
                 return Promise.<Optional<List<JobExecution>>>promise().future();
@@ -1051,10 +1051,12 @@ class JobCoordinatorTest {
 
             coordinator.scanTick();
             heartbeatFor(3);
-            assertTrue(qualified.get().getAsBoolean());
+            assertTrue(qualified.get().test(TIMEOUT));
+            // A fast scanner must give a slower peer its whole timeout to return after a shared outage.
+            assertFalse(qualified.get().test(TIMEOUT.multipliedBy(2)));
             heartbeatFor(1);
 
-            assertFalse(qualified.get().getAsBoolean());
+            assertFalse(qualified.get().test(TIMEOUT));
         }
     }
 
@@ -1155,7 +1157,7 @@ class JobCoordinatorTest {
             makeEligible();
             when(repository.findDeadServers(SHORT_TIMEOUT)).thenReturn(Future.succeededFuture(List.of(DEAD)));
             orphans();
-            List<BooleanSupplier> qualifications = new ArrayList<>();
+            List<Predicate<Duration>> qualifications = new ArrayList<>();
             when(repository.recoverCronOwners(eq(DEAD), eq(SHORT_TIMEOUT), any()))
                     .thenAnswer(call -> {
                         qualifications.add(call.getArgument(2));
@@ -1166,8 +1168,8 @@ class JobCoordinatorTest {
             quick.scanTick();
 
             assertEquals(2, qualifications.size());
-            assertFalse(qualifications.get(0).getAsBoolean());
-            assertTrue(qualifications.get(1).getAsBoolean());
+            assertFalse(qualifications.get(0).test(SHORT_TIMEOUT));
+            assertTrue(qualifications.get(1).test(SHORT_TIMEOUT));
         }
 
         @Test
@@ -1293,6 +1295,62 @@ class JobCoordinatorTest {
             writes.get(0).complete();
 
             assertEquals(0, confirmed.get());
+        }
+
+        @Test
+        void unansweredAtDrainDeadlineKeepsMarkerEvenBeforeTimerDelivery() {
+            heartbeatsHang();
+            coordinator.start();
+            Future<Void> stopped = coordinator.stop();
+            advanceMs(INTERVAL_MS);
+            writes.get(0).complete();
+            assertTrue(stopped.succeeded());
+            verify(repository, never()).findByLockedBy(SELF);
+            verify(repository, never()).removeServer(SELF);
+        }
+
+        @Test
+        void readinessExpiresBeforeTheOverdueWatchdogRuns() {
+            startHealthy();
+            advanceMs(INTERVAL_MS);
+            heartbeatsHang();
+            coordinator.heartbeatTick();
+            clock.addAndGet(nanos(HEARTBEAT_LIMIT_MS) - 1);
+            assertTrue(coordinator.hasFreshHeartbeat());
+            clock.incrementAndGet();
+            assertFalse(coordinator.hasFreshHeartbeat());
+            writes.get(0).complete();
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        void restartDoesNotWaitForAnUndeployedHeartbeatOrScanTimer() {
+            becomeEligible();
+            Promise<List<String>> discovery = Promise.promise();
+            when(repository.findDeadServers(TIMEOUT))
+                    .thenReturn(discovery.future())
+                    .thenReturn(Future.succeededFuture(List.of()));
+            coordinator.scanTick();
+            heartbeatsHang();
+            coordinator.heartbeatTick();
+            // The old deployment never delivers the two watchdogs. Only its stop deadline runs.
+            timers.clear();
+            Future<Void> stopped = coordinator.stop();
+            fireTimers();
+            assertTrue(stopped.succeeded());
+            Future<Void> restarted = coordinator.start();
+            assertEquals(2, writes.size());
+            writes.get(0).complete();
+            coordinator.heartbeatTick();
+            assertEquals(2, writes.size(), "a late old answer cannot clear the new in-flight slot");
+            writes.get(1).complete();
+            assertTrue(restarted.succeeded());
+            heartbeatsSucceed();
+            heartbeatFor(4);
+            assertTrue(coordinator.scanTick().succeeded());
+            verify(repository, times(2)).findDeadServers(TIMEOUT);
+            discovery.complete(List.of(DEAD));
+            verify(repository, never()).findByLockedBy(DEAD);
         }
 
         @Test

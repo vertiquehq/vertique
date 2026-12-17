@@ -161,7 +161,7 @@ public class CronScheduler {
     /** Why a fire of a single-instance job was not admitted, for the reasons reported once per streak. */
     private enum Blocked {
         CLUSTER_OWNER("another execution owns the job"),
-        MEMBERSHIP("this node's heartbeat is not confirmed or the admission connection is unavailable"),
+        MEMBERSHIP("this node's heartbeat is not confirmed or admission is temporarily unavailable"),
         LOCAL_WORK("the job is in flight on this node or an earlier run has not ended");
 
         private final String description;

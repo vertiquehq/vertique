@@ -249,6 +249,11 @@ final class ManagedCronControl implements CronAdministration {
                 timeout -> repository.admitManagedTick(execution, timeout),
                 new Observer<>() {
                     @Override
+                    public Future<CronRepository.TickOutcome> notAttempted() {
+                        return Future.succeededFuture(CronRepository.TickOutcome.NOT_READY);
+                    }
+
+                    @Override
                     public void unavailable(
                             Unavailable reason, long elapsedMs, @Nullable CronRepository.TickOutcome lateAnswer) {
                         if (lateAnswer == CronRepository.TickOutcome.ELECTED) {
@@ -642,6 +647,11 @@ final class ManagedCronControl implements CronAdministration {
          * @param elapsedMs time since the budget started
          */
         default void answeredAfter(T answer, long elapsedMs) {}
+
+        /** The budget expired before invoking the repository. No commit was possible. */
+        default Future<T> notAttempted() {
+            return Future.failedFuture(new CronControlUnavailableException());
+        }
     }
 
     private <T> Future<T> bounded(
@@ -680,7 +690,9 @@ final class ManagedCronControl implements CronAdministration {
         if (current.closed || remainingMs < 1) {
             observer.unavailable(
                     current.closed ? Unavailable.STOPPED : Unavailable.NOT_ATTEMPTED, elapsedMs(startedNanos), null);
-            return Future.failedFuture(new CronControlUnavailableException());
+            return current.closed
+                    ? Future.failedFuture(new CronControlUnavailableException())
+                    : observer.notAttempted();
         }
         Promise<T> settled = Promise.promise();
         current.pending.put(settled, () -> fail(settled, observer, Unavailable.STOPPED, startedNanos, null));

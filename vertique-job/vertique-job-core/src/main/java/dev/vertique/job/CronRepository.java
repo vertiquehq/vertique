@@ -106,9 +106,9 @@ public interface CronRepository {
      * <p>This is the entry point for {@code SINGLE_INSTANCE} leader election: all nodes race to insert a row for the
      * same {@code (job_id, scheduled_at)}, and the node that inserted it must then obtain the job's ownership. It does
      * not consult control state; a managed job's ticks go through {@link #admitManagedTick}. Only
-     * {@link TickOutcome#ELECTED} leaves anything written. {@link TickOutcome#NOT_READY} is returned, before any
-     * insert, when the heartbeat is missing, expired or has no published timeout, or when the connection fails
-     * before admission work starts.
+     * {@link TickOutcome#ELECTED} leaves anything written. {@link TickOutcome#NOT_READY} means the heartbeat is
+     * missing, expired or has no published timeout, or a transient connection failure or timeout prevented
+     * admission work from starting. No execution can commit in these cases.
      *
      * @param execution the execution to insert
      * @return a future of {@link TickOutcome#ELECTED}, {@link TickOutcome#LOST}, {@link TickOutcome#BUSY} or
@@ -229,8 +229,8 @@ public interface CronRepository {
         REFUSED,
         /**
          * The heartbeat is missing, expired or has no published timeout, or the connection failed
-         * before admission work began. No insert was attempted. An uncertain commit
-         * must fail the future instead.
+         * before admission work began. Any tentative insert must roll back. An uncertain commit must fail
+         * the future instead.
          */
         NOT_READY
     }
@@ -268,7 +268,7 @@ public interface CronRepository {
         record Busy() implements ManualOutcome {}
 
         /**
-         * The heartbeat is missing, expired or lacks a published timeout. No insert was attempted.
+         * The heartbeat is missing, expired or lacks a published timeout. Any tentative insert must roll back.
          */
         record NotReady() implements ManualOutcome {}
     }

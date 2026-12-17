@@ -451,7 +451,7 @@ class PgCronNodeRecoveryIT {
 
         List<Future<Optional<List<JobExecution>>>> scans = new ArrayList<>();
         for (int i = 0; i < 6; i++) {
-            scans.add(start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true)));
+            scans.add(start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> true)));
         }
 
         List<UUID> reported = new ArrayList<>();
@@ -489,6 +489,31 @@ class PgCronNodeRecoveryIT {
     }
 
     @Test
+    void trackedCronSaveCannotOutliveIdleMarkerRemoval() throws Exception {
+        PgJobRepository worker = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), NODE);
+        await(worker.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
+        JobExecution fire = execution(JOB, TICK, NODE);
+        Held held = begin();
+        Future<UUID> saved;
+        try {
+            await(held.connection
+                    .preparedQuery("DELETE FROM job_server_heartbeats WHERE server_id = $1")
+                    .execute(Tuple.of(NODE)));
+            saved = start(() -> worker.save(fire));
+            awaitLockWaiters(1);
+        } finally {
+            held.commit();
+        }
+        assertThrows(ExecutionException.class, () -> await(saved));
+        assertEquals(0, count("job_executions"));
+        await(worker.serverHeartbeat(NODE, HEARTBEAT_TIMEOUT));
+        assertEquals(fire.id(), await(worker.save(fire)));
+        call(() -> worker.removeServer(NODE));
+        assertTrue(registered(NODE));
+        assertEquals(0, count("job_cron_owners"));
+    }
+
+    @Test
     @DisplayName("recovery blocked on the heartbeat row past its bound fails and changes nothing")
     void recoveryLockTimeout() throws Exception {
         JobExecution execution = running(JOB, NODE);
@@ -512,7 +537,8 @@ class PgCronNodeRecoveryIT {
         Held held = holdHeartbeat(NODE);
         Future<Optional<List<JobExecution>>> recovery;
         try {
-            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, qualified::get));
+            recovery =
+                    start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> qualified.get()));
             awaitLockWaiters(1);
             qualified.set(false);
         } finally {
@@ -537,7 +563,7 @@ class PgCronNodeRecoveryIT {
             held.rollback();
         }
         await(renewal);
-        assertTrue(call(() -> repository.recoverCronOwners(NODE, Duration.ofMillis(450), () -> true))
+        assertTrue(call(() -> repository.recoverCronOwners(NODE, Duration.ofMillis(450), peerTimeout -> true))
                 .isEmpty());
         assertEquals(Set.of(execution.id()), owned(NODE));
     }
@@ -553,7 +579,7 @@ class PgCronNodeRecoveryIT {
         Future<Optional<List<JobExecution>>> recovery;
         try {
             refresh(held, NODE);
-            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true));
+            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> true));
             awaitLockWaiters(1);
         } finally {
             held.commit();
@@ -573,7 +599,7 @@ class PgCronNodeRecoveryIT {
         Future<Optional<List<JobExecution>>> recovery;
         try {
             refresh(held, NODE);
-            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true));
+            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> true));
             awaitLockWaiters(1);
         } finally {
             held.rollback();
@@ -590,7 +616,7 @@ class PgCronNodeRecoveryIT {
         Held held = holdHeartbeat(NODE);
         Future<Optional<List<JobExecution>>> recovery;
         try {
-            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true));
+            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> true));
             awaitLockWaiters(1);
             await(held.connection.query("SELECT pg_sleep(0.9)").execute());
         } finally {
@@ -622,7 +648,7 @@ class PgCronNodeRecoveryIT {
 
     @ParameterizedTest
     @EnumSource(Admission.class)
-    @DisplayName("recovery waits for an admission of the node that has not committed, and revokes what it admitted")
+    @DisplayName("expiry while waiting for ownership rolls the admission back before recovery")
     void recoveryWaitsForAdmission(Admission admission) throws Exception {
         JobExecution execution = admission.candidate();
         Held blocker = blockReservation(JOB);
@@ -633,22 +659,22 @@ class PgCronNodeRecoveryIT {
             attempt = start(() -> admission.start(execution));
             awaitLockWaiters(1);
             makeStale(NODE);
-            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, () -> true));
+            recovery = start(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, peerTimeout -> true));
             awaitLockWaiters(2);
             assertFalse(recovery.isComplete());
         } finally {
             blocker.rollback();
         }
 
-        assertDoesNotThrow(() -> await(attempt));
-        assertEquals(List.of(execution.id()), ids(await(recovery).orElseThrow()));
+        assertEquals(admission.notReady(), await(attempt));
+        assertTrue(await(recovery).orElseThrow().isEmpty());
         assertEquals(Set.of(), owned(NODE));
-        assertEquals(JobState.ABANDONED, state(execution));
+        assertEquals(0, count("job_executions"));
     }
 
     @ParameterizedTest
     @EnumSource(Admission.class)
-    @DisplayName("idle removal waits for an admission of the node that has not committed, and keeps the row")
+    @DisplayName("idle removal waits for rollback when the heartbeat expires during reservation")
     void idleRemovalWaitsForAdmission(Admission admission) throws Exception {
         assertRemovalWaitsForAdmission(admission, true, () -> repository.removeServerIfIdle(NODE, HEARTBEAT_TIMEOUT));
     }
@@ -679,10 +705,17 @@ class PgCronNodeRecoveryIT {
             blocker.rollback();
         }
 
-        assertDoesNotThrow(() -> await(attempt));
+        Object result = await(attempt);
         await(removal);
-        assertTrue(registered(NODE));
-        assertEquals(Set.of(execution.id()), owned(NODE));
+        if (stale) {
+            assertEquals(admission.notReady(), result);
+            assertFalse(registered(NODE));
+            assertEquals(0, count("job_executions"));
+            assertTrue(owned(NODE).isEmpty());
+        } else {
+            assertTrue(registered(NODE));
+            assertEquals(Set.of(execution.id()), owned(NODE));
+        }
     }
 
     // --- The writer's timeout ---
@@ -770,7 +803,8 @@ class PgCronNodeRecoveryIT {
         setHeartbeatAgeMs(NODE, Duration.ofMinutes(10).toMillis());
 
         assertTrue(await(repository.findDeadServers(scanner)).contains(NODE));
-        assertEquals(Optional.of(List.of()), call(() -> repository.recoverCronOwners(NODE, scanner, () -> true)));
+        assertEquals(
+                Optional.of(List.of()), call(() -> repository.recoverCronOwners(NODE, scanner, peerTimeout -> true)));
         call(() -> repository.removeServerIfIdle(NODE, scanner));
         assertFalse(registered(NODE));
     }
@@ -786,10 +820,25 @@ class PgCronNodeRecoveryIT {
         assertEquals(expired, await(repository.findDeadServers(scanner)).contains(NODE));
         assertEquals(
                 expired,
-                call(() -> repository.recoverCronOwners(NODE, scanner, () -> true))
+                call(() -> repository.recoverCronOwners(NODE, scanner, peerTimeout -> true))
                         .isPresent());
         call(() -> repository.removeServerIfIdle(NODE, scanner));
         assertEquals(!expired, registered(NODE));
+    }
+
+    @Test
+    void recheckPassesTheLockedWritersTimeoutToTheScanner() throws Exception {
+        Duration slower = Duration.ofMinutes(2);
+        await(repository.serverHeartbeat(NODE, slower));
+        setHeartbeatAgeMs(NODE, slower.multipliedBy(2).toMillis());
+        assertTrue(call(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, required -> {
+                    assertEquals(slower, required);
+                    return false;
+                }))
+                .isEmpty());
+        assertTrue(registered(NODE));
+        assertTrue(call(() -> repository.recoverCronOwners(NODE, HEARTBEAT_TIMEOUT, slower::equals))
+                .isPresent());
     }
 
     @Test
@@ -981,7 +1030,7 @@ class PgCronNodeRecoveryIT {
     // --- Helpers ---
 
     private static Optional<List<JobExecution>> recover(String node) throws Exception {
-        return call(() -> repository.recoverCronOwners(node, HEARTBEAT_TIMEOUT, () -> true));
+        return call(() -> repository.recoverCronOwners(node, HEARTBEAT_TIMEOUT, peerTimeout -> true));
     }
 
     private static void remove(boolean shutdown) throws Exception {

@@ -103,7 +103,7 @@ class CronJobDispatcherShutdownTest {
                 timeouts.add(call.getArgument(1));
                 return 1L;
             }
-            assertEquals(CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS, delay);
+            assertTrue(delay > 0 && delay <= CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS);
             deadlines.add(call.getArgument(1));
             return DEADLINE_TIMER;
         });
@@ -131,6 +131,10 @@ class CronJobDispatcherShutdownTest {
     }
 
     private void dispatch(CronTargetReference target) {
+        dispatch(target, Instant.now());
+    }
+
+    private void dispatch(CronTargetReference target, Instant nominal) {
         CronJobDefinition job = new CronJobDefinition(
                 JOB,
                 new CronExpression("0 0 3 1 1 *"),
@@ -156,7 +160,7 @@ class CronJobDispatcherShutdownTest {
                 null,
                 0,
                 "test-node",
-                now,
+                nominal,
                 null,
                 now,
                 null,
@@ -166,7 +170,8 @@ class CronJobDispatcherShutdownTest {
                 Map.of(),
                 Map.of(),
                 null);
-        dispatcher.dispatch(job, now, execution, ADDRESS, completed -> completions.incrementAndGet());
+        dispatcher.dispatch(
+                job, nominal == null ? now : nominal, execution, ADDRESS, completed -> completions.incrementAndGet());
         ArgumentCaptor<DeliveryOptions> delivery = ArgumentCaptor.captor();
         verify(vertx.eventBus()).sender(eq(ADDRESS), delivery.capture());
         assertTrue(delivery.getValue().isLocalOnly());
@@ -345,9 +350,39 @@ class CronJobDispatcherShutdownTest {
     }
 
     @Test
-    @DisplayName("a successful reply within the grace period records SUCCEEDED and nothing else")
-    void successWithinGrace() {
+    @DisplayName("a nominal reply during shutdown advances recovery and waits for the schedule write")
+    void scheduledReplyWithinGrace() {
+        Instant nominal = Instant.now().minusSeconds(10);
+        Promise<Void> update = Promise.promise();
+        when(cronRepository.updateScheduleFireTimes(eq(JOB), eq(nominal), any()))
+                .thenReturn(update.future());
+        dispatch(new CronTargetReference.EventBusTarget(ADDRESS), nominal);
+        Future<Void> stopped = dispatcher.shutdown();
+        reply();
+        release.complete();
+        assertFalse(stopped.isComplete());
+        update.complete();
+        assertTrue(stopped.succeeded());
+        verify(cronRepository).updateScheduleFireTimes(eq(JOB), eq(nominal), any());
+        verify(repository).completeExecution(id, JobState.SUCCEEDED, null, null, ProgressSnapshot.EMPTY);
+    }
+
+    @Test
+    void overdueDrainDoesNotRecordEvenWhenTheTimerIsStillQueued() throws Exception {
         dispatchToEventBus();
+        Future<Void> stopped = dispatcher.shutdown();
+        Thread.sleep(CronJobDispatcher.SHUTDOWN_OWNERSHIP_WAIT_MS + 10);
+        reply();
+        release.complete();
+        assertTrue(stopped.succeeded());
+        verifyNoTerminalWrite();
+        verify(cronRepository, never()).updateScheduleFireTimes(anyString(), any(), any());
+    }
+
+    @Test
+    @DisplayName("a manual reply within the grace period records SUCCEEDED without changing fire times")
+    void successWithinGrace() {
+        dispatch(new CronTargetReference.EventBusTarget(ADDRESS), null);
         Future<Void> stopped = dispatcher.shutdown();
         verifyNoTerminalWrite();
 

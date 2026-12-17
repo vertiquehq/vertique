@@ -112,6 +112,28 @@ public class PgCronRepositoryIT {
     }
 
     @Test
+    void exhaustedServerConnectionsDeferBeforeWork() throws Exception {
+        Pool full = org.mockito.Mockito.mock(Pool.class);
+        org.mockito.Mockito.when(full.withTransaction(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(Future.failedFuture(
+                        new io.vertx.pgclient.PgException("too many connections", "FATAL", "53300", null)));
+        PgCronRepository isolated = new PgCronRepository(
+                new PgJobRepository(full, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+        assertEquals(TickOutcome.NOT_READY, call(() -> isolated.electTick(nominal(JOB, tick()))));
+    }
+
+    @Test
+    void deadlineBeforeWorkDoesNotConsumeTheMissedTick() throws Exception {
+        Pool slow = org.mockito.Mockito.mock(Pool.class);
+        org.mockito.Mockito.when(slow.withTransaction(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(Future.failedFuture(
+                        new dev.vertique.db.exception.TransactionDeadlineExceededException("pool wait")));
+        PgCronRepository isolated = new PgCronRepository(
+                new PgJobRepository(slow, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+        assertEquals(TickOutcome.NOT_READY, call(() -> isolated.electTick(nominal(JOB, tick()))));
+    }
+
+    @Test
     void connectionLostAfterCommitDoesNotInviteAnotherAttempt() throws Exception {
         Pool lost = org.mockito.Mockito.mock(Pool.class);
         org.mockito.Mockito.when(lost.withTransaction(org.mockito.ArgumentMatchers.any()))

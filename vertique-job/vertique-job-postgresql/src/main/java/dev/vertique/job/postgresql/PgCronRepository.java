@@ -8,10 +8,10 @@ import static dev.vertique.db.query.Condition.in;
 
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.db.IsolationLevel;
-import dev.vertique.db.exception.ConnectionException;
 import dev.vertique.db.exception.PessimisticLockingFailureException;
 import dev.vertique.db.exception.QueryTimeoutException;
 import dev.vertique.db.exception.TransactionDeadlineExceededException;
+import dev.vertique.db.exception.TransientDataAccessException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgLockMode;
 import dev.vertique.db.postgresql.PgSqlRepository;
@@ -39,7 +39,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * PostgreSQL {@link CronRepository} over the {@code job_schedules} table. A row with a non-null {@code revision} is
@@ -57,7 +58,8 @@ import java.util.function.BooleanSupplier;
  * heartbeat writes never touch it. An admission locks its node's heartbeat row {@code FOR KEY SHARE}, inserts its
  * execution and reserves the job, in one transaction, and rolls all of it back when the job is owned. A missing
  * heartbeat row, or one older than the timeout its writer published, refuses the admission as not ready before
- * anything is inserted. Recovering or removing a node locks the same row {@code FOR UPDATE} before it
+ * anything is inserted. If the heartbeat expires during insertion or reservation, both writes roll back.
+ * Recovering or removing a node locks the same row {@code FOR UPDATE} before it
  * touches owners or executions, so neither interleaves with an admission of that node. Unmanaged elections, the owner
  * operations and node recovery run in the same kind of bounded transaction with {@link #OWNERSHIP_TIMEOUT}.
  */
@@ -93,6 +95,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private final String sqlOwnedExecutions;
     private final String sqlHoldNode;
     private final String sqlHoldFreshNode;
+    private final String sqlStillFresh;
     private final String sqlLockNode;
     private final String sqlLockNodeStale;
     private final String sqlDeleteNodeOwners;
@@ -179,11 +182,14 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 SELECT 1 FROM held
                 WHERE held.last_heartbeat >= clock_timestamp() - (held.heartbeat_timeout_ms * interval '1 millisecond')
                 """.formatted(heartbeats);
+        // KEY SHARE is still held. A fresh statement sees renewals committed during an insert or owner wait.
+        this.sqlStillFresh = "SELECT 1 FROM " + heartbeats + " WHERE server_id = $1 AND "
+                + "last_heartbeat >= clock_timestamp() - (heartbeat_timeout_ms * interval '1 millisecond')";
         // The same order for expiry, by the writer's timeout. $2 judges only a row without one.
         this.sqlLockNodeStale = """
                 WITH held AS MATERIALIZED (
                     SELECT last_heartbeat, heartbeat_timeout_ms FROM %s WHERE server_id = $1 FOR UPDATE)
-                SELECT 1 FROM held
+                SELECT COALESCE(heartbeat_timeout_ms, $2::bigint) FROM held
                 WHERE held.last_heartbeat
                     < clock_timestamp() - (COALESCE(held.heartbeat_timeout_ms, $2::bigint) * interval '1 millisecond')
                 """.formatted(heartbeats);
@@ -259,7 +265,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         return admittingTick(
                 "cron tick election",
                 OWNERSHIP_TIMEOUT,
-                (conn, deadline, busy) -> elect(conn, deadline, busy, execution));
+                (conn, deadline, refusal) -> elect(conn, deadline, refusal, execution));
     }
 
     @Override
@@ -303,11 +309,14 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
      *         when the heartbeat row is missing or has not expired, in which case nothing is changed
      */
     Future<Optional<List<JobExecution>>> recoverOwners(
-            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
-        return inTransaction("cron owner recovery", OWNERSHIP_TIMEOUT, (conn, deadline) -> lockNode(
-                        conn, serverId, heartbeatTimeout)
-                .compose(locked -> {
-                    if (!locked || !qualified.getAsBoolean()) {
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified) {
+        return inTransaction("cron owner recovery", OWNERSHIP_TIMEOUT, (conn, deadline) -> conn.preparedQuery(
+                        sqlLockNodeStale)
+                .execute(Tuple.of(serverId, heartbeatTimeout.toMillis()))
+                .compose(markers -> {
+                    if (markers.size() == 0
+                            || !qualified.test(
+                                    Duration.ofMillis(markers.iterator().next().getLong(0)))) {
                         return Future.succeededFuture(Optional.<List<JobExecution>>empty());
                     }
                     return limitWait(conn, deadline)
@@ -389,7 +398,8 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     }
 
     // The insert comes first, so a tick that is already taken is LOST even while its winner owns the job.
-    private Future<TickOutcome> elect(SqlConnection conn, long deadline, AtomicBoolean busy, JobExecution execution) {
+    private Future<TickOutcome> elect(
+            SqlConnection conn, long deadline, AtomicReference<TickOutcome> refusal, JobExecution execution) {
         return holdFreshNode(conn, deadline, execution)
                 .compose(ready -> !ready
                         ? Future.succeededFuture(TickOutcome.NOT_READY)
@@ -397,7 +407,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                                 .tryInsert(execution, conn)
                                 .compose(inserted -> inserted.isEmpty()
                                         ? Future.succeededFuture(TickOutcome.LOST)
-                                        : reserve(conn, deadline, busy, execution)
+                                        : reserve(conn, deadline, refusal, execution)
                                                 .map(ignored -> TickOutcome.ELECTED)));
     }
 
@@ -405,42 +415,57 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     // work starts, even a connection failure may be the lost acknowledgement of a committed run.
     private Future<TickOutcome> admittingTick(String operation, Duration timeout, AdmissionWork<TickOutcome> work) {
         AtomicBoolean started = new AtomicBoolean();
-        return admitting(operation, timeout, TickOutcome.BUSY, (conn, deadline, busy) -> {
+        return admitting(operation, timeout, TickOutcome.BUSY, TickOutcome.NOT_READY, (conn, deadline, refusal) -> {
                     started.set(true);
-                    return work.run(conn, deadline, busy);
+                    return work.run(conn, deadline, refusal);
                 })
-                .recover(failure -> !started.get() && failure instanceof ConnectionException
+                .recover(failure -> !started.get()
+                                && (failure instanceof TransientDataAccessException
+                                        || failure instanceof java.util.concurrent.TimeoutException)
                         ? Future.succeededFuture(TickOutcome.NOT_READY)
                         : Future.failedFuture(failure));
     }
 
-    private Future<Void> reserve(SqlConnection conn, long deadline, AtomicBoolean busy, JobExecution execution) {
+    private Future<Void> reserve(
+            SqlConnection conn, long deadline, AtomicReference<TickOutcome> refusal, JobExecution execution) {
         return limitWait(conn, deadline)
                 .compose(ignored -> conn.preparedQuery(sqlReserve)
                         .execute(Tuple.of(execution.jobId(), execution.id(), execution.lockedBy())))
                 .compose(rows -> {
-                    if (rows.rowCount() == 1) {
-                        return Future.succeededFuture();
+                    if (rows.rowCount() == 0) {
+                        refusal.set(TickOutcome.BUSY);
+                        return Future.failedFuture(new IllegalStateException("The job is owned by another execution"));
                     }
-                    // Failing the work is what rolls the inserted execution back.
-                    busy.set(true);
-                    return Future.failedFuture(new IllegalStateException("The job is owned by another execution"));
+                    return limitWait(conn, deadline)
+                            .compose(ignored ->
+                                    conn.preparedQuery(sqlStillFresh).execute(Tuple.of(execution.lockedBy())))
+                            .compose(marker -> {
+                                if (marker.size() == 1) {
+                                    return Future.succeededFuture();
+                                }
+                                refusal.set(TickOutcome.NOT_READY);
+                                return Future.failedFuture(
+                                        new IllegalStateException("Heartbeat expired during admission"));
+                            });
                 });
     }
 
     /**
-     * Runs one admission. Once {@code work} has found the job owned, the transaction cannot commit, so the call
-     * answers {@code whenBusy} whatever the failure was translated to.
+     * Both refusal paths fail the transaction work before any commit can be sent. Recover the reason
+     * across exception translation. Any other failure, including a lost commit reply, stays a failure.
      */
-    private <T> Future<T> admitting(String operation, Duration timeout, T whenBusy, AdmissionWork<T> work) {
-        AtomicBoolean busy = new AtomicBoolean();
-        return inTransaction(operation, timeout, (conn, deadline) -> work.run(conn, deadline, busy))
-                .recover(failure -> busy.get() ? Future.succeededFuture(whenBusy) : Future.failedFuture(failure));
+    private <T> Future<T> admitting(
+            String operation, Duration timeout, T whenBusy, T whenNotReady, AdmissionWork<T> work) {
+        AtomicReference<TickOutcome> refusal = new AtomicReference<>();
+        return inTransaction(operation, timeout, (conn, deadline) -> work.run(conn, deadline, refusal))
+                .recover(failure -> refusal.get() == null
+                        ? Future.failedFuture(failure)
+                        : Future.succeededFuture(refusal.get() == TickOutcome.BUSY ? whenBusy : whenNotReady));
     }
 
     @FunctionalInterface
     private interface AdmissionWork<T> {
-        Future<T> run(SqlConnection conn, long deadline, AtomicBoolean busy);
+        Future<T> run(SqlConnection conn, long deadline, AtomicReference<TickOutcome> refusal);
     }
 
     @Override
@@ -510,13 +535,13 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         if (admissible.failed()) {
             return Future.failedFuture(admissible.cause());
         }
-        return admittingTick("cron tick admission", timeout, (conn, deadline, busy) -> lock(conn, execution.jobId())
+        return admittingTick("cron tick admission", timeout, (conn, deadline, refusal) -> lock(conn, execution.jobId())
                 .compose(state -> {
                     boolean belowBoundary = state.resumedAt() != null && !tick.isAfter(state.resumedAt());
                     if (!state.enabled() || belowBoundary) {
                         return Future.succeededFuture(TickOutcome.REFUSED);
                     }
-                    return limitWait(conn, deadline).compose(ignored -> elect(conn, deadline, busy, execution));
+                    return limitWait(conn, deadline).compose(ignored -> elect(conn, deadline, refusal, execution));
                 }));
     }
 
@@ -524,32 +549,36 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     public Future<ManualOutcome> admitManual(JobExecution execution, Duration timeout) {
         ManualOutcome whenBusy = new ManualOutcome.Busy();
         return admitting(
-                "cron manual admission", timeout, whenBusy, (conn, deadline, busy) -> lock(conn, execution.jobId())
-                        .compose(state -> {
-                            if (!state.enabled()) {
-                                return Future.<ManualOutcome>succeededFuture(new ManualOutcome.Paused());
-                            }
-                            // A keyed save can return another execution's id, and a tick would occupy a nominal slot.
-                            if (execution.scheduledAt() != null || execution.idempotencyKey() != null) {
-                                return Future.<ManualOutcome>failedFuture(new IllegalArgumentException(
-                                        "A manual execution has no tick or idempotency key"));
-                            }
-                            if (execution.lockedBy() == null) {
-                                return Future.<ManualOutcome>failedFuture(new IllegalArgumentException(
-                                        "A single-instance execution needs lockedBy to identify its owner"));
-                            }
-                            return holdFreshNode(conn, deadline, execution)
-                                    .compose(ready -> ready
-                                            ? insertManual(conn, deadline, busy, execution)
-                                            : Future.<ManualOutcome>succeededFuture(new ManualOutcome.NotReady()));
-                        }));
+                "cron manual admission",
+                timeout,
+                whenBusy,
+                new ManualOutcome.NotReady(),
+                (conn, deadline, refusal) -> lock(conn, execution.jobId()).compose(state -> {
+                    if (!state.enabled()) {
+                        return Future.<ManualOutcome>succeededFuture(new ManualOutcome.Paused());
+                    }
+                    // A keyed save can return another execution's id, and a tick would occupy a nominal slot.
+                    if (execution.scheduledAt() != null || execution.idempotencyKey() != null) {
+                        return Future.<ManualOutcome>failedFuture(
+                                new IllegalArgumentException("A manual execution has no tick or idempotency key"));
+                    }
+                    if (execution.lockedBy() == null) {
+                        return Future.<ManualOutcome>failedFuture(new IllegalArgumentException(
+                                "A single-instance execution needs lockedBy to identify its owner"));
+                    }
+                    return holdFreshNode(conn, deadline, execution)
+                            .compose(ready -> ready
+                                    ? insertManual(conn, deadline, refusal, execution)
+                                    : Future.<ManualOutcome>succeededFuture(new ManualOutcome.NotReady()));
+                }));
     }
 
     private Future<ManualOutcome> insertManual(
-            SqlConnection conn, long deadline, AtomicBoolean busy, JobExecution execution) {
+            SqlConnection conn, long deadline, AtomicReference<TickOutcome> refusal, JobExecution execution) {
         return executions
                 .save(execution, conn)
-                .compose(executionId -> reserve(conn, deadline, busy, execution).map(ignored -> executionId))
+                .compose(executionId ->
+                        reserve(conn, deadline, refusal, execution).map(ignored -> executionId))
                 .compose(executionId -> limitWait(conn, deadline)
                         .compose(ignored -> this.<Instant>query(SQL_NOW)
                                 .on(conn)
