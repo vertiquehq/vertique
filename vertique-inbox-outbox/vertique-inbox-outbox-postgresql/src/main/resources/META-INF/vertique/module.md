@@ -257,7 +257,8 @@ resolves.
 Scheduled maintenance fails with `CancellationException` if it observes cancellation before starting.
 A deadline that already recorded `ABANDONED` keeps that result. The cleanups run concurrently and the job
 awaits all four once launched. Progress counts settled operations, including failures. Stale lease
-recovery reports one operation. Each job writes a summary to the execution log.
+recovery reports one operation. Each job buffers a summary in the execution log. A summary
+written after the deadline's final drain may never reach the database.
 
 Each PostgreSQL cleanup and stale lease recovery uses a separate transaction. The statement limit
 is 60 seconds and the idle transaction limit is 10 seconds. Shorter server limits still apply.

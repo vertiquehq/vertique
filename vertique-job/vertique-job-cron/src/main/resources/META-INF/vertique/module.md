@@ -154,7 +154,7 @@ Manages timer registrations and job dispatches. Each registered job gets its own
 
 **Per-execution features:**
 
-- **Consumer timeout:** When `executionTimeoutMs > 0`, a local Vert.x timer marks the execution `ABANDONED` and releases the concurrency slot if no reply arrives in time. Set to `0` to disable.
+- **Consumer timeout:** When `executionTimeoutMs > 0`, a local Vert.x timer signals cooperative cancellation, marks a tracked execution `ABANDONED` and releases the concurrency slot if no reply arrives in time. Zero disables the deadline and its repeating blocked-work warning.
 - **Cooperative cancellation:** Each dispatched execution registers a consumer on `job.cancel.<executionId>`. When a cancel message arrives, `DefaultJobContext.setCancelled(true)` is called. Handlers should poll `ctx.isCancelled()` and exit gracefully.
 - **Progress flush:** When `progressFlushIntervalMs > 0` and a repository is available, a periodic timer writes changed `ProgressSnapshot` values to the repository.
 - **Job log flush:** A per-execution `JobLogFlusher` (`dev.vertique:vertique-job-core`) drains the execution's buffered `JobLogger` entries to `job_logs`. It flushes on the same periodic tick as progress — unconditionally, since log entries change independently of the progress snapshot — and on every path that ends the execution: completion, timeout, and `stop()`. The periodic tick calls `flush()`; every ending site calls `drain()`, which awaits a write still outstanding from the tick and re-flushes while entries remain, bounded at 4 rounds. That bound matters because the ending site has just cancelled the tick that would otherwise have retried: entries still unpersisted when the rounds are spent are lost, and reported at WARN. `job.coordinator.progressFlushIntervalMs` (default `10000`) governs only the *periodic* flush; `0` disables the tick, but the ending-site drains still run. An **untracked** fire (`tracked=false`, or no repository bound) is given a flusher built with a `null` execution id and never flushes — it has no `job_executions` row, and `job_logs.execution_id` is a foreign key onto that table. The final `stop()` drain is a bounded cutoff snapshot, not a guaranteed final flush: an in-flight execution's handler is not interrupted, so entries it logs after the snapshot are lost.
@@ -379,6 +379,10 @@ Override or disable any annotation-defined job without code changes:
 | `executionTimeoutMs` | long | Persistent cron reply deadline in milliseconds. Omit to inherit `job.coordinator.executionTimeoutMs` (120000 by default). Zero disables the timer. |
 
 ### Long-running jobs
+
+**Before upgrading**, review jobs that check `JobContext.isCancelled()`. A reply timeout now
+asks them to stop. The inherited limit is 120 seconds by default. Allow time for the complete
+maintenance cycle, especially for jobs that rescan from the beginning after cancellation.
 
 Give a maintenance job more time without changing other cron or delayed jobs.
 

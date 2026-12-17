@@ -145,7 +145,7 @@ Per-execution runtime API; thread-safe.
 | `jobId()` / `executionId()` / `attemptNumber()` / `jobType()` | Execution identity |
 | `scopeKey()` | The row's scope label, never `null`; `default` when the execution has none. A `default` method, so existing implementations keep compiling |
 | `progress()` / `logger()` | The execution's `ProgressReporter` and buffered `JobLogger` (never `null`) |
-| `isCancelled()` / `setCancelled(boolean)` | Cancellation flag; the handler's stop signal, set when a cancel arrives (see `cancelExecution`) |
+| `isCancelled()` / `setCancelled(boolean)` | The handler's cooperative stop signal. Cron also sets it on a reply timeout or confirmed ownership loss |
 | `saveMetadata(String, Object)` / `getMetadata(String, Class<T>)` | Named values; a `null` value removes the key |
 | `hasCompletedStep(String)` / `runStepOnce(String, Supplier<Future<T>>)` | Step deduplication |
 
@@ -493,6 +493,8 @@ runs without it; delayed jobs require it, and persistence-backed cron requires i
 
 Obligations an implementation must honour:
 
+- `heartbeat(executionId, progress)` must ignore a late update to a cron row outside `PROCESSING`.
+  Check the state in the write so a periodic flush cannot overwrite the completion snapshot.
 - `claimNextJob(queue, batchSize)` transitions `ENQUEUED` → `PROCESSING` atomically, filters
   `scheduled_at <= NOW()`, and claims in descending `priority` order (the PostgreSQL implementation
   breaks ties by ascending `scheduledAt`). Two workers must never claim the same row.
