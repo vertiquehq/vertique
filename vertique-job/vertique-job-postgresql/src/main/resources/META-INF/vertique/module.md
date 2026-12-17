@@ -13,11 +13,11 @@ SPDX-License-Identifier: EUPL-1.2
 > execution retention job. `dev.vertique:vertique-db-flyway` is test-scope here; the application
 > supplies the migration runner.
 
-PostgreSQL implementation of the `JobRepository` SPI defined in `job-core`. Persists job execution state, logs, cron schedule definitions, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
+PostgreSQL implementation of the `JobRepository` and `CronRepository` SPIs defined in `job-core`. Persists job execution state, logs, cron schedule definitions, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
 
-It also provides two opt-in capabilities, each with its own Dagger module: [operator queries and
-commands](#operator-queries-and-commands) and the [cron control store](#cron-control-store) behind cron
-administration. Neither is bound by `JobPostgresqlModule`.
+It also provides opt-in [operator queries and commands](#operator-queries-and-commands) with their own
+Dagger module. The [cron repository](#cron-repository) needs no module of its own: `JobPostgresqlModule`
+binds it.
 
 ---
 
@@ -25,7 +25,7 @@ administration. Neither is bound by `JobPostgresqlModule`.
 
 ### `PgJobRepository`
 
-Extends `PgSqlRepository` and implements `JobRepository`. All SQL operations use the Vert.x reactive PostgreSQL client. JSONB columns (`progress`, `parameters`) are serialized as Vert.x `JsonObject` instances, which the pg-client driver handles natively. `payload` stores whatever JSON value the payload serializes to, so a `String`, a number, a `Boolean`, a `UUID` or a list is stored as a JSON scalar or array rather than wrapped in an object, and `JobExecution.payload()` returns that JSON value. `save` and `tryInsert` fail their returned future with `IllegalArgumentException`, before any statement runs, for a payload that cannot be serialized, that serializes to JSON `null`, or that the process JSON codec cannot read back, such as a number over its digit limit. The message names the payload type, never its value.
+Extends `PgSqlRepository` and implements `JobRepository`. All SQL operations use the Vert.x reactive PostgreSQL client. JSONB columns (`progress`, `parameters`) are serialized as Vert.x `JsonObject` instances, which the pg-client driver handles natively. `payload` stores whatever JSON value the payload serializes to, so a `String`, a number, a `Boolean`, a `UUID` or a list is stored as a JSON scalar or array rather than wrapped in an object, and `JobExecution.payload()` returns that JSON value. `save` and `CronRepository.electTick` fail their returned future with `IllegalArgumentException`, before any statement runs, for a payload that cannot be serialized, that serializes to JSON `null`, or that the process JSON codec cannot read back, such as a number over its digit limit. The message names the payload type, never its value.
 
 A version before scalar payloads cannot read a row holding a non-object payload, and such a row fails every claim of the batch that selects it. Finish rolling out before enqueuing scalar or list payloads, and drain those rows before rolling back. Rows with object payloads are unaffected in both directions.
 
@@ -41,7 +41,7 @@ public PgJobRepository(Pool pool, PgDbExceptionMapper exceptionMapper, DbSchemas
 
 The constructor qualifies every job table (`job_executions`, `job_logs`, `job_schedules`, `job_server_heartbeats`) with the schema that `schemas` maps to `job`; with `DbSchemas.empty()` or no `job` entry the tables stay unqualified and resolve through the connection's default schema. It also takes the node identity to claim under and rejects a `null` or blank one with `IllegalArgumentException`. The mapping is validated when the repository is constructed: a schema that is not a single valid PostgreSQL identifier throws `IllegalArgumentException` before any query runs (see `PgTableNames` in `dev.vertique:vertique-db-postgresql`). SQL in this document is shown with unqualified table names.
 
-**Scope:** `save`, the transactional `save` and `tryInsert` write `JobExecution.scopeKey()` to `job_executions.scope_key`, and every read maps it back, so a custom `JobRepository` implementation must also persist `scopeKey` and return it unchanged, or its rows read `default`. Applications select the scope with `DelayedJobClientFactory.client(...).scope(...)` or `DelayedJob.scopeKey`; an unselected job is in `default`. The scope is a label, not authorization: it is not checked at enqueue, by id, or under a service principal, and the claim, retry, retention and cron de-duplication queries do not read it. Row scope and the ambient `ScopeContext` are independent, so a handler that partitions data chooses one source, compares the other when both are present, fails on a mismatch, and authorizes access itself.
+**Scope:** `save`, the transactional `save` and `CronRepository.electTick` write `JobExecution.scopeKey()` to `job_executions.scope_key`, and every read maps it back, so a custom `JobRepository` implementation must also persist `scopeKey` and return it unchanged, or its rows read `default`. Applications select the scope with `DelayedJobClientFactory.client(...).scope(...)` or `DelayedJob.scopeKey`; an unselected job is in `default`. The scope is a label, not authorization: it is not checked at enqueue, by id, or under a service principal, and the claim, retry, retention and cron de-duplication queries do not read it. Row scope and the ambient `ScopeContext` are independent, so a handler that partitions data chooses one source, compares the other when both are present, fails on a mismatch, and authorizes access itself.
 
 **Transactional save overload:**
 
@@ -67,7 +67,7 @@ This guarantees no two callers process the same execution and attributes the wor
 
 **`completeClaimedExecution()`** and **`abandonClaimedAndScheduleRetry()`** are the fenced variants dead-node recovery uses. They run the same writes with `AND state = 'PROCESSING' AND locked_by = <dead server> AND attempt = <attempt read>` added (`SQL_COMPLETE_CLAIMED`, and `SQL_SCHEDULE_RETRY_CLAIMED` for the re-enqueue; both statements of the retry transaction carry the fence). An execution that another node has claimed again since the coordinator read it, or that the same node has re-enqueued and claimed at a new attempt, matches no row and yields `Optional.empty()`.
 
-**`tryInsert()`** uses `ON CONFLICT (job_id, scheduled_at) WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED') DO NOTHING RETURNING id` for SINGLE_INSTANCE leader election.
+**`CronRepository.electTick()`** uses `ON CONFLICT (job_id, scheduled_at) WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED') DO NOTHING RETURNING id` for SINGLE_INSTANCE leader election.
 
 **`serverHeartbeat()`** uses UPSERT to maintain one heartbeat row per server:
 `INSERT INTO job_server_heartbeats ... ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()`
@@ -96,11 +96,12 @@ Dagger qualifier that marks the undecorated `PgJobRepository` binding inside `Jo
 
 Dagger module that wires the repository decorator pattern. It includes `JobModule` to pull in `JobModule`'s `@Multibinds Set<JobExecutionStateTransitionListener>` declaration, so the listener set resolves (empty) even in standalone cron-only setups where no listeners are contributed. It also includes `JobMigrationsModule` (the `job` migration declaration) and `DbSchemasModule` (the optional `DbSchemas` binding).
 
-The module provides three bindings:
+The module provides four bindings:
 
 1. `PgJobRepository` (singleton): built with the `job` mapping from `Optional<DbSchemas>`, or unqualified when no `DbSchemas` binding exists. A component that includes `DbModule` gets its placement from `db.schemas.job`.
 2. `@RawJobRepository JobRepository` → the same `PgJobRepository` (singleton): the bare PostgreSQL implementation, exposed only for use by the decorator.
 3. `JobRepository` (unqualified, singleton) → `NotifyingJobRepository`: the listener-firing decorator that all application code and framework components receive. It delegates to the one raw repository, so notifications and node identity stay as before.
+4. `CronRepository` (singleton): a package-private implementation over the same `PgJobRepository`, so it shares that repository's pool, schema placement and node identity.
 
 Automatically included by `DelayedJobModule`.
 
@@ -162,16 +163,22 @@ public interface AppComponent { ... }
   `JobExecutionStateTransitionListener`s after its commit. A retry emits no event for either row; the
   successor's later transitions are reported as usual.
 
-### Cron control store
+### Cron repository
 
-`CronControlPostgresqlModule` binds the store that `vertique-job-cron` uses to administer selected cron
-jobs. It includes `JobPostgresqlModule` and is only useful together with `CronPersistenceModule` and
-`CronAdministrationModule`; job selection and operation are documented in
-`dev.vertique:vertique-job-cron`. It takes its pool, schema placement and node identity from the
-worker's `PgJobRepository`, so scheduler startup fails if managed jobs would be admitted through a
-different repository.
+`JobPostgresqlModule` binds `CronRepository` over its `PgJobRepository`. `vertique-job-cron` uses it for
+schedule persistence and tick election, and, with `CronAdministrationModule`, to administer selected
+cron jobs; job selection and operation are documented in `dev.vertique:vertique-job-cron`. The scheduler
+does not check that its two repositories belong together, so take both `JobRepository` and
+`CronRepository` from this module, or pair your own over the same store, schema placement and node
+identity.
 
-The store locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
+**Breaking change.** `CronControlPostgresqlModule` is removed without a deprecation cycle, and
+`PgJobRepository` no longer has the cron schedule and election methods. Replace the module with
+`JobPostgresqlModule` and inject `CronRepository` for those methods; the method mapping is in
+`dev.vertique:vertique-job-core`. A component that provides its own `CronRepository` next to this module
+sees a duplicate binding. The schema is unchanged.
+
+For managed jobs the repository locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
 Each operation has a 2 s deadline. A managed job is paused when its persisted `enabled` flag is false.
 Routine definition saves preserve that flag and the managed revision and resume boundary. Only a pause or
 a resume advances the revision.
@@ -187,11 +194,11 @@ executions that are already running; overlap handling stays with the scheduler o
 
 1. Apply `V005` (see the locking note under [Database Schema](#database-schema)).
 2. Add the query module and expose reads; contribute retry targets last, one handler at a time.
-3. For cron administration, deploy the control store and the same job selection to **every** scheduler
-   that runs a selected job before allowing any pause. A scheduler without them keeps firing a paused
-   job.
+3. For cron administration, deploy `CronAdministrationModule` and the same job selection to **every**
+   scheduler that runs a selected job before allowing any pause. A scheduler without them keeps firing a
+   paused job.
 4. To withdraw a surface, stop exposing its commands first. Committed cancellations and retry
-   successors remain. Removing the cron control store or a selection resumes a paused job; keep the
+   successors remain. Removing cron administration or a selection resumes a paused job; keep the
    rows and drain or stop the schedulers first.
 
 ---
@@ -486,7 +493,7 @@ such as a dashboard on `idx_job_executions_state`, sees only the last `retention
 
 ## Dependencies
 
-- **job-core** — `JobRepository` SPI, `JobExecution`, `JobExecutionStateTransitionListener`, `JobState`, `JobType`, `ProgressSnapshot`, `LogEntry`, `CronJobSchedule`
+- **job-core** — `JobRepository` and `CronRepository` SPIs, `JobExecution`, `JobExecutionStateTransitionListener`, `JobState`, `JobType`, `ProgressSnapshot`, `LogEntry`, `CronJobSchedule`
 - **db-core** — `DbSchemas`, `DbSchemasModule`, `MigrationDefinition`, and the `PageCursor` / `PagedResult` keyset paging behind the query service (through db-postgresql)
 - **db-postgresql** — `PgSqlRepository`, `PgDbExceptionMapper`, `PgTableNames`, `Pool`
 - **job-cron**, **services** — the `@CronJob` and `@ServiceContract` annotations of the execution retention job; they bring no behavior unless `JobRetentionModule` is included

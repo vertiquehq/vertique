@@ -17,7 +17,7 @@ import dev.vertique.config.parser.DefaultConfigMapper;
 import dev.vertique.config.parser.DefaultConfigParser;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.exception.ConfigurationException;
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.cron.config.CronConfig;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceContract;
@@ -151,6 +151,7 @@ class CronJobRegistrarTest {
             super(
                     null,
                     Set.of(),
+                    null,
                     null,
                     resolver,
                     null,
@@ -583,7 +584,7 @@ class CronJobRegistrarTest {
         @Test
         @DisplayName("synchronous repository.saveSchedule() throw is contained — scan() succeeds")
         void persistScheduleSyncThrowDoesNotEscape() {
-            // A misbehaving JobRepository that throws synchronously from saveSchedule(...) (e.g.
+            // A misbehaving CronRepository that throws synchronously from saveSchedule(...) (e.g.
             // NPE in a custom impl, IllegalStateException from a closed pool) must not escape
             // scan() — schedule persistence is documented as fire-and-forget and the lifecycle
             // verticle relies on scan() succeeding once registration is complete. If this throw
@@ -593,7 +594,7 @@ class CronJobRegistrarTest {
                     ServiceContractRegistry.build(Set.of(new ReportServiceImpl()), configParser());
             ServiceTargetResolver resolver = stubTargetResolver();
             CapturingScheduler scheduler = new CapturingScheduler(resolver);
-            JobRepository repository = mock(JobRepository.class);
+            CronRepository repository = mock(CronRepository.class);
             when(repository.saveSchedule(any())).thenThrow(new RuntimeException("repo boom"));
 
             new CronJobRegistrar(scheduler, registry, resolver, emptyConfig(), repository).scan();

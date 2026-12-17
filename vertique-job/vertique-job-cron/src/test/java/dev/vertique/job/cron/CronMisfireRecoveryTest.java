@@ -10,7 +10,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.job.CronJobSchedule;
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronRepository;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -47,7 +47,7 @@ class CronMisfireRecoveryTest {
                 .size();
         assertTrue(minMissed >= 2, "precondition: need at least two missed fires");
 
-        JobRepository repo = scheduleRepo("seq-job", lastFiredAt);
+        CronRepository repo = scheduleRepo("seq-job", lastFiredAt);
         CronJobDefinition job = fireAllJob("seq-job", hourly);
 
         List<Instant> started = new CopyOnWriteArrayList<>();
@@ -100,7 +100,7 @@ class CronMisfireRecoveryTest {
                 .size();
         assertTrue(minMissed >= 2, "precondition: need at least two missed fires");
 
-        JobRepository repo = scheduleRepo("fail-continue-job", lastFiredAt);
+        CronRepository repo = scheduleRepo("fail-continue-job", lastFiredAt);
         CronJobDefinition job = fireAllJob("fail-continue-job", hourly);
 
         List<Instant> started = new CopyOnWriteArrayList<>();
@@ -128,8 +128,8 @@ class CronMisfireRecoveryTest {
                 }));
     }
 
-    private static JobRepository scheduleRepo(String jobId, Instant lastFiredAt) {
-        JobRepository repo = mock(JobRepository.class);
+    private static CronRepository scheduleRepo(String jobId, Instant lastFiredAt) {
+        CronRepository repo = mock(CronRepository.class);
         CronJobSchedule schedule = new CronJobSchedule(
                 jobId,
                 "0 0 * * * *",
@@ -142,7 +142,9 @@ class CronMisfireRecoveryTest {
                 true,
                 lastFiredAt,
                 null);
-        when(repo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
+        when(repo.findSchedule(anyString()))
+                .thenReturn(
+                        Future.succeededFuture(Optional.of(new CronRepository.Schedule(schedule, Optional.empty()))));
         return repo;
     }
 

@@ -45,6 +45,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -214,6 +215,8 @@ class NamedJobMigrationIT {
         Optional<DbSchemas> optionalDbSchemas();
 
         PgJobRepository pgJobRepository();
+
+        CronRepository cronRepository();
 
         @RawJobRepository
         JobRepository rawJobRepository();
@@ -639,24 +642,25 @@ class NamedJobMigrationIT {
                 JobState.ENQUEUED,
                 await(repository.findById(first.id())).orElseThrow().state());
 
-        // tryInsert elects exactly one winner per fire time
+        // electTick elects exactly one winner per fire time
+        CronRepository cronRepository = runtime.cronRepository();
         String cronJobId = "cron-" + UUID.randomUUID();
         Instant fireTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         JobExecution cronWinner = cron(cronJobId, fireTime);
-        assertEquals(Optional.of(cronWinner.id()), await(repository.tryInsert(cronWinner)));
-        assertTrue(await(repository.tryInsert(cron(cronJobId, fireTime))).isEmpty());
+        assertEquals(Optional.of(cronWinner.id()), await(cronRepository.electTick(cronWinner)));
+        assertTrue(await(cronRepository.electTick(cron(cronJobId, fireTime))).isEmpty());
 
         // saveSchedule, findSchedule, updateScheduleFireTimes
-        await(repository.saveSchedule(schedule(cronJobId)));
+        await(cronRepository.saveSchedule(schedule(cronJobId)));
         CronJobSchedule savedSchedule =
-                await(repository.findSchedule(cronJobId)).orElseThrow();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow().schedule();
         assertEquals("0 0 8 * * *", savedSchedule.cronExpression());
         assertNull(savedSchedule.lastFiredAt());
         Instant lastFired = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant nextFire = lastFired.plusSeconds(3600);
-        await(repository.updateScheduleFireTimes(cronJobId, lastFired, nextFire));
+        await(cronRepository.updateScheduleFireTimes(cronJobId, lastFired, nextFire));
         CronJobSchedule firedSchedule =
-                await(repository.findSchedule(cronJobId)).orElseThrow();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow().schedule();
         assertEquals(lastFired, firedSchedule.lastFiredAt());
         assertEquals(nextFire, firedSchedule.nextFireAt());
 

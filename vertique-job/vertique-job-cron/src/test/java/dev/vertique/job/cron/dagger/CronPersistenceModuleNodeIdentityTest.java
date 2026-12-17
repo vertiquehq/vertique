@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.EventBusExceptionMapper;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
@@ -51,7 +52,8 @@ class CronPersistenceModuleNodeIdentityTest {
     @DisplayName("the provided scheduler stamps the node identity it is given as lockedBy")
     void providedSchedulerStampsNodeIdentity(Vertx vertx) {
         JobRepository repository = mock(JobRepository.class);
-        when(repository.tryInsert(any(JobExecution.class)))
+        CronRepository cronRepository = mock(CronRepository.class);
+        when(cronRepository.electTick(any(JobExecution.class)))
                 .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
         ServiceTargetResolver resolver = mock(ServiceTargetResolver.class);
         when(resolver.resolve(anyString())).thenAnswer(inv -> {
@@ -63,6 +65,7 @@ class CronPersistenceModuleNodeIdentityTest {
                 vertx,
                 Set.of(),
                 repository,
+                cronRepository,
                 resolver,
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 JobCoordinatorConfig.builder().build(),
@@ -85,7 +88,7 @@ class CronPersistenceModuleNodeIdentityTest {
             scheduler.start();
 
             ArgumentCaptor<JobExecution> captor = ArgumentCaptor.forClass(JobExecution.class);
-            verify(repository, timeout(5000)).tryInsert(captor.capture());
+            verify(cronRepository, timeout(5000)).electTick(captor.capture());
             assertEquals("node-a-1234abcd", captor.getValue().lockedBy());
         } finally {
             scheduler.stop();

@@ -8,6 +8,7 @@ import dagger.Provides;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.DbSchemasModule;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecutionStateTransitionListener;
 import dev.vertique.job.JobNodeId;
 import dev.vertique.job.JobRepository;
@@ -19,9 +20,10 @@ import java.util.Set;
 
 /**
  * Dagger module that binds {@link JobRepository} to a {@link NotifyingJobRepository} decorator
- * wrapping {@link PgJobRepository}.
+ * wrapping {@link PgJobRepository}, and {@link CronRepository} to the PostgreSQL implementation derived
+ * from that same {@link PgJobRepository}.
  *
- * <p>The binding is split into three {@code @Provides} methods:
+ * <p>The {@link JobRepository} binding is split into three {@code @Provides} methods:
  * <ol>
  *   <li>A {@link PgJobRepository} binding built with the optional {@link DbSchemas} placement, so
  *       the job tables are read and written in the schema mapped for the {@code job} instance, and
@@ -111,5 +113,19 @@ public abstract class JobPostgresqlModule {
     static JobRepository jobRepository(
             @RawJobRepository JobRepository raw, Set<JobExecutionStateTransitionListener> listeners) {
         return new NotifyingJobRepository(raw, listeners);
+    }
+
+    /**
+     * Provides the {@link CronRepository}: cron schedules, tick election and the control state of
+     * managed cron jobs. It takes its pool, schema placement and execution inserts from the given
+     * repository, so admissions and completions target the same tables.
+     *
+     * @param executions the PostgreSQL job repository
+     * @return the PostgreSQL cron repository
+     */
+    @Provides
+    @Singleton
+    static CronRepository cronRepository(PgJobRepository executions) {
+        return new PgCronRepository(executions);
     }
 }

@@ -10,7 +10,6 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgLockMode;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
-import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
@@ -80,9 +79,6 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private final String sqlTryInsert;
     private final String sqlInsertKeyed;
     private final String sqlFindUnfinishedByKey;
-    private final String sqlSaveSchedule;
-    private final String sqlUpdateScheduleFireTimes;
-    private final String sqlFindSchedule;
     private final String sqlServerHeartbeat;
     private final String sqlFindDeadServers;
     private final String sqlRemoveServer;
@@ -96,6 +92,9 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * heartbeat under the same value for dead-node recovery to find this node's claims.
      */
     private final String nodeId;
+
+    /** The schema placement, shared with the {@link PgCronRepository} derived from this repository. */
+    private final DbSchemas schemas;
 
     // --- Constructor ---
 
@@ -124,6 +123,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
             throw new IllegalArgumentException("nodeId must not be null or blank");
         }
         this.nodeId = nodeId;
+        this.schemas = schemas;
 
         String executions = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_executions");
         String logs = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_logs");
@@ -230,27 +230,6 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + " WHERE handler = $1 AND scope_key = $2 AND idempotency_key = $3"
                 + " AND state NOT IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')";
 
-        this.sqlSaveSchedule = """
-                INSERT INTO %s (job_id, cron_expression, handler, target, execution_mode, timezone,
-                    enabled, overlap_policy, tracked, next_fire_at, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
-                ON CONFLICT (job_id) DO UPDATE SET
-                    cron_expression = $2, handler = $3, target = $4, execution_mode = $5, timezone = $6,
-                    enabled = CASE WHEN %1$s.revision IS NULL THEN $7 ELSE %1$s.enabled END,
-                    overlap_policy = $8, tracked = $9,
-                    next_fire_at = COALESCE($10, %1$s.next_fire_at), updated_at = NOW()
-                """.formatted(jobSchedules);
-
-        this.sqlUpdateScheduleFireTimes = "UPDATE " + jobSchedules
-                + " SET last_fired_at = GREATEST(COALESCE(last_fired_at, $2), $2), next_fire_at = $3,"
-                + " updated_at = NOW() WHERE job_id = $1";
-
-        this.sqlFindSchedule = """
-                SELECT job_id, cron_expression, handler, target, execution_mode, timezone, enabled,
-                       overlap_policy, tracked, last_fired_at, next_fire_at
-                FROM %s WHERE job_id = $1
-                """.formatted(jobSchedules);
-
         this.sqlServerHeartbeat = "INSERT INTO " + heartbeats + " (server_id, last_heartbeat, started_at) "
                 + "VALUES ($1, NOW(), NOW()) "
                 + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()";
@@ -294,6 +273,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     String nodeId() {
         return nodeId;
+    }
+
+    /**
+     * Returns the schema placement this repository qualifies its table references with.
+     *
+     * @return the schema placement
+     */
+    DbSchemas schemas() {
+        return schemas;
     }
 
     // --- JobRepository ---
@@ -673,14 +661,16 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     }
 
     /**
-     * {@inheritDoc}
+     * Inserts a nominal cron execution unless its tick is already taken.
      *
      * <p>Uses {@code ON CONFLICT (job_id, scheduled_at) WHERE ... DO NOTHING RETURNING id} to
      * implement a PostgreSQL-native leader election: the first node to INSERT wins, subsequent
-     * nodes get an empty RETURNING result and receive {@link java.util.Optional#empty()}.
+     * nodes get an empty RETURNING result and receive {@link Optional#empty()}.
+     *
+     * @param execution the nominal cron execution to insert
+     * @return a future of the inserted execution id, or empty when the tick is already taken
      */
-    @Override
-    public Future<Optional<UUID>> tryInsert(JobExecution execution) {
+    Future<Optional<UUID>> tryInsert(JobExecution execution) {
         return withInsertParams(execution, params -> this.<UUID>query(sqlTryInsert)
                 .params(params)
                 .mapping(row -> row.getUUID(JobExecutionMapper.COL_ID))
@@ -701,77 +691,6 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 .params(params)
                 .mapping(row -> row.getUUID(JobExecutionMapper.COL_ID))
                 .returningOptional());
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Uses an UPSERT so that every application restart refreshes the schedule definition from
-     * code (annotation + config). The database entry is not the source of truth for schedule
-     * configuration. The one exception is a managed row (a non-null {@code revision}), whose
-     * {@code enabled} flag holds the operator's pause state: the upsert leaves that flag as stored,
-     * and never writes {@code revision} or {@code resumed_at}.
-     */
-    @Override
-    public Future<Void> saveSchedule(CronJobSchedule schedule) {
-        return this.<Void>query(sqlSaveSchedule)
-                .params(Tuple.of(
-                        schedule.jobId(),
-                        schedule.cronExpression(),
-                        schedule.handler(),
-                        schedule.target(),
-                        schedule.executionMode(),
-                        schedule.timezone(),
-                        schedule.enabled(),
-                        schedule.overlapPolicy(),
-                        schedule.tracked(),
-                        toOffsetDateTime(schedule.nextFireAt())))
-                .execute()
-                .mapEmpty();
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt) {
-        return this.<Void>query(sqlUpdateScheduleFireTimes)
-                .params(Tuple.of(jobId, toOffsetDateTime(lastFiredAt), toOffsetDateTime(nextFireAt)))
-                .execute()
-                .mapEmpty();
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Reads the {@code job_schedules} row for the given job ID and maps it to a
-     * {@link CronJobSchedule} record. Returns {@link Optional#empty()} if no row is found —
-     * this is expected for new jobs that have not yet been persisted via {@link #saveSchedule}.
-     */
-    @Override
-    public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
-        return this.<CronJobSchedule>query(sqlFindSchedule)
-                .params(Tuple.of(jobId))
-                .mapping(row -> {
-                    OffsetDateTime lastFiredOdt = row.getOffsetDateTime("last_fired_at");
-                    OffsetDateTime nextFireOdt = row.getOffsetDateTime("next_fire_at");
-                    String handler = row.getString("handler");
-                    String target = row.getString("target");
-                    // For legacy rows written before the target column was added, derive
-                    // the canonical eventbus: form from the handler address.
-                    String resolvedTarget = (target != null) ? target : ("eventbus:" + handler);
-                    return new CronJobSchedule(
-                            row.getString("job_id"),
-                            row.getString("cron_expression"),
-                            handler,
-                            resolvedTarget,
-                            row.getString("execution_mode"),
-                            row.getString("timezone"),
-                            row.getBoolean("enabled"),
-                            row.getString("overlap_policy"),
-                            row.getBoolean("tracked"),
-                            lastFiredOdt != null ? lastFiredOdt.toInstant() : null,
-                            nextFireOdt != null ? nextFireOdt.toInstant() : null);
-                })
-                .one();
     }
 
     // --- Node heartbeat ---

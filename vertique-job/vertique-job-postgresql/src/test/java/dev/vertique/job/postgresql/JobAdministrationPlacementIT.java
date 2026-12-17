@@ -17,13 +17,13 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository.ChangeOutcome;
+import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.control.CronControlState;
-import dev.vertique.job.control.CronControlStore.ChangeOutcome;
-import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import dev.vertique.job.exception.JobExecutionNotFoundException;
 import dev.vertique.job.operations.JobCancellation;
 import dev.vertique.job.operations.JobRetry;
@@ -76,7 +76,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Proves that the execution query service, the execution commands and the cron control store read and write only
+ * Proves that the execution query service, the execution commands and the cron repository read and write only
  * the schema mapped to the {@code job} instance.
  *
  * <p>The default search path holds a second, fully migrated set of job tables whose rows share the IDs, queue and job
@@ -301,7 +301,7 @@ class JobAdministrationPlacementIT {
             "control promotion, reads, changes, late saves, tick admission and manual admission stay in the mapped schema")
     void cronControl() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
-        var store = new PgCronControlStore(repository, repository, PLACEMENT);
+        var store = new PgCronRepository(repository);
         var definition = new CronJobSchedule(
                 CRON_JOB,
                 "0 0 2 * * *",
@@ -316,10 +316,10 @@ class JobAdministrationPlacementIT {
                 null);
 
         call(() -> store.provision(List.of(definition), TIMEOUT));
-        assertEquals(new CronControlState(false, 0, null), call(() -> store.find(CRON_JOB, TIMEOUT)));
+        assertEquals(new CronControlState(false, 0, null), call(() -> store.findControl(CRON_JOB, TIMEOUT)));
 
         assertInstanceOf(ChangeOutcome.Applied.class, call(() -> store.change(CRON_JOB, 0, true, TIMEOUT)));
-        call(() -> repository.saveSchedule(definition));
+        call(() -> store.saveSchedule(definition));
         assertEquals(
                 "false 1",
                 scalar("SELECT enabled::text || ' ' || revision FROM ops.job_schedules WHERE job_id = '" + CRON_JOB
@@ -332,7 +332,7 @@ class JobAdministrationPlacementIT {
                         + " FROM ops.job_schedules WHERE job_id = '" + CRON_JOB + "'"));
 
         JobExecution nominal = cronExecution(Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.SECONDS));
-        Optional<UUID> tick = call(() -> store.admitTick(nominal, TIMEOUT));
+        Optional<UUID> tick = call(() -> store.admitManagedTick(nominal, TIMEOUT));
         assertEquals(
                 "1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + tick.orElseThrow() + "'"));
 
@@ -344,6 +344,28 @@ class JobAdministrationPlacementIT {
                 scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + admitted.executionId()
                         + "' AND scheduled_at IS NULL"));
         assertEquals("2", scalar("SELECT revision::text FROM ops.job_schedules WHERE job_id = '" + CRON_JOB + "'"));
+    }
+
+    @Test
+    @DisplayName("schedule reads, fire time updates and unmanaged tick election stay in the mapped schema")
+    void schedulePersistence() throws Exception {
+        var cron = new PgCronRepository(new PgJobRepository(pool, mapper, PLACEMENT, "placement-node"));
+
+        var unmanaged = call(() -> cron.findSchedule(CRON_JOB)).orElseThrow();
+        assertEquals("0 0 1 * * *", unmanaged.schedule().cronExpression());
+        assertEquals(Optional.empty(), unmanaged.control());
+
+        Instant fired = created;
+        Instant next = created.plusSeconds(3600);
+        call(() -> cron.updateScheduleFireTimes(CRON_JOB, fired, next));
+        var updated =
+                call(() -> cron.findSchedule(CRON_JOB, TIMEOUT)).orElseThrow().schedule();
+        assertEquals(fired, updated.lastFiredAt());
+        assertEquals(next, updated.nextFireAt());
+
+        JobExecution nominal = cronExecution(next);
+        assertEquals(Optional.of(nominal.id()), call(() -> cron.electTick(nominal)));
+        assertEquals("1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + nominal.id() + "'"));
     }
 
     // --- Fixtures ---

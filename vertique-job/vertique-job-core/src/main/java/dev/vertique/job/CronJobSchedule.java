@@ -9,7 +9,7 @@ import java.time.Instant;
  * Immutable record representing a cron job schedule definition persisted in the
  * {@code job_schedules} table for dashboard visibility.
  *
- * <p>Schedule definitions are written by {@link dev.vertique.job.JobRepository#saveSchedule} at
+ * <p>Schedule definitions are written by {@link dev.vertique.job.CronRepository#saveSchedule} at
  * application startup. Registration refreshes the definition but preserves the enabled flag
  * of a managed schedule so a restart cannot undo an operator pause.
  *

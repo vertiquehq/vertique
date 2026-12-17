@@ -5,12 +5,11 @@ package dev.vertique.job.cron;
 
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.CronRepository.ChangeOutcome;
+import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.JobExecution;
-import dev.vertique.job.JobRepository;
 import dev.vertique.job.control.CronControlState;
-import dev.vertique.job.control.CronControlStore;
-import dev.vertique.job.control.CronControlStore.ChangeOutcome;
-import dev.vertique.job.control.CronControlStore.ManualOutcome;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.job.cron.admin.CronChange;
 import dev.vertique.job.cron.admin.CronControl;
@@ -25,6 +24,7 @@ import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import jakarta.annotation.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -50,14 +50,14 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>State belongs to a {@link Session}, one per scheduler start. A session captures the scheduler's own context, and
  * every command hops onto it before it reads, reserves or dispatches, so nothing bound on a caller's context reaches
- * an execution. Closing the session on stop fails its pending store calls and fences every late callback: a
+ * an execution. Closing the session on stop fails its pending repository calls and fences every late callback: a
  * callback of a closed session neither dispatches nor releases a guard or slot, because the scheduler has already
  * reset them.
  */
 @Slf4j
 final class ManagedCronControl implements CronAdministration {
 
-    /** Total time allowed for one admission or control-store call, including connection and lock waits. */
+    /** Total time allowed for one admission, control call or recovery read, including connection and lock waits. */
     static final Duration DEADLINE = Duration.ofSeconds(2);
 
     /** Time allowed for creating missing control rows at startup. */
@@ -67,6 +67,10 @@ final class ManagedCronControl implements CronAdministration {
 
     private final CronScheduler scheduler;
     private final Vertx vertx;
+
+    /** The scheduler's cron repository; {@code null} on an in-memory scheduler, where no selection can open. */
+    private final CronRepository repository;
+
     private final CronManagement settings;
     private final Set<String> selectedIds;
 
@@ -75,9 +79,15 @@ final class ManagedCronControl implements CronAdministration {
 
     private volatile Session session;
 
-    ManagedCronControl(CronScheduler scheduler, Vertx vertx, CronManagement settings, LongSupplier nanoTime) {
+    ManagedCronControl(
+            CronScheduler scheduler,
+            Vertx vertx,
+            @Nullable CronRepository repository,
+            CronManagement settings,
+            LongSupplier nanoTime) {
         this.scheduler = scheduler;
         this.vertx = vertx;
+        this.repository = repository;
         this.settings = settings;
         this.nanoTime = nanoTime;
         Set<String> ids = new java.util.HashSet<>();
@@ -85,7 +95,7 @@ final class ManagedCronControl implements CronAdministration {
         this.selectedIds = Set.copyOf(ids);
     }
 
-    /** One scheduler start's managed registrations, owning context and in-flight store calls. */
+    /** One scheduler start's managed registrations, owning context and in-flight repository calls. */
     static final class Session {
         private final Context owner;
         private final Map<String, Managed> jobs;
@@ -110,12 +120,10 @@ final class ManagedCronControl implements CronAdministration {
     /**
      * Validates the selections against the scanned registrations and initializes their schedule rows as managed.
      *
-     * @param jobs       the registered definitions
-     * @param repository the scheduler's repository, or {@code null}
-     * @param nodeId     the scheduler's node identity
+     * @param jobs the registered definitions
      * @return a future that completes once managed timers may be armed
      */
-    Future<Void> open(List<CronJobDefinition> jobs, JobRepository repository, String nodeId) {
+    Future<Void> open(List<CronJobDefinition> jobs) {
         Map<String, CronJobDefinition> registered = new HashMap<>();
         jobs.forEach(job -> registered.put(job.id(), job));
 
@@ -135,15 +143,9 @@ final class ManagedCronControl implements CronAdministration {
                 violations.add("Cron job '" + label + "' is selected for administration more than once");
             }
         }
-        CronControlStore store = settings.store();
-        if (!settings.selections().isEmpty()) {
-            if (store == null || repository == null) {
-                violations.add("Cron jobs are selected for administration but no shared cron control store is bound"
-                        + " (include CronPersistenceModule and a persistence module that provides the store)");
-            } else if (!store.isBoundTo(repository, nodeId)) {
-                violations.add(
-                        "The cron control store does not share the scheduler's job repository and node identity");
-            }
+        if (!settings.selections().isEmpty() && repository == null) {
+            violations.add("Cron jobs are selected for administration but no cron repository is bound"
+                    + " (include CronPersistenceModule and a persistence module that provides CronRepository)");
         }
         if (!violations.isEmpty()) {
             return Future.failedFuture(new CronRegistrationException(violations));
@@ -157,7 +159,11 @@ final class ManagedCronControl implements CronAdministration {
         }
         List<CronJobSchedule> schedules =
                 managed.values().stream().map(entry -> toSchedule(entry.job())).toList();
-        return bounded(opened, nanoTime.getAsLong(), PROVISION_TIMEOUT, timeout -> store.provision(schedules, timeout))
+        return bounded(
+                        opened,
+                        nanoTime.getAsLong(),
+                        PROVISION_TIMEOUT,
+                        timeout -> repository.provision(schedules, timeout))
                 .onSuccess(v -> opened.ready = true)
                 .onFailure(err -> close(opened));
     }
@@ -188,7 +194,7 @@ final class ManagedCronControl implements CronAdministration {
                 nextFire);
     }
 
-    /** Closes the current session: no new admissions, pending store calls fail, late callbacks are fenced. */
+    /** Closes the current session: no new admissions, pending repository calls fail, late callbacks are fenced. */
     void close() {
         Session closing = session;
         if (closing != null) {
@@ -220,36 +226,39 @@ final class ManagedCronControl implements CronAdministration {
     }
 
     Future<Optional<UUID>> admitTick(Session admitting, JobExecution execution) {
-        return bounded(admitting, nanoTime.getAsLong(), DEADLINE, timeout -> settings.store()
-                .admitTick(execution, timeout));
+        return bounded(
+                admitting, nanoTime.getAsLong(), DEADLINE, timeout -> repository.admitManagedTick(execution, timeout));
     }
 
     /**
-     * Returns the instant misfire recovery of a job computes missed ticks after.
+     * Returns the instant misfire recovery of a selected job computes missed ticks after. The schedule and its
+     * control state come from one bounded read. The answer only selects candidates: each recovered tick is still
+     * admitted through {@link #admitTick}, which rechecks pause and resume state under the job's row lock.
      *
-     * @param job         the job being recovered
-     * @param lastFiredAt the persisted last fire time
-     * @return {@code lastFiredAt} for an unselected job; the later of it and the resume boundary for a selected one;
-     *         empty when a selected job is paused or its control state cannot be read
+     * @param job the selected job being recovered
+     * @return the later of the persisted last fire time and the resume boundary; empty when the job has no schedule,
+     *         has never fired, has no control state or is paused, when the read fails or times out, or when no
+     *         session is admitting
      */
-    Future<Optional<Instant>> recoverAfter(CronJobDefinition job, Instant lastFiredAt) {
-        if (!isSelected(job.id())) {
-            return Future.succeededFuture(Optional.of(lastFiredAt));
-        }
+    Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
         Session admitting = admittingSession();
         if (admitting == null) {
             return Future.succeededFuture(Optional.empty());
         }
-        return bounded(admitting, nanoTime.getAsLong(), DEADLINE, timeout -> settings.store()
-                        .find(job.id(), timeout))
-                .map(state -> {
-                    if (state.paused()) {
-                        return Optional.<Instant>empty();
-                    }
-                    Instant boundary = state.resumedAt();
-                    return Optional.of(boundary != null && boundary.isAfter(lastFiredAt) ? boundary : lastFiredAt);
-                })
+        return bounded(admitting, nanoTime.getAsLong(), DEADLINE, timeout -> repository.findSchedule(job.id(), timeout))
+                .map(found -> found.flatMap(ManagedCronControl::recoveryBound))
                 .otherwise(Optional.empty());
+    }
+
+    private static Optional<Instant> recoveryBound(CronRepository.Schedule found) {
+        Instant lastFiredAt = found.schedule().lastFiredAt();
+        if (lastFiredAt == null) {
+            return Optional.empty();
+        }
+        return found.control().filter(state -> !state.paused()).map(state -> {
+            Instant boundary = state.resumedAt();
+            return boundary != null && boundary.isAfter(lastFiredAt) ? boundary : lastFiredAt;
+        });
     }
 
     // --- CronAdministration ---
@@ -295,8 +304,11 @@ final class ManagedCronControl implements CronAdministration {
         String operation = paused ? "pause" : "resume";
         return onOwner(jobId, (current, managed) -> {
             long startedNanos = System.nanoTime();
-            return bounded(current, nanoTime.getAsLong(), DEADLINE, timeout -> settings.store()
-                            .change(jobId, expectedRevision, paused, timeout))
+            return bounded(
+                            current,
+                            nanoTime.getAsLong(),
+                            DEADLINE,
+                            timeout -> repository.change(jobId, expectedRevision, paused, timeout))
                     .compose(outcome -> {
                         if (outcome instanceof ChangeOutcome.Applied applied) {
                             return Future.succeededFuture(
@@ -332,15 +344,15 @@ final class ManagedCronControl implements CronAdministration {
         if (remainingMs(startedNanos, DEADLINE) < 1) {
             release(current, job);
             log.warn(
-                    "Manual cron admission was refused before the store call: the admission deadline passed after {}ms",
+                    "Manual cron admission was refused before the repository call: the admission deadline passed after {}ms",
                     elapsedMs(startedNanos));
             return Future.failedFuture(new CronControlUnavailableException());
         }
 
-        // The bounded future settles once. A store answer that arrives after the deadline or after stop is dropped,
+        // The bounded future settles once. A repository answer that arrives after the deadline or after stop is
+        // dropped,
         // so exactly one of the branches below runs and only the confirmed admission dispatches.
-        return bounded(current, startedNanos, DEADLINE, timeout -> settings.store()
-                        .admitManual(execution, timeout))
+        return bounded(current, startedNanos, DEADLINE, timeout -> repository.admitManual(execution, timeout))
                 .transform(ar -> {
                     if (ar.failed()) {
                         release(current, job);
@@ -398,8 +410,11 @@ final class ManagedCronControl implements CronAdministration {
     // --- Helpers ---
 
     private Future<CronControlState> read(Session current, Managed managed) {
-        return bounded(current, nanoTime.getAsLong(), DEADLINE, timeout -> settings.store()
-                .find(managed.job().id(), timeout));
+        return bounded(
+                current,
+                nanoTime.getAsLong(),
+                DEADLINE,
+                timeout -> repository.findControl(managed.job().id(), timeout));
     }
 
     @FunctionalInterface
@@ -451,10 +466,10 @@ final class ManagedCronControl implements CronAdministration {
     }
 
     /**
-     * Bounds one store call by what is left of a budget that started at {@code startedNanos}. The call receives the
+     * Bounds one repository call by what is left of a budget that started at {@code startedNanos}. The call receives the
      * remaining time as its own timeout and is not made at all once less than a millisecond is left. The returned
-     * future settles on the session's context exactly once: with the store's result if it is handled inside the
-     * budget, or as unavailable on a store failure, a late answer, a timeout or when the session closes.
+     * future settles on the session's context exactly once: with the repository's result if it is handled inside the
+     * budget, or as unavailable on a repository failure, a late answer, a timeout or when the session closes.
      */
     private <T> Future<T> bounded(
             Session current, long startedNanos, Duration budget, Function<Duration, Future<T>> call) {
@@ -464,7 +479,7 @@ final class ManagedCronControl implements CronAdministration {
         }
         Promise<T> settled = Promise.promise();
         current.pending.add(settled);
-        // Raw timer: admission deadline, bound to this one store call and cancelled when it settles.
+        // Raw timer: admission deadline, bound to this one repository call and cancelled when it settles.
         long timerId = vertx.setTimer(remainingMs, id -> settled.tryFail(new CronControlUnavailableException()));
         settled.future().onComplete(ar -> {
             vertx.cancelTimer(timerId);
@@ -473,14 +488,15 @@ final class ManagedCronControl implements CronAdministration {
         Future<T> answer;
         try {
             answer = Objects.requireNonNull(
-                    call.apply(Duration.ofMillis(remainingMs)), "CronControlStore must not return a null Future");
+                    call.apply(Duration.ofMillis(remainingMs)), "CronRepository must not return a null Future");
         } catch (RuntimeException e) {
             answer = Future.failedFuture(e);
         }
         answer.onComplete(ar -> onContext(current.owner, () -> {
             if (ar.failed()) {
                 if (settled.tryFail(new CronControlUnavailableException())) {
-                    // Category and duration only: a store failure's message and cause can carry connection details.
+                    // Category and duration only: a repository failure's message and cause can carry connection
+                    // details.
                     log.warn(
                             "Cron control store call failed: category {}, {}ms",
                             ar.cause() instanceof TimeoutException ? "timeout" : "store-failure",

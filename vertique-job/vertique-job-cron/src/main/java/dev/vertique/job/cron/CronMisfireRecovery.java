@@ -3,13 +3,14 @@
 
 package dev.vertique.job.cron;
 
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronRepository;
 import io.vertx.core.Future;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -18,8 +19,8 @@ import lombok.extern.slf4j.Slf4j;
  * Recovers missed cron job fires at startup based on each job's {@link MisfirePolicy}.
  *
  * <p>Only {@link ExecutionMode#SINGLE_INSTANCE} jobs with a non-{@link MisfirePolicy#SKIP} policy
- * are eligible. For each eligible job the persisted {@code last_fired_at} is loaded from the
- * repository and any fires that should have occurred since then are dispatched via the provided
+ * are eligible. For each eligible job one read supplies the instant missed ticks are computed after
+ * (by default the persisted {@code last_fired_at}), and any fires that should have occurred since then are dispatched via the provided
  * callback.
  *
  * <p>Recovery is fire-and-forget: failures are logged as warnings but do not prevent the
@@ -35,14 +36,14 @@ final class CronMisfireRecovery {
      */
     static final int MAX_MISFIRE_FIRES = CronScheduler.MAX_MISFIRE_FIRES;
 
-    private final JobRepository repository;
+    private final CronRepository repository;
 
     /**
      * Creates a new misfire recovery helper.
      *
-     * @param repository the job repository used to read persisted schedule state
+     * @param repository the cron repository used to read persisted schedule state
      */
-    CronMisfireRecovery(JobRepository repository) {
+    CronMisfireRecovery(CronRepository repository) {
         this.repository = repository;
     }
 
@@ -68,38 +69,37 @@ final class CronMisfireRecovery {
      *                     the scheduled-at time that was missed, and returns a completion future
      */
     void recover(List<CronJobDefinition> jobs, BiFunction<CronJobDefinition, Instant, Future<Void>> fireCallback) {
-        recover(jobs, fireCallback, (job, lastFiredAt) -> Future.succeededFuture(Optional.of(lastFiredAt)));
+        recover(jobs, fireCallback, this::lastFiredAt, () -> true);
     }
 
     /**
-     * Runs misfire recovery with a per-job lower bound for the missed ticks. The bound is applied before the
-     * catch-up limit, so ticks it excludes do not use up {@link #MAX_MISFIRE_FIRES}.
+     * Reads the persisted last fire time of a job that is not under administration. Control state is ignored.
      *
-     * @param jobs         the full list of registered cron job definitions
-     * @param fireCallback callback invoked for each missed fire
-     * @param recoverAfter receives the job and its persisted last fire time and returns the instant after which
-     *                     missed ticks are eligible, or empty to skip the job's recovery
+     * @param job the job being recovered
+     * @return the last fire time, or empty when no schedule is persisted or the job has never fired
      */
-    void recover(
-            List<CronJobDefinition> jobs,
-            BiFunction<CronJobDefinition, Instant, Future<Void>> fireCallback,
-            BiFunction<CronJobDefinition, Instant, Future<Optional<Instant>>> recoverAfter) {
-        recover(jobs, fireCallback, recoverAfter, () -> true);
+    Future<Optional<Instant>> lastFiredAt(CronJobDefinition job) {
+        return repository
+                .findSchedule(job.id())
+                .map(found -> found.map(row -> row.schedule().lastFiredAt()));
     }
 
     /**
-     * Runs misfire recovery that belongs to one scheduler lifecycle. Both the schedule read and the lower bound can
-     * settle after that lifecycle ended; once {@code active} answers {@code false}, neither continues.
+     * Runs misfire recovery that belongs to one scheduler lifecycle. {@code recoverAfter} performs the only read for
+     * a job. That read can settle after the lifecycle ended; once {@code active} answers {@code false}, recovery does
+     * not continue. The lower bound is applied before the catch-up limit, so ticks it excludes do not use up
+     * {@link #MAX_MISFIRE_FIRES}.
      *
      * @param jobs         the full list of registered cron job definitions
      * @param fireCallback callback invoked for each missed fire
-     * @param recoverAfter supplies the per-job lower bound, or empty to skip the job's recovery
+     * @param recoverAfter reads the instant after which the job's missed ticks are eligible, or empty to skip the
+     *                     job's recovery
      * @param active       whether the lifecycle that requested this recovery is still running
      */
     void recover(
             List<CronJobDefinition> jobs,
             BiFunction<CronJobDefinition, Instant, Future<Void>> fireCallback,
-            BiFunction<CronJobDefinition, Instant, Future<Optional<Instant>>> recoverAfter,
+            Function<CronJobDefinition, Future<Optional<Instant>>> recoverAfter,
             BooleanSupplier active) {
         for (CronJobDefinition job : jobs) {
             if (job.misfirePolicy() == MisfirePolicy.SKIP) {
@@ -109,32 +109,19 @@ final class CronMisfireRecovery {
                 // EVERY_INSTANCE fires on every node independently — no shared tracking state
                 continue;
             }
-            repository
-                    .findSchedule(job.id())
-                    .onSuccess(optSchedule -> {
-                        if (!active.getAsBoolean() || optSchedule.isEmpty()) {
-                            // New job — no persisted history, nothing to recover
+            recoverAfter
+                    .apply(job)
+                    .onSuccess(bound -> bound.ifPresent(after -> {
+                        if (!active.getAsBoolean()) {
                             return;
                         }
-                        dev.vertique.job.CronJobSchedule schedule = optSchedule.get();
-                        if (schedule.lastFiredAt() == null) {
-                            // Never fired — nothing to recover
-                            return;
+                        Instant now = Instant.now();
+                        if (job.misfirePolicy() == MisfirePolicy.FIRE_NOW) {
+                            recoverFireNow(job, after, now, fireCallback);
+                        } else if (job.misfirePolicy() == MisfirePolicy.FIRE_ALL) {
+                            recoverFireAll(job, after, now, fireCallback);
                         }
-                        recoverAfter
-                                .apply(job, schedule.lastFiredAt())
-                                .onSuccess(bound -> bound.ifPresent(after -> {
-                                    if (!active.getAsBoolean()) {
-                                        return;
-                                    }
-                                    Instant now = Instant.now();
-                                    if (job.misfirePolicy() == MisfirePolicy.FIRE_NOW) {
-                                        recoverFireNow(job, after, now, fireCallback);
-                                    } else if (job.misfirePolicy() == MisfirePolicy.FIRE_ALL) {
-                                        recoverFireAll(job, after, now, fireCallback);
-                                    }
-                                }));
-                    })
+                    }))
                     .onFailure(
                             err -> log.warn("Misfire check failed for cron job '{}': {}", job.id(), err.getMessage()));
         }

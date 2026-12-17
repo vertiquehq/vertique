@@ -331,7 +331,8 @@ public class PgJobRepositoryRetentionIT {
                 .compose(v -> seed("cron-b", "CRON", JobState.SUCCEEDED, at(keptTick), finished, finished))
                 .compose(kept -> repository
                         .purgeTerminalExecutions(RETENTION, 100)
-                        .compose(deleted -> repository.tryInsert(cronExecution("cron-b", keptTick)))
+                        .compose(deleted ->
+                                new PgCronRepository(repository).electTick(cronExecution("cron-b", keptTick)))
                         .map(inserted -> {
                             ctx.verify(
                                     () -> assertTrue(

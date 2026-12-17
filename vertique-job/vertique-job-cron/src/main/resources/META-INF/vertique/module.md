@@ -60,7 +60,7 @@ public class CleanupServiceImpl implements CleanupService {
 |-----------|----------|---------|-------------|
 | `id` | Yes | — | Unique job identifier (used as config override key) |
 | `cron` | Yes | — | Cron expression in 6-field format |
-| `mode` | No | `EVERY_INSTANCE` | Execution mode; `SINGLE_INSTANCE` requires a `JobRepository` |
+| `mode` | No | `EVERY_INSTANCE` | Execution mode; `SINGLE_INSTANCE` requires `CronPersistenceModule` |
 | `timezone` | No | `"UTC"` | IANA timezone ID for evaluating the cron expression |
 | `overlapPolicy` | No | `SKIP` | What to do when the previous execution is still running |
 | `tracked` | No | `""` (use global) | `"true"`, `"false"`, or `""` (use `cron.tracked` config; default `true`) |
@@ -97,7 +97,7 @@ Supported syntax: `*` (all), `N` (specific), `A-B` (range), `A,B,C` (list), `*/N
 | Constant | Description |
 |----------|-------------|
 | `EVERY_INSTANCE` | The job fires on every application instance independently; no distributed locking |
-| `SINGLE_INSTANCE` | Runs on exactly one node per cluster per fire time; uses INSERT ON CONFLICT leader election; requires `JobRepository` and `SKIP` overlap policy |
+| `SINGLE_INSTANCE` | Runs on exactly one node per cluster per fire time; uses INSERT ON CONFLICT leader election; requires `JobRepository`, `CronRepository` and `SKIP` overlap policy |
 
 ### `OverlapPolicy`
 
@@ -108,7 +108,9 @@ Supported syntax: `*` (all), `N` (specific), `A-B` (range), `A,B,C` (list), `*/N
 
 ### `MisfirePolicy`
 
-Applied at startup during misfire recovery, which runs only for `SINGLE_INSTANCE` jobs. Requires a `JobRepository` and a persisted schedule with `last_fired_at` data; jobs without a repository or with `tracked=false` always behave as `SKIP`.
+Applied at startup during misfire recovery, which runs only for `SINGLE_INSTANCE` jobs. Requires the persistence-backed repositories and a persisted schedule with `last_fired_at` data; jobs without repositories or with `tracked=false` always behave as `SKIP`.
+
+A managed job's recovery reads its schedule and control state together with `CronRepository.findSchedule(jobId, timeout)`, within the 2-second admission limit. It is skipped when the read fails or is late, when the row has no managed state, when the job is paused, or when the scheduler stopped in the meantime; otherwise missed ticks start after the later of `last_fired_at` and `resumed_at`. That read only plans the catch-up: every tick is checked again for pause and resume boundary under the row lock when it is admitted.
 
 | Constant | Description |
 |----------|-------------|
@@ -146,7 +148,7 @@ Manages timer registrations and job dispatches. Each registered job gets its own
 - **Per-job overlap** — `OverlapPolicy` per job definition. `SKIP` drops fires when the previous execution is in progress. `QUEUE_ONE` stores the most-recent skipped time and dispatches it after the current execution completes.
 - **Global concurrency** — `maxConcurrentJobs` (default: 10, `CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS`) limits total concurrent jobs across all definitions. Excess dispatches are queued in a `ConcurrentLinkedQueue` and run as slots open.
 
-**`SINGLE_INSTANCE` leader election:** All nodes race to insert a `JobExecution` row for the same `(jobId, scheduledAt)` via `JobRepository.tryInsert()`. The `idx_job_executions_cron_dedup` unique index ensures only one node wins; losers receive `Optional.empty()` and skip dispatch.
+**`SINGLE_INSTANCE` leader election:** All nodes race to insert a `JobExecution` row for the same `(jobId, scheduledAt)` via `CronRepository.electTick()`, or, for a job selected for administration, via `CronRepository.admitManagedTick()`, which first checks pause and the resume boundary under the schedule row lock. The `idx_job_executions_cron_dedup` unique index ensures only one node wins; losers receive `Optional.empty()` and skip dispatch.
 
 **Per-execution features:**
 
@@ -169,7 +171,7 @@ Overlap handling is decided before resolution, so a `QUEUE_ONE` tick that arrive
 
 **Synchronous failures cannot strand a job.** A fire holds two guards: a per-job in-flight entry and one of `maxConcurrentJobs` global concurrency slots. Both are released by the execution's completion callback, so anything that threw *synchronously* before that callback could run used to hold them for the process lifetime — and because a job's own in-flight entry is what blocks its next tick, the symptom was a job that simply stopped, silently, after one error. A burned slot also permanently reduced how many jobs could run at once.
 
-Every synchronous throw is now contained and both guards are released, so the fire is skipped and the job is retried on its next tick. This covers a custom `JobRepository` that throws instead of returning a failed future, or returns `null` (it is an application-implemented SPI, and the framework's `onFailure` handling only catches a failed future); a failure constructing the dispatch envelope, including in an application-registered context encoder; and a failure on the event-bus send. It also covers a throw while persisting the terminal state on the completion and timeout paths, which previously ended the execution with the guards still held and nothing left able to release them. A tracked execution that failed this way is marked `FAILED` on a best-effort basis, and its buffered log entries are still drained.
+Every synchronous throw is now contained and both guards are released, so the fire is skipped and the job is retried on its next tick. This covers a custom `JobRepository` or `CronRepository` that throws instead of returning a failed future, or returns `null` (both are application-implementable SPIs, and the framework's `onFailure` handling only catches a failed future); a failure constructing the dispatch envelope, including in an application-registered context encoder; and a failure on the event-bus send. It also covers a throw while persisting the terminal state on the completion and timeout paths, which previously ended the execution with the guards still held and nothing left able to release them. A tracked execution that failed this way is marked `FAILED` on a best-effort basis, and its buffered log entries are still drained.
 
 One behavior worth knowing: a job whose handler or repository fails on every fire now logs once per fire rather than falling permanently silent after the first. That is louder, and truthful — the previous silence was the bug.
 
@@ -197,7 +199,7 @@ Scans all entries in `ServiceContractRegistry` for implementation methods annota
 - Timezone ID is valid (`ZoneId.of()` succeeds)
 - Execution mode is recognized
 - Overlap policy is recognized
-- `SINGLE_INSTANCE` is only used when a `JobRepository` is available and overlap policy is `SKIP`
+- `SINGLE_INSTANCE` is only used when the persistence-backed repositories are available and overlap policy is `SKIP`
 - Implementation method corresponds to a registered operation in the service registry
 
 **Config resolution precedence (highest to lowest):**
@@ -206,7 +208,7 @@ Scans all entries in `ServiceContractRegistry` for implementation methods annota
 2. Annotation value
 3. Mode-based default (`SINGLE_INSTANCE` → `FIRE_NOW`; `EVERY_INSTANCE` → `SKIP`)
 
-After registering all jobs, `scan()` persists schedule definitions to `job_schedules` via `JobRepository.saveSchedule()` (best-effort, fire-and-forget).
+After registering all jobs, `scan()` persists schedule definitions to `job_schedules` via `CronRepository.saveSchedule()` (best-effort, fire-and-forget). Jobs selected for administration do not depend on that save: the scheduler initializes their rows with `CronRepository.provision()` and does not start if that fails.
 
 ### `CronRegistrationException`
 
@@ -376,8 +378,8 @@ Choose exactly one cron module:
 
 ### `CronModule` (in-memory, no DB)
 
-No `JobRepository` required. `SINGLE_INSTANCE` mode is not available. Execution records are never
-persisted. `ServiceTargetResolver` must be provided (bound from the `services` module) for
+Neither `JobRepository` nor `CronRepository` is required. `SINGLE_INSTANCE` mode is not available, and
+jobs selected for administration are rejected. Execution records are never persisted. `ServiceTargetResolver` must be provided (bound from the `services` module) for
 `service:` target resolution. This flavor omits `JobCoordinatorModule`, so there is no execution
 timeout and no progress flush — both intervals are effectively `0`.
 
@@ -390,7 +392,7 @@ public interface AppComponent {
 
 ### `CronPersistenceModule` (DB-backed)
 
-Requires a `JobRepository` binding (include `JobPostgresqlModule` and `DbPostgresqlModule`). Enables `SINGLE_INSTANCE` mode, execution tracking, and misfire recovery. Also includes `JobCoordinatorModule`, whose `job-coordinator` deployment starts the `JobCoordinator` before the cron scheduler deploys and stops it after the scheduler undeploys. The scheduler stamps tracked executions' `locked_by` with the `@JobNodeId` value the coordinator heartbeats under, so a surviving node marks a dead node's in-flight cron executions `ABANDONED`. A `CronScheduler` built by hand takes that value through the public constructor whose last parameter is `String nodeId`. **Breaking change:** the six- and nine-argument constructors, which generated an identity no coordinator shared, are removed without a deprecation cycle; the in-memory `CronModule` scheduler now takes the `@JobNodeId` binding too.
+Requires a `JobRepository` **and** a `CronRepository` binding; `JobPostgresqlModule` (with `DbPostgresqlModule`) provides both. Custom or hand-wired repositories must be paired over the same store, schema placement and node identity as the scheduler; nothing checks this at startup. Enables `SINGLE_INSTANCE` mode, execution tracking, and misfire recovery. Also includes `JobCoordinatorModule`, whose `job-coordinator` deployment starts the `JobCoordinator` before the cron scheduler deploys and stops it after the scheduler undeploys. The scheduler stamps tracked executions' `locked_by` with the `@JobNodeId` value the coordinator heartbeats under, so a surviving node marks a dead node's in-flight cron executions `ABANDONED`. When constructing a persistent `CronScheduler` by hand, pass `JobRepository` followed by `CronRepository` and supply the coordinator identity as `nodeId`. Pass the same `CronRepository` to `CronJobRegistrar` as its last argument. **Breaking change:** cron persistence moved from `JobRepository` to `CronRepository`; see `dev.vertique:vertique-job-core` for the migration. Separately, the six- and nine-argument constructors, which generated an identity no coordinator shared, are removed without a deprecation cycle; the in-memory `CronModule` scheduler now takes the `@JobNodeId` binding too.
 
 ```java
 @Component(modules = {
@@ -409,14 +411,15 @@ public interface AppComponent {
 
 ### `CronAdministrationModule` (opt-in, PostgreSQL)
 
-Include `CronPersistenceModule` and `CronControlPostgresqlModule` from `vertique-job-postgresql`. They cover pause,
-resume and manual runs.
+Include `CronAdministrationModule` with `CronPersistenceModule` and `JobPostgresqlModule` from
+`vertique-job-postgresql`, which binds the `CronRepository` that pause, resume and manual runs use. An
+application upgrading from `CronControlPostgresqlModule` replaces that module with `JobPostgresqlModule`.
 
 ```java
 @Module(includes = {
+    JobPostgresqlModule.class,
     CronPersistenceModule.class,
-    CronAdministrationModule.class,
-    CronControlPostgresqlModule.class
+    CronAdministrationModule.class
 })
 abstract class JobsModule {
     @Provides
@@ -433,10 +436,11 @@ abstract class JobsModule {
   initializes revision 0. Later saves preserve the revision, resume boundary and enabled flag.
   Pause sets `enabled=false` on the stored schedule. Configuration `enabled=false` skips registration entirely.
 - **Startup fails**, with no timers armed, if a selection names no registered and enabled job, names an
-  `EVERY_INSTANCE` or untracked job, repeats a job id, or has no control store sharing the scheduler's job repository
-  and node identity. `CronModule` (in-memory) cannot host selected jobs.
+  `EVERY_INSTANCE` or untracked job, repeats a job id, or its row cannot be provisioned. `CronModule` (in-memory)
+  cannot host selected jobs.
 - **Unselected jobs** are unaffected. A selected job's timer and misfire admissions lock its schedule row in the same
-  transaction as the tick election, so they do not run while the control store is unavailable.
+  transaction as the tick election, so they do not run while the `CronRepository` is unavailable. An admission that
+  does not complete within 2 seconds, or completes after the scheduler stopped, is not dispatched.
 - **Rollout.** Only nodes that select a job honor its pause. Deploy the selection to every node that schedules the
   job before relying on `pause`; a node on an older release, or without the selection, keeps firing.
 - **Rollback.** Removing the selection, the module or downgrading makes a paused job fire again, including misfire
@@ -454,7 +458,7 @@ Because the scheduler is contributed at `SERVICES`, it starts only if that phase
 
 `CronJobRegistrar` and `CronScheduler` remain accessible on `AppComponent` for advanced use cases (custom integrations, tests) but apps no longer need to call them directly during startup.
 
-**`scan()` is transactional:** validation collects all violations before throwing `CronRegistrationException` (extends `CronConfigurationException` → core `ConfigurationException`). If any violations exist, the scheduler is left untouched — no partial registrations. `persistSchedule()` is wrapped in a top-level `try/catch (Exception)` so a synchronous throw from a custom `JobRepository` cannot escape `scan()`; an `Error` is deliberately not caught.
+**`scan()` is transactional:** validation collects all violations before throwing `CronRegistrationException` (extends `CronConfigurationException` → core `ConfigurationException`). If any violations exist, the scheduler is left untouched — no partial registrations. `persistSchedule()` is wrapped in a top-level `try/catch (Exception)` so a synchronous throw from a custom `CronRepository` cannot escape `scan()`; an `Error` is deliberately not caught.
 
 **Rollback on start failure:** if `scheduler.start()` returns a failed Future after `scan()` succeeded, `CronLifecycleVerticle` invokes `scheduler.stop()` best-effort before propagating the original cause (Vert.x does not call `stop()` on a failed `start()`).
 
@@ -473,13 +477,12 @@ static JobInterceptor metricsInterceptor(MetricsService metrics) {
 
 `CronConcurrencyManager`, `CronJobDispatcher`, `CronMisfireRecovery`, `CronLifecycleVerticle`,
 `CronPersistenceMarker`, `CronBaseModule`, `CronManagement`, and `CronScheduler.enableAdministration(...)` are
-framework seams, as is the `dev.vertique.job.control` port behind cron administration. Their Javadoc marks them
-INTERNAL. Applications include `CronModule` or `CronPersistenceModule` and use the declaration and
+framework seams. Their Javadoc marks them INTERNAL; `CronManagement` carries only the job selections. Applications include `CronModule` or `CronPersistenceModule` and use the declaration and
 configuration surfaces above; they never construct these collaborators.
 
 ## Dependencies
 
-- **job-core** — `JobContext`, `JobDispatchContext`, `JobInterceptor`, `JobRepository`, `JobCoordinatorConfig`, `CronJobSchedule`, `JobModule`, `JobCoordinatorModule`
+- **job-core** — `JobContext`, `JobDispatchContext`, `JobInterceptor`, `JobRepository`, `CronRepository`, `JobCoordinatorConfig`, `CronJobSchedule`, `JobModule`, `JobCoordinatorModule`
 - **core** — `EventBusClient`, `ContextHolder`, `DeferredExecutionOrigin`, `LifecyclePhase`, `ConfigParser`, `ConfigurationException`, `KeyedBy`
 - **context** — `DispatchEnvelopeBuilder`, `ContextRuntimeModule` (wired via `CronModule`/`CronPersistenceModule`)
 - **services** — `ServiceContractRegistry` (scanned for `@CronJob` annotations), `ServiceMethodInvoker` (dispatches events and injects `JobContext`/`JobDispatchContext`), `ServiceTargetResolver` (mandatory; resolves `service:` target references once per fire)

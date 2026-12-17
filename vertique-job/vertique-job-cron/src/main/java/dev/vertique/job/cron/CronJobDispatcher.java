@@ -9,6 +9,7 @@ import dev.vertique.core.context.DeferredExecutionOrigin;
 import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.Result;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.DefaultJobContext;
 import dev.vertique.job.JobContext;
 import dev.vertique.job.JobDispatchContext;
@@ -135,6 +136,7 @@ final class CronJobDispatcher {
     private final Vertx vertx;
     private final EventBusClient eventBusClient;
     private final JobRepository repository;
+    private final CronRepository cronRepository;
     private final List<JobInterceptor> interceptors;
     private final long executionTimeoutMs;
     private final long progressFlushIntervalMs;
@@ -163,6 +165,8 @@ final class CronJobDispatcher {
      * @param eventBusClient          the event bus client used for fire-and-forget dispatch
      * @param repository              optional job repository for completion persistence and progress
      *                                flushing; may be {@code null} for in-memory mode
+     * @param cronRepository          optional cron repository for schedule fire times; {@code null} exactly when
+     *                                {@code repository} is
      * @param interceptors            job interceptors to invoke around each dispatch, already sorted
      *                                by priority
      * @param executionTimeoutMs      per-execution timeout in milliseconds; {@code 0} disables
@@ -175,6 +179,7 @@ final class CronJobDispatcher {
             Vertx vertx,
             EventBusClient eventBusClient,
             JobRepository repository,
+            CronRepository cronRepository,
             List<JobInterceptor> interceptors,
             long executionTimeoutMs,
             long progressFlushIntervalMs,
@@ -183,6 +188,7 @@ final class CronJobDispatcher {
         this.vertx = vertx;
         this.eventBusClient = eventBusClient;
         this.repository = repository;
+        this.cronRepository = cronRepository;
         this.interceptors = interceptors;
         this.executionTimeoutMs = executionTimeoutMs;
         this.progressFlushIntervalMs = progressFlushIntervalMs;
@@ -722,12 +728,12 @@ final class CronJobDispatcher {
      * @param firedAt the instant at which the job fired
      */
     private void updateFireTimes(CronJobDefinition job, Instant firedAt) {
-        if (repository == null) {
+        if (cronRepository == null) {
             return;
         }
         try {
             Instant nextFire = job.cronExpression().computeNextFireTime(Instant.now(), job.timezone());
-            repository
+            cronRepository
                     .updateScheduleFireTimes(job.id(), firedAt, nextFire)
                     .onFailure(err -> log.debug("Failed to update fire times for '{}': {}", job.id(), err));
         } catch (Exception e) {

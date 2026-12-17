@@ -18,7 +18,7 @@ import io.vertx.core.Future;
  *   <li>{@link CronControlNotFoundException} for a job that is not a selected registration;
  *   <li>{@link CronControlConflictException} for a refused command, with its
  *       {@linkplain CronControlConflictException#reason() reason};
- *   <li>{@link CronControlUnavailableException} when the scheduler is not running, the control store cannot be
+ *   <li>{@link CronControlUnavailableException} when the scheduler is not running, the cron repository cannot be
  *       used, the job's target cannot be resolved, or a commit could not be confirmed.
  * </ul>
  *

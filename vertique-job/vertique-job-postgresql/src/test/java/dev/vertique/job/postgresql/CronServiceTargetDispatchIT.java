@@ -99,6 +99,7 @@ public class CronServiceTargetDispatchIT {
 
     static Pool pool;
     static PgJobRepository repository;
+    static PgCronRepository cronRepository;
 
     private CronScheduler scheduler;
 
@@ -116,6 +117,7 @@ public class CronServiceTargetDispatchIT {
                 .using(vertx)
                 .build();
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+        cronRepository = new PgCronRepository(repository);
         ctx.completeNow();
     }
 
@@ -220,17 +222,18 @@ public class CronServiceTargetDispatchIT {
                 null,
                 null);
 
-        repository
+        cronRepository
                 .saveSchedule(schedule)
                 // saveSchedule's upsert does not touch last_fired_at/next_fire_at (see
-                // PgJobRepository.SQL_SAVE_SCHEDULE) — updateScheduleFireTimes is required to make
+                // PgCronRepository's save statement) — updateScheduleFireTimes is required to make
                 // a stale lastFiredAt visible to misfire recovery's findSchedule() read.
-                .compose(v -> repository.updateScheduleFireTimes(jobId, twoDaysAgo, nextFireHint))
+                .compose(v -> cronRepository.updateScheduleFireTimes(jobId, twoDaysAgo, nextFireHint))
                 .onSuccess(v -> {
                     scheduler = new CronScheduler(
                             vertx,
                             Set.of(),
                             repository,
+                            cronRepository,
                             resolver,
                             new EventBusClient(vertx, new EventBusExceptionMapper()),
                             CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,

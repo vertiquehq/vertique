@@ -29,7 +29,8 @@ import java.util.Set;
  * <p>Includes {@link CronBaseModule} which pulls in {@link dev.vertique.job.dagger.JobModule}
  * for the job interceptor multibinding.
  *
- * <p>Use this module when no {@link dev.vertique.job.JobRepository} is available.
+ * <p>Use this module when no {@link dev.vertique.job.JobRepository} and
+ * {@link dev.vertique.job.CronRepository} are available.
  * {@link dev.vertique.job.cron.ExecutionMode#SINGLE_INSTANCE} mode is not available in
  * this configuration. For DB-backed scheduling with SINGLE_INSTANCE support, use
  * {@link CronPersistenceModule} instead.
@@ -84,6 +85,7 @@ public abstract class CronModule {
         CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
+                null,
                 null,
                 serviceTargetResolver,
                 eventBusClient,

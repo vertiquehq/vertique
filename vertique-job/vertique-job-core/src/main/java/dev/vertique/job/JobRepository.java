@@ -19,7 +19,8 @@ import java.util.UUID;
  *
  * <p>The cron module works without a {@code JobRepository}: executions are tracked in-memory
  * only. Bind an implementation in your Dagger component to enable persistent tracking,
- * heartbeat monitoring, and retry coordination.
+ * heartbeat monitoring, and retry coordination. Cron schedules and tick election are persisted
+ * through {@link CronRepository}.
  *
  * <p>Future-scheduled jobs use a single {@link JobState#ENQUEUED} state with a future
  * {@code scheduled_at} value. The {@link #claimNextJob(String, int)} implementation must
@@ -256,55 +257,6 @@ public interface JobRepository {
             ProgressSnapshot progress,
             Instant nextScheduledAt,
             int nextAttempt);
-
-    /**
-     * Attempts to insert a {@link JobExecution} row, returning the generated ID on success or
-     * {@link java.util.Optional#empty()} when a conflict prevents the insert (e.g., the
-     * {@code ON CONFLICT DO NOTHING} clause matched an existing row).
-     *
-     * <p>This is the entry point for {@link dev.vertique.job.cron.ExecutionMode#SINGLE_INSTANCE}
-     * leader election: all nodes race to insert a row for the same {@code (job_id, scheduled_at)};
-     * only one wins and proceeds with dispatch.
-     *
-     * @param execution the execution to insert
-     * @return a future of {@link java.util.Optional} containing the ID of the inserted row, or
-     *         {@link java.util.Optional#empty()} if the insert was suppressed by a conflict
-     */
-    Future<Optional<UUID>> tryInsert(JobExecution execution);
-
-    /**
-     * Inserts or updates a cron job schedule definition in the {@code job_schedules} table for
-     * dashboard visibility.
-     *
-     * <p>This is an UPSERT: if a row for {@code schedule.jobId()} already exists, it is updated
-     * with the latest definition. For managed jobs the store preserves the operator's enabled
-     * flag, revision and resume boundary, including when a registration save finishes late.
-     *
-     * @param schedule the schedule definition to persist
-     * @return a succeeded future when the upsert is applied
-     */
-    Future<Void> saveSchedule(CronJobSchedule schedule);
-
-    /**
-     * Updates the {@code last_fired_at} and {@code next_fire_at} timestamps for the given
-     * schedule entry. Called after each cron fire to keep the dashboard view current.
-     *
-     * @param jobId       the job identifier whose schedule to update
-     * @param lastFiredAt the instant this fire just occurred
-     * @param nextFireAt  the computed next fire time
-     * @return a succeeded future when the update is applied
-     */
-    Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt);
-
-    /**
-     * Loads a cron job schedule by job ID. Used for misfire detection to read
-     * {@code last_fired_at} at startup.
-     *
-     * @param jobId the job identifier to look up
-     * @return a future of the schedule wrapped in {@link Optional}, or {@code Optional.empty()}
-     *         if no schedule row has been persisted for this job yet
-     */
-    Future<Optional<CronJobSchedule>> findSchedule(String jobId);
 
     // --- Node heartbeat ---
 

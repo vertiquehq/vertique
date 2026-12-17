@@ -4,7 +4,6 @@
 package dev.vertique.job.postgresql;
 
 import dev.vertique.core.async.Combinators;
-import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -221,30 +220,6 @@ final class NotifyingJobRepository implements JobRepository {
                         nextScheduledAt,
                         nextAttempt)
                 .onSuccess(opt -> opt.ifPresent(this::notifyListeners));
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Optional<UUID>> tryInsert(JobExecution execution) {
-        return delegate.tryInsert(execution);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> saveSchedule(CronJobSchedule schedule) {
-        return delegate.saveSchedule(schedule);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt) {
-        return delegate.updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
-        return delegate.findSchedule(jobId);
     }
 
     /** {@inheritDoc} */

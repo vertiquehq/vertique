@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 /**
- * INTERNAL framework seam — not an application contract and outside the maturity promise.
- *
- * <p>The port between cron administration and the store that serializes control changes and admissions of managed
- * cron jobs. It lets the cron scheduler and a persistence module meet without depending on each other.
+ * Persistent control state for managed cron jobs. {@link dev.vertique.job.CronRepository} reads and changes
+ * that state.
  */
 package dev.vertique.job.control;

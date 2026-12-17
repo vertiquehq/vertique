@@ -12,8 +12,8 @@ SPDX-License-Identifier: EUPL-1.2
 
 `vertique-job-core` defines the vocabulary every Vertique scheduling module shares: the job execution
 record and its state machine, the `JobContext` handler-side API for progress, structured logging,
-step deduplication and the cancellation flag, the `JobRepository` persistence SPI, and the two
-observation SPIs. It also ships `JobCompletionHandler`, which turns a handler reply into a persisted
+step deduplication and the cancellation flag, the `JobRepository` and `CronRepository` persistence
+SPIs, and the two observation SPIs. It also ships `JobCompletionHandler`, which turns a handler reply into a persisted
 outcome, and `JobCoordinator`, which runs node heartbeats, dead-node detection, orphan recovery and
 cancellation across a cluster. The [administration contracts](#administration) cover operator
 queries and commands independently of the worker SPI.
@@ -32,7 +32,7 @@ when you write code that must be *aware* of jobs: a handler that reports progres
 cancellation (`JobContext`), an interceptor that traces or measures dispatch (`JobInterceptor`), an
 audit or notification consumer that must see durable outcomes
 (`JobExecutionStateTransitionListener`), or a persistence adapter for a store other than PostgreSQL
-(`JobRepository`).
+(`JobRepository`, plus `CronRepository` for persistence-backed cron).
 
 ---
 
@@ -345,10 +345,9 @@ framework implementations behind the contracts above, and their Javadoc marks th
 are outside this module's compatibility promise: an application receives a `JobContext` (and its
 `JobLogger` and `ProgressReporter`) from the framework and never constructs one.
 
-The package `dev.vertique.job.control` (`CronControlStore`, `CronControlState`) is also INTERNAL and
-outside the compatibility promise. It is the port through which cron administration in
-`vertique-job-cron` and a persistence module meet without depending on each other; applications use
-the administration API of `vertique-job-cron` and do not call or implement it.
+The package `dev.vertique.job.control` holds `CronControlState`, the stored control state of a managed
+cron job that [`CronRepository`](#cronrepository) reads and writes. Applications use the
+administration API of `vertique-job-cron` rather than calling the control operations themselves.
 
 ## Administration
 
@@ -439,17 +438,16 @@ is the cause.
 ### JobRepository
 
 The persistence SPI. Bind `dev.vertique:vertique-job-postgresql`'s `JobPostgresqlModule` for the
-supported implementation, or implement this interface to back jobs with another store. Cron runs
-without it (in-memory only); delayed jobs require it. Every method returns a `Future`:
+supported implementation, or implement this interface to back jobs with another store. In-memory cron
+runs without it; delayed jobs require it, and persistence-backed cron requires it together with
+[`CronRepository`](#cronrepository). Every method returns a `Future`:
 
 | Concern | Methods |
 |---|---|
 | Lifecycle | `save`, `updateState`, `claimNextJob`, `heartbeat`, `findStale`, `findById` |
 | Terminal + retry | `completeExecution`, `scheduleRetry`, `failAndScheduleRetry`, `abandonAndScheduleRetry` |
 | Dead-node recovery | `completeClaimedExecution`, `abandonClaimedAndScheduleRetry` |
-| Leader election | `tryInsert` |
 | Auxiliary records | `saveLogs` |
-| Cron schedules | `saveSchedule`, `updateScheduleFireTimes`, `findSchedule` |
 | Node heartbeats | `serverHeartbeat`, `findDeadServers`, `removeServer`, `findByLockedBy` |
 
 Obligations an implementation must honour:
@@ -477,18 +475,15 @@ Obligations an implementation must honour:
   delegating to the unfenced writes. They are now abstract and take `claimedAttempt` after `lockedBy`.
   There is no deprecation cycle: every `JobRepository` implementation and decorator must declare both, and an
   implementation that takes part in recovery must apply the three predicates atomically.
-- `tryInsert(execution)` is an insert-if-absent used for cron `SINGLE_INSTANCE` leader election: all
-  nodes race on the same `(jobId, scheduledAt)` and only the winner receives the generated id.
 - `save` of an execution whose `idempotencyKey` is not `null` stores it only if no unfinished execution
   (any state except `SUCCEEDED`, `CANCELLED` and `DEAD_LETTER`) of the same handler and scope holds the key;
   otherwise it stores nothing and returns the holder's id. A custom `JobRepository` that cannot enforce this
   must reject such an execution instead of storing a duplicate. `vertique-job-delayed` is the only producer
   of keys.
-- `saveSchedule` is an upsert — code is the source of truth and overwrites the stored row on every
-  deploy. `removeServer` must tolerate a missing row.
+- `removeServer` must tolerate a missing row.
 
-The two records an implementation reads and writes are constructed **positionally**, so their
-component order is part of this contract:
+The records `JobExecution` (both repositories) and `CronJobSchedule` (`CronRepository`) are constructed
+**positionally**, so their component order is part of this contract:
 
 - `JobExecution(id, jobId, jobType, handler, queue, state, attemptNumber, maxAttempts, payload,
   priority, lockedBy, scheduledAt, enqueuedAt, startedAt, completedAt, errorMessage, errorType,
@@ -506,6 +501,64 @@ component order is part of this contract:
   `overlapPolicy` is `"SKIP"` or `"QUEUE_ONE"`. `handler` may be `null` for `service:` targets, and
   `target` is `null` on rows written before that component existed — derive it as
   `"eventbus:" + handler` in that case.
+
+### CronRepository
+
+The persistence SPI for cron schedules, tick election and the control state of managed cron jobs
+(`dev.vertique.job.CronRepository`). `JobPostgresqlModule` binds it next to `JobRepository`. It must
+store executions where the scheduler's `JobRepository` completes and recovers them: **pair the two
+over the same store, schema placement and node identity**. Nothing checks the pairing at startup.
+
+| Concern | Methods |
+|---|---|
+| Schedule rows | `saveSchedule(schedule)`, `updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt)` |
+| Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronRepository.Schedule>>` |
+| Ordinary election | `electTick(execution)` |
+| Managed state | `provision(schedules, timeout)`, `findControl(jobId, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
+| Managed admission | `admitManagedTick(execution, timeout)`, `admitManual(execution, timeout)` |
+
+Obligations an implementation must honour:
+
+- `saveSchedule` is an upsert of the definition and is called best-effort. It must preserve a managed
+  row's enabled flag, revision and resume boundary, even when the save finishes late.
+- `provision` is the required initialization of managed rows: it is idempotent, fails if any row could
+  not be initialized, and is the only operation that may create a missing control row. A new row starts
+  active at revision 0; an unmanaged row is promoted at revision 0 with its current enabled flag; an
+  already managed row keeps its enabled flag, revision and resume boundary.
+- `findSchedule` returns `Schedule(CronJobSchedule schedule, Optional<CronControlState> control)` from
+  **one read**. `control` is present for a managed row and empty for an unmanaged one; the outer
+  `Optional` is empty when there is no row.
+- All successful admissions and elections persist and return the supplied `execution.id()`. The
+  dispatcher and completion callback use this ID.
+- `electTick` is an insert-if-absent for `SINGLE_INSTANCE` jobs that are not managed: all nodes race on
+  the same `(jobId, scheduledAt)` and only the winner receives the supplied execution id. It reads no control
+  state.
+- `admitManagedTick` locks the job's row and, in the same transaction, refuses a tick while the job is
+  paused or at or before the resume boundary and otherwise performs the same conflict insert. A refused
+  or lost tick returns `Optional.empty()`; neither advances the revision.
+- `change` returns `ChangeOutcome.Applied(state, changed)` or `ChangeOutcome.Stale`. `admitManual`
+  returns `ManualOutcome.Admitted(executionId, admittedAt)` or `ManualOutcome.Paused`; a failed
+  `admitManual` says nothing about whether the run committed.
+- Every writing managed operation serializes on the job's row in one short `READ COMMITTED`
+  transaction. A timeout covers connection acquisition and lock waits; after it the implementation
+  starts no further work for the call, although a commit already sent can still take effect.
+
+**Breaking change.** Cron persistence moved from `JobRepository` to `CronRepository`, and the former
+`dev.vertique.job.control.CronControlStore` is merged into it. There is no deprecation cycle or
+compatibility layer. To migrate:
+
+| Before | After |
+|---|---|
+| `JobRepository.saveSchedule`, `JobRepository.updateScheduleFireTimes` | Same signatures on `CronRepository` |
+| `JobRepository.tryInsert(execution)` | `CronRepository.electTick(execution)` |
+| `JobRepository.findSchedule(jobId)` returning `Optional<CronJobSchedule>` | `CronRepository.findSchedule(jobId)` returning `Optional<CronRepository.Schedule>`; read the definition with `schedule()` |
+| `CronControlStore.find` | `CronRepository.findControl` |
+| `CronControlStore.admitTick` | `CronRepository.admitManagedTick` |
+| `CronControlStore.provision`, `change`, `admitManual` and their outcome types | Same names on, and nested in, `CronRepository` |
+| `CronControlStore.isBoundTo` | Removed; pair the repositories when wiring |
+
+A custom `JobRepository` drops the four cron methods. An application that uses
+`CronPersistenceModule` with a custom store also binds a `CronRepository`.
 
 ### JobInterceptor
 
@@ -601,8 +654,8 @@ transitively.
 
 `JobCoordinatorModule` includes `JobModule` and provides `JobCoordinatorConfig` (parsed from
 `job.coordinator`) and the singleton `JobCoordinator`, built with the `@JobNodeId` identity, and
-requires a bound `JobRepository`. `CronPersistenceModule` and
-`DelayedJobModule` include it, so an application lists it explicitly only when wiring the coordinator
+requires a bound `JobRepository`. `CronPersistenceModule` (which also requires a bound
+`CronRepository`) and `DelayedJobModule` include it, so an application lists it explicitly only when wiring the coordinator
 without either of those. It also contributes one `VerticleDeployment` named `job-coordinator` (one
 however many modules include it) whose verticle calls `start()` when it deploys and `stop()` when it
 undeploys. It deploys in the `SERVICES` phase at priority 50, below the priority 100 of the delayed-job

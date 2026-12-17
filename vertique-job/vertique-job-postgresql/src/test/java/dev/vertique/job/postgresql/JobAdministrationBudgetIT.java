@@ -12,7 +12,7 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.job.control.CronControlStore.ChangeOutcome;
+import dev.vertique.job.CronRepository.ChangeOutcome;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
@@ -38,11 +38,11 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Proves that the lock budget the cron control store sets for its own transactions never extends a shorter limit
+ * Proves that the lock budget the cron repository sets for its own transactions never extends a shorter limit
  * configured for the deployment's connections.
  *
  * <p>The call runs against a lock held by another connection, on a pool whose limit is far below the caller's timeout.
- * It must fail while the lock is still held and before that timeout could have expired; a store that replaced the
+ * It must fail while the lock is still held and before that timeout could have expired; a repository that replaced the
  * shorter limit with its own would still be waiting.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
@@ -96,7 +96,7 @@ class JobAdministrationBudgetIT {
     void controlChangeKeepsShorterLockTimeout() throws Exception {
         pool = limitedPool("lock_timeout");
         var repository = new PgJobRepository(pool, mapper, DbSchemas.empty(), "budget-node");
-        var store = new PgCronControlStore(repository, repository, DbSchemas.empty());
+        var store = new PgCronRepository(repository);
         hold("SELECT 1 FROM job_schedules WHERE job_id = '" + JOB + "' FOR UPDATE");
 
         failureWithin(Duration.ofSeconds(2), () -> store.change(JOB, 0, true, Duration.ofSeconds(10)));
@@ -108,6 +108,19 @@ class JobAdministrationBudgetIT {
                 .onSuccess(released::complete)
                 .onFailure(released::completeExceptionally));
         assertInstanceOf(ChangeOutcome.Applied.class, released.get(10, TimeUnit.SECONDS));
+        assertEquals(DEPLOYMENT_LIMIT, show("lock_timeout"));
+    }
+
+    @Test
+    @DisplayName("a bounded schedule read keeps a lock timeout shorter than the caller's timeout")
+    void scheduleReadKeepsShorterLockTimeout() throws Exception {
+        pool = limitedPool("lock_timeout");
+        var store = new PgCronRepository(new PgJobRepository(pool, mapper, DbSchemas.empty(), "budget-node"));
+        hold("LOCK TABLE job_schedules IN ACCESS EXCLUSIVE MODE");
+
+        failureWithin(Duration.ofSeconds(2), () -> store.findSchedule(JOB, Duration.ofSeconds(10)));
+
+        blocker.rollback();
         assertEquals(DEPLOYMENT_LIMIT, show("lock_timeout"));
     }
 

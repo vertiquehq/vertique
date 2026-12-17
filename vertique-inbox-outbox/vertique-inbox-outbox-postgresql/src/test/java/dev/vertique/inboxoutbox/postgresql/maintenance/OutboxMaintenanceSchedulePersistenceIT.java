@@ -8,20 +8,23 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import dagger.BindsInstance;
+import dagger.Component;
 import dev.vertique.config.parser.DefaultConfigMapper;
 import dev.vertique.config.parser.DefaultConfigParser;
 import dev.vertique.db.DbPoolConfig;
-import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobNodeId;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.cron.CronJobRegistrar;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.cron.ExecutionMode;
 import dev.vertique.job.cron.config.CronConfig;
-import dev.vertique.job.postgresql.PgJobRepository;
+import dev.vertique.job.postgresql.JobPostgresqlModule;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceContractRegistry;
 import dev.vertique.services.ServiceTargetResolver;
@@ -33,6 +36,7 @@ import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import jakarta.inject.Singleton;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -51,11 +55,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * <p>Scope is intentionally narrow: registration + persistence only, not live fire. The
  * full deployment lifecycle (INFRA → services → SERVICES → EDGE) is exercised by the cron
  * lifecycle verticle's own tests in {@code vertique-job-cron}; this IT focuses on the
- * hand-off between {@link CronJobRegistrar#scan()} and {@link JobRepository#saveSchedule} for
+ * hand-off between {@link CronJobRegistrar#scan()} and {@link CronRepository#saveSchedule} for
  * the migrated maintenance jobs.
  *
  * <p>{@link CronJobRegistrar} persists schedules fire-and-forget, so the assertions poll
- * {@link JobRepository#findSchedule(String)} until both rows appear within a bounded timeout.
+ * {@link CronRepository#findSchedule(String)} until both rows appear within a bounded timeout.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
@@ -67,6 +71,25 @@ public class OutboxMaintenanceSchedulePersistenceIT {
 
     static Pool pool;
     static JobRepository jobRepository;
+    static CronRepository cronRepository;
+    static String nodeId;
+
+    @Singleton
+    @Component(modules = JobPostgresqlModule.class)
+    interface TestComponent {
+
+        JobRepository jobRepository();
+
+        CronRepository cronRepository();
+
+        @JobNodeId
+        String nodeId();
+
+        @Component.Factory
+        interface Factory {
+            TestComponent create(@BindsInstance Pool pool, @BindsInstance PgDbExceptionMapper mapper);
+        }
+    }
 
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
@@ -81,7 +104,11 @@ public class OutboxMaintenanceSchedulePersistenceIT {
                         .setPassword(config.password()))
                 .using(vertx)
                 .build();
-        jobRepository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+        TestComponent component = DaggerOutboxMaintenanceSchedulePersistenceIT_TestComponent.factory()
+                .create(pool, new PgDbExceptionMapper());
+        jobRepository = component.jobRepository();
+        cronRepository = component.cronRepository();
+        nodeId = component.nodeId();
         ctx.completeNow();
     }
 
@@ -105,20 +132,21 @@ public class OutboxMaintenanceSchedulePersistenceIT {
                 vertx,
                 Set.of(),
                 jobRepository,
+                cronRepository,
                 resolver,
                 null,
                 CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
                 0L,
                 0L,
                 dev.vertique.context.DispatchEnvelopeBuilder.forTesting(),
-                "test-node");
+                nodeId);
 
         new CronJobRegistrar(
                         scheduler,
                         registry,
                         resolver,
                         CronConfig.fromConfig(new JsonObject(), new DefaultConfigParser(DefaultConfigMapper.lenient())),
-                        jobRepository)
+                        cronRepository)
                 .scan();
 
         // saveSchedule(...) is fire-and-forget. Poll until both rows land or the test timeout
@@ -137,7 +165,7 @@ public class OutboxMaintenanceSchedulePersistenceIT {
     }
 
     /**
-     * Polls {@link JobRepository#findSchedule(String)} every 50 ms (up to ~5 s) until the row
+     * Polls {@link CronRepository#findSchedule(String)} every 50 ms (up to ~5 s) until the row
      * for {@code jobId} appears. Returns the persisted schedule when it does.
      */
     private static io.vertx.core.Future<CronJobSchedule> pollForSchedule(Vertx vertx, String jobId) {
@@ -148,8 +176,8 @@ public class OutboxMaintenanceSchedulePersistenceIT {
 
     private static void pollOnce(
             Vertx vertx, String jobId, int attempts, io.vertx.core.Promise<CronJobSchedule> promise) {
-        jobRepository.findSchedule(jobId).onFailure(promise::fail).onSuccess(opt -> {
-            Optional<CronJobSchedule> result = opt;
+        cronRepository.findSchedule(jobId).onFailure(promise::fail).onSuccess(opt -> {
+            Optional<CronJobSchedule> result = opt.map(CronRepository.Schedule::schedule);
             if (result.isPresent()) {
                 promise.complete(result.get());
                 return;

@@ -7,6 +7,7 @@ import dev.vertique.core.context.DeferredExecutionOrigin;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.core.util.UUIDV7;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
@@ -51,11 +52,13 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>{@link ExecutionMode#EVERY_INSTANCE} jobs fire on every application instance independently.
  * {@link ExecutionMode#SINGLE_INSTANCE} jobs use INSERT ON CONFLICT leader election via a
- * {@link JobRepository} — only one node per cluster executes the job per fire time.
+ * {@link CronRepository} — only one node per cluster executes the job per fire time. Jobs selected
+ * for administration are elected through {@link CronRepository#admitManagedTick} instead.
  *
- * <p>When a {@link JobRepository} is provided, tracked jobs persist execution records for
- * dashboard visibility. In-memory-only operation (no repository) is supported for EVERY_INSTANCE
- * jobs with {@code tracked=false}.
+ * <p>Persistence takes two repositories, provided together or not at all: a {@link JobRepository}
+ * for execution records and a {@link CronRepository} for schedules, election and cron control.
+ * In-memory-only operation (neither) is supported for EVERY_INSTANCE jobs with
+ * {@code tracked=false}.
  *
  * <p>MDC context is populated in the dispatched {@link dev.vertique.core.eventbus.DispatchEnvelope} (restored
  * by {@link dev.vertique.services.dispatch.ServiceMethodInvoker} on the handler side) and also set
@@ -112,10 +115,16 @@ public class CronScheduler {
     private final int maxConcurrentJobs;
 
     /**
-     * Optional repository for persistent execution tracking and SINGLE_INSTANCE leader election.
-     * May be {@code null} for in-memory-only operation.
+     * Optional repository for persistent execution tracking. {@code null} for in-memory-only
+     * operation.
      */
     private final JobRepository repository;
+
+    /**
+     * Optional repository for schedules, SINGLE_INSTANCE leader election and cron control.
+     * {@code null} exactly when {@link #repository} is.
+     */
+    private final CronRepository cronRepository;
 
     private final String nodeId;
     private final ServiceTargetResolver serviceTargetResolver;
@@ -158,7 +167,7 @@ public class CronScheduler {
 
     /**
      * Identifies the current start-to-stop lifecycle; advanced by every effective {@link #start()} and every
-     * {@link #stop()}. Timers, misfire recovery and repository or store continuations capture it and do nothing
+     * {@link #stop()}. Timers, misfire recovery and repository continuations capture it and do nothing
      * once it has moved on: their definitions are stale and {@link #stop()} has already reset their guards.
      */
     private final AtomicLong generation = new AtomicLong();
@@ -177,9 +186,11 @@ public class CronScheduler {
      *
      * @param vertx                   the Vert.x instance for timer management and event bus dispatch
      * @param interceptors            the set of job interceptors to invoke around each dispatch
-     * @param repository              optional job repository for persistent execution tracking and
-     *                                SINGLE_INSTANCE leader election; may be {@code null} for
-     *                                in-memory mode
+     * @param repository              job repository for persistent execution tracking; {@code null}
+     *                                together with {@code cronRepository} for in-memory mode
+     * @param cronRepository          cron repository for schedules, SINGLE_INSTANCE leader election
+     *                                and cron control; {@code null} together with {@code repository}
+     *                                for in-memory mode
      * @param serviceTargetResolver   resolver for translating stable service target ids to runtime
      *                                event bus addresses, once per admitted fire
      * @param eventBusClient          the event bus client for dispatch protocol sends
@@ -191,12 +202,14 @@ public class CronScheduler {
      * @param envelopeBuilder         envelope builder used to construct outgoing job-dispatch
      * envelopes through the context substrate
      * @param nodeId                  this node's identity; must not be {@code null} or blank
-     * @throws IllegalArgumentException if {@code nodeId} is {@code null} or blank
+     * @throws IllegalArgumentException if {@code nodeId} is {@code null} or blank, or if only one of
+     *     {@code repository} and {@code cronRepository} is given
      */
     public CronScheduler(
             Vertx vertx,
             Set<JobInterceptor> interceptors,
             JobRepository repository,
+            CronRepository cronRepository,
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             int maxConcurrentJobs,
@@ -208,6 +221,7 @@ public class CronScheduler {
                 vertx,
                 interceptors,
                 repository,
+                cronRepository,
                 serviceTargetResolver,
                 eventBusClient,
                 maxConcurrentJobs,
@@ -229,9 +243,11 @@ public class CronScheduler {
      *
      * @param vertx                   the Vert.x instance for timer management and event bus dispatch
      * @param interceptors            the set of job interceptors to invoke around each dispatch
-     * @param repository              optional job repository for persistent execution tracking and
-     *                                SINGLE_INSTANCE leader election; may be {@code null} for
-     *                                in-memory mode
+     * @param repository              job repository for persistent execution tracking; {@code null}
+     *                                together with {@code cronRepository} for in-memory mode
+     * @param cronRepository          cron repository for schedules, SINGLE_INSTANCE leader election
+     *                                and cron control; {@code null} together with {@code repository}
+     *                                for in-memory mode
      * @param serviceTargetResolver   resolver for translating stable service target ids to runtime
      *                                event bus addresses, once per admitted fire
      * @param eventBusClient          the event bus client for dispatch protocol sends
@@ -250,6 +266,7 @@ public class CronScheduler {
             Vertx vertx,
             Set<JobInterceptor> interceptors,
             JobRepository repository,
+            CronRepository cronRepository,
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             int maxConcurrentJobs,
@@ -265,7 +282,12 @@ public class CronScheduler {
         this.tickPlanner = java.util.Objects.requireNonNull(tickPlanner, "tickPlanner must not be null");
         this.vertx = vertx;
         this.maxConcurrentJobs = maxConcurrentJobs;
+        if ((repository == null) != (cronRepository == null)) {
+            throw new IllegalArgumentException(
+                    "JobRepository and CronRepository must be provided together, or neither for in-memory scheduling");
+        }
         this.repository = repository;
+        this.cronRepository = cronRepository;
         this.serviceTargetResolver = serviceTargetResolver;
         if (nodeId == null || nodeId.isBlank()) {
             throw new IllegalArgumentException("nodeId must not be null or blank");
@@ -278,12 +300,13 @@ public class CronScheduler {
                 vertx,
                 eventBusClient,
                 repository,
+                cronRepository,
                 sortedInterceptors,
                 executionTimeoutMs,
                 progressFlushIntervalMs,
                 nodeId,
                 envelopeBuilder);
-        this.misfireRecovery = (repository != null) ? new CronMisfireRecovery(repository) : null;
+        this.misfireRecovery = (cronRepository != null) ? new CronMisfireRecovery(cronRepository) : null;
     }
 
     /**
@@ -291,9 +314,9 @@ public class CronScheduler {
      * modules call it when {@code CronAdministrationModule} is included.
      *
      * <p>From the next {@link #start()} on, every timer and misfire admission of a selected job passes through the
-     * control store, and {@link #start()} fails without arming any timer if a selection cannot be honored.
+     * job's control state in the {@link CronRepository}, and {@link #start()} fails without arming any timer if a selection cannot be honored.
      *
-     * @param settings the selections and the control store
+     * @param settings the selections
      * @throws IllegalStateException if the scheduler is running or administration is already enabled
      */
     public void enableAdministration(CronManagement settings) {
@@ -305,7 +328,7 @@ public class CronScheduler {
         if (running || management != null) {
             throw new IllegalStateException("Cron administration must be enabled once, before the scheduler starts");
         }
-        management = new ManagedCronControl(this, vertx, settings, nanoTime);
+        management = new ManagedCronControl(this, vertx, cronRepository, settings, nanoTime);
     }
 
     /**
@@ -327,7 +350,7 @@ public class CronScheduler {
      *
      * <p>Validates that:
      * <ul>
-     *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require a repository</li>
+     *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require the repositories</li>
      *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require {@link OverlapPolicy#SKIP}</li>
      *   <li>Tracked jobs without a repository log a warning (tracking is best-effort)</li>
      * </ul>
@@ -344,7 +367,7 @@ public class CronScheduler {
     public void register(CronJobDefinition job) {
         if (job.mode() == ExecutionMode.SINGLE_INSTANCE && repository == null) {
             throw new IllegalArgumentException(
-                    "SINGLE_INSTANCE requires JobRepository for cron job '" + job.id() + "'");
+                    "SINGLE_INSTANCE requires JobRepository and CronRepository for cron job '" + job.id() + "'");
         }
         if (job.mode() == ExecutionMode.SINGLE_INSTANCE && job.overlapPolicy() != OverlapPolicy.SKIP) {
             throw new IllegalArgumentException(
@@ -380,11 +403,11 @@ public class CronScheduler {
      * Starts the scheduler by setting up the initial timer for each registered job and running
      * misfire recovery for eligible jobs.
      *
-     * <p>Misfire recovery is fire-and-forget: it loads {@code last_fired_at} from the repository
-     * for each {@link ExecutionMode#SINGLE_INSTANCE} job whose {@link MisfirePolicy} is not
+     * <p>Misfire recovery is fire-and-forget: it loads {@code last_fired_at} (for a selected job,
+     * together with its control state) from the {@link CronRepository} for each {@link ExecutionMode#SINGLE_INSTANCE} job whose {@link MisfirePolicy} is not
      * {@link MisfirePolicy#SKIP}, then fires any missed ticks according to the policy. Failures
      * in misfire recovery are logged as warnings but do not prevent the scheduler from starting —
-     * this includes synchronous throws from a misbehaving {@link JobRepository} (e.g. NPE,
+     * this includes synchronous throws from a misbehaving {@link CronRepository} (e.g. NPE,
      * {@code IllegalStateException} from a closed pool), which would otherwise escape {@code start()}
      * unwrapped and bypass the lifecycle verticle's failed-future rollback.
      *
@@ -415,7 +438,7 @@ public class CronScheduler {
         Promise<Void> outcome = Promise.promise();
         startup = outcome.future();
         management
-                .open(List.copyOf(jobs), repository, nodeId)
+                .open(List.copyOf(jobs))
                 .compose(v -> {
                     if (!isCurrent(started)) {
                         return Future.<Void>failedFuture(
@@ -459,10 +482,10 @@ public class CronScheduler {
         log.info("CronScheduler started with {} job(s), maxConcurrent={}", jobs.size(), maxConcurrentJobs);
     }
 
-    private Future<Optional<Instant>> recoverAfter(CronJobDefinition job, Instant lastFiredAt) {
-        return management == null
-                ? Future.succeededFuture(Optional.of(lastFiredAt))
-                : management.recoverAfter(job, lastFiredAt);
+    private Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
+        return management != null && management.isSelected(job.id())
+                ? management.recoverAfter(job)
+                : misfireRecovery.lastFiredAt(job);
     }
 
     /**
@@ -487,7 +510,7 @@ public class CronScheduler {
     public Future<Void> stop() {
         running = false;
         generation.incrementAndGet();
-        // First, so no admission or late store answer can dispatch or release a guard while the rest is torn down.
+        // First, so no admission or late repository answer can dispatch or release a guard while the rest is torn down.
         if (management != null) {
             management.close();
         }
@@ -596,7 +619,7 @@ public class CronScheduler {
      * and <em>before</em> any row is written, so an unresolvable target never persists an
      * execution record. See {@link #resolveEffectiveAddress(CronJobDefinition)}.
      *
-     * <p>A <em>synchronous</em> failure of the leader-election insert — a {@link JobRepository}
+     * <p>A <em>synchronous</em> failure of the leader-election insert — a {@link CronRepository}
      * implementation that throws or returns {@code null} instead of a failed future — releases the
      * in-flight guard and abandons this fire; the next tick retries. Only the in-flight guard is
      * released, because no concurrency slot has been acquired yet.
@@ -611,7 +634,8 @@ public class CronScheduler {
      * @return a future that completes when this fire no longer blocks the next admission
      */
     private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
-        // A selected job is elected through the control store, under its pause and resume state. Without a running
+        // A selected job is admitted under its pause and resume state, rechecked under the job's row lock. Without a
+        // running
         // session such a fire does not run at all.
         ManagedCronControl.Session gate = null;
         if (management != null && management.isSelected(job.id())) {
@@ -632,7 +656,7 @@ public class CronScheduler {
             concurrency.removeInFlight(job.id());
             return Future.succeededFuture();
         }
-        // JobRepository is an application-implemented SPI: tryInsert may throw synchronously or
+        // CronRepository is an application-implemented SPI: electTick may throw synchronously or
         // return null instead of a failed future, and the onFailure handler below catches neither.
         // Only the in-flight guard is held here — no slot has been acquired and no row is written —
         // so the failure path releases exactly that. Scoped to just these statements: the handlers
@@ -643,8 +667,10 @@ public class CronScheduler {
         final Future<Optional<UUID>> insert;
         try {
             execution = buildExecution(job, scheduledAt, effectiveAddress);
-            insert = admission != null ? management.admitTick(admission, execution) : repository.tryInsert(execution);
-            java.util.Objects.requireNonNull(insert, "JobRepository.tryInsert must not return a null Future");
+            insert = admission != null
+                    ? management.admitTick(admission, execution)
+                    : cronRepository.electTick(execution);
+            java.util.Objects.requireNonNull(insert, "CronRepository.electTick must not return a null Future");
         } catch (Exception e) {
             concurrency.removeInFlight(job.id());
             log.error(

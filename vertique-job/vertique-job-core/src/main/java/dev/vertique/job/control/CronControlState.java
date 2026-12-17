@@ -7,7 +7,7 @@ import jakarta.annotation.Nullable;
 import java.time.Instant;
 
 /**
- * INTERNAL framework seam. The stored control state of one managed cron job.
+ * The stored control state of one managed cron job, read by {@link dev.vertique.job.CronRepository}.
  *
  * @param paused    whether new admissions are stopped
  * @param revision  the control revision

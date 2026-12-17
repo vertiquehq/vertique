@@ -26,10 +26,11 @@ import dev.vertique.job.dagger.JobModule;
  *
  * <p>Application modules must include exactly one of:
  * <ul>
- *   <li>{@link CronModule} — for in-memory-only operation (no {@link dev.vertique.job.JobRepository}
+ *   <li>{@link CronModule} — for in-memory-only operation (no job or cron repository
  *       required; SINGLE_INSTANCE mode not available)</li>
  *   <li>{@link CronPersistenceModule} — for DB-backed operation (requires a
- *       {@link dev.vertique.job.JobRepository} binding; enables SINGLE_INSTANCE mode and
+ *       {@link dev.vertique.job.JobRepository} and {@link dev.vertique.job.CronRepository} bindings;
+ *       enables SINGLE_INSTANCE mode and
  *       execution tracking)</li>
  * </ul>
  *
