@@ -41,7 +41,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
@@ -414,6 +413,13 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                                                 .map(ignored -> TickOutcome.ELECTED)));
     }
 
+    private enum TickAdmission {
+        WAITING,
+        STARTED,
+        EXPIRED,
+        FINISHED
+    }
+
     // Pool acquisition can outlast the caller's timer. Leave a tenth of the budget to report
     // a definite refusal. Once admission starts, only its transaction can establish the outcome.
     private Future<TickOutcome> admittingTick(String operation, Duration timeout, AdmissionWork<TickOutcome> work) {
@@ -421,27 +427,32 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         if (context == null) {
             return Future.failedFuture(new IllegalStateException("Cron admission requires a Vert.x context"));
         }
-        AtomicBoolean pending = new AtomicBoolean(true);
+        AtomicReference<TickAdmission> phase = new AtomicReference<>(TickAdmission.WAITING);
         Promise<TickOutcome> result = Promise.promise();
         long waitMs = Math.max(1L, timeout.minus(timeout.dividedBy(10)).toMillis());
         // Admission watchdog: prevent a late connection from starting work after a refusal.
         long timer = context.owner().setTimer(waitMs, id -> {
-            if (pending.compareAndSet(true, false)) {
+            if (phase.compareAndSet(TickAdmission.WAITING, TickAdmission.EXPIRED)) {
                 result.tryComplete(TickOutcome.NOT_READY);
             }
         });
         try {
             admitting(operation, timeout, TickOutcome.BUSY, TickOutcome.NOT_READY, (conn, deadline, refusal) -> {
-                        if (!pending.compareAndSet(true, false)) {
+                        if (!phase.compareAndSet(TickAdmission.WAITING, TickAdmission.STARTED)) {
                             return Future.failedFuture(
                                     new TransactionDeadlineExceededException("Cron pool wait expired"));
                         }
                         return work.run(conn, deadline, refusal);
                     })
                     .onComplete(answer -> {
+                        TickAdmission prior = phase.getAndSet(TickAdmission.FINISHED);
+                        if (prior == TickAdmission.EXPIRED) {
+                            // Only the watchdog may publish this refusal, even across contexts.
+                            return;
+                        }
                         context.owner().cancelTimer(timer);
                         if (answer.failed()
-                                && pending.compareAndSet(true, false)
+                                && prior == TickAdmission.WAITING
                                 && (answer.cause() instanceof TransientDataAccessException
                                         || answer.cause() instanceof java.util.concurrent.TimeoutException
                                         || answer.cause().getCause() instanceof ConnectionPoolTooBusyException)) {
