@@ -419,9 +419,10 @@ public class CronScheduler {
      *
      * <p>Once enabled:
      * <ul>
-     *   <li>After each successful node heartbeat the scheduler checks that this node still owns the jobs of its
-     *       unfinished runs. A run that no longer does has its {@link dev.vertique.job.JobContext} marked cancelled
-     *       and can no longer enter its handler.</li>
+     *   <li>The ownership of every admitted run is tracked by the coordinator until the run owes the store nothing
+     *       more, also while this scheduler is stopped. A node heartbeat that finds a run no longer owns its job marks
+     *       the run's {@link dev.vertique.job.JobContext} cancelled, and the run can no longer enter its handler. A
+     *       heartbeat also releases the ownership of a run that has ended and whose own release is overdue.</li>
      *   <li>A missed fire whose job is owned by another execution is retried long enough for a dead owner to be
      *       detected: the configured heartbeat timeout plus two scan intervals (two minutes with the default
      *       configuration).</li>
@@ -442,7 +443,11 @@ public class CronScheduler {
         }
         JobCoordinatorConfig config = coordinator.config();
         enableOwnershipRecovery(
-                coordinator::onHeartbeat, config.enabled(), clusterBusyWaitMs(config), coordinator::hasFreshHeartbeat);
+                coordinator::onHeartbeat,
+                coordinator::trackCronOwner,
+                config.enabled(),
+                clusterBusyWaitMs(config),
+                coordinator::hasFreshHeartbeat);
     }
 
     /**
@@ -451,11 +456,25 @@ public class CronScheduler {
      */
     void enableOwnershipRecovery(
             Function<Runnable, Runnable> heartbeats, boolean coordinatorEnabled, long clusterBusyWaitMs) {
-        enableOwnershipRecovery(heartbeats, coordinatorEnabled, clusterBusyWaitMs, () -> true);
+        enableOwnershipRecovery(
+                heartbeats,
+                (jobId, executionId, releaseDue, missing) -> () -> {},
+                coordinatorEnabled,
+                clusterBusyWaitMs);
+    }
+
+    /** Test seam: as above, with the registration of ownership tokens given directly. */
+    void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            CronJobDispatcher.OwnerTracking tracking,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs) {
+        enableOwnershipRecovery(heartbeats, tracking, coordinatorEnabled, clusterBusyWaitMs, () -> true);
     }
 
     private void enableOwnershipRecovery(
             Function<Runnable, Runnable> heartbeats,
+            CronJobDispatcher.OwnerTracking tracking,
             boolean coordinatorEnabled,
             long clusterBusyWaitMs,
             BooleanSupplier ready) {
@@ -464,6 +483,7 @@ public class CronScheduler {
                     "Cron ownership recovery must be enabled once, before the scheduler starts");
         }
         ownershipRecovery = new OwnershipRecovery(heartbeats, coordinatorEnabled, clusterBusyWaitMs, ready);
+        dispatcher.trackOwnersWith(tracking);
     }
 
     static long clusterBusyWaitMs(JobCoordinatorConfig config) {
@@ -635,7 +655,6 @@ public class CronScheduler {
                     .heartbeats()
                     .apply(() -> context.runOnContext(ignored -> {
                         if (isCurrent(lifecycle)) {
-                            dispatcher.reconcileOwnership(context, () -> isCurrent(lifecycle));
                             catchUp.run();
                         }
                     }));

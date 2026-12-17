@@ -2109,6 +2109,8 @@ class ManagedCronAdministrationTest {
     class OwnershipRecoveryChecks {
 
         private final AtomicReference<Runnable> heartbeat = new AtomicReference<>();
+        /** The ownership tokens registered with the stand-in coordinator, by execution id. */
+        private final Map<UUID, Tracked> tracked = new ConcurrentHashMap<>();
 
         private CronAdministration startWired(long executionTimeoutMs) throws Exception {
             store.enforceOwnership = true;
@@ -2117,6 +2119,11 @@ class ManagedCronAdministrationTest {
                     listener -> {
                         heartbeat.set(listener);
                         return () -> heartbeat.compareAndSet(listener, null);
+                    },
+                    (jobId, executionId, releaseDue, missing) -> {
+                        Tracked registration = new Tracked(jobId, releaseDue, missing);
+                        tracked.put(executionId, registration);
+                        return () -> tracked.remove(executionId, registration);
                     },
                     true,
                     120_000L);
@@ -2140,6 +2147,7 @@ class ManagedCronAdministrationTest {
                 heartbeat.set(call.getArgument(0));
                 return (Runnable) () -> heartbeat.set(null);
             });
+            when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
             scheduler.enableOwnershipRecovery(coordinator);
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
             scheduler.register(hourly(MisfirePolicy.FIRE_NOW));
@@ -2188,6 +2196,7 @@ class ManagedCronAdministrationTest {
                 return false;
             });
             when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+            when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
             scheduler.enableOwnershipRecovery(coordinator);
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
             scheduler.register(hourly(MisfirePolicy.FIRE_ALL));
@@ -2219,26 +2228,48 @@ class ManagedCronAdministrationTest {
                     dispatched.get(index).metadata().dispatchContext().get(JobContext.class.getName());
         }
 
-        private void beat() throws InterruptedException {
-            int before = store.ownedReads.get();
-            heartbeat.get().run();
-            eventually(() -> store.ownedReads.get() > before);
+        /**
+         * One confirmed heartbeat of the stand-in coordinator: releases the tokens that are due, then reports every
+         * registered token the store no longer holds.
+         */
+        private void beat() {
+            answer(Map.copyOf(tracked), heartbeatWrite(Map.copyOf(tracked)));
         }
 
-        /** Gives an answer that must change nothing the time to be applied. */
-        private void letAnswerApply() throws InterruptedException {
-            Thread.sleep(300);
+        private Set<UUID> heartbeatWrite(Map<UUID, Tracked> snapshot) {
+            snapshot.forEach((executionId, owner) -> {
+                if (owner.releaseDue().getAsBoolean()) {
+                    store.owners.remove(owner.jobId(), executionId);
+                }
+            });
+            return Set.copyOf(store.owners.values());
+        }
+
+        private void answer(Map<UUID, Tracked> snapshot, Set<UUID> remaining) {
+            snapshot.forEach((executionId, owner) -> {
+                if (!remaining.contains(executionId) && tracked.get(executionId) == owner) {
+                    owner.missing().run();
+                }
+            });
         }
 
         @Test
         @DisplayName("a run that still owns its job is left alone")
         void stillOwned() throws Exception {
-            runUnfinished(startWired(0L));
+            UUID executionId = runUnfinished(startWired(0L));
 
             beat();
-            letAnswerApply();
 
             assertFalse(contextOf(0).isCancelled());
+            assertEquals(executionId, store.owners.get(JOB));
+        }
+
+        @Test
+        @DisplayName("running work is never due for a heartbeat release")
+        void runningIsNotDue() throws Exception {
+            UUID executionId = runUnfinished(startWired(0L));
+
+            assertFalse(tracked.get(executionId).releaseDue().getAsBoolean());
         }
 
         @Test
@@ -2250,7 +2281,7 @@ class ManagedCronAdministrationTest {
             store.owners.put(JOB, successor);
 
             beat();
-            eventually(() -> contextOf(0).isCancelled());
+            assertTrue(contextOf(0).isCancelled());
             assertTrue(store.released.isEmpty());
             verify(repository, org.mockito.Mockito.never())
                     .completeExecution(any(), argThat(JobState.CANCELLED::equals), any(), any(), any());
@@ -2273,7 +2304,7 @@ class ManagedCronAdministrationTest {
             store.owners.remove(JOB);
 
             beat();
-            eventually(() -> contextOf(0).isCancelled());
+            assertTrue(contextOf(0).isCancelled());
             assertReason(Reason.BUSY, admin.trigger(JOB));
             assertEquals(1, dispatched.size());
 
@@ -2291,13 +2322,12 @@ class ManagedCronAdministrationTest {
                             argThat(executionId::equals), argThat(JobState.ABANDONED::equals), any(), any(), any());
 
             beat();
-            letAnswerApply();
             assertFalse(contextOf(0).isCancelled());
             assertEquals(executionId, store.owners.get(JOB));
 
             store.owners.remove(JOB);
             beat();
-            eventually(() -> contextOf(0).isCancelled());
+            assertTrue(contextOf(0).isCancelled());
         }
 
         @Test
@@ -2311,75 +2341,109 @@ class ManagedCronAdministrationTest {
             store.owners.remove(JOB);
             beat();
 
-            eventually(() -> contextOf(0).isCancelled());
+            assertTrue(contextOf(0).isCancelled());
         }
 
         @Test
-        @DisplayName("a failed ownership read decides nothing, and a later one still detects the loss")
-        void failedRead() throws Exception {
-            runUnfinished(startWired(0L));
-            store.owners.remove(JOB);
-            store.ownedReadFailure = new IllegalStateException("connection reset");
-
-            beat();
-            letAnswerApply();
-            assertFalse(contextOf(0).isCancelled());
-
-            store.ownedReadFailure = null;
-            beat();
-            eventually(() -> contextOf(0).isCancelled());
-        }
-
-        @Test
-        @DisplayName("a late answer cancels neither a run that ended during the read nor one admitted after it began")
+        @DisplayName(
+                "a late answer cancels neither a run that ended during the heartbeat nor one admitted after it began")
         void lateAnswer() throws Exception {
             CronAdministration admin = startWired(0L);
             UUID first = runUnfinished(admin);
-            Promise<Set<UUID>> held = Promise.promise();
-            store.heldOwnedRead = held;
-            beat();
+            Map<UUID, Tracked> snapshot = Map.copyOf(tracked);
 
             finishRun(0);
             eventually(() -> store.released.contains(first));
             assertGuardFree(admin);
             eventually(() -> handlerEntries.get() == 2);
 
-            held.complete(Set.of());
-            letAnswerApply();
+            // Delivered even though the first run has unregistered meanwhile: its guard must ignore it too.
+            snapshot.get(first).missing().run();
 
             assertFalse(contextOf(0).isCancelled());
             assertFalse(contextOf(1).isCancelled());
         }
 
         @Test
-        @DisplayName("stop unregisters from heartbeats and fences a read that is still pending")
-        void stopFencesRead() throws Exception {
-            runUnfinished(startWired(0L));
-            Promise<Set<UUID>> held = Promise.promise();
-            store.heldOwnedRead = held;
+        @DisplayName("a run is tracked until its release is confirmed")
+        void trackedUntilSettled() throws Exception {
+            UUID executionId = runUnfinished(startWired(0L));
+            Promise<Void> release = Promise.promise();
+            store.heldRelease = release;
+
+            finishRun(0);
+            eventually(() -> store.released.contains(executionId));
+            assertTrue(tracked.containsKey(executionId));
+
+            release.complete();
+            eventually(() -> tracked.isEmpty());
+        }
+
+        @Test
+        @DisplayName("a token found missing after the run ended settles the run without cancelling it")
+        void missingWhileReleasing() throws Exception {
+            UUID executionId = runUnfinished(startWired(0L));
+            store.heldRelease = Promise.promise();
+
+            finishRun(0);
+            eventually(() -> store.released.contains(executionId));
+
             beat();
 
-            await(scheduler.stop());
-            assertNull(heartbeat.get());
-
-            held.complete(Set.of());
-            letAnswerApply();
+            assertFalse(tracked.containsKey(executionId));
             assertFalse(contextOf(0).isCancelled());
         }
 
         @Test
-        @DisplayName("a restart still refuses the job of an unfinished run and resumes checking its ownership")
+        @DisplayName("stop unregisters the heartbeat listener and keeps watching an unfinished run's ownership")
+        void lossAfterStop() throws Exception {
+            UUID executionId = runUnfinished(startWired(0L));
+
+            await(scheduler.stop());
+            assertNull(heartbeat.get());
+            assertTrue(tracked.containsKey(executionId));
+
+            store.owners.remove(JOB);
+            beat();
+
+            assertTrue(contextOf(0).isCancelled());
+        }
+
+        @Test
+        @DisplayName("a release the store never answered after a stop is made by a heartbeat once it is due")
+        void overdueReleaseAfterStop() throws Exception {
+            UUID executionId = runUnfinished(startWired(0L));
+            store.heldRelease = Promise.promise();
+            store.dropReleases = true;
+
+            await(scheduler.stop());
+            work.get(0).complete("done");
+            eventually(() -> store.released.contains(executionId));
+            assertEquals(executionId, store.owners.get(JOB));
+
+            eventually(() -> tracked.get(executionId).releaseDue().getAsBoolean());
+            beat();
+
+            assertNull(store.owners.get(JOB));
+            assertFalse(tracked.containsKey(executionId));
+            assertFalse(contextOf(0).isCancelled());
+        }
+
+        @Test
+        @DisplayName("a restart still refuses the job of an unfinished run, under the same registration")
         void restart() throws Exception {
-            runUnfinished(startWired(0L));
+            UUID executionId = runUnfinished(startWired(0L));
+            Tracked registration = tracked.get(executionId);
             await(scheduler.stop());
             scheduler.register(definition(JOB));
             await(scheduler.start());
 
+            assertEquals(Map.of(executionId, registration), tracked);
             store.owners.remove(JOB);
             assertReason(Reason.BUSY, scheduler.administration().trigger(JOB));
 
             beat();
-            eventually(() -> contextOf(0).isCancelled());
+            assertTrue(contextOf(0).isCancelled());
         }
 
         @Test
@@ -2468,6 +2532,7 @@ class ManagedCronAdministrationTest {
                             .build());
             when(coordinator.hasFreshHeartbeat()).thenReturn(true);
             when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+            when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
             scheduler.enableOwnershipRecovery(coordinator);
             scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
             scheduler.register(hourly(MisfirePolicy.FIRE_NOW));
@@ -2655,6 +2720,7 @@ class ManagedCronAdministrationTest {
                 return false;
             });
             when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+            when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
             scheduler.enableOwnershipRecovery(coordinator);
             if (managed) {
                 scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
@@ -3224,6 +3290,9 @@ class ManagedCronAdministrationTest {
         }
     }
 
+    /** One registration with a stand-in coordinator. */
+    private record Tracked(String jobId, BooleanSupplier releaseDue, Runnable missing) {}
+
     /** In-memory {@link CronRepository} with one shared state and injectable failures and held answers. */
     private static final class FakeStore implements CronRepository {
         volatile ControlState state = new ControlState(false, 0, null);
@@ -3263,9 +3332,10 @@ class ManagedCronAdministrationTest {
         /** When set, admissions reserve the job and refuse as busy until the owning token is released or revoked. */
         volatile boolean enforceOwnership;
 
-        volatile RuntimeException ownedReadFailure;
-        volatile Promise<Set<UUID>> heldOwnedRead;
-        final AtomicInteger ownedReads = new AtomicInteger();
+        /** When set, release calls are answered by this promise. */
+        volatile Promise<Void> heldRelease;
+        /** When set, a release call is recorded but removes nothing. */
+        volatile boolean dropReleases;
 
         final Map<String, UUID> owners = new ConcurrentHashMap<>();
         final Set<UUID> running = ConcurrentHashMap.newKeySet();
@@ -3289,16 +3359,7 @@ class ManagedCronAdministrationTest {
 
         @Override
         public synchronized Future<Set<UUID>> ownedExecutions(String nodeId) {
-            Future<Set<UUID>> answer;
-            if (ownedReadFailure != null) {
-                answer = Future.failedFuture(ownedReadFailure);
-            } else if (heldOwnedRead != null) {
-                answer = heldOwnedRead.future();
-            } else {
-                answer = Future.succeededFuture(Set.copyOf(owners.values()));
-            }
-            ownedReads.incrementAndGet();
-            return answer;
+            return Future.succeededFuture(Set.copyOf(owners.values()));
         }
 
         @Override
@@ -3315,9 +3376,11 @@ class ManagedCronAdministrationTest {
 
         @Override
         public synchronized Future<Void> release(String jobId, UUID executionId) {
-            owners.remove(jobId, executionId);
+            if (!dropReleases) {
+                owners.remove(jobId, executionId);
+            }
             released.add(executionId);
-            return Future.succeededFuture();
+            return heldRelease != null ? heldRelease.future() : Future.succeededFuture();
         }
 
         @Override

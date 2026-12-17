@@ -137,6 +137,22 @@ final class CronJobDispatcher {
     }
 
     /**
+     * Registers one single-instance ownership token with the node heartbeat; in production
+     * {@link dev.vertique.job.JobCoordinator#trackCronOwner}.
+     */
+    @FunctionalInterface
+    interface OwnerTracking {
+        /**
+         * @param jobId       the job whose ownership is tracked
+         * @param executionId the ownership token
+         * @param releaseDue  whether the next heartbeat should release the token; called on any thread
+         * @param missing     runs when a confirmed heartbeat found the token gone; called on any thread
+         * @return a handle that unregisters the token; running it more than once has no effect
+         */
+        Runnable track(String jobId, UUID executionId, BooleanSupplier releaseDue, Runnable missing);
+    }
+
+    /**
      * Per-execution resource bundle: timeout timer ID, progress-flush timer ID, cancel consumer,
      * job-log flusher, and the execution's one-shot completion latch. All timer fields use
      * {@code -1L} as the sentinel for "not set".
@@ -239,13 +255,17 @@ final class CronJobDispatcher {
     private final Map<UUID, SingleInstanceGuard> ownedGuards = new ConcurrentHashMap<>();
 
     /**
-     * Single-instance work that may still run on this node, by execution id, with the context its handler observes.
-     * An entry leaves only when its guard reports the work ended: a timeout, an early reply, a lost ownership and
-     * {@link #shutdown()} keep it, and so does a later start of the scheduler.
+     * The guards of single-instance work that may still run on this node, by execution id. An entry leaves only when
+     * its guard reports the work ended: a timeout, an early reply, a lost ownership and {@link #shutdown()} keep it,
+     * and so does a later start of the scheduler.
      */
-    private final Map<UUID, OwnedWork> unsettledWork = new ConcurrentHashMap<>();
+    private final Map<UUID, SingleInstanceGuard> unsettledWork = new ConcurrentHashMap<>();
 
-    private record OwnedWork(SingleInstanceGuard guard, DefaultJobContext context) {}
+    /** Release calls in flight, by job id: the tokens of one job share one limit. */
+    private final Map<String, SingleInstanceGuard.ReleaseCapacity> releaseCapacities = new ConcurrentHashMap<>();
+
+    /** Set once, before the scheduler starts, when ownership recovery is enabled. */
+    private OwnerTracking ownerTracking = (jobId, executionId, releaseDue, missing) -> () -> {};
 
     /**
      * Creates a new dispatcher with the given configuration.
@@ -347,7 +367,14 @@ final class CronJobDispatcher {
         final boolean singleInstance = job.mode() == ExecutionMode.SINGLE_INSTANCE;
         final boolean serviceTarget = job.target() instanceof CronTargetReference.ServiceTarget;
         final SingleInstanceGuard guard = singleInstance && execution != null && cronRepository != null
-                ? new SingleInstanceGuard(vertx, cronRepository, job.id(), executionId, serviceTarget)
+                ? new SingleInstanceGuard(
+                        vertx,
+                        cronRepository,
+                        job.id(),
+                        executionId,
+                        serviceTarget,
+                        releaseCapacities.computeIfAbsent(job.id(), id -> new SingleInstanceGuard.ReleaseCapacity()),
+                        System::nanoTime)
                 : null;
         if (guard != null) {
             // Tracked apart from activeExecutions: a timeout or an early policy reply ends the execution while its
@@ -375,8 +402,13 @@ final class CronJobDispatcher {
             Instant startedAt = Instant.now();
             DefaultJobContext jobContext = new DefaultJobContext(job.id(), executionId, 0, JobType.CRON);
             if (guard != null) {
-                unsettledWork.put(executionId, new OwnedWork(guard, jobContext));
+                unsettledWork.put(executionId, guard);
                 guard.workEnded().onComplete(ignored -> unsettledWork.remove(executionId));
+                // Unregistered by settlement alone: a timeout or a stop leaves the token to be watched and, once its
+                // release is overdue, released.
+                Runnable untrack = ownerTracking.track(
+                        job.id(), executionId, guard::releaseDue, () -> ownerMissing(guard, jobContext));
+                guard.settled().onComplete(ignored -> untrack.run());
             }
             JobDispatchContext dispatchCtx = new JobDispatchContext(
                     job.id(),
@@ -780,9 +812,9 @@ final class CronJobDispatcher {
      */
     @Nullable
     Future<Void> unsettledWork(String jobId) {
-        for (OwnedWork work : unsettledWork.values()) {
-            if (work.guard().jobId().equals(jobId)) {
-                Future<Void> ended = work.guard().workEnded();
+        for (SingleInstanceGuard guard : unsettledWork.values()) {
+            if (guard.jobId().equals(jobId)) {
+                Future<Void> ended = guard.workEnded();
                 if (!ended.isComplete()) {
                     return ended;
                 }
@@ -792,49 +824,30 @@ final class CronJobDispatcher {
     }
 
     /**
-     * Compares the work that may still run on this node with the ownership the store holds for this node. An execution
-     * whose token is missing has lost its job: its guard is closed and its handler's cancellation flag is set.
+     * Sets how the ownership of single-instance executions dispatched from now on is registered with the node
+     * heartbeat. Called before the scheduler starts.
      *
-     * <p>Only tokens that were outstanding before the read started are judged, so an admission that commits during the
-     * read is never taken for a loss, and a guard that ended during the read is not one either. A read that fails
-     * decides nothing; the next call reads again.
-     *
-     * @param owner   the scheduler's context, on which the answer is applied
-     * @param current whether the scheduler lifecycle that asked is still running when the answer is applied
+     * @param tracking the registration
      */
-    void reconcileOwnership(Context owner, BooleanSupplier current) {
-        List<OwnedWork> outstanding = List.copyOf(unsettledWork.values());
-        if (outstanding.isEmpty() || cronRepository == null) {
-            return;
+    void trackOwnersWith(OwnerTracking tracking) {
+        this.ownerTracking = java.util.Objects.requireNonNull(tracking, "tracking must not be null");
+    }
+
+    /**
+     * Applies a heartbeat's finding that the store no longer holds the guard's token. An execution that had not begun
+     * releasing the token has lost its job: its guard is closed and its handler's cancellation flag is set, also after
+     * an execution timeout or a scheduler stop. Runs on the coordinator's thread.
+     */
+    private void ownerMissing(SingleInstanceGuard guard, DefaultJobContext context) {
+        if (guard.ownershipMissing()) {
+            context.setCancelled(true);
+            log.warn(
+                    "Cron job '{}' execution {} no longer owns its job on node {}. Cancellation was signalled,"
+                            + " but its handler may still be running while another node runs the job",
+                    CronScheduler.forLog(guard.jobId()),
+                    guard.executionId(),
+                    CronScheduler.forLog(nodeId));
         }
-        Future<Set<UUID>> read;
-        try {
-            read = java.util.Objects.requireNonNull(
-                    cronRepository.ownedExecutions(nodeId), "CronRepository must not return a null Future");
-        } catch (RuntimeException e) {
-            read = Future.failedFuture(e);
-        }
-        read.onComplete(ar -> owner.runOnContext(ignored -> {
-            if (!current.getAsBoolean()) {
-                return;
-            }
-            if (ar.failed() || ar.result() == null) {
-                log.debug("Cron ownership check failed on node {}, retrying later", CronScheduler.forLog(nodeId));
-                return;
-            }
-            for (OwnedWork work : outstanding) {
-                SingleInstanceGuard guard = work.guard();
-                if (!ar.result().contains(guard.executionId()) && guard.ownershipLost()) {
-                    work.context().setCancelled(true);
-                    log.warn(
-                            "Cron job '{}' execution {} no longer owns its job on node {}. Cancellation was signalled,"
-                                    + " but its handler may still be running while another node runs the job",
-                            CronScheduler.forLog(guard.jobId()),
-                            guard.executionId(),
-                            CronScheduler.forLog(nodeId));
-                }
-            }
-        }));
     }
 
     /**

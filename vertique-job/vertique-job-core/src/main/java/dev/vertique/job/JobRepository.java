@@ -7,7 +7,9 @@ import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 
@@ -295,6 +297,40 @@ public interface JobRepository {
      * @return a succeeded future when the heartbeat and its timeout have been recorded
      */
     Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout);
+
+    /**
+     * Writes the same heartbeat as {@link #serverHeartbeat(String, Duration)}, then releases cron job
+     * ownership this server no longer needs and reports the ownership it still holds.
+     * {@link dev.vertique.job.JobCoordinator} uses this instead of the two-argument write while it
+     * tracks cron job ownership of its node.
+     *
+     * <p>An implementation must do the following, in order:
+     * <ol>
+     *   <li>Commit the heartbeat and its timeout. A failure here fails the returned future, and no
+     *       cleanup is attempted.
+     *   <li>Attempt to release each ownership named in {@code finished}, only where this server, the
+     *       job ID and the execution ID (the ownership token) all match. Ownership held by another
+     *       server, for another job or under another token is left alone.
+     *   <li>Return the tokens of all cron job ownership this server holds after that attempt, read as
+     *       one snapshot.
+     * </ol>
+     *
+     * <p>A failure after the heartbeat has committed does not fail the future: it succeeds with
+     * {@link Optional#empty()}, from which the caller draws no conclusion about any token. A present
+     * but empty set is a known answer: this server holds no cron job ownership. The caller bounds the
+     * wait for the whole call and counts a late answer as a failed heartbeat.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the unique identifier for this application instance
+     * @param heartbeatTimeout the age after which this server's heartbeat has expired; positive
+     * @param finished         ownership to release, as execution ID (the ownership token) to job ID;
+     *                         may be empty
+     * @return the tokens of the ownership this server still holds, or {@link Optional#empty()} when
+     *         the heartbeat was recorded but the remaining ownership is unknown; failed when the
+     *         heartbeat was not recorded
+     */
+    Future<Optional<Set<UUID>>> serverHeartbeat(String serverId, Duration heartbeatTimeout, Map<UUID, String> finished);
 
     /**
      * Finds server IDs whose {@code last_heartbeat} is older than the timeout their own heartbeat

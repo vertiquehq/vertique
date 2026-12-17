@@ -185,7 +185,10 @@ class SingleInstanceGuardRedeployTest {
                 case "close" -> guard.close();
                 case "lost" -> assertTrue(guard.ownershipLost());
                 case "reply" -> guard.replied();
-                default -> Thread.sleep(SingleInstanceGuard.STORE_DEADLINE_MS + 100);
+                default -> {
+                    Thread.sleep(SingleInstanceGuard.STORE_DEADLINE_MS + 100);
+                    assertFalse(guard.releaseDue(), "a grant queued for entry cannot be released by a heartbeat");
+                }
             }
             assertEquals(0, entries.get());
             assertEquals(!action.equals("enter"), guard.workEnded().isComplete());

@@ -40,8 +40,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1701,6 +1704,532 @@ class JobCoordinatorTest {
             read.complete(List.of());
 
             verify(repository).removeServerIfIdle(DEAD, TIMEOUT);
+        }
+    }
+
+    // --- Tracked cron ownership ---
+
+    /** Timers are captured and fired by hand; the controlled clock decides what is timely. */
+    @Nested
+    @DisplayName("trackCronOwner()")
+    class TrackedCronOwners {
+
+        private static final long HEARTBEAT_LIMIT_MS = 2 * INTERVAL_MS;
+
+        private final Map<Long, Handler<Long>> timers = new HashMap<>();
+        private final List<Promise<Optional<Set<UUID>>>> writes = new ArrayList<>();
+        private final List<Map<UUID, String>> releases = new ArrayList<>();
+        private final AtomicInteger confirmed = new AtomicInteger();
+        private final AtomicInteger missing = new AtomicInteger();
+        private final UUID token = UUID.randomUUID();
+
+        @BeforeEach
+        void createManualCoordinator(Vertx vertx) {
+            Vertx manual = mock(Vertx.class, delegatesTo(vertx));
+            AtomicLong ids = new AtomicLong();
+            lenient().doReturn(-2L).when(manual).setPeriodic(anyLong(), any());
+            lenient()
+                    .doAnswer(call -> {
+                        long id = ids.incrementAndGet();
+                        timers.put(id, call.getArgument(1));
+                        return id;
+                    })
+                    .when(manual)
+                    .setTimer(anyLong(), any());
+            lenient()
+                    .doAnswer(call -> timers.remove(call.<Long>getArgument(0)) != null)
+                    .when(manual)
+                    .cancelTimer(anyLong());
+            coordinator = newCoordinator(manual, config(true, INTERVAL_MS, TIMEOUT_MS, INTERVAL_MS));
+            coordinator.onHeartbeat(confirmed::incrementAndGet);
+        }
+
+        private void fireTimers() {
+            Map<Long, Handler<Long>> due = new HashMap<>(timers);
+            timers.clear();
+            due.forEach((id, handler) -> handler.handle(id));
+        }
+
+        private void combinedReturns(Optional<Set<UUID>> remaining) {
+            when(repository.serverHeartbeat(eq(SELF), eq(TIMEOUT), any())).thenAnswer(call -> {
+                releases.add(call.getArgument(2));
+                return Future.succeededFuture(remaining);
+            });
+        }
+
+        private void combinedHangs() {
+            when(repository.serverHeartbeat(eq(SELF), eq(TIMEOUT), any())).thenAnswer(call -> {
+                releases.add(call.getArgument(2));
+                Promise<Optional<Set<UUID>>> write = Promise.promise();
+                writes.add(write);
+                return write.future();
+            });
+        }
+
+        private Runnable track(UUID executionId) {
+            return coordinator.trackCronOwner("job", executionId, () -> false, missing::incrementAndGet);
+        }
+
+        private Optional<Set<UUID>> known(UUID... tokens) {
+            return Optional.of(Set.of(tokens));
+        }
+
+        @Test
+        @DisplayName("with nothing tracked the plain heartbeat write is used")
+        void nothingTrackedUsesPlainWrite() {
+            startHealthy();
+            coordinator.heartbeatTick();
+
+            verify(repository, times(2)).serverHeartbeat(SELF, TIMEOUT);
+            verify(repository, never()).serverHeartbeat(anyString(), any(), any());
+            assertEquals(2, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("unregistering the last guard returns to the plain heartbeat write")
+        void lastUnregisterRestoresPlainWrite() {
+            combinedReturns(known(token));
+            Runnable unregister = track(token);
+            coordinator.start();
+            unregister.run();
+            heartbeatsSucceed();
+
+            coordinator.heartbeatTick();
+
+            verify(repository, times(1)).serverHeartbeat(eq(SELF), eq(TIMEOUT), any());
+            verify(repository, times(1)).serverHeartbeat(SELF, TIMEOUT);
+        }
+
+        @Test
+        @DisplayName("only registrations due for release are passed, as an immutable map")
+        void passesOnlyDuePairs() {
+            UUID due = UUID.randomUUID();
+            combinedReturns(known(token, due));
+            track(token);
+            coordinator.trackCronOwner("due-job", due, () -> true, missing::incrementAndGet);
+
+            coordinator.start();
+
+            assertEquals(List.of(Map.of(due, "due-job")), releases);
+            assertThrows(
+                    UnsupportedOperationException.class, () -> releases.get(0).clear());
+        }
+
+        @Test
+        @DisplayName("tracked ownership with nothing due still uses the combined write, with an empty map")
+        void nothingDueStillUsesCombinedWrite() {
+            combinedReturns(known(token));
+            track(token);
+
+            coordinator.start();
+
+            assertEquals(List.of(Map.of()), releases);
+            verify(repository, never()).serverHeartbeat(anyString(), any());
+        }
+
+        @Test
+        @DisplayName("release eligibility is asked again for every write")
+        void eligibilityIsAskedPerWrite() {
+            combinedReturns(known(token));
+            AtomicBoolean due = new AtomicBoolean();
+            coordinator.trackCronOwner("job", token, due::get, missing::incrementAndGet);
+
+            coordinator.start();
+            due.set(true);
+            coordinator.heartbeatTick();
+
+            assertEquals(List.of(Map.of(), Map.of(token, "job")), releases);
+        }
+
+        @Test
+        @DisplayName("only a token absent from a known answer is reported missing")
+        void reportsOnlyAbsentTokens() {
+            UUID gone = UUID.randomUUID();
+            AtomicInteger goneCalls = new AtomicInteger();
+            combinedReturns(known(token, UUID.randomUUID()));
+            track(token);
+            coordinator.trackCronOwner("gone-job", gone, () -> false, goneCalls::incrementAndGet);
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
+            assertEquals(1, goneCalls.get());
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("a known empty answer reports every tracked token missing")
+        void knownEmptyReportsAll() {
+            combinedReturns(known());
+            track(token);
+            track(UUID.randomUUID());
+
+            coordinator.start();
+
+            assertEquals(2, missing.get());
+        }
+
+        @Test
+        @DisplayName("an unknown answer confirms the heartbeat and reports nothing")
+        void unknownReportsNothing() {
+            combinedReturns(Optional.empty());
+            track(token);
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
+            assertEquals(1, confirmed.get());
+            assertTrue(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("a token is reported once per answer, again on the next, and not after unregistering")
+        void reportsOncePerAnswer() {
+            combinedReturns(known());
+            Runnable unregister = track(token);
+            track(UUID.randomUUID());
+
+            coordinator.start();
+            assertEquals(2, missing.get());
+            coordinator.heartbeatTick();
+            assertEquals(4, missing.get());
+
+            unregister.run();
+            coordinator.heartbeatTick();
+            assertEquals(5, missing.get());
+        }
+
+        @Test
+        @DisplayName("unregistering is idempotent and removes only its own registration")
+        void unregisterIsIdempotent() {
+            combinedReturns(known());
+            Runnable first = track(token);
+            track(token);
+
+            first.run();
+            first.run();
+            coordinator.start();
+
+            assertEquals(1, missing.get());
+        }
+
+        @Test
+        @DisplayName("a registration made while a write is in flight is not judged by its answer")
+        void registrationDuringWriteIsNotJudged() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+            AtomicInteger late = new AtomicInteger();
+            coordinator.trackCronOwner("late-job", UUID.randomUUID(), () -> false, late::incrementAndGet);
+
+            writes.get(0).complete(known());
+            assertEquals(1, missing.get());
+            assertEquals(0, late.get());
+
+            coordinator.heartbeatTick();
+            writes.get(1).complete(known());
+            assertEquals(1, late.get());
+        }
+
+        @Test
+        @DisplayName("a registration made while release eligibility is evaluated waits for the next write")
+        void registrationDuringEligibilityIsNotJudged() {
+            combinedReturns(known());
+            AtomicInteger late = new AtomicInteger();
+            AtomicBoolean registered = new AtomicBoolean();
+            coordinator.trackCronOwner(
+                    "job",
+                    token,
+                    () -> {
+                        if (registered.compareAndSet(false, true)) {
+                            coordinator.trackCronOwner(
+                                    "late-job", UUID.randomUUID(), () -> true, late::incrementAndGet);
+                        }
+                        return false;
+                    },
+                    missing::incrementAndGet);
+
+            coordinator.start();
+            assertEquals(List.of(Map.of()), releases);
+            assertEquals(0, late.get());
+
+            coordinator.heartbeatTick();
+            assertEquals(1, late.get());
+        }
+
+        @Test
+        @DisplayName("a registration removed while a write is in flight is not reported")
+        void unregisteredDuringWriteIsNotReported() {
+            combinedHangs();
+            Runnable unregister = track(token);
+            coordinator.start();
+
+            unregister.run();
+            writes.get(0).complete(known());
+
+            assertEquals(0, missing.get());
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("a callback that unregisters another snapshotted token stops that token's report")
+        void callbackUnregisteringAnotherToken() {
+            combinedReturns(known());
+            AtomicReference<Runnable> second = new AtomicReference<>();
+            coordinator.trackCronOwner(
+                    "job", token, () -> false, () -> second.get().run());
+            second.set(track(UUID.randomUUID()));
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
+        }
+
+        @Test
+        @DisplayName("ordinary heartbeat listeners run before missing ownership is reported")
+        void listenersStillRun() {
+            combinedReturns(known());
+            List<String> order = new ArrayList<>();
+            coordinator.onHeartbeat(() -> order.add("listener"));
+            coordinator.trackCronOwner("job", token, () -> false, () -> order.add("missing"));
+
+            coordinator.start();
+
+            assertEquals(List.of("listener", "missing"), order);
+        }
+
+        @Test
+        @DisplayName("a throwing release check counts as not due and does not stop the write")
+        void throwingReleaseCheckIsIsolated() {
+            UUID due = UUID.randomUUID();
+            combinedReturns(known(token, due));
+            coordinator.trackCronOwner(
+                    "job",
+                    token,
+                    () -> {
+                        throw new IllegalStateException("boom");
+                    },
+                    missing::incrementAndGet);
+            coordinator.trackCronOwner("due-job", due, () -> true, missing::incrementAndGet);
+
+            coordinator.start();
+
+            assertEquals(List.of(Map.of(due, "due-job")), releases);
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("a throwing missing callback does not stop the other callbacks")
+        void throwingMissingCallbackIsIsolated() {
+            combinedReturns(known());
+            coordinator.trackCronOwner("job", token, () -> false, () -> {
+                throw new IllegalStateException("boom");
+            });
+            track(UUID.randomUUID());
+
+            assertTrue(coordinator.start().succeeded());
+
+            assertEquals(1, missing.get());
+        }
+
+        @Test
+        @DisplayName("no coordinator lock is held while either callback runs")
+        void callbacksRunWithoutLock() {
+            combinedReturns(known());
+            AtomicInteger unblocked = new AtomicInteger();
+            Runnable probe = () -> {
+                // hasFreshHeartbeat takes the coordinator lock, so another thread can only finish if it is free
+                CompletableFuture.supplyAsync(coordinator::hasFreshHeartbeat)
+                        .orTimeout(5, TimeUnit.SECONDS)
+                        .join();
+                unblocked.incrementAndGet();
+            };
+            coordinator.trackCronOwner(
+                    "job",
+                    token,
+                    () -> {
+                        probe.run();
+                        return false;
+                    },
+                    probe);
+
+            coordinator.start();
+
+            assertEquals(2, unblocked.get());
+        }
+
+        @Test
+        @DisplayName("a failed combined write confirms nothing and reports nothing")
+        void failedWriteReportsNothing() {
+            when(repository.serverHeartbeat(eq(SELF), eq(TIMEOUT), any())).thenReturn(Future.failedFuture("db down"));
+            track(token);
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
+            assertEquals(0, confirmed.get());
+            assertFalse(coordinator.hasFreshHeartbeat());
+        }
+
+        @Test
+        @DisplayName("an answer already complete after its deadline reports nothing")
+        void synchronousLateAnswerReportsNothing() {
+            when(repository.serverHeartbeat(eq(SELF), eq(TIMEOUT), any())).thenAnswer(call -> {
+                advanceMs(HEARTBEAT_LIMIT_MS);
+                return Future.succeededFuture(known());
+            });
+            track(token);
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
+            assertEquals(0, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("an answer that beats the overdue timer is rejected with its snapshot")
+        void lateAnswerBeatingTimerReportsNothing() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+
+            advanceMs(HEARTBEAT_LIMIT_MS);
+            writes.get(0).complete(known());
+
+            assertEquals(0, missing.get());
+            assertEquals(0, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("an answer one nanosecond before the deadline is used")
+        void answerInsideDeadlineIsUsed() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(HEARTBEAT_LIMIT_MS) - 1);
+            writes.get(0).complete(known());
+
+            assertEquals(1, missing.get());
+        }
+
+        @Test
+        @DisplayName("an answer after the deadline timer has fired reports nothing")
+        void answerAfterTimeoutReportsNothing() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+
+            fireTimers();
+            writes.get(0).complete(known());
+
+            assertEquals(0, missing.get());
+        }
+
+        @Test
+        @DisplayName("a combined write that does not answer does not keep the node healthy")
+        void hungWriteIsNotHealthy() {
+            combinedReturns(known(token));
+            track(token);
+            coordinator.start();
+            assertTrue(coordinator.hasFreshHeartbeat());
+
+            combinedHangs();
+            advanceMs(INTERVAL_MS);
+            coordinator.heartbeatTick();
+            advanceMs(HEARTBEAT_LIMIT_MS);
+            assertFalse(coordinator.hasFreshHeartbeat());
+
+            fireTimers();
+            assertFalse(coordinator.hasFreshHeartbeat());
+            assertEquals(1, confirmed.get());
+        }
+
+        @Test
+        @DisplayName("combined writes that never answer are bounded by the outstanding write limit")
+        void hungWritesAreBounded() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+            for (int i = 0; i < 20; i++) {
+                fireTimers();
+                coordinator.heartbeatTick();
+            }
+
+            assertEquals(JobCoordinator.MAX_OUTSTANDING_HEARTBEATS, writes.size());
+            assertEquals(0, missing.get());
+        }
+
+        @Test
+        @DisplayName("plain and combined writes share the outstanding write limit")
+        void writeFormsShareTheLimit() {
+            List<Promise<Void>> plain = new ArrayList<>();
+            when(repository.serverHeartbeat(SELF, TIMEOUT)).thenAnswer(call -> {
+                Promise<Void> write = Promise.promise();
+                plain.add(write);
+                return write.future();
+            });
+            combinedHangs();
+            coordinator.start();
+            track(token);
+            for (int i = 0; i < 20; i++) {
+                fireTimers();
+                coordinator.heartbeatTick();
+            }
+
+            assertEquals(JobCoordinator.MAX_OUTSTANDING_HEARTBEATS, plain.size() + writes.size());
+        }
+
+        @Test
+        @DisplayName("guards survive a stop and restart, and an answer from before the restart reports nothing")
+        void guardsSurviveRestart() {
+            combinedHangs();
+            track(token);
+            coordinator.start();
+            Future<Void> stopped = coordinator.stop();
+            fireTimers();
+            assertTrue(stopped.succeeded());
+
+            coordinator.start();
+            assertEquals(2, writes.size());
+            writes.get(0).complete(known());
+            assertEquals(0, missing.get());
+
+            writes.get(1).complete(known());
+            assertEquals(1, missing.get());
+        }
+
+        @Test
+        @DisplayName("an answer to a write sent before a given-up removal landed reports nothing")
+        void answerOverlappingLateRemovalReportsNothing() {
+            heartbeatsSucceed();
+            Promise<Void> removal = Promise.promise();
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.succeededFuture(List.of()));
+            when(repository.removeServer(SELF)).thenReturn(removal.future());
+            coordinator.start();
+            coordinator.stop();
+            fireTimers();
+            combinedHangs();
+            track(token);
+            coordinator.start();
+
+            removal.complete();
+            writes.get(0).complete(known());
+
+            assertEquals(0, missing.get());
+        }
+
+        @Test
+        @DisplayName("a stop from a missing callback ends the reports of that answer")
+        void stopDuringReportsEndsThem() {
+            combinedReturns(known());
+            when(repository.findByLockedBy(SELF)).thenReturn(Future.failedFuture("db down"));
+            coordinator.trackCronOwner("job", token, () -> false, () -> coordinator.stop());
+            track(UUID.randomUUID());
+
+            coordinator.start();
+
+            assertEquals(0, missing.get());
         }
     }
 

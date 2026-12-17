@@ -36,6 +36,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -355,6 +356,21 @@ class NotifyingJobRepositoryTest {
 
             assertTrue(result.succeeded(), "Future must succeed");
             verify(delegate).findById(eq(id));
+        }
+
+        @Test
+        @DisplayName("serverHeartbeat with finished executions delegates and returns the delegate's answer")
+        void serverHeartbeatWithFinishedDelegates() {
+            Duration timeout = Duration.ofSeconds(30);
+            Map<UUID, String> finished = Map.of(UUID.randomUUID(), "job");
+            Future<Optional<Set<UUID>>> answer = Future.succeededFuture(Optional.of(Set.of(UUID.randomUUID())));
+            when(delegate.serverHeartbeat("node", timeout, finished)).thenReturn(answer);
+
+            Future<Optional<Set<UUID>>> result =
+                    new NotifyingJobRepository(delegate, Set.of()).serverHeartbeat("node", timeout, finished);
+
+            assertSame(answer, result);
+            verify(delegate).serverHeartbeat("node", timeout, finished);
         }
 
         @Test

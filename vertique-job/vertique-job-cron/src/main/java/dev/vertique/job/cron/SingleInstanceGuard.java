@@ -15,8 +15,9 @@ import io.vertx.core.Vertx;
 import jakarta.annotation.Nullable;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
@@ -29,7 +30,9 @@ import lombok.extern.slf4j.Slf4j;
  * under that token and when the token may be given up.
  *
  * <ul>
- *   <li>For a service target the guard activates inside {@link #invoke}, immediately before the service method.
+ *   <li>For a service target {@link #invoke} requests the activation, which the scheduler's context issues and judges.
+ *       A grant is then queued to the service's context and the method enters there, only if the guard is still open
+ *       by then.
  *   <li>For an event bus target {@link #activateThenSend} activates before the single send. If the consumer is a
  *       service, {@link #invoke} then admits its one method invocation without another activation.
  * </ul>
@@ -40,7 +43,10 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>An activation unanswered after {@link #STORE_DEADLINE_MS} ends the guard: nothing can enter or be sent under the
  * token, the token is released and a later answer is ignored. A release is one retry sequence per token, whose attempts
- * each have the same deadline, with at most {@link #RELEASE_MAX_UNANSWERED} store calls unanswered at a time.
+ * each have the same deadline. The tokens of one job share a {@link ReleaseCapacity}, so at most
+ * {@link #RELEASE_MAX_UNANSWERED} release calls of that job are unanswered at a time. A release that stays unconfirmed
+ * becomes {@linkplain #releaseDue() due} for the node heartbeat, which does not depend on this guard's calls, timers or
+ * contexts.
  *
  * <p>Thread-safe: the scheduler closes the guard from its context while a service enters it from another one. Every
  * state decision is made under the guard's monitor, and no store call or callback runs while holding it.
@@ -57,7 +63,7 @@ final class SingleInstanceGuard implements InvocationGuard {
     /** How long an activation or one release attempt may stay unanswered. */
     static final long STORE_DEADLINE_MS = 2_000L;
 
-    /** Most release calls the store may hold unanswered. At the limit no attempt is made until one is answered. */
+    /** Most release calls of one job the store may hold unanswered. At the limit no further call is made. */
     static final int RELEASE_MAX_UNANSWERED = 3;
 
     private static final long NO_TIMER = -1L;
@@ -84,7 +90,10 @@ final class SingleInstanceGuard implements InvocationGuard {
         WATCHED,
         /** The next attempt waits for its retry delay. */
         BACKOFF,
-        /** Too many attempts are unanswered. No timer runs, and only an answer moves the release on. */
+        /**
+         * Too many of the job's calls are unanswered. No timer runs: a failure of one of this token's own calls resumes
+         * the chain, and otherwise the node heartbeat releases the token.
+         */
         PARKED
     }
 
@@ -93,12 +102,13 @@ final class SingleInstanceGuard implements InvocationGuard {
     private final String jobId;
     private final UUID executionId;
     private final boolean activateOnInvoke;
+    private final ReleaseCapacity capacity;
+    private final LongSupplier nanoTime;
 
     /** The dispatching scheduler's context; {@code null} only when constructed off a Vert.x context. */
     @Nullable
     private final Context owner;
 
-    private final AtomicBoolean releasing = new AtomicBoolean();
     private final Promise<Void> settled = Promise.promise();
     private final Promise<Void> workEnded = Promise.promise();
 
@@ -109,7 +119,8 @@ final class SingleInstanceGuard implements InvocationGuard {
     private Throwable attemptFailure;
     private ReleasePhase releasePhase;
     private int releaseAttempts;
-    private int releaseUnanswered;
+    private boolean releaseBegan;
+    private long releaseBeganNanos;
     /** Identifies the only release timer that may still act. */
     private long releaseStep;
 
@@ -128,6 +139,28 @@ final class SingleInstanceGuard implements InvocationGuard {
      */
     SingleInstanceGuard(
             Vertx vertx, CronRepository repository, String jobId, UUID executionId, boolean activateOnInvoke) {
+        this(vertx, repository, jobId, executionId, activateOnInvoke, new ReleaseCapacity(), System::nanoTime);
+    }
+
+    /**
+     * @param vertx            the Vert.x instance for activation and release timers
+     * @param repository       the store holding the job's ownership
+     * @param jobId            the job id
+     * @param executionId      the admitted execution id, which is the ownership token
+     * @param activateOnInvoke {@code true} for a service target, {@code false} for an event bus target
+     * @param capacity         the release calls in flight, shared by all tokens of this job
+     * @param nanoTime         the monotonic clock {@link #releaseDue()} is measured on
+     */
+    SingleInstanceGuard(
+            Vertx vertx,
+            CronRepository repository,
+            String jobId,
+            UUID executionId,
+            boolean activateOnInvoke,
+            ReleaseCapacity capacity,
+            LongSupplier nanoTime) {
+        this.capacity = capacity;
+        this.nanoTime = nanoTime;
         this.vertx = vertx;
         this.repository = repository;
         this.jobId = jobId;
@@ -295,12 +328,47 @@ final class SingleInstanceGuard implements InvocationGuard {
     }
 
     /**
+     * Returns whether this token's release is overdue, so that the node heartbeat should make it: the release became
+     * safe at least {@link #STORE_DEADLINE_MS} ago and no release is confirmed. That holds whether an attempt is
+     * unanswered, waiting for a retry, parked, never issued for lack of capacity, or lost its timer with an undeployed
+     * verticle. It never holds while the token is being activated, a grant waits for entry, work runs or a sent
+     * message is unanswered. Callable from any thread.
+     *
+     * @return {@code true} when the token may be released on this guard's behalf
+     */
+    synchronized boolean releaseDue() {
+        return releaseBegan
+                && !released
+                && nanoTime.getAsLong() - releaseBeganNanos >= TimeUnit.MILLISECONDS.toNanos(STORE_DEADLINE_MS);
+    }
+
+    /**
+     * Records a confirmed observation that the store no longer holds this token. If the guard was already releasing
+     * the token, that is the outcome it wanted: the guard settles and stops retrying, and its unanswered calls keep
+     * their {@link ReleaseCapacity} until they are answered. Otherwise this is {@link #ownershipLost()}. Callable from
+     * any thread.
+     *
+     * @return {@code true} exactly once, when this call recorded a loss
+     */
+    boolean ownershipMissing() {
+        boolean releasePending;
+        synchronized (this) {
+            releasePending = releaseBegan;
+        }
+        if (!releasePending) {
+            return ownershipLost();
+        }
+        releaseConfirmed();
+        return false;
+    }
+
+    /**
      * Records that the store no longer holds this token. Closes entry, and ends a token that never reached activation.
      * Work that may already run is left to end on its own, and its eventual release matches no successor's token.
      * Nothing is written to the store here.
      *
-     * <p>The caller must have observed the token missing in a read that started while this guard existed. A guard
-     * that has ended is not lost: its own release or revoke explains the missing token.
+     * <p>The caller must have observed the token missing in an answer to a request issued while this guard existed. A
+     * guard that has ended is not lost: its own release or revoke explains the missing token.
      *
      * @return {@code true} exactly once, when this call recorded the loss
      */
@@ -337,8 +405,9 @@ final class SingleInstanceGuard implements InvocationGuard {
     }
 
     /**
-     * Completes once this guard owes the store nothing more: a release was confirmed, the token never reached
-     * activation, or the store definitely refused the activation. Stays pending while an activation, a reply, the
+     * Completes once this guard owes the store nothing more: a release was confirmed, the token was found missing
+     * after its release had begun, the token never reached activation, or the store definitely refused the
+     * activation. Stays pending while an activation, a reply, the
      * underlying work or a release is outstanding, however the guard was closed. Never fails, and may complete on any
      * thread.
      *
@@ -479,8 +548,13 @@ final class SingleInstanceGuard implements InvocationGuard {
     }
 
     private void startRelease(@Nullable Context context) {
-        if (!releasing.compareAndSet(false, true)) {
-            return;
+        // Register once before posting, even if the first direct attempt never runs.
+        synchronized (this) {
+            if (releaseBegan) {
+                return;
+            }
+            releaseBegan = true;
+            releaseBeganNanos = nanoTime.getAsLong();
         }
         Context target = context != null ? context : owner;
         // The first attempt stays where the work ended, so it is issued before the result is passed on. Retries
@@ -491,34 +565,61 @@ final class SingleInstanceGuard implements InvocationGuard {
         onContext(first, () -> attemptRelease(retries));
     }
 
-    /** Issues one watched release call on the current context. Retries are scheduled on {@code retries}. */
+    /**
+     * Issues one watched release call on the current context, or parks the sequence without a call when the job has no
+     * release capacity left. Retries are scheduled on {@code retries}.
+     */
     private void attemptRelease(@Nullable Context retries) {
-        int attempt;
-        long step;
+        int attempt = 0;
+        long step = 0L;
+        boolean parked;
+        boolean warnParked = false;
         synchronized (this) {
             if (released) {
                 return;
             }
-            attempt = ++releaseAttempts;
-            releaseUnanswered++;
-            releasePhase = ReleasePhase.WATCHED;
-            step = ++releaseStep;
+            parked = !capacity.tryAcquire();
+            if (parked) {
+                warnParked = park();
+            } else {
+                attempt = ++releaseAttempts;
+                releasePhase = ReleasePhase.WATCHED;
+                step = ++releaseStep;
+            }
         }
-        armReleaseTimer(retries, STORE_DEADLINE_MS, step, () -> releaseDeadlinePassed(retries, step));
+        if (parked) {
+            if (warnParked) {
+                warnReleaseParked();
+            }
+            return;
+        }
+        int issued = attempt;
+        long watched = step;
+        armReleaseTimer(retries, STORE_DEADLINE_MS, watched, () -> releaseDeadlinePassed(retries, watched));
         call(() -> repository.release(jobId, executionId)).onComplete(ar -> {
+            // Before anything else, and also for a token that has settled meanwhile: the call is over.
+            capacity.free();
             if (ar.succeeded()) {
                 releaseConfirmed();
             } else {
-                releaseFailed(retries, attempt);
+                releaseFailed(retries, issued);
             }
         });
+    }
+
+    /** Caller holds the monitor. Returns whether the pause has not been logged for this token yet. */
+    private boolean park() {
+        releasePhase = ReleasePhase.PARKED;
+        releaseStep++;
+        boolean warn = !parkedWarned;
+        parkedWarned = true;
+        return warn;
     }
 
     /** A confirmation from any attempt, however late, ends the sequence. */
     private void releaseConfirmed() {
         long timer;
         synchronized (this) {
-            releaseUnanswered--;
             if (released) {
                 return;
             }
@@ -532,15 +633,14 @@ final class SingleInstanceGuard implements InvocationGuard {
     }
 
     /**
-     * Schedules a retry if the failed attempt is the one being watched, or if the sequence was parked waiting for any
-     * answer. An older attempt's failure otherwise only frees its slot, so it never displaces a newer timer.
+     * Schedules a retry if the failed attempt is the one being watched, or if the sequence was parked. An older
+     * attempt's failure otherwise changes nothing here, so it never displaces a newer timer.
      */
     private void releaseFailed(@Nullable Context retries, int attempt) {
         boolean warn;
         long timer = NO_TIMER;
         Backoff backoff = null;
         synchronized (this) {
-            releaseUnanswered--;
             if (released) {
                 return;
             }
@@ -574,11 +674,8 @@ final class SingleInstanceGuard implements InvocationGuard {
             releaseTimer = NO_TIMER;
             warn = !releaseWarned;
             releaseWarned = true;
-            if (releaseUnanswered >= RELEASE_MAX_UNANSWERED) {
-                releasePhase = ReleasePhase.PARKED;
-                warnParked = !parkedWarned;
-                parkedWarned = true;
-                releaseStep++;
+            if (capacity.exhausted()) {
+                warnParked = park();
             } else {
                 backoff = nextBackoff();
             }
@@ -587,12 +684,7 @@ final class SingleInstanceGuard implements InvocationGuard {
             warnReleaseRetry();
         }
         if (warnParked) {
-            log.warn(
-                    "Cron ownership release paused after {} unanswered attempts for job '{}', execution {}."
-                            + " The job may stay blocked until a request answers",
-                    RELEASE_MAX_UNANSWERED,
-                    CronScheduler.forLog(jobId),
-                    executionId);
+            warnReleaseParked();
         }
         if (backoff != null) {
             armBackoff(retries, backoff);
@@ -650,9 +742,45 @@ final class SingleInstanceGuard implements InvocationGuard {
 
     private void warnReleaseRetry() {
         log.warn(
-                "Cron ownership release failed or is unanswered and will be retried: job '{}', execution {}",
+                "Cron ownership release failed or is unanswered. It is retried or left to the node heartbeat:"
+                        + " job '{}', execution {}",
                 CronScheduler.forLog(jobId),
                 executionId);
+    }
+
+    private void warnReleaseParked() {
+        log.warn(
+                "Cron ownership release paused for job '{}', execution {}: {} release requests of the job are"
+                        + " unanswered. The job may stay blocked until a request answers or a node heartbeat releases"
+                        + " the ownership",
+                CronScheduler.forLog(jobId),
+                executionId,
+                RELEASE_MAX_UNANSWERED);
+    }
+
+    /** The unanswered release calls of one job, shared by the guards of its successive tokens. Thread-safe. */
+    static final class ReleaseCapacity {
+
+        private final AtomicInteger unanswered = new AtomicInteger();
+
+        private boolean tryAcquire() {
+            int current;
+            do {
+                current = unanswered.get();
+                if (current >= RELEASE_MAX_UNANSWERED) {
+                    return false;
+                }
+            } while (!unanswered.compareAndSet(current, current + 1));
+            return true;
+        }
+
+        private void free() {
+            unanswered.decrementAndGet();
+        }
+
+        private boolean exhausted() {
+            return unanswered.get() >= RELEASE_MAX_UNANSWERED;
+        }
     }
 
     /** The timer step and delay of one scheduled retry. */

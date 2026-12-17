@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -44,6 +45,8 @@ import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -291,6 +294,7 @@ class JobCoordinatorRecoveryFenceIT {
         };
         doAnswer(failure).when(failing).serverHeartbeat(anyString());
         doAnswer(failure).when(failing).serverHeartbeat(anyString(), any(Duration.class));
+        doAnswer(failure).when(failing).serverHeartbeat(anyString(), any(Duration.class), anyMap());
 
         JobCoordinator coordinator = coordinator(vertx, failing, "unhealthy-node", 2_000);
         await(coordinator.start());
@@ -323,6 +327,9 @@ class JobCoordinatorRecoveryFenceIT {
         JobRepository frozen = mock(JobRepository.class, withSettings().defaultAnswer(delegatesTo(decorated)));
         doAnswer(invocation -> Future.succeededFuture()).when(frozen).serverHeartbeat(self);
         doAnswer(invocation -> Future.succeededFuture()).when(frozen).serverHeartbeat(eq(self), any(Duration.class));
+        doAnswer(invocation -> Future.succeededFuture(Optional.of(Set.of())))
+                .when(frozen)
+                .serverHeartbeat(eq(self), any(Duration.class), anyMap());
 
         JobCoordinator coordinator = coordinator(vertx, frozen, self, 2_000);
         await(coordinator.start());

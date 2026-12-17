@@ -15,6 +15,7 @@ import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -234,6 +235,13 @@ final class NotifyingJobRepository implements JobRepository {
     @Override
     public Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout) {
         return delegate.serverHeartbeat(serverId, heartbeatTimeout);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public Future<Optional<Set<UUID>>> serverHeartbeat(
+            String serverId, Duration heartbeatTimeout, Map<UUID, String> finished) {
+        return delegate.serverHeartbeat(serverId, heartbeatTimeout, finished);
     }
 
     /** {@inheritDoc} */

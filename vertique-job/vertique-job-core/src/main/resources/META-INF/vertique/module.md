@@ -257,6 +257,14 @@ to write the current timestamp and this worker’s timeout together. A heartbeat
 must preserve any published value. Discovery, locked recovery and cleanup use the worker’s timeout.
 Use the scanner’s timeout only for legacy rows with no value.
 
+Implement and forward `serverHeartbeat(serverId, heartbeatTimeout, finished)` as well. While cron
+owners are tracked, this overload replaces the normal write and separate ownership read. Commit the
+marker first. Then release only the exact execution ID to job ID pairs supplied for this worker and
+return its remaining tokens, including locked rows skipped during cleanup. An empty map still requests
+a snapshot. An empty set confirms no tokens remain. Return `Optional.empty()` if the marker committed
+but cleanup failed. A marker failure fails the call. Keep the future pending until the request settles
+so the coordinator can bound outstanding writes.
+
 Also implement `recoverCronOwners(serverId, heartbeatTimeout, qualified)` and
 `removeServerIfIdle(serverId, heartbeatTimeout)`. The first operation locks the marker, checks the
 nonblocking qualification predicate with the locked worker’s effective timeout and rechecks expiry against database time before removing owners
@@ -605,13 +613,14 @@ owner's token is the execution id and its worker is `execution.lockedBy()`, whic
 - `release` and `revoke` match the token, so repeating them is safe and a late call cannot clear a
   successor.
 - Hold the worker’s existing heartbeat row through admission. Check freshness under the lock before inserting.
-  After a confirmed heartbeat, compare unfinished invocations with `ownedExecutions(nodeId)`. Only
-  reconcile tokens outstanding before lookup. A confirmed loss requests cooperative cancellation.
+  Use the combined heartbeat result only for tokens already tracked when the write started.
+  A confirmed loss requests cooperative cancellation for unfinished work. A confirmed absence ends
+  release retries for finished work. An unknown snapshot does neither.
   Never change the execution to CANCELLED because of a lost token.
 - Call `electTick`, `activate`, `release` and `revoke` on a Vert.x context. The scheduler accepts
   answers from another context. It waits two seconds for an ordinary election, activation or each
   release attempt. Store calls can outlive this wait. Return a release future that settles with the
-  actual request so the scheduler can limit outstanding calls to three per token. Revocation of an
+  actual request so the scheduler can limit unanswered direct calls to three per job across executions. Revocation of an
   unused reservation is best effort. The reservation also expires in the database.
 
 A worker displaced during a pause or partition can still run concurrently with its successor. It is not exactly-once delivery and does not

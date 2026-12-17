@@ -159,7 +159,7 @@ public interface CronRepository {
     /**
      * Lists the tokens of all owners currently held by the given worker, reserved or running.
      *
-     * <p>A worker compares the result with its local work to detect ownership it has lost to dead-node recovery.
+     * <p>This is a diagnostic snapshot. The coordinator uses the combined heartbeat for reconciliation.
      *
      * @param nodeId the worker identity recorded as {@link JobExecution#lockedBy()}
      * @return a future of the execution ids that own a job for that worker, possibly empty

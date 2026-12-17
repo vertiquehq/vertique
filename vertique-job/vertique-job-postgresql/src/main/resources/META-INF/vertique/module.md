@@ -214,6 +214,20 @@ or an expired marker refuses admission before the insert. Ticks report `NOT_READ
   commit acknowledgement can outlast this budget. Configure a finite pool wait. The scheduler
   separately bounds its wait for election, activation and each release. Revocation is best effort.
 
+Short cron transactions also set a transaction-local `idle_in_transaction_session_timeout` of at
+most ten seconds. A shorter database setting wins. If a client disappears after a delete and before
+commit, PostgreSQL can roll the transaction back and free the lock.
+
+#### Releasing finished work on a healthy worker
+
+When a worker tracks cron owners, the coordinator commits its heartbeat first. On the same connection
+a second autocommit statement releases only the supplied worker, job and execution matches. The worker
+supplies a token once release is safe and has been unconfirmed for two seconds. Cleanup uses
+`FOR UPDATE SKIP LOCKED` and reports skipped tokens as still owned. A cleanup error leaves the marker
+refreshed and ownership unknown. A later heartbeat tries again. A silent request still counts against
+the coordinator’s limit of three unanswered writes. Investigate prolonged lock waits and connection
+failures if cleanup stalls. Active handlers and ambiguous sends never qualify on elapsed time alone.
+
 #### Recovering a stranded owner
 
 Tick admission arms a timer at 90% of the supplied budget (1.8 s with the default 2 s). The timer

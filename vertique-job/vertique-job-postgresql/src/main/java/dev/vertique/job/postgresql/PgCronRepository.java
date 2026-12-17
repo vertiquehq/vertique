@@ -36,6 +36,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -74,12 +75,17 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private static final String SCHEDULE_COLUMNS = "job_id, cron_expression, handler, target, execution_mode, timezone,"
             + " overlap_policy, tracked, last_fired_at, next_fire_at, " + CONTROL_COLUMNS;
 
-    // LEAST ignores NULL, so an unset (0) server limit yields the remaining time and a shorter limit is kept.
+    // LEAST ignores NULL, so an unset (0) server limit yields the new limit and a shorter limit is kept. The idle limit
+    // ends a transaction its client abandoned between a statement and the commit, which would otherwise keep its owner
+    // rows locked.
     private static final String SQL_TIMEOUTS = """
             SELECT set_config('lock_timeout', LEAST($1::bigint, NULLIF(l.setting::bigint, 0))::text, true),
-                   set_config('statement_timeout', LEAST($1::bigint, NULLIF(s.setting::bigint, 0))::text, true)
-            FROM pg_settings l, pg_settings s
+                   set_config('statement_timeout', LEAST($1::bigint, NULLIF(s.setting::bigint, 0))::text, true),
+                   set_config('idle_in_transaction_session_timeout',
+                       LEAST(10000, NULLIF(i.setting::bigint, 0))::text, true)
+            FROM pg_settings l, pg_settings s, pg_settings i
             WHERE l.name = 'lock_timeout' AND s.name = 'statement_timeout'
+                AND i.name = 'idle_in_transaction_session_timeout'
             """;
 
     private final PgJobRepository executions;
@@ -95,6 +101,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private final String sqlRelease;
     private final String sqlRevoke;
     private final String sqlOwnedExecutions;
+    private final String sqlReleaseFinished;
     private final String sqlHoldNode;
     private final String sqlHoldFreshNode;
     private final String sqlStillFresh;
@@ -169,6 +176,24 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
         this.sqlRelease = "DELETE FROM " + owners + " WHERE job_id = $1 AND execution_id = $2";
         this.sqlRevoke = sqlRelease + " AND reserved_until IS NOT NULL";
         this.sqlOwnedExecutions = "SELECT execution_id FROM " + owners + " WHERE node_id = $1";
+        // A held row is skipped, never waited for. The outer read shares the statement's snapshot with the delete and
+        // so still sees the deleted rows: they are excluded by what the delete returned, and a skipped row stays in.
+        this.sqlReleaseFinished = """
+                WITH finished AS (
+                    SELECT * FROM unnest($2::uuid[], $3::text[]) AS f(execution_id, job_id)),
+                held AS MATERIALIZED (
+                    SELECT o.job_id, o.execution_id FROM %1$s o
+                    JOIN finished f ON o.job_id = f.job_id AND o.execution_id = f.execution_id
+                    WHERE o.node_id = $1
+                    FOR UPDATE OF o SKIP LOCKED),
+                deleted AS (
+                    DELETE FROM %1$s o USING held
+                    WHERE o.job_id = held.job_id AND o.execution_id = held.execution_id AND o.node_id = $1
+                    RETURNING o.execution_id)
+                SELECT r.execution_id FROM %1$s r
+                WHERE r.node_id = $1
+                    AND NOT EXISTS (SELECT 1 FROM deleted d WHERE d.execution_id = r.execution_id)
+                """.formatted(owners);
         String heartbeats =
                 PgTableNames.qualify(executions.schemas(), JobMigrationsModule.INSTANCE_NAME, "job_server_heartbeats");
         String executionTable =
@@ -297,6 +322,36 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                             rows.forEach(row -> owned.add(row.getUUID("execution_id")));
                             return Set.copyOf(owned);
                         }));
+    }
+
+    /**
+     * Deletes the node's owners, reserved or running, that match a finished execution's job and token, in one
+     * autocommit statement on the caller's connection. An owner row another transaction holds is skipped and left for a
+     * later call.
+     *
+     * @param conn     a connection with no open transaction
+     * @param node     the node identity
+     * @param finished the finished executions, as execution id to job id; may be empty
+     * @return a future of the tokens the node still owns, including those of skipped rows
+     */
+    Future<Set<UUID>> releaseFinished(SqlConnection conn, String node, Map<UUID, String> finished) {
+        UUID[] executionIds = new UUID[finished.size()];
+        String[] jobIds = new String[finished.size()];
+        int i = 0;
+        for (Map.Entry<UUID, String> entry : finished.entrySet()) {
+            executionIds[i] = entry.getKey();
+            jobIds[i] = entry.getValue();
+            i++;
+        }
+        Tuple params = Tuple.tuple();
+        params.addValue(node);
+        params.addArrayOfUUID(executionIds);
+        params.addArrayOfString(jobIds);
+        return conn.preparedQuery(sqlReleaseFinished).execute(params).map(rows -> {
+            Set<UUID> owned = new HashSet<>();
+            rows.forEach(row -> owned.add(row.getUUID("execution_id")));
+            return Set.copyOf(owned);
+        });
     }
 
     /**

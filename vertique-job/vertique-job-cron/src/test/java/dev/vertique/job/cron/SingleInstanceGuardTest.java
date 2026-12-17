@@ -30,7 +30,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -1214,6 +1216,350 @@ class SingleInstanceGuardTest {
         }
     }
 
+    @Nested
+    @DisplayName("heartbeat release")
+    class HeartbeatRelease {
+
+        private final AtomicLong clock = new AtomicLong(-1_000_000_000L);
+        private final SingleInstanceGuard.ReleaseCapacity capacity = new SingleInstanceGuard.ReleaseCapacity();
+        private final List<Promise<Void>> calls = new ArrayList<>();
+        private final List<UUID> tokens = new ArrayList<>();
+
+        @BeforeEach
+        void holdReleases() {
+            when(repository.activate(any(), any())).thenReturn(activation.future());
+            when(repository.revoke(any(), any())).thenReturn(Future.succeededFuture());
+            when(repository.release(any(), any())).thenAnswer(call -> {
+                Promise<Void> attempt = Promise.promise();
+                calls.add(attempt);
+                tokens.add(call.getArgument(1));
+                return attempt.future();
+            });
+        }
+
+        private SingleInstanceGuard token(UUID token, boolean serviceTarget) {
+            return new SingleInstanceGuard(vertx, repository, JOB, token, serviceTarget, capacity, clock::get);
+        }
+
+        /** A service run of {@code token} whose method has just ended. */
+        private SingleInstanceGuard ended(UUID token) {
+            activation.tryComplete(true);
+            SingleInstanceGuard guard = token(token, true);
+            guard.invoke(() -> Future.succeededFuture("done"));
+            assertTrue(guard.workEnded().isComplete());
+            return guard;
+        }
+
+        private void pass(long ms) {
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(ms));
+        }
+
+        /** A token whose release has used the whole capacity of the job and is parked. */
+        private SingleInstanceGuard parkedToken() {
+            SingleInstanceGuard guard = ended(id);
+            for (int retry = 0; retry < 2; retry++) {
+                timers.fire(DEADLINE_MS);
+                timers.fireOnly();
+            }
+            timers.fire(DEADLINE_MS);
+            assertEquals(3, calls.size());
+            assertTrue(timers.isEmpty());
+            return guard;
+        }
+
+        @Test
+        @DisplayName("is due from two seconds after the release began, while the first call is unanswered")
+        void dueAfterDeadline() {
+            SingleInstanceGuard guard = ended(id);
+            assertFalse(guard.releaseDue());
+            pass(DEADLINE_MS - 1);
+            assertFalse(guard.releaseDue());
+            pass(1);
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is due while a retry backs off")
+        void dueWhileBackingOff() {
+            SingleInstanceGuard guard = ended(id);
+            calls.get(0).fail("unavailable");
+            assertEquals(1, timers.size());
+            pass(DEADLINE_MS);
+
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is due while the release is parked")
+        void dueWhileParked() {
+            SingleInstanceGuard guard = parkedToken();
+            pass(DEADLINE_MS);
+
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is due when the retry timer was cancelled with its verticle")
+        void dueWithoutTimers() {
+            SingleInstanceGuard guard = ended(id);
+            timers.cancelAll();
+            pass(DEADLINE_MS);
+
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is due when the job's capacity suppressed even the first call")
+        void dueWhenFirstCallSuppressed() {
+            parkedToken();
+            SingleInstanceGuard successor = ended(UUID.randomUUID());
+            assertEquals(3, calls.size());
+            pass(DEADLINE_MS);
+
+            assertTrue(successor.releaseDue());
+        }
+
+        @Test
+        @DisplayName("ends with a confirmed release")
+        void notDueOnceConfirmed() {
+            SingleInstanceGuard guard = ended(id);
+            pass(DEADLINE_MS);
+            calls.get(0).complete();
+
+            assertFalse(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is never due for an unused guard")
+        void notDueUnused() {
+            SingleInstanceGuard guard = token(id, true);
+            pass(10 * DEADLINE_MS);
+
+            assertFalse(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is never due while the activation is pending")
+        void notDueWhileActivating() {
+            SingleInstanceGuard guard = token(id, false);
+            guard.activateThenSend(() -> {}, failure -> {});
+            pass(10 * DEADLINE_MS);
+
+            assertFalse(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is never due while entered work runs, however it was closed")
+        void notDueWhileEntered() {
+            activation.complete(true);
+            SingleInstanceGuard guard = token(id, true);
+            guard.invoke(method);
+            guard.close();
+            guard.replied();
+            pass(10 * DEADLINE_MS);
+
+            assertFalse(guard.releaseDue());
+
+            work.complete("done");
+            assertFalse(guard.releaseDue(), "the clock starts when the work ended");
+            pass(DEADLINE_MS);
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is never due for a sent message without a reply")
+        void notDueWhileSent() {
+            activation.complete(true);
+            SingleInstanceGuard guard = token(id, false);
+            guard.activateThenSend(() -> {}, failure -> {});
+            guard.close();
+            pass(10 * DEADLINE_MS);
+
+            assertFalse(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("is due for an activation whose outcome is unknown, counted from its expiry")
+        void dueAfterUnknownActivation() {
+            SingleInstanceGuard guard = token(id, false);
+            guard.activateThenSend(() -> {}, failure -> {});
+            pass(10 * DEADLINE_MS);
+            timers.fire(DEADLINE_MS);
+
+            assertFalse(guard.releaseDue());
+            pass(DEADLINE_MS);
+            assertTrue(guard.releaseDue());
+        }
+
+        @Test
+        @DisplayName("a missing token settles a pending release once, cancels its timer and is not a loss")
+        void missingSettlesRelease() {
+            SingleInstanceGuard guard = ended(id);
+            AtomicInteger settlements = new AtomicInteger();
+            guard.settled().onComplete(outcome -> settlements.incrementAndGet());
+            Handler<Long> deadline = timers.handlerOf(DEADLINE_MS);
+
+            assertFalse(guard.ownershipMissing());
+            assertFalse(guard.ownershipMissing());
+
+            assertEquals(1, settlements.get());
+            assertTrue(timers.isEmpty());
+            assertFalse(guard.releaseDue());
+            deadline.handle(1L);
+            calls.get(0).fail("unavailable");
+            assertTrue(timers.isEmpty());
+            assertEquals(1, calls.size());
+        }
+
+        @Test
+        @DisplayName("a missing token cancels a pending backoff")
+        void missingCancelsBackoff() {
+            SingleInstanceGuard guard = ended(id);
+            calls.get(0).fail("unavailable");
+            Handler<Long> backoff = timers.onlyHandler();
+
+            guard.ownershipMissing();
+
+            assertTrue(timers.isEmpty());
+            backoff.handle(1L);
+            assertEquals(1, calls.size());
+        }
+
+        @Test
+        @DisplayName("a missing token under entered work is a loss, and the guard stays unsettled until it releases")
+        void missingWhileEntered() {
+            activation.complete(true);
+            SingleInstanceGuard guard = token(id, true);
+            guard.invoke(method);
+
+            assertTrue(guard.ownershipMissing());
+            assertFalse(guard.ownershipMissing());
+            assertFalse(guard.settled().isComplete());
+            assertFalse(guard.workEnded().isComplete());
+
+            work.complete("done");
+            assertFalse(guard.settled().isComplete());
+            assertFalse(guard.ownershipMissing());
+            assertTrue(guard.settled().succeeded());
+        }
+
+        @Test
+        @DisplayName("a missing token under an unanswered send is a loss and settles nothing")
+        void missingWhileSent() {
+            activation.complete(true);
+            SingleInstanceGuard guard = token(id, false);
+            guard.activateThenSend(() -> {}, failure -> {});
+
+            assertTrue(guard.ownershipMissing());
+
+            assertFalse(guard.settled().isComplete());
+            assertTrue(calls.isEmpty());
+        }
+
+        @Test
+        @DisplayName("the limit is shared by successive tokens of the job, and a token without capacity is silent")
+        void capAcrossTokens() {
+            ended(id);
+            SingleInstanceGuard second = ended(UUID.randomUUID());
+            SingleInstanceGuard third = ended(UUID.randomUUID());
+            assertEquals(3, calls.size());
+            int armed = timers.size();
+
+            SingleInstanceGuard fourth = ended(UUID.randomUUID());
+
+            assertEquals(3, calls.size());
+            assertEquals(armed, timers.size());
+            assertFalse(tokens.contains(fourth.executionId()));
+            assertFalse(second.settled().isComplete());
+            assertFalse(third.settled().isComplete());
+            assertFalse(fourth.settled().isComplete());
+        }
+
+        @Test
+        @DisplayName("a heartbeat settlement frees no capacity, and the old call's answer does")
+        void oldAnswerFreesCapacity() {
+            SingleInstanceGuard old = parkedToken();
+            old.ownershipMissing();
+            assertTrue(old.settled().succeeded());
+
+            ended(UUID.randomUUID());
+            assertEquals(3, calls.size(), "the settled token's calls are still unanswered");
+
+            calls.get(0).complete();
+            UUID next = UUID.randomUUID();
+            ended(next);
+            assertEquals(4, calls.size());
+            assertEquals(next, tokens.get(3));
+        }
+
+        @Test
+        @DisplayName(
+                "an old token's failure after its heartbeat settlement starts nothing and leaves a newer chain alone")
+        void oldFailureLeavesNewerChain() {
+            SingleInstanceGuard old = parkedToken();
+            old.ownershipMissing();
+            calls.get(0).complete();
+            SingleInstanceGuard next = ended(UUID.randomUUID());
+            assertEquals(4, calls.size());
+            Handler<Long> deadline = timers.handlerOf(DEADLINE_MS);
+
+            calls.get(1).fail("unavailable");
+
+            assertSame(deadline, timers.handlerOf(DEADLINE_MS));
+            assertEquals(4, calls.size());
+            assertFalse(next.settled().isComplete());
+        }
+
+        @Test
+        @DisplayName("a backoff that elapses without capacity parks, and the token's own failure resumes it")
+        void backoffParksWithoutCapacity() {
+            SingleInstanceGuard guard = ended(id);
+            timers.fire(DEADLINE_MS);
+            Handler<Long> backoff = timers.onlyHandler();
+            ended(UUID.randomUUID());
+            ended(UUID.randomUUID());
+            assertEquals(3, calls.size());
+
+            backoff.handle(1L);
+            assertEquals(3, calls.size());
+            int armed = timers.size();
+
+            calls.get(0).fail("unavailable");
+
+            assertEquals(armed + 1, timers.size());
+            assertFalse(guard.settled().isComplete());
+        }
+
+        @Test
+        @DisplayName("an attempt whose deadline passes parks when other tokens have filled the limit")
+        void deadlineParksOnOtherTokensCalls() {
+            ended(id);
+            Handler<Long> deadline = timers.handlerOf(DEADLINE_MS);
+            ended(UUID.randomUUID());
+            ended(UUID.randomUUID());
+            int armed = timers.size();
+
+            deadline.handle(1L);
+
+            assertEquals(armed, timers.size(), "no backoff is armed");
+            assertEquals(3, calls.size());
+        }
+
+        @Test
+        @DisplayName("a late confirmation after a heartbeat settlement settles nothing twice")
+        void lateConfirmationAfterSettlement() {
+            SingleInstanceGuard guard = ended(id);
+            AtomicInteger settlements = new AtomicInteger();
+            guard.settled().onComplete(outcome -> settlements.incrementAndGet());
+
+            guard.ownershipMissing();
+            calls.get(0).complete();
+
+            assertEquals(1, settlements.get());
+            assertTrue(timers.isEmpty());
+        }
+    }
+
     @Test
     @DisplayName("a revoke that throws does not escape")
     void revokeFailureIsContained() {
@@ -1237,6 +1583,10 @@ class SingleInstanceGuardTest {
 
         boolean cancel(long timerId) {
             return live.remove(timerId) != null;
+        }
+
+        void cancelAll() {
+            live.clear();
         }
 
         int size() {

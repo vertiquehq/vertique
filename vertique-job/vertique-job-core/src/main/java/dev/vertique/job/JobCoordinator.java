@@ -10,14 +10,18 @@ import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -116,7 +120,10 @@ public class JobCoordinator {
 
     private final List<HeartbeatListener> heartbeatListeners = new CopyOnWriteArrayList<>();
 
-    /** Guards the mutable fields below. Never held while calling the repository or a listener. */
+    /** Cron job ownership this node tracks. Outlives stop and restart. */
+    private final List<CronOwner> cronOwners = new CopyOnWriteArrayList<>();
+
+    /** Guards the mutable fields below. Never held while calling the repository or a callback. */
     private final Object lock = new Object();
 
     private long heartbeatTimerId = -1;
@@ -428,7 +435,7 @@ public class JobCoordinator {
      *
      * <p>Registers a listener that runs after every confirmed heartbeat of this node while the
      * coordinator is started, including the initial one and the first one after an outage. A
-     * scheduler uses it to reconcile its local work with the ownership the database still records.
+     * scheduler uses it to begin startup catch-up after the first confirmation.
      *
      * <p>The listener runs on the thread that completes the heartbeat write. It must not block, and
      * a listener that owns context-bound state must dispatch to its own context. An exception from a
@@ -452,6 +459,64 @@ public class JobCoordinator {
 
         HeartbeatListener(Runnable listener) {
             this.listener = listener;
+        }
+    }
+
+    /**
+     * INTERNAL framework seam — not an application contract and outside the maturity promise.
+     *
+     * <p>Tracks one cron job ownership of this node until the returned handle is run. While anything
+     * is tracked, each heartbeat write is {@link JobRepository#serverHeartbeat(String, Duration, Map)}:
+     * {@code releaseDue} is asked before the write whether the write should also release this
+     * ownership. When the write is confirmed in time and its answer no longer lists
+     * {@code executionId}, {@code missing} runs, once for that answer and again for each later such
+     * answer until the handle is run. An answer that does not report the remaining ownership runs
+     * nothing, and neither does an answer to a write issued before this registration.
+     *
+     * <p>Register only after the ownership has been committed; otherwise an answer can truthfully
+     * omit it. Both callbacks run without any coordinator lock held, on the thread that issues or
+     * completes the heartbeat write. They must be thread-safe and must not block. An exception from
+     * either is logged and isolated; a {@code releaseDue} that throws counts as not due. The
+     * registration survives stop and restart.
+     *
+     * @param jobId       the job whose ownership is tracked
+     * @param executionId the execution holding the ownership, which is its token
+     * @param releaseDue  whether the next heartbeat write should release the ownership
+     * @param missing     runs when a confirmed heartbeat shows the ownership is no longer held
+     * @return a handle that unregisters this registration; running it more than once has no effect
+     */
+    public Runnable trackCronOwner(String jobId, UUID executionId, BooleanSupplier releaseDue, Runnable missing) {
+        CronOwner registration = new CronOwner(
+                Objects.requireNonNull(jobId, "jobId"),
+                Objects.requireNonNull(executionId, "executionId"),
+                Objects.requireNonNull(releaseDue, "releaseDue"),
+                Objects.requireNonNull(missing, "missing"));
+        cronOwners.add(registration);
+        return () -> cronOwners.remove(registration);
+    }
+
+    /** One tracked ownership. Compared by identity. */
+    private static final class CronOwner {
+
+        private final String jobId;
+        private final UUID executionId;
+        private final BooleanSupplier releaseDue;
+        private final Runnable missing;
+
+        CronOwner(String jobId, UUID executionId, BooleanSupplier releaseDue, Runnable missing) {
+            this.jobId = jobId;
+            this.executionId = executionId;
+            this.releaseDue = releaseDue;
+            this.missing = missing;
+        }
+
+        boolean isReleaseDue() {
+            try {
+                return releaseDue.getAsBoolean();
+            } catch (RuntimeException e) {
+                log.warn("Cron ownership release check for job '{}' failed", jobId, e);
+                return false;
+            }
         }
     }
 
@@ -508,10 +573,12 @@ public class JobCoordinator {
         }
         long sentGeneration = generation;
         long sent = sentNanos;
-        Future<Void> write = call(() -> repository.serverHeartbeat(serverId, heartbeatTimeout()));
+        // Taken before the write is issued: its answer says nothing about later registrations
+        List<CronOwner> tracked = List.copyOf(cronOwners);
+        Future<Optional<Set<UUID>>> write = call(() -> writeHeartbeat(tracked));
         // Registered first, so an answered write has released its slot before anything reacts to it
         write.onComplete(done -> heartbeatAnswered());
-        Future<Void> outcome =
+        Future<Optional<Set<UUID>>> outcome =
                 bounded(write, sent, config.nodeHeartbeatIntervalMs() * MAX_GAP_INTERVALS, "Node heartbeat");
         outcome.onComplete(result -> {
             boolean confirmed = false;
@@ -531,10 +598,50 @@ public class JobCoordinator {
             }
             if (confirmed) {
                 notifyHeartbeatListeners(expectedEpoch);
+                Optional<Set<UUID>> remaining = result.result();
+                if (remaining != null && remaining.isPresent()) {
+                    notifyMissingCronOwners(tracked, remaining.get(), expectedEpoch, sentGeneration);
+                }
             }
             settled.complete();
         });
         return settled.future();
+    }
+
+    /**
+     * Issues one heartbeat write. With nothing tracked it is the plain write; otherwise it also carries
+     * the tracked ownership that is due for release, which may be none.
+     */
+    private Future<Optional<Set<UUID>>> writeHeartbeat(List<CronOwner> tracked) {
+        if (tracked.isEmpty()) {
+            return repository.serverHeartbeat(serverId, heartbeatTimeout()).map(written -> Optional.empty());
+        }
+        Map<UUID, String> finished = new HashMap<>();
+        for (CronOwner owner : tracked) {
+            if (owner.isReleaseDue()) {
+                finished.put(owner.executionId, owner.jobId);
+            }
+        }
+        return repository.serverHeartbeat(serverId, heartbeatTimeout(), Map.copyOf(finished));
+    }
+
+    private void notifyMissingCronOwners(
+            List<CronOwner> tracked, Set<UUID> remaining, long expectedEpoch, long sentGeneration) {
+        for (CronOwner owner : tracked) {
+            if (remaining.contains(owner.executionId) || !cronOwners.contains(owner)) {
+                continue;
+            }
+            synchronized (lock) {
+                if (epoch != expectedEpoch || markerGeneration != sentGeneration) {
+                    return;
+                }
+            }
+            try {
+                owner.missing.run();
+            } catch (RuntimeException e) {
+                log.warn("Missing cron ownership callback for job '{}' failed", owner.jobId, e);
+            }
+        }
     }
 
     /** Releases the slot of one answered heartbeat write and signals the drain with the last one. */

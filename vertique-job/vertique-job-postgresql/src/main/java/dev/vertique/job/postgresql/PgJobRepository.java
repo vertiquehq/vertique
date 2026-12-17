@@ -30,8 +30,10 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -766,6 +768,42 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 .params(Tuple.of(serverId, timeoutMs))
                 .execute()
                 .mapEmpty();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Takes one connection and runs two autocommit statements on it. The heartbeat and its timeout are committed
+     * first; a failure to record them fails the future. One statement then deletes the owners that match
+     * {@code finished} by node, job and execution id, skipping rows another transaction holds, and reads the tokens the
+     * node still owns. If that statement fails, the heartbeat stays recorded and the result is
+     * {@link Optional#empty()}.
+     */
+    @Override
+    public Future<Optional<Set<UUID>>> serverHeartbeat(
+            String serverId, Duration heartbeatTimeout, Map<UUID, String> finished) {
+        long timeoutMs = heartbeatTimeout.toMillis();
+        if (timeoutMs <= 0) {
+            return Future.failedFuture(new IllegalArgumentException("heartbeatTimeout must be at least 1 ms"));
+        }
+        // Copied before the connection wait: the caller may change its map meanwhile.
+        Map<UUID, String> candidates = Map.copyOf(finished);
+        noteHeartbeat(serverId);
+        return pool.withConnection(conn -> this.<Void>query(sqlServerHeartbeatWithTimeout)
+                        .on(conn)
+                        .params(Tuple.of(serverId, timeoutMs))
+                        .execute()
+                        .compose(marked -> Future.<Void>succeededFuture()
+                                .compose(ignored -> cron.releaseFinished(conn, serverId, candidates))
+                                .map(Optional::of)
+                                .recover(failure -> {
+                                    // Only the type: a driver message can quote stored values.
+                                    log.warn(
+                                            "Cron owner cleanup failed after the heartbeat was recorded ({})",
+                                            failure.getClass().getName());
+                                    return Future.succeededFuture(Optional.<Set<UUID>>empty());
+                                })))
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "job serverHeartbeat")));
     }
 
     private void noteHeartbeat(String serverId) {

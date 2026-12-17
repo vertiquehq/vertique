@@ -228,6 +228,7 @@ class CronShutdownStepTest {
         when(coordinator.config()).thenReturn(JobCoordinatorConfig.builder().build());
         when(coordinator.hasFreshHeartbeat()).thenReturn(true);
         when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+        when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
 
         CronScheduler scheduler = spy(CronPersistenceModule.cronScheduler(
                 vertx,
