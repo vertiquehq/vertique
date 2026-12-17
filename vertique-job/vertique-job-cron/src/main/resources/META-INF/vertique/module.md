@@ -376,6 +376,41 @@ Override or disable any annotation-defined job without code changes:
 | `overlapPolicy` | string | Override overlap policy (`SKIP` or `QUEUE_ONE`) |
 | `tracked` | boolean | Override whether executions are persisted |
 | `misfirePolicy` | string | Override misfire policy (`FIRE_NOW`, `SKIP`, `FIRE_ALL`) |
+| `executionTimeoutMs` | long | Persistent cron reply deadline in milliseconds. Omit to inherit `job.coordinator.executionTimeoutMs` (120000 by default). Zero disables the timer. |
+
+### Long-running jobs
+
+Give a maintenance job more time without changing other cron or delayed jobs.
+
+```yaml
+cron:
+  jobs:
+    database-maintenance:
+      executionTimeoutMs: 14400000
+```
+
+This example allows four hours for a reply. Apply it on every scheduler that can run this job.
+A negative value fails configuration. Registering an explicit override with the in-memory
+`CronModule` fails even if the override is zero. Existing constructors inherit the scheduler default.
+
+The timer starts during dispatch, before delivery. A shorter service policy can reply first and
+end tracking while the method continues. A long reply budget also occupies a local slot longer.
+The default scheduler has ten slots. An elected job can lose its 60-second reservation while queued.
+
+If the deadline wins, the dispatcher calls `JobContext.setCancelled(true)` before removing the
+cancel listener. Check `isCancelled()` between batches and await work already started. This records
+`ABANDONED` for a tracked run and frees local capacity. It never writes `CANCELLED` or interrupts a
+thread. A later `EVERY_INSTANCE` dispatch can overlap. A running `SINGLE_INSTANCE` handler still owns
+its job. The scheduler warns every minute about outstanding timed-out work until the work ends,
+ownership is lost or the scheduler stops. A handler that ignores cancellation can block a job
+indefinitely on a healthy worker. Investigate the named execution and bound individual operations.
+Never remove a running owner solely because its deadline elapsed.
+
+Tracked jobs write changed progress and drain buffered logs every
+`job.coordinator.progressFlushIntervalMs` (10000 by default). Reporting a status or a count is
+optional. A quiet interval does not establish a stall. A reply or timeout includes the latest local
+progress snapshot and drains logs even when periodic flushing is disabled. Reporting after tracking
+ends does not update that result.
 
 ### Config-only jobs
 

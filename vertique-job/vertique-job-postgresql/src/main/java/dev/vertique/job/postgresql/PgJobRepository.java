@@ -90,6 +90,23 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private final String sqlFindByLockedBy;
     private final String sqlPurgeTerminal;
 
+    /** How long one retention batch may run: the server's own shorter limit is kept. */
+    private static final long PURGE_STATEMENT_TIMEOUT_MS =
+            Duration.ofSeconds(60).toMillis();
+
+    /** Ends a retention transaction its client abandoned between statements, which would keep its row locks. */
+    private static final long PURGE_IDLE_TIMEOUT_MS = Duration.ofSeconds(10).toMillis();
+
+    // Transaction-local (is_local = true), so nothing outlives the batch on the pooled connection. LEAST ignores
+    // NULL, so an unset (0) server limit yields the new limit and a shorter server limit is kept.
+    private static final String SQL_PURGE_LIMITS = """
+            SELECT set_config('statement_timeout', LEAST($1::bigint, NULLIF(s.setting::bigint, 0))::text, true),
+                   set_config('idle_in_transaction_session_timeout',
+                       LEAST($2::bigint, NULLIF(i.setting::bigint, 0))::text, true)
+            FROM pg_settings s, pg_settings i
+            WHERE s.name = 'statement_timeout' AND i.name = 'idle_in_transaction_session_timeout'
+            """;
+
     // --- Node identity ---
 
     /**
@@ -203,7 +220,12 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + "started_at = NULL, completed_at = NULL, locked_by = NULL, updated_at = NOW() "
                 + "WHERE id = $1 AND state IN ('FAILED', 'ABANDONED') AND locked_by = $4 AND attempt = $5";
 
-        this.sqlHeartbeat = "UPDATE " + executions + " SET updated_at = NOW(), progress = $2::jsonb WHERE id = $1";
+        // A CRON execution is written only while it is PROCESSING: the periodic progress flush reads its snapshot
+        // before the completion commits, and a late flush must not replace the terminal progress the completion
+        // stored. Under READ COMMITTED a flush that waited on the completion's row lock re-evaluates this predicate
+        // against the committed row and matches nothing. Other job types keep the unconditional write.
+        this.sqlHeartbeat = "UPDATE " + executions + " SET updated_at = NOW(), progress = $2::jsonb"
+                + " WHERE id = $1 AND (job_type <> 'CRON' OR state = 'PROCESSING')";
 
         this.sqlFindStale =
                 sqlSelectAllCols + "WHERE state = 'PROCESSING' AND updated_at < NOW() - ($1 * interval '1 second')";
@@ -456,7 +478,13 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         });
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A {@code CRON} execution that is no longer {@code PROCESSING} is left as it is, so a progress
+     * flush that lost the race with the completion cannot replace the terminal progress; that call still
+     * succeeds. Other job types are always written.
+     */
     @Override
     public Future<Void> heartbeat(UUID executionId, ProgressSnapshot progress) {
         return this.<Void>query(sqlHeartbeat)
@@ -891,6 +919,10 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * without a fire time (a manual run) is not held back by that rule. Rows another transaction
      * holds are skipped. The scan follows {@code idx_job_executions_retention}.
      *
+     * <p>The batch runs in one transaction whose {@code statement_timeout} is at most 60 seconds and whose
+     * {@code idle_in_transaction_session_timeout} is at most 10 seconds, both local to that transaction. A
+     * shorter limit the server or connection already sets is kept.
+     *
      * <p>The batch limits executions, not their logs: the logs of each deleted execution go with it.
      *
      * @param retention how long an execution must have been finished before it is deleted
@@ -900,11 +932,12 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     public Future<Integer> purgeTerminalExecutions(Duration retention, int batchSize) {
         // Not the query builder: it rejects a base statement that contains FOR UPDATE, and this one locks inside
-        // the batch subquery.
-        return pool.preparedQuery(sqlPurgeTerminal)
-                .execute(Tuple.of(retention.toSeconds(), batchSize))
-                .map(rs -> rs.rowCount())
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "job purgeTerminalExecutions")));
+        // the batch subquery. The transaction carries the local limits and translates a failure itself.
+        return transaction().execute("job purgeTerminalExecutions", conn -> conn.preparedQuery(SQL_PURGE_LIMITS)
+                .execute(Tuple.of(PURGE_STATEMENT_TIMEOUT_MS, PURGE_IDLE_TIMEOUT_MS))
+                .compose(ignored -> conn.preparedQuery(sqlPurgeTerminal)
+                        .execute(Tuple.of(retention.toSeconds(), batchSize))
+                        .map(rs -> rs.rowCount())));
     }
 
     // --- Internal helpers ---

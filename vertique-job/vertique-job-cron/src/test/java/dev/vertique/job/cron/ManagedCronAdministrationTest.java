@@ -2321,6 +2321,9 @@ class ManagedCronAdministrationTest {
                     .completeExecution(
                             argThat(executionId::equals), argThat(JobState.ABANDONED::equals), any(), any(), any());
 
+            assertTrue(contextOf(0).isCancelled(), "the reply deadline signals the running handler");
+            // Clear the signal to distinguish a later ownership-loss request from the timeout.
+            contextOf(0).setCancelled(false);
             beat();
             assertFalse(contextOf(0).isCancelled());
             assertEquals(executionId, store.owners.get(JOB));

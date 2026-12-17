@@ -511,6 +511,8 @@ public class CronScheduler {
      * <ul>
      *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require the repositories</li>
      *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require {@link OverlapPolicy#SKIP}</li>
+     *   <li>A per-job {@link CronJobDefinition#executionTimeoutMs() execution timeout} requires the
+     *       repositories</li>
      *   <li>Tracked jobs without a repository log a warning (tracking is best-effort)</li>
      * </ul>
      *
@@ -531,6 +533,11 @@ public class CronScheduler {
         if (job.mode() == ExecutionMode.SINGLE_INSTANCE && job.overlapPolicy() != OverlapPolicy.SKIP) {
             throw new IllegalArgumentException(
                     "SINGLE_INSTANCE requires SKIP overlap policy for cron job '" + job.id() + "'");
+        }
+        if (job.executionTimeoutMs() != null && repository == null) {
+            throw new IllegalArgumentException("cron.jobs." + job.id()
+                    + ".executionTimeoutMs requires JobRepository and CronRepository; in-memory cron does not"
+                    + " support a per-job execution timeout");
         }
         if (job.tracked() && repository == null) {
             log.warn(

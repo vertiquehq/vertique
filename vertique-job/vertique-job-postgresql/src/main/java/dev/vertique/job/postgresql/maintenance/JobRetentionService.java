@@ -3,8 +3,10 @@
 
 package dev.vertique.job.postgresql.maintenance;
 
+import dev.vertique.job.JobContext;
 import dev.vertique.job.postgresql.PgJobRepository;
 import io.vertx.core.Future;
+import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
@@ -25,6 +27,11 @@ import org.slf4j.LoggerFactory;
  *
  * <p>A failed batch fails the run, so the cron tracking record shows it, and the next run starts
  * again from the oldest qualifying execution.
+ *
+ * <p>When the run belongs to a cron execution it reports to that execution's {@link JobContext}: every
+ * finished batch adds its count to the progress, the run stops before the next batch once cancellation
+ * is requested (a batch already running finishes first, and the next scheduled run continues), and one log
+ * line says how the run ended.
  */
 @Singleton
 public final class JobRetentionService {
@@ -56,10 +63,25 @@ public final class JobRetentionService {
      *         batch fails
      */
     public Future<Void> purgeFinishedExecutions() {
-        return purgeBatches(0, 0L);
+        return purgeFinishedExecutions(null);
     }
 
-    private Future<Void> purgeBatches(int batches, long deleted) {
+    /**
+     * Runs one retention pass for a cron execution.
+     *
+     * @param job the execution to report progress and logs to and to check for cancellation, or
+     *            {@code null} for a run outside one
+     * @return a future that completes when the pass is done, or when it stopped on cancellation; fails with
+     *         the repository's cause if a batch fails
+     */
+    Future<Void> purgeFinishedExecutions(@Nullable JobContext job) {
+        return purgeBatches(job, 0, 0L);
+    }
+
+    private Future<Void> purgeBatches(@Nullable JobContext job, int batches, long deleted) {
+        if (job != null && job.isCancelled()) {
+            return finishCancelled(job, batches, deleted);
+        }
         Future<Integer> batch;
         try {
             batch = repository.purgeTerminalExecutions(
@@ -71,19 +93,64 @@ public final class JobRetentionService {
             int count = removed == null ? 0 : removed;
             long total = deleted + count;
             int done = batches + 1;
+            report(job, done, count, total);
             if (count >= config.batchSize() && done < MAX_BATCHES_PER_RUN) {
-                return purgeBatches(done, total);
+                return purgeBatches(job, done, total);
             }
+            boolean capped = count >= config.batchSize();
             if (total > 0) {
                 log.info(
                         "Job execution retention removed {} finished executions in {} batches{}",
                         total,
                         done,
-                        count >= config.batchSize() ? " (run cap reached; the next run continues)" : "");
+                        capped ? " (run cap reached; the next run continues)" : "");
+                note(
+                        job,
+                        "Removed " + total + " finished executions in " + done + " batches"
+                                + (capped ? " (run cap reached; the next run continues)" : ""));
             } else {
                 log.debug("Job execution retention removed 0 executions");
             }
             return Future.succeededFuture();
         });
+    }
+
+    private Future<Void> finishCancelled(JobContext job, int batches, long deleted) {
+        String message = "Retention stopped on cancellation after " + batches + " batches and " + deleted
+                + " removed executions; the next run continues";
+        log.info("Job execution retention stopped on cancellation after {} batches ({} removed)", batches, deleted);
+        job.progress().setStatus(message);
+        note(job, message);
+        return Future.succeededFuture();
+    }
+
+    // Counts only, and never a failure: a context that cannot take a report must not fail the purge.
+    private void report(@Nullable JobContext job, int batchNumber, int count, long total) {
+        if (job == null) {
+            return;
+        }
+        try {
+            job.progress().incrementSucceeded(count);
+            job.progress()
+                    .setStatus(
+                            "Batch " + batchNumber + " removed " + count + " executions (" + total + " in this run)");
+        } catch (RuntimeException e) {
+            log.debug(
+                    "Job execution retention could not report progress ({})",
+                    e.getClass().getName());
+        }
+    }
+
+    private void note(@Nullable JobContext job, String message) {
+        if (job == null) {
+            return;
+        }
+        try {
+            job.logger().info(message);
+        } catch (RuntimeException e) {
+            log.debug(
+                    "Job execution retention could not write the job log ({})",
+                    e.getClass().getName());
+        }
     }
 }

@@ -93,6 +93,9 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>{@code tracked} — override whether executions are persisted (default: global
  *       {@code cron.tracked} setting)
  *   <li>{@code parameters} — key-value metadata passed to the handler (config-only jobs)
+ *   <li>{@code executionTimeoutMs} — per-job reply deadline in milliseconds; absent inherits
+ *       {@code job.coordinator.executionTimeoutMs}, {@code 0} disables it; requires a
+ *       {@link CronRepository}
  * </ul>
  */
 @Slf4j
@@ -271,6 +274,13 @@ public class CronJobRegistrar {
                     overlapPolicy = annotation.overlapPolicy();
                 }
 
+                Long executionTimeoutMs = jobConfig != null ? jobConfig.executionTimeoutMs() : null;
+                if (executionTimeoutMs != null && repository == null) {
+                    violations.add("cron.jobs." + jobId + ".executionTimeoutMs requires a CronRepository binding"
+                            + " (include CronPersistenceModule instead of CronModule)");
+                    continue;
+                }
+
                 // Validate SINGLE_INSTANCE constraints
                 if (mode == ExecutionMode.SINGLE_INSTANCE) {
                     if (repository == null) {
@@ -334,7 +344,8 @@ public class CronJobRegistrar {
                         overlapPolicy,
                         tracked,
                         Map.of(),
-                        misfirePolicy);
+                        misfirePolicy,
+                        executionTimeoutMs);
 
                 registeredIds.add(jobId);
                 pending.add(annotatedRegistration(
@@ -434,6 +445,12 @@ public class CronJobRegistrar {
                 }
             }
 
+            if (jobConfig.executionTimeoutMs() != null && repository == null) {
+                violations.add("cron.jobs." + configJobId + ".executionTimeoutMs requires a CronRepository binding"
+                        + " (include CronPersistenceModule instead of CronModule)");
+                continue;
+            }
+
             // Validate SINGLE_INSTANCE constraints
             if (mode == ExecutionMode.SINGLE_INSTANCE) {
                 if (repository == null) {
@@ -475,7 +492,8 @@ public class CronJobRegistrar {
                     overlapPolicy,
                     tracked,
                     parameters,
-                    misfirePolicy);
+                    misfirePolicy,
+                    jobConfig.executionTimeoutMs());
 
             registeredIds.add(configJobId);
             pending.add(configRegistration(

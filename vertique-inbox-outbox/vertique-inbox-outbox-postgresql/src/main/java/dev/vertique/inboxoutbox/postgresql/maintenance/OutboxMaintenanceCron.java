@@ -3,6 +3,8 @@
 
 package dev.vertique.inboxoutbox.postgresql.maintenance;
 
+import dev.vertique.context.ContextValues;
+import dev.vertique.job.JobContext;
 import dev.vertique.job.cron.CronJob;
 import dev.vertique.job.cron.ExecutionMode;
 import dev.vertique.job.cron.OverlapPolicy;
@@ -79,7 +81,7 @@ public final class OutboxMaintenanceCron implements OutboxMaintenanceContract {
             overlapPolicy = OverlapPolicy.SKIP)
     @Override
     public Future<Void> recoverStaleLeases() {
-        return serviceProvider.get().recoverStaleLeases();
+        return serviceProvider.get().recoverStaleLeases(jobContext());
     }
 
     @CronJob(
@@ -89,6 +91,14 @@ public final class OutboxMaintenanceCron implements OutboxMaintenanceContract {
             overlapPolicy = OverlapPolicy.SKIP)
     @Override
     public Future<Void> cleanup() {
-        return serviceProvider.get().cleanup();
+        return serviceProvider.get().cleanup(jobContext());
+    }
+
+    /**
+     * The context of the cron execution the dispatch installed, captured once per entry; {@code null}
+     * for a direct call outside a dispatch.
+     */
+    private static JobContext jobContext() {
+        return ContextValues.current(JobContext.class).orElse(null);
     }
 }

@@ -22,6 +22,7 @@ import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Inject;
@@ -100,6 +101,34 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      * and the UPDATE…RETURNING clause.
      */
     private final String sqlOutboxClaimSuffix;
+
+    // --- Maintenance statement bound ---
+
+    /**
+     * Longest time one maintenance statement (stale-lease recovery and the four cleanups) may run, in
+     * milliseconds.
+     */
+    private static final long MAINTENANCE_STATEMENT_TIMEOUT_MS = 60_000L;
+
+    /**
+     * Longest time a maintenance transaction may sit idle between its statements, in milliseconds. It
+     * ends a transaction whose client was lost before the commit, which would otherwise keep its row
+     * locks.
+     */
+    private static final long MAINTENANCE_IDLE_TIMEOUT_MS = 10_000L;
+
+    /**
+     * Sets transaction-local limits for the statement that follows. {@code LEAST} ignores {@code NULL}, so
+     * an unset ({@code 0}) server limit yields the new limit and a stricter limit the connection already
+     * has is kept. The settings are local to the transaction, so a pooled connection is returned unchanged.
+     */
+    private static final String SQL_MAINTENANCE_TIMEOUTS =
+            "SELECT set_config('statement_timeout', LEAST(" + MAINTENANCE_STATEMENT_TIMEOUT_MS
+                    + ", NULLIF(s.setting::bigint, 0))::text, true),"
+                    + " set_config('idle_in_transaction_session_timeout', LEAST(" + MAINTENANCE_IDLE_TIMEOUT_MS
+                    + ", NULLIF(i.setting::bigint, 0))::text, true)"
+                    + " FROM pg_settings s, pg_settings i"
+                    + " WHERE s.name = 'statement_timeout' AND i.name = 'idle_in_transaction_session_timeout'";
 
     // --- Claim-scope validation limits ---
 
@@ -327,8 +356,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     @Override
     public Future<Integer> cleanup(int retentionDays, int batchSize) {
-        return pool.preparedQuery(sqlInboxCleanup)
-                .execute(Tuple.of(retentionDays, batchSize))
+        return bounded(sqlInboxCleanup, Tuple.of(retentionDays, batchSize))
                 .map(rs -> rs.rowCount())
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "inbox cleanup")));
     }
@@ -667,8 +695,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     @Override
     public Future<Void> reclaimStale(Duration leaseTimeout) {
-        return pool.preparedQuery(sqlReclaimStale)
-                .execute(Tuple.of(leaseTimeout.toMillis()))
+        return bounded(sqlReclaimStale, Tuple.of(leaseTimeout.toMillis()))
                 .map(rs -> {
                     int count = rs.rowCount();
                     if (count > 0) {
@@ -686,8 +713,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     @Override
     public Future<Integer> cleanupPublished(int retentionDays, int batchSize) {
-        return pool.preparedQuery(sqlCleanupPublished)
-                .execute(Tuple.of(retentionDays, batchSize))
+        return bounded(sqlCleanupPublished, Tuple.of(retentionDays, batchSize))
                 .map(rs -> rs.rowCount())
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox cleanupPublished")));
     }
@@ -701,8 +727,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     @Override
     public Future<Integer> cleanupDeadLetter(int retentionDays, int batchSize) {
-        return pool.preparedQuery(sqlCleanupDeadLetter)
-                .execute(Tuple.of(retentionDays, batchSize))
+        return bounded(sqlCleanupDeadLetter, Tuple.of(retentionDays, batchSize))
                 .map(rs -> rs.rowCount())
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox cleanupDeadLetter")));
     }
@@ -716,8 +741,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     @Override
     public Future<Integer> cleanupDiscarded(int retentionDays, int batchSize) {
-        return pool.preparedQuery(sqlCleanupDiscarded)
-                .execute(Tuple.of(retentionDays, batchSize))
+        return bounded(sqlCleanupDiscarded, Tuple.of(retentionDays, batchSize))
                 .map(rs -> rs.rowCount())
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox cleanupDiscarded")));
     }
@@ -746,6 +770,22 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     }
 
     // --- Internal helpers ---
+
+    /**
+     * Runs a maintenance statement in its own short transaction on a pooled connection, with the
+     * transaction-local limits of {@link #SQL_MAINTENANCE_TIMEOUTS}. The transaction commits right after
+     * the statement, so no lock outlives it, and the connection goes back to the pool with its settings
+     * unchanged.
+     *
+     * @param sql        the statement
+     * @param parameters its bindings
+     * @return the statement's result
+     */
+    private Future<RowSet<Row>> bounded(String sql, Tuple parameters) {
+        return pool.withTransaction(
+                conn -> conn.query(SQL_MAINTENANCE_TIMEOUTS).execute().compose(ignored -> conn.preparedQuery(sql)
+                        .execute(parameters)));
+    }
 
     /**
      * Converts an {@link Instant} to an {@link OffsetDateTime} at UTC for use in

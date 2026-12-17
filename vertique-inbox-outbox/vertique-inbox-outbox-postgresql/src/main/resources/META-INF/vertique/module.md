@@ -254,6 +254,14 @@ this module's compile dependency on `dev.vertique:vertique-job-cron`); it delega
 `PgInboxOutboxRepository`; a failure message says how many of the four failed. `OutboxMaintenanceContract` is the service contract the cron target
 resolves.
 
+Scheduled maintenance checks cancellation before starting. The cleanups run concurrently and the job
+awaits all four once launched. Progress counts settled operations, including failures. Stale lease
+recovery reports one operation. Each job writes a summary to the execution log.
+
+Each PostgreSQL cleanup and stale lease recovery uses a separate transaction. The statement limit
+is 60 seconds and the idle transaction limit is 10 seconds. Shorter server limits still apply.
+These limits also apply to direct repository calls and do not limit connection acquisition.
+
 ## Database Schema
 
 The Flyway migration creates two tables and associated indexes. **`V1__create_inbox_outbox_tables.sql`

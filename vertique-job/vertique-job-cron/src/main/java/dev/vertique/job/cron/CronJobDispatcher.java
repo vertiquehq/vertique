@@ -63,8 +63,10 @@ import lombok.extern.slf4j.Slf4j;
  *       the {@link DefaultJobContext} for cooperative handler cancellation.
  *   <li><b>Progress-flush timer</b> — writes changed {@link ProgressSnapshot}s to the repository
  *       on the configured interval when a repository is bound.
- *   <li><b>Execution-timeout timer</b> — fires after the configured timeout and marks the
- *       execution {@link JobState#ABANDONED} if the handler has not replied.
+ *   <li><b>Execution-timeout timer</b> — fires after the job's own {@code executionTimeoutMs}, or the
+ *       configured global one when the job sets none ({@code 0} disables it). If the handler has not replied
+ *       it sets the cancellation flag of the {@link DefaultJobContext}, then marks the execution
+ *       {@link JobState#ABANDONED}. The handler is not interrupted.
  *   <li><b>Job log flusher</b> — drains the {@link DefaultJobContext}'s buffered
  *       {@link dev.vertique.job.JobLogger} entries to {@code job_logs}.
  * </ul>
@@ -75,6 +77,13 @@ import lombok.extern.slf4j.Slf4j;
  * target, the dispatcher does not unregister the reply consumer on a timeout or shutdown before the reply
  * arrives, because that reply is what releases the ownership. Undeploying the owning verticle still removes it.
  * A reply that arrives within the shutdown grace period additionally records the execution's terminal state.
+ *
+ * <p>While work of a timed-out {@code SINGLE_INSTANCE} execution has not ended, a warning naming the job, execution
+ * and node repeats every {@value #BLOCKED_WORK_ALERT_INTERVAL_MS} ms. It stops when the work ends, when the token is
+ * confirmed lost, and on {@link #shutdown()}.
+ *
+ * <p>Every terminal write carries the latest progress of the execution's {@link DefaultJobContext}, whether or not
+ * the periodic progress flush is enabled.
  *
  * <p><b>Completion ownership:</b> exactly one of three sites ends an execution — the reply
  * consumer, the execution-timeout timer, or the synchronous-failure containment in
@@ -119,6 +128,9 @@ final class CronJobDispatcher {
      * drains.
      */
     static final long SHUTDOWN_OWNERSHIP_WAIT_MS = 2_000L;
+
+    /** Interval, in milliseconds, of the warning that a timed-out single-instance execution's work is still running. */
+    static final long BLOCKED_WORK_ALERT_INTERVAL_MS = 60_000L;
 
     /** Most executions named in the warning about ownership that outlived the shutdown wait. */
     private static final int SHUTDOWN_OWNERSHIP_WARN_LIMIT = 5;
@@ -229,6 +241,68 @@ final class CronJobDispatcher {
         }
     }
 
+    /**
+     * The repeating warning for one timed-out single-instance execution whose work has not ended. Ending is terminal:
+     * once the work ended, the token was confirmed lost or the dispatcher shut down, a later {@link #start()} does
+     * nothing. Holds only identifiers and the guard, so a long-blocked execution retains no payload or job context.
+     */
+    private final class BlockedWorkAlert {
+        private final SingleInstanceGuard guard;
+        private final String jobId;
+
+        // Guarded by this.
+        private boolean ended;
+        private long timerId = -1L;
+
+        BlockedWorkAlert(SingleInstanceGuard guard) {
+            this.guard = guard;
+            this.jobId = guard.jobId();
+        }
+
+        void start() {
+            synchronized (this) {
+                if (ended || timerId != -1L || guard.workEnded().isComplete()) {
+                    return;
+                }
+                // Raw timer: bound to this one execution's blocked work; cancelled when that work ends, on a confirmed
+                // loss, and on shutdown().
+                timerId = vertx.setPeriodic(BLOCKED_WORK_ALERT_INTERVAL_MS, id -> tick());
+                blockedAlerts.put(guard.executionId(), this);
+            }
+        }
+
+        void end() {
+            long timer;
+            synchronized (this) {
+                ended = true;
+                timer = timerId;
+                timerId = -1L;
+            }
+            if (timer != -1L) {
+                vertx.cancelTimer(timer);
+            }
+            blockedAlerts.remove(guard.executionId(), this);
+        }
+
+        private void tick() {
+            synchronized (this) {
+                if (ended) {
+                    return;
+                }
+            }
+            if (guard.workEnded().isComplete()) {
+                end();
+                return;
+            }
+            log.warn(
+                    "SINGLE_INSTANCE cron job '{}' execution {} timed out and its work has not ended on node {}:"
+                            + " the job stays blocked until it does",
+                    CronScheduler.forLog(jobId),
+                    guard.executionId(),
+                    CronScheduler.forLog(nodeId));
+        }
+    }
+
     private final Vertx vertx;
     private final EventBusClient eventBusClient;
     private final JobRepository repository;
@@ -262,6 +336,9 @@ final class CronJobDispatcher {
      */
     private final Map<UUID, SingleInstanceGuard> unsettledWork = new ConcurrentHashMap<>();
 
+    /** Running warnings about timed-out work that has not ended, by execution id. An alert removes itself on ending. */
+    private final Map<UUID, BlockedWorkAlert> blockedAlerts = new ConcurrentHashMap<>();
+
     /** Release calls in flight, by job id: the tokens of one job share one limit. */
     private final Map<String, SingleInstanceGuard.ReleaseCapacity> releaseCapacities = new ConcurrentHashMap<>();
 
@@ -284,7 +361,8 @@ final class CronJobDispatcher {
      *                                {@code repository} is
      * @param interceptors            job interceptors to invoke around each dispatch, already sorted
      *                                by priority
-     * @param executionTimeoutMs      per-execution timeout in milliseconds; {@code 0} disables
+     * @param executionTimeoutMs      global per-execution timeout in milliseconds, used for a job whose
+     *                                {@link CronJobDefinition#executionTimeoutMs()} is {@code null}; {@code 0} disables
      * @param progressFlushIntervalMs interval for flushing progress snapshots; {@code 0} disables
      * @param nodeId                  stable node identifier for attribution
      * @param envelopeBuilder         builder for outgoing dispatch envelopes; must not be
@@ -377,6 +455,7 @@ final class CronJobDispatcher {
                         releaseCapacities.computeIfAbsent(job.id(), id -> new SingleInstanceGuard.ReleaseCapacity()),
                         System::nanoTime)
                 : null;
+        final BlockedWorkAlert blockedAlert = guard != null ? new BlockedWorkAlert(guard) : null;
         if (guard != null) {
             // Tracked apart from activeExecutions: a timeout or an early policy reply ends the execution while its
             // ownership is still outstanding.
@@ -394,6 +473,7 @@ final class CronJobDispatcher {
         // Mirrored out of the region so the catch can honour the ending-path invariant (logs flush
         // on *every* path that ends the execution) for a synchronously failed dispatch too.
         JobLogFlusher createdLogFlusher = null;
+        DefaultJobContext createdJobContext = null;
 
         try {
             if (singleInstance && guard == null) {
@@ -402,13 +482,17 @@ final class CronJobDispatcher {
             }
             Instant startedAt = Instant.now();
             DefaultJobContext jobContext = new DefaultJobContext(job.id(), executionId, 0, JobType.CRON);
+            createdJobContext = jobContext;
             if (guard != null) {
                 unsettledWork.put(executionId, guard);
-                guard.workEnded().onComplete(ignored -> unsettledWork.remove(executionId));
+                guard.workEnded().onComplete(ignored -> {
+                    unsettledWork.remove(executionId);
+                    blockedAlert.end();
+                });
                 // Unregistered by settlement alone: a timeout or a stop leaves the token to be watched and, once its
                 // release is overdue, released.
                 Runnable untrack = ownerTracking.track(
-                        job.id(), executionId, guard::releaseDue, () -> ownerMissing(guard, jobContext));
+                        job.id(), executionId, guard::releaseDue, () -> ownerMissing(guard, jobContext, blockedAlert));
                 guard.settled().onComplete(ignored -> untrack.run());
             }
             JobDispatchContext dispatchCtx = new JobDispatchContext(
@@ -510,8 +594,11 @@ final class CronJobDispatcher {
                 consumer.unregister();
             });
 
-            final long timeoutId = (executionTimeoutMs > 0)
-                    ? vertx.setTimer(executionTimeoutMs, id -> {
+            // The job's own timeout wins over the global one; either disables the timer at 0.
+            final long effectiveTimeoutMs =
+                    job.executionTimeoutMs() != null ? job.executionTimeoutMs() : executionTimeoutMs;
+            final long timeoutId = (effectiveTimeoutMs > 0)
+                    ? vertx.setTimer(effectiveTimeoutMs, id -> {
                         if (!completionLatch.compareAndSet(false, true)) {
                             // The reply consumer, the containment below, or shutdown() already owns
                             // this execution's completion — releasing again would double-release.
@@ -519,6 +606,9 @@ final class CronJobDispatcher {
                         }
                         try {
                             try {
+                                // Before any teardown, for every target and mode: the handler is never
+                                // interrupted, so the flag is the only signal it gets that its time is up.
+                                jobContext.setCancelled(true);
                                 if (guard != null) {
                                     guard.close();
                                 }
@@ -536,8 +626,10 @@ final class CronJobDispatcher {
                                         "Cron job '{}' execution {} timed out after {}ms — marking ABANDONED",
                                         job.id(),
                                         executionId,
-                                        executionTimeoutMs);
-                                if (guard != null && !guard.workEnded().isComplete()) {
+                                        effectiveTimeoutMs);
+                                final boolean workBlocked =
+                                        guard != null && !guard.workEnded().isComplete();
+                                if (workBlocked) {
                                     log.warn(
                                             "SINGLE_INSTANCE cron job '{}' may remain blocked after the timeout of"
                                                     + " execution {}: its work has not ended, and ownership is kept"
@@ -570,6 +662,18 @@ final class CronJobDispatcher {
                                                         + " — repository threw synchronously",
                                                 executionId,
                                                 persistFailure);
+                                    }
+                                }
+                                if (workBlocked) {
+                                    // After the terminal write and in its own try: a throwing arm must
+                                    // neither skip the write nor the release below.
+                                    try {
+                                        blockedAlert.start();
+                                    } catch (RuntimeException alertFailure) {
+                                        log.warn(
+                                                "Failed to arm the blocked-work warning of cron execution {}",
+                                                executionId,
+                                                alertFailure);
                                     }
                                 }
                             } finally {
@@ -629,7 +733,7 @@ final class CronJobDispatcher {
                             JobInterceptors.fireOnComplete(
                                     interceptors, dispatchCtx, result, startedAt, Instant.now(), log);
                         }
-                        return persistReply(job, execution, result);
+                        return persistReply(job, execution, result, jobContext);
                     });
                     // The execution timeout (or shutdown()) already ended this execution and
                     // released the guards; nothing else is done for this reply.
@@ -673,7 +777,7 @@ final class CronJobDispatcher {
 
                             // Persist completion and update fire times if tracked
                             if (execution != null && repository != null) {
-                                persistReply(job, execution, result);
+                                persistReply(job, execution, result, jobContext);
                             }
 
                             // Log the completion result
@@ -749,7 +853,8 @@ final class CronJobDispatcher {
                                         () -> persistCompletion(
                                                 job,
                                                 execution,
-                                                Result.failure(new IllegalStateException("No local cron handler"))));
+                                                Result.failure(new IllegalStateException("No local cron handler")),
+                                                jobContext));
                                 activeConsumers.remove(consumer);
                                 consumer.unregister();
                             } else {
@@ -760,6 +865,7 @@ final class CronJobDispatcher {
                                         completionLatch,
                                         rollback,
                                         logFlusher,
+                                        jobContext,
                                         completionCallback,
                                         new IllegalStateException("No local cron handler"));
                             }
@@ -789,6 +895,7 @@ final class CronJobDispatcher {
                                 completionLatch,
                                 rollback,
                                 logFlusher,
+                                jobContext,
                                 completionCallback,
                                 failure);
                     }
@@ -803,7 +910,15 @@ final class CronJobDispatcher {
             // execution is still running and completion belongs to the reply consumer or the
             // timeout timer.
             containDispatchFailure(
-                    job, execution, executionId, completionLatch, rollback, createdLogFlusher, completionCallback, e);
+                    job,
+                    execution,
+                    executionId,
+                    completionLatch,
+                    rollback,
+                    createdLogFlusher,
+                    createdJobContext,
+                    completionCallback,
+                    e);
         }
     }
 
@@ -841,8 +956,9 @@ final class CronJobDispatcher {
      * releasing the token has lost its job: its guard is closed and its handler's cancellation flag is set, also after
      * an execution timeout or a scheduler stop. Runs on the coordinator's thread.
      */
-    private void ownerMissing(SingleInstanceGuard guard, DefaultJobContext context) {
+    private void ownerMissing(SingleInstanceGuard guard, DefaultJobContext context, BlockedWorkAlert alert) {
         if (guard.ownershipMissing()) {
+            alert.end();
             context.setCancelled(true);
             log.warn(
                     "Cron job '{}' execution {} no longer owns its job on node {}. Cancellation was signalled,"
@@ -871,6 +987,8 @@ final class CronJobDispatcher {
      *                           first
      * @param logFlusher         the execution's log flusher, or {@code null} if the failure happened
      *                           before it was created
+     * @param jobContext         the execution's context, whose latest progress is recorded with the failure, or
+     *                           {@code null} if the failure happened before it was created
      * @param completionCallback the scheduler callback that releases the in-flight guard and the
      *                           concurrency slot
      * @param cause              the synchronous failure
@@ -882,6 +1000,7 @@ final class CronJobDispatcher {
             AtomicBoolean completionLatch,
             Deque<Runnable> rollback,
             JobLogFlusher logFlusher,
+            @Nullable DefaultJobContext jobContext,
             CompletionCallback completionCallback,
             Exception cause) {
         if (!completionLatch.compareAndSet(false, true)) {
@@ -924,7 +1043,7 @@ final class CronJobDispatcher {
                                     JobState.FAILED,
                                     cause.getMessage(),
                                     cause.getClass().getName(),
-                                    ProgressSnapshot.EMPTY)
+                                    progressOf(jobContext))
                             .onFailure(err -> log.warn(
                                     "Failed to mark cron execution {} FAILED after a synchronous dispatch"
                                             + " failure: {}",
@@ -984,6 +1103,8 @@ final class CronJobDispatcher {
     Future<Void> shutdown() {
         long startedNanos = System.nanoTime();
         List<ExecutionResources> pending = new ArrayList<>(activeExecutions.values());
+        // The warning is about work this node still holds; a stop hands that over to the grace period's own warning.
+        List.copyOf(blockedAlerts.values()).forEach(BlockedWorkAlert::end);
         Set<MessageConsumer<?>> awaitingReply = ConcurrentHashMap.newKeySet();
         for (ExecutionResources resources : pending) {
             SingleInstanceGuard guard = resources.guard();
@@ -1151,8 +1272,9 @@ final class CronJobDispatcher {
                 named);
     }
 
-    private Future<?> persistReply(CronJobDefinition job, JobExecution execution, Result<?> result) {
-        Future<?> terminal = persistCompletion(job, execution, result);
+    private Future<?> persistReply(
+            CronJobDefinition job, JobExecution execution, Result<?> result, DefaultJobContext jobContext) {
+        Future<?> terminal = persistCompletion(job, execution, result, jobContext);
         // Manual runs have no nominal fire. A scheduled reply during the drain still advances recovery.
         return execution.scheduledAt() == null
                 ? terminal
@@ -1166,9 +1288,11 @@ final class CronJobDispatcher {
      * @param job       the cron job that completed
      * @param execution the persisted execution record
      * @param result    the dispatch result, or {@code null} if no reply body was received
+     * @param jobContext the execution's context; its latest progress is recorded with the terminal state
      * @return the repository write
      */
-    private Future<?> persistCompletion(CronJobDefinition job, JobExecution execution, Result<?> result) {
+    private Future<?> persistCompletion(
+            CronJobDefinition job, JobExecution execution, Result<?> result, DefaultJobContext jobContext) {
         JobState terminalState = (result != null && result.isFailure()) ? JobState.FAILED : JobState.SUCCEEDED;
         String errorMessage = (result != null && result.isFailure() && result.cause() != null)
                 ? result.cause().getMessage()
@@ -1177,8 +1301,12 @@ final class CronJobDispatcher {
                 ? result.cause().getClass().getName()
                 : null;
         return repository
-                .completeExecution(execution.id(), terminalState, errorMessage, errorType, ProgressSnapshot.EMPTY)
+                .completeExecution(execution.id(), terminalState, errorMessage, errorType, progressOf(jobContext))
                 .onFailure(err -> log.warn("Failed to persist completion for '{}': {}", job.id(), err.getMessage()));
+    }
+
+    private static ProgressSnapshot progressOf(@Nullable DefaultJobContext jobContext) {
+        return jobContext != null ? jobContext.progress().snapshot() : ProgressSnapshot.EMPTY;
     }
 
     @Nullable

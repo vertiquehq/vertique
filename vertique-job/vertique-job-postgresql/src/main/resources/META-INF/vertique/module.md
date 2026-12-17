@@ -587,6 +587,14 @@ recovery can still reach run twice. A cron execution whose schedule never record
 bound hold, `last_fired_at` only moves forward: a fire that completes late does not set it back. A manually triggered
 run has no fire time, is not held back by this rule, and ages out like any other finished cron execution.
 
+The scheduled purge checks cancellation before each batch and reports the number of deleted executions.
+A cancellation lets the current batch finish. The next run continues from the oldest remaining eligible
+rows. Each purge transaction limits its statement to 60 seconds and its idle time to 10 seconds,
+keeping shorter server limits. A statement timeout fails that batch. The limits do not bound pool waits.
+
+For tracked cron jobs, a progress heartbeat updates only a PROCESSING row. An older periodic write
+therefore cannot replace the progress recorded on completion or timeout.
+
 **Batching.** One run deletes batch after batch until a batch comes back short, up to 100 batches (100 000
 executions at the default batch size). A batch limits executions, not logs: the logs of each deleted execution go
 with it, so a job that writes very many log lines makes a batch larger than its size suggests. The next run

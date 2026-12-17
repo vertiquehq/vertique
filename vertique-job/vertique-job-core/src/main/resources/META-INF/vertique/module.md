@@ -339,7 +339,7 @@ Parsed from `job.coordinator`. Every field has a default, so the section may be 
 | `nodeHeartbeatIntervalMs` | `10000` | How often this node writes its heartbeat |
 | `nodeHeartbeatTimeoutMs` | `60000` | Age at which peers can treat this worker’s marker as expired |
 | `scanIntervalMs` | `30000` | Interval between dead-node scans |
-| `executionTimeoutMs` | `120000` | Per-execution reply timeout; `0` disables |
+| `executionTimeoutMs` | `120000` | Default reply timeout for delayed and persistent cron jobs. Persistent cron supports `cron.jobs.<id>.executionTimeoutMs` overrides. Set to `0` to disable |
 | `progressFlushIntervalMs` | `10000` | Interval for flushing changed progress snapshots; `0` disables |
 
 ```yaml

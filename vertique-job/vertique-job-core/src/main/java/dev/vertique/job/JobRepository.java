@@ -72,7 +72,8 @@ public interface JobRepository {
     Future<List<JobExecution>> claimNextJob(String queue, int batchSize);
 
     /**
-     * Updates the heartbeat timestamp and progress snapshot for a running execution.
+     * Updates the heartbeat timestamp and progress snapshot for a running execution. Ignore a late
+     * heartbeat for a cron execution that has left PROCESSING so its final snapshot survives.
      *
      * @param executionId the execution to heartbeat
      * @param progress    the latest progress snapshot
