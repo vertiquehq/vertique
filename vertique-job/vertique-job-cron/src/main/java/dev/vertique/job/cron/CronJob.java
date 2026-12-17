@@ -61,7 +61,7 @@ public @interface CronJob {
      * Execution mode controlling single-instance vs every-instance firing. Defaults to
      * {@link ExecutionMode#EVERY_INSTANCE}.
      *
-     * <p>{@link ExecutionMode#SINGLE_INSTANCE} requires a {@link dev.vertique.job.JobRepository}
+     * <p>{@link ExecutionMode#SINGLE_INSTANCE} requires a {@link dev.vertique.job.CronRepository}
      * binding for INSERT ON CONFLICT leader election. Only one node per cluster will execute the
      * job per fire time.
      *
@@ -101,7 +101,7 @@ public @interface CronJob {
      * <p>Defaults to {@link MisfirePolicy#FIRE_NOW} for {@link ExecutionMode#SINGLE_INSTANCE} jobs
      * and {@link MisfirePolicy#SKIP} for {@link ExecutionMode#EVERY_INSTANCE} jobs.
      *
-     * <p>Misfire detection requires a {@link dev.vertique.job.JobRepository} binding and a
+     * <p>Misfire detection requires a {@link dev.vertique.job.CronRepository} binding and a
      * persisted schedule with {@code last_fired_at} data. Jobs without a repository or with
      * {@code tracked=false} always behave as {@link MisfirePolicy#SKIP} at runtime regardless of
      * this setting.

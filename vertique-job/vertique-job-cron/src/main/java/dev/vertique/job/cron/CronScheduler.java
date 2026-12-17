@@ -6,13 +6,20 @@ package dev.vertique.job.cron;
 import dev.vertique.core.context.DeferredExecutionOrigin;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.extension.OrderedExtension;
+import dev.vertique.core.util.UUIDV7;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
+import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
+import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.services.ServiceTargetResolver;
+import io.vertx.core.AsyncResult;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -25,6 +32,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -47,11 +60,15 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>{@link ExecutionMode#EVERY_INSTANCE} jobs fire on every application instance independently.
  * {@link ExecutionMode#SINGLE_INSTANCE} jobs use INSERT ON CONFLICT leader election via a
- * {@link JobRepository} — only one node per cluster executes the job per fire time.
+ * {@link CronRepository} — only one node per cluster executes the job per fire time. Jobs selected
+ * for administration are elected through {@link CronRepository#admitManagedTick} instead. The same
+ * admission reserves the job's cluster-wide ownership, which {@link SingleInstanceGuard} holds until
+ * the execution's work has ended; while it is held, no other fire of the job is admitted on any node.
  *
- * <p>When a {@link JobRepository} is provided, tracked jobs persist execution records for
- * dashboard visibility. In-memory-only operation (no repository) is supported for EVERY_INSTANCE
- * jobs with {@code tracked=false}.
+ * <p>Persistence takes two repositories, provided together or not at all: a {@link JobRepository}
+ * for execution records and a {@link CronRepository} for schedules, election and cron control.
+ * In-memory-only operation (neither) is supported for EVERY_INSTANCE jobs with
+ * {@code tracked=false}.
  *
  * <p>MDC context is populated in the dispatched {@link dev.vertique.core.eventbus.DispatchEnvelope} (restored
  * by {@link dev.vertique.services.dispatch.ServiceMethodInvoker} on the handler side) and also set
@@ -104,19 +121,73 @@ public class CronScheduler {
      */
     public static final int MAX_MISFIRE_FIRES = 100;
 
+    /** How long one missed fire waits for its job's in-flight guard on this node before the catch-up is abandoned. */
+    private static final long RECOVERY_GUARD_WAIT_MS = 2_000L;
+
+    /**
+     * First delay between admission attempts of a missed fire whose job is owned by another execution in the cluster;
+     * it doubles up to {@link #RECOVERY_BUSY_RETRY_MAX_MS}.
+     */
+    private static final long RECOVERY_BUSY_RETRY_MS = 100L;
+
+    /** Upper bound of the delay between admission attempts of a missed fire against another owner. */
+    private static final long RECOVERY_BUSY_RETRY_MAX_MS = 5_000L;
+
+    /** Delay between checks of whether the work of an earlier run of a missed fire's job has ended on this node. */
+    private static final long RECOVERY_UNSETTLED_POLL_MS = 100L;
+
+    /** How long the election of a tick of a job outside administration may go unanswered. */
+    private static final long ELECTION_DEADLINE_MS = 2_000L;
+
     private final Vertx vertx;
     private final int maxConcurrentJobs;
 
     /**
-     * Optional repository for persistent execution tracking and SINGLE_INSTANCE leader election.
-     * May be {@code null} for in-memory-only operation.
+     * Optional repository for persistent execution tracking. {@code null} for in-memory-only
+     * operation.
      */
     private final JobRepository repository;
+
+    /**
+     * Optional repository for schedules, SINGLE_INSTANCE leader election and cron control.
+     * {@code null} exactly when {@link #repository} is.
+     */
+    private final CronRepository cronRepository;
 
     private final String nodeId;
     private final ServiceTargetResolver serviceTargetResolver;
     private final List<CronJobDefinition> jobs = new ArrayList<>();
     private final Map<String, Long> activeTimers = new ConcurrentHashMap<>();
+
+    /** Missed fires waiting for their job's in-flight guard; cancelled by {@link #stop()}. */
+    private final Set<GuardWait> guardWaits = ConcurrentHashMap.newKeySet();
+
+    /** Why a fire of a single-instance job was not admitted, for the reasons reported once per streak. */
+    private enum Blocked {
+        CLUSTER_OWNER("another execution owns the job"),
+        MEMBERSHIP("this node's heartbeat is not confirmed or admission is temporarily unavailable"),
+        LOCAL_WORK("the job is in flight on this node or an earlier run has not ended");
+
+        private final String description;
+
+        Blocked(String description) {
+            this.description = description;
+        }
+    }
+
+    /** One job's run of refusals for one reason. A dropped timer tick and a deferred missed fire are tracked apart. */
+    private record Streak(String jobId, boolean catchUp, Blocked reason) {}
+
+    /** Streaks that have already logged their {@code WARN}; an entry is removed by what ends its streak. */
+    private final Set<Streak> reportedStreaks = ConcurrentHashMap.newKeySet();
+
+    private LongSupplier nanoTime = System::nanoTime;
+
+    /**
+     * Won nominal ticks that have not started dispatching yet, by execution id. If {@link #stop()} discards them their
+     * reservations are revoked, and those of selected jobs are reported.
+     */
+    private final Map<UUID, JobExecution> undispatchedWinners = new ConcurrentHashMap<>();
 
     /**
      * Job ids that have already logged a target-resolution failure at {@code ERROR}; cleared on the
@@ -149,6 +220,37 @@ public class CronScheduler {
 
     private volatile boolean running;
 
+    /** Outcome of the current start; a repeated {@link #start()} shares it while the scheduler is running. */
+    private Future<Void> startup = Future.succeededFuture();
+
+    /**
+     * Identifies the current start-to-stop lifecycle; advanced by every effective {@link #start()} and every
+     * {@link #stop()}. Timers, misfire recovery and repository continuations capture it and do nothing
+     * once it has moved on: their definitions are stale and {@link #stop()} has already reset their guards.
+     */
+    private final AtomicLong generation = new AtomicLong();
+
+    /**
+     * The context of the current lifecycle, captured by {@link #start()}. Ordinary election and recovery answers can
+     * arrive on any context and are handled on this one.
+     */
+    private Context owner;
+
+    /** Administration of selected jobs; {@code null} unless enabled before {@link #start()}. */
+    private ManagedCronControl management;
+
+    /** Coordinator wiring for ownership recovery; {@code null} unless enabled before {@link #start()}. */
+    private OwnershipRecovery ownershipRecovery;
+
+    /** Unregisters the current start's heartbeat listener; {@code null} while none is registered. */
+    private Runnable heartbeatRegistration;
+
+    private record OwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs,
+            BooleanSupplier ready) {}
+
     /**
      * Creates a cron scheduler that stamps the given node identity as {@code locked_by} on the executions
      * this scheduler persists.
@@ -160,9 +262,11 @@ public class CronScheduler {
      *
      * @param vertx                   the Vert.x instance for timer management and event bus dispatch
      * @param interceptors            the set of job interceptors to invoke around each dispatch
-     * @param repository              optional job repository for persistent execution tracking and
-     *                                SINGLE_INSTANCE leader election; may be {@code null} for
-     *                                in-memory mode
+     * @param repository              job repository for persistent execution tracking; {@code null}
+     *                                together with {@code cronRepository} for in-memory mode
+     * @param cronRepository          cron repository for schedules, SINGLE_INSTANCE leader election
+     *                                and cron control; {@code null} together with {@code repository}
+     *                                for in-memory mode
      * @param serviceTargetResolver   resolver for translating stable service target ids to runtime
      *                                event bus addresses, once per admitted fire
      * @param eventBusClient          the event bus client for dispatch protocol sends
@@ -174,12 +278,14 @@ public class CronScheduler {
      * @param envelopeBuilder         envelope builder used to construct outgoing job-dispatch
      * envelopes through the context substrate
      * @param nodeId                  this node's identity; must not be {@code null} or blank
-     * @throws IllegalArgumentException if {@code nodeId} is {@code null} or blank
+     * @throws IllegalArgumentException if {@code nodeId} is {@code null} or blank, or if only one of
+     *     {@code repository} and {@code cronRepository} is given
      */
     public CronScheduler(
             Vertx vertx,
             Set<JobInterceptor> interceptors,
             JobRepository repository,
+            CronRepository cronRepository,
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             int maxConcurrentJobs,
@@ -191,6 +297,7 @@ public class CronScheduler {
                 vertx,
                 interceptors,
                 repository,
+                cronRepository,
                 serviceTargetResolver,
                 eventBusClient,
                 maxConcurrentJobs,
@@ -212,9 +319,11 @@ public class CronScheduler {
      *
      * @param vertx                   the Vert.x instance for timer management and event bus dispatch
      * @param interceptors            the set of job interceptors to invoke around each dispatch
-     * @param repository              optional job repository for persistent execution tracking and
-     *                                SINGLE_INSTANCE leader election; may be {@code null} for
-     *                                in-memory mode
+     * @param repository              job repository for persistent execution tracking; {@code null}
+     *                                together with {@code cronRepository} for in-memory mode
+     * @param cronRepository          cron repository for schedules, SINGLE_INSTANCE leader election
+     *                                and cron control; {@code null} together with {@code repository}
+     *                                for in-memory mode
      * @param serviceTargetResolver   resolver for translating stable service target ids to runtime
      *                                event bus addresses, once per admitted fire
      * @param eventBusClient          the event bus client for dispatch protocol sends
@@ -233,6 +342,7 @@ public class CronScheduler {
             Vertx vertx,
             Set<JobInterceptor> interceptors,
             JobRepository repository,
+            CronRepository cronRepository,
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             int maxConcurrentJobs,
@@ -248,7 +358,12 @@ public class CronScheduler {
         this.tickPlanner = java.util.Objects.requireNonNull(tickPlanner, "tickPlanner must not be null");
         this.vertx = vertx;
         this.maxConcurrentJobs = maxConcurrentJobs;
+        if ((repository == null) != (cronRepository == null)) {
+            throw new IllegalArgumentException(
+                    "JobRepository and CronRepository must be provided together, or neither for in-memory scheduling");
+        }
         this.repository = repository;
+        this.cronRepository = cronRepository;
         this.serviceTargetResolver = serviceTargetResolver;
         if (nodeId == null || nodeId.isBlank()) {
             throw new IllegalArgumentException("nodeId must not be null or blank");
@@ -261,12 +376,132 @@ public class CronScheduler {
                 vertx,
                 eventBusClient,
                 repository,
+                cronRepository,
                 sortedInterceptors,
                 executionTimeoutMs,
                 progressFlushIntervalMs,
                 nodeId,
                 envelopeBuilder);
-        this.misfireRecovery = (repository != null) ? new CronMisfireRecovery(repository) : null;
+        this.misfireRecovery = (cronRepository != null) ? new CronMisfireRecovery(cronRepository) : null;
+    }
+
+    /**
+     * INTERNAL framework seam — enables administration of the selected jobs on this scheduler. The Dagger cron
+     * modules call it when {@code CronAdministrationModule} is included.
+     *
+     * <p>From the next {@link #start()} on, every timer and misfire admission of a selected job passes through the
+     * job's control state in the {@link CronRepository}, and {@link #start()} fails without arming any timer if a selection cannot be honored.
+     *
+     * @param settings the selections
+     * @throws IllegalStateException if the scheduler is running or administration is already enabled
+     */
+    public void enableAdministration(CronManagement settings) {
+        enableAdministration(settings, System::nanoTime);
+    }
+
+    /** Test seam: {@link #enableAdministration(CronManagement)} with the clock admission deadlines are measured on. */
+    void enableAdministration(CronManagement settings, LongSupplier nanoTime) {
+        if (running || management != null) {
+            throw new IllegalStateException("Cron administration must be enabled once, before the scheduler starts");
+        }
+        management = new ManagedCronControl(this, vertx, cronRepository, settings, nanoTime);
+        this.nanoTime = nanoTime;
+    }
+
+    /**
+     * INTERNAL framework seam — connects this scheduler's {@link ExecutionMode#SINGLE_INSTANCE} jobs to the node's
+     * {@link JobCoordinator}, whose dead-node recovery frees the jobs a dead node owned. {@code CronPersistenceModule}
+     * calls it; an application that constructs the scheduler itself calls it once, before {@link #start()}.
+     *
+     * <p>This is required for {@code SINGLE_INSTANCE} jobs: {@link #start()} fails without arming any timer if one is
+     * registered and recovery was not enabled or the coordinator is disabled, because nothing would free the job of a
+     * dead node. {@code EVERY_INSTANCE} jobs do not need it.
+     *
+     * <p>Once enabled:
+     * <ul>
+     *   <li>The ownership of every admitted run is tracked by the coordinator until the run owes the store nothing
+     *       more, also while this scheduler is stopped. A node heartbeat that finds a run no longer owns its job marks
+     *       the run's {@link dev.vertique.job.JobContext} cancelled, and the run can no longer enter its handler. A
+     *       heartbeat also releases the ownership of a run that has ended and whose own release is overdue.</li>
+     *   <li>A missed fire whose job is owned by another execution is retried long enough for a dead owner to be
+     *       detected: the configured heartbeat timeout plus two scan intervals (two minutes with the default
+     *       configuration).</li>
+     * </ul>
+     *
+     * @param coordinator the node's coordinator, heartbeating under this scheduler's node identity; its own
+     *                    configuration supplies the enabled flag and the recovery timings
+     * @throws IllegalArgumentException if the coordinator heartbeats under another node identity
+     * @throws IllegalStateException if the scheduler is running or ownership recovery is already enabled
+     */
+    public void enableOwnershipRecovery(JobCoordinator coordinator) {
+        java.util.Objects.requireNonNull(coordinator, "coordinator must not be null");
+        if (!nodeId.equals(coordinator.serverId())) {
+            throw new IllegalArgumentException(
+                    "The job coordinator heartbeats as node '" + forLog(coordinator.serverId())
+                            + "' but this cron scheduler runs as node '" + forLog(nodeId)
+                            + "'; dead-node recovery needs both to use the same node identity");
+        }
+        JobCoordinatorConfig config = coordinator.config();
+        enableOwnershipRecovery(
+                coordinator::onHeartbeat,
+                coordinator::trackCronOwner,
+                config.enabled(),
+                clusterBusyWaitMs(config),
+                coordinator::hasFreshHeartbeat);
+    }
+
+    /**
+     * Test seam: {@link #enableOwnershipRecovery(JobCoordinator)} with the heartbeat source and
+     * the cluster-wide wait given directly. {@code heartbeats} registers a listener and returns its unregistration.
+     */
+    void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats, boolean coordinatorEnabled, long clusterBusyWaitMs) {
+        enableOwnershipRecovery(
+                heartbeats,
+                (jobId, executionId, releaseDue, missing) -> () -> {},
+                coordinatorEnabled,
+                clusterBusyWaitMs);
+    }
+
+    /** Test seam: as above, with the registration of ownership tokens given directly. */
+    void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            CronJobDispatcher.OwnerTracking tracking,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs) {
+        enableOwnershipRecovery(heartbeats, tracking, coordinatorEnabled, clusterBusyWaitMs, () -> true);
+    }
+
+    private void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            CronJobDispatcher.OwnerTracking tracking,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs,
+            BooleanSupplier ready) {
+        if (running || ownershipRecovery != null) {
+            throw new IllegalStateException(
+                    "Cron ownership recovery must be enabled once, before the scheduler starts");
+        }
+        ownershipRecovery = new OwnershipRecovery(heartbeats, coordinatorEnabled, clusterBusyWaitMs, ready);
+        dispatcher.trackOwnersWith(tracking);
+    }
+
+    static long clusterBusyWaitMs(JobCoordinatorConfig config) {
+        return config.nodeHeartbeatTimeoutMs() + 2 * config.scanIntervalMs();
+    }
+
+    /**
+     * Returns the administration API for the jobs selected on this scheduler. It answers while the scheduler is
+     * running and reports unavailable otherwise.
+     *
+     * @return the administration API
+     * @throws IllegalStateException if administration was not enabled
+     */
+    public CronAdministration administration() {
+        if (management == null) {
+            throw new IllegalStateException("Cron administration is not enabled on this scheduler");
+        }
+        return management;
     }
 
     /**
@@ -274,8 +509,10 @@ public class CronScheduler {
      *
      * <p>Validates that:
      * <ul>
-     *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require a repository</li>
+     *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require the repositories</li>
      *   <li>{@link ExecutionMode#SINGLE_INSTANCE} jobs require {@link OverlapPolicy#SKIP}</li>
+     *   <li>A per-job {@link CronJobDefinition#executionTimeoutMs() execution timeout} requires the
+     *       repositories</li>
      *   <li>Tracked jobs without a repository log a warning (tracking is best-effort)</li>
      * </ul>
      *
@@ -291,11 +528,16 @@ public class CronScheduler {
     public void register(CronJobDefinition job) {
         if (job.mode() == ExecutionMode.SINGLE_INSTANCE && repository == null) {
             throw new IllegalArgumentException(
-                    "SINGLE_INSTANCE requires JobRepository for cron job '" + job.id() + "'");
+                    "SINGLE_INSTANCE requires JobRepository and CronRepository for cron job '" + job.id() + "'");
         }
         if (job.mode() == ExecutionMode.SINGLE_INSTANCE && job.overlapPolicy() != OverlapPolicy.SKIP) {
             throw new IllegalArgumentException(
                     "SINGLE_INSTANCE requires SKIP overlap policy for cron job '" + job.id() + "'");
+        }
+        if (job.executionTimeoutMs() != null && repository == null) {
+            throw new IllegalArgumentException("cron.jobs." + job.id()
+                    + ".executionTimeoutMs requires JobRepository and CronRepository; in-memory cron does not"
+                    + " support a per-job execution timeout");
         }
         if (job.tracked() && repository == null) {
             log.warn(
@@ -327,33 +569,122 @@ public class CronScheduler {
      * Starts the scheduler by setting up the initial timer for each registered job and running
      * misfire recovery for eligible jobs.
      *
-     * <p>Misfire recovery is fire-and-forget: it loads {@code last_fired_at} from the repository
-     * for each {@link ExecutionMode#SINGLE_INSTANCE} job whose {@link MisfirePolicy} is not
+     * <p>Misfire recovery is fire-and-forget: it loads {@code last_fired_at} (for a selected job,
+     * together with its control state) from the {@link CronRepository} for each {@link ExecutionMode#SINGLE_INSTANCE} job whose {@link MisfirePolicy} is not
      * {@link MisfirePolicy#SKIP}, then fires any missed ticks according to the policy. Failures
      * in misfire recovery are logged as warnings but do not prevent the scheduler from starting —
-     * this includes synchronous throws from a misbehaving {@link JobRepository} (e.g. NPE,
+     * this includes synchronous throws from a misbehaving {@link CronRepository} (e.g. NPE,
      * {@code IllegalStateException} from a closed pool), which would otherwise escape {@code start()}
-     * unwrapped and bypass the lifecycle verticle's failed-future rollback.
+     * unwrapped and bypass the lifecycle verticle's failed-future rollback. A missed fire whose job is
+     * already running on this node waits briefly for that run to end, or the job's catch-up is abandoned.
      *
      * <p>Idempotent: a second {@code start()} with no intervening {@link #stop()} is dropped with
      * a {@code WARN}. Without this guard, the second iteration of {@code jobs} would arm a fresh
      * timer per job and overwrite the previous {@code activeTimers} entry, orphaning the prior
      * timer and doubling every job's fires per tick.
      *
-     * @return a future that succeeds immediately after timers are set
+     * <p>With administration enabled, the selections are validated and their schedule rows initialized as managed
+     * before any timer is armed or recovery runs; a failure fails the returned future and leaves the scheduler
+     * stopped. A repeated {@code start()} during that initialization returns the same pending future.
+     *
+     * @return a future that succeeds once timers are set; immediately unless administration is enabled
      */
     public Future<Void> start() {
         if (running) {
             log.warn("CronScheduler.start() called while already running — dropped (no-op)");
-            return Future.succeededFuture();
+            return startup;
+        }
+        if (ownershipRecovery == null || !ownershipRecovery.coordinatorEnabled()) {
+            String cause = ownershipRecovery == null
+                    ? "enableOwnershipRecovery was not called on this scheduler"
+                    : "job.coordinator.enabled is false";
+            List<String> violations = jobs.stream()
+                    .filter(job -> job.mode() == ExecutionMode.SINGLE_INSTANCE)
+                    .map(job -> "Cron job '" + forLog(job.id()) + "' uses SINGLE_INSTANCE mode, which requires the job"
+                            + " coordinator (" + cause + ")")
+                    .toList();
+            if (!violations.isEmpty()) {
+                return Future.failedFuture(new CronRegistrationException(violations));
+            }
         }
         running = true;
-        for (CronJobDefinition job : jobs) {
-            scheduleNext(job, null);
+        long started = generation.incrementAndGet();
+        owner = vertx.getOrCreateContext();
+        if (management == null) {
+            startup = Future.succeededFuture();
+            armAndRecover();
+            return startup;
         }
+        // Published before it can settle, so a repeated start() never observes the previous outcome.
+        Promise<Void> outcome = Promise.promise();
+        startup = outcome.future();
+        management
+                .open(List.copyOf(jobs))
+                .compose(v -> {
+                    if (!isCurrent(started)) {
+                        return Future.<Void>failedFuture(
+                                new IllegalStateException("CronScheduler was stopped while it was starting"));
+                    }
+                    armAndRecover();
+                    return Future.<Void>succeededFuture();
+                })
+                .onFailure(err -> {
+                    if (generation.get() == started) {
+                        running = false;
+                    }
+                })
+                .onComplete(outcome);
+        return outcome.future();
+    }
+
+    private boolean isCurrent(long lifecycle) {
+        return running && generation.get() == lifecycle;
+    }
+
+    /** A retained database marker alone is insufficient to start new work after a pause. */
+    boolean canAdmit() {
+        return ownershipRecovery != null && ownershipRecovery.ready().getAsBoolean();
+    }
+
+    private void armAndRecover() {
+        long lifecycle = generation.get();
+        // Register before testing readiness so a racing first confirmation cannot be missed.
+        var catchUpStarted = new AtomicBoolean();
+        Runnable catchUp = () -> {
+            if (canAdmit() && catchUpStarted.compareAndSet(false, true)) {
+                recoverMissed(lifecycle);
+            }
+        };
+        if (ownershipRecovery != null && ownershipRecovery.coordinatorEnabled()) {
+            // Heartbeats arrive on the coordinator's context; scheduler state is only touched on this one.
+            Context context = owner;
+            heartbeatRegistration = ownershipRecovery
+                    .heartbeats()
+                    .apply(() -> context.runOnContext(ignored -> {
+                        if (isCurrent(lifecycle)) {
+                            catchUp.run();
+                        }
+                    }));
+        }
+        for (CronJobDefinition job : jobs) {
+            scheduleNext(lifecycle, job, null);
+        }
+        catchUp.run();
+        log.info(
+                "CronScheduler started on node {} with {} job(s), maxConcurrent={}",
+                forLog(nodeId),
+                jobs.size(),
+                maxConcurrentJobs);
+    }
+
+    private void recoverMissed(long lifecycle) {
         if (misfireRecovery != null) {
             try {
-                misfireRecovery.recover(jobs, this::fire);
+                misfireRecovery.recover(
+                        jobs,
+                        (job, scheduledAt) -> fireMissed(lifecycle, job, scheduledAt),
+                        this::recoverAfter,
+                        () -> isCurrent(lifecycle));
             } catch (Exception e) {
                 // Documented contract: misfire recovery failures must not block startup. Async
                 // failures already bottom out in onFailure handlers; catch sync throws here so
@@ -361,8 +692,293 @@ public class CronScheduler {
                 log.warn("Misfire recovery failed synchronously — skipping (jobs are still scheduled)", e);
             }
         }
-        log.info("CronScheduler started with {} job(s), maxConcurrent={}", jobs.size(), maxConcurrentJobs);
-        return Future.succeededFuture();
+    }
+
+    private Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
+        if (management != null && management.isSelected(job.id())) {
+            return management.recoverAfter(job);
+        }
+        // Handed over before recovery looks at the answer, so its lifecycle check and its fires run on the owner.
+        Context context = owner;
+        Promise<Optional<Instant>> handled = Promise.promise();
+        misfireRecovery.lastFiredAt(job).onComplete(ar -> onContext(context, () -> settle(handled, ar)));
+        return handled.future();
+    }
+
+    private static void onContext(Context context, Runnable action) {
+        if (Vertx.currentContext() == context) {
+            action.run();
+        } else {
+            context.runOnContext(ignored -> action.run());
+        }
+    }
+
+    private static <T> void settle(Promise<T> promise, AsyncResult<T> result) {
+        if (result.succeeded()) {
+            promise.complete(result.result());
+        } else {
+            promise.fail(result.cause());
+        }
+    }
+
+    /**
+     * Fires one missed tick of misfire recovery. While the job's in-flight guard is free this is exactly
+     * {@link #fire}. Otherwise the tick waits for the guard to be released, for at most
+     * {@link #RECOVERY_GUARD_WAIT_MS}, instead of being skipped like a timer tick.
+     */
+    private Future<Void> fireMissed(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        if (!isCurrent(lifecycle)) {
+            return Future.succeededFuture();
+        }
+        Optional<Future<Void>> attempt = tryFireSingleInstance(lifecycle, job, scheduledAt, true);
+        if (attempt.isEmpty()) {
+            return new GuardWait(lifecycle, job, scheduledAt).start();
+        }
+        return attempt.get().recover(err -> {
+            if (err instanceof AdmissionDeferredException deferred) {
+                reportDeferred(lifecycle, job, deferred);
+                return new GuardWait(lifecycle, job, scheduledAt).startAfterClusterBusy();
+            }
+            return Future.failedFuture(err);
+        });
+    }
+
+    private void reportDeferred(long lifecycle, CronJobDefinition job, AdmissionDeferredException deferred) {
+        if (isCurrent(lifecycle) && reportedStreaks.add(new Streak(job.id(), true, deferred.reason))) {
+            log.warn(
+                    "SINGLE_INSTANCE cron '{}' catch-up fire deferred on node {} because {}",
+                    forLog(job.id()),
+                    forLog(nodeId),
+                    deferred.reason.description);
+        }
+    }
+
+    private void reportSkippedTick(long lifecycle, CronJobDefinition job, Blocked reason) {
+        if (isCurrent(lifecycle) && reportedStreaks.add(new Streak(job.id(), false, reason))) {
+            log.warn(
+                    "SINGLE_INSTANCE cron '{}' tick skipped on node {} because {}",
+                    forLog(job.id()),
+                    forLog(nodeId),
+                    reason.description);
+        }
+    }
+
+    private void endStreak(CronJobDefinition job, boolean catchUp, Blocked reason) {
+        reportedStreaks.remove(new Streak(job.id(), catchUp, reason));
+    }
+
+    /**
+     * Cluster contention and unconfirmed local membership both leave nothing written for the fire. They defer a missed
+     * fire; a live tick is skipped.
+     */
+    private static final class AdmissionDeferredException extends RuntimeException {
+        private final Blocked reason;
+
+        private AdmissionDeferredException(Blocked reason) {
+            super("Cron admission is temporarily unavailable", null, false, false);
+            this.reason = reason;
+        }
+    }
+
+    /**
+     * One missed tick waiting until it can be admitted: for its job's in-flight guard on this node, woken by the
+     * guard's release, for the work of an earlier run to end, by polling, or for the job's cluster-wide ownership, by
+     * retrying the admission. A wait for another owner lasts up to the cluster-wide wait, measured from the first
+     * refusal. Each wait for this node keeps the short deadline, cut to what is left of the cluster-wide wait once
+     * another owner was seen. Every retry goes through a fresh admission. On expiry, or when the scheduler stops, the returned
+     * future ends the job's remaining catch-up. The deadline does not apply to an execution that was admitted.
+     */
+    private final class GuardWait {
+        private final long lifecycle;
+        private final CronJobDefinition job;
+        private final Instant scheduledAt;
+        private long startedNanos = nanoTime.getAsLong();
+        private long limitMs = RECOVERY_GUARD_WAIT_MS;
+        private long retryDelayMs = RECOVERY_BUSY_RETRY_MS;
+        private boolean clusterBusy;
+        private long clusterStartedNanos;
+        private boolean waitingLocally;
+        private final Context context = vertx.getOrCreateContext();
+        private final Promise<Void> outcome = Promise.promise();
+        private long timerId;
+        private long retryTimerId = -1L;
+        private boolean attempting;
+        private boolean ended;
+
+        private GuardWait(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+            this.lifecycle = lifecycle;
+            this.job = job;
+            this.scheduledAt = scheduledAt;
+        }
+
+        private Future<Void> start() {
+            arm();
+            awaitRelease();
+            return outcome.future();
+        }
+
+        private Future<Void> startAfterClusterBusy() {
+            arm();
+            if (isCurrent(lifecycle)) {
+                clusterBusy();
+                retryLater();
+            } else {
+                cancel();
+            }
+            return outcome.future();
+        }
+
+        private void arm() {
+            guardWaits.add(this);
+            // Raw timer: deadline bound to this one missed fire's wait, cancelled when the wait ends and on stop().
+            timerId = vertx.setTimer(limitMs, id -> expire());
+        }
+
+        /** Replaces the deadline with {@code ms} counted from {@code fromNanos}. */
+        private void limit(long fromNanos, long ms) {
+            startedNanos = fromNanos;
+            limitMs = ms;
+            vertx.cancelTimer(timerId);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - fromNanos);
+            timerId = vertx.setTimer(Math.max(1L, ms - elapsedMs), id -> expire());
+        }
+
+        private void clusterBusy() {
+            if (!clusterBusy) {
+                clusterBusy = true;
+                clusterStartedNanos = nanoTime.getAsLong();
+            }
+            waitingLocally = false;
+            limit(clusterStartedNanos, ownershipRecovery.clusterBusyWaitMs());
+        }
+
+        private void awaitRelease() {
+            if (clusterBusy && !waitingLocally) {
+                waitingLocally = true;
+                long now = nanoTime.getAsLong();
+                long remainingMs = ownershipRecovery.clusterBusyWaitMs()
+                        - TimeUnit.NANOSECONDS.toMillis(now - clusterStartedNanos);
+                limit(now, Math.min(RECOVERY_GUARD_WAIT_MS, Math.max(0L, remainingMs)));
+            }
+            if (dispatcher.unsettledWork(job.id()) != null) {
+                // Polled: the work may never end, and a completion listener on it could not be detached when this
+                // wait expires or the scheduler stops. Polling neither moves the deadline nor advances the backoff.
+                retryAfter(RECOVERY_UNSETTLED_POLL_MS);
+            } else {
+                // The listener runs inside the releasing call, which still has its slot to release, so hop off the
+                // stack.
+                concurrency.onRelease(job.id(), () -> context.runOnContext(ignored -> retry()));
+            }
+        }
+
+        private void retryLater() {
+            long delayMs = retryDelayMs;
+            retryDelayMs = Math.min(delayMs * 2, RECOVERY_BUSY_RETRY_MAX_MS);
+            retryAfter(delayMs);
+        }
+
+        private void retryAfter(long delayMs) {
+            if (retryTimerId != -1L) {
+                vertx.cancelTimer(retryTimerId);
+            }
+            // Raw timer: next attempt of this one missed fire's admission, cancelled when the wait ends and on stop().
+            retryTimerId = vertx.setTimer(delayMs, id -> {
+                retryTimerId = -1L;
+                retry();
+            });
+        }
+
+        private boolean deadlinePassed() {
+            return nanoTime.getAsLong() - startedNanos >= TimeUnit.MILLISECONDS.toNanos(limitMs);
+        }
+
+        private void retry() {
+            if (ended || attempting) {
+                return;
+            }
+            if (!isCurrent(lifecycle)) {
+                cancel();
+                return;
+            }
+            if (deadlinePassed()) {
+                expire();
+                return;
+            }
+            try {
+                var attempt = tryFireSingleInstance(lifecycle, job, scheduledAt, true);
+                if (attempt.isEmpty()) {
+                    awaitRelease();
+                    return;
+                }
+                attempting = true;
+                attempt.get().onComplete(this::attemptEnded);
+            } catch (RuntimeException e) {
+                end();
+                outcome.tryFail(e);
+            }
+        }
+
+        private void attemptEnded(AsyncResult<Void> result) {
+            attempting = false;
+            if (ended) {
+                return;
+            }
+            if (result.failed() && result.cause() instanceof AdmissionDeferredException deferred) {
+                if (!isCurrent(lifecycle)) {
+                    cancel();
+                    return;
+                }
+                reportDeferred(lifecycle, job, deferred);
+                clusterBusy();
+                if (deadlinePassed()) {
+                    expire();
+                } else {
+                    retryLater();
+                }
+                return;
+            }
+            end();
+            if (result.succeeded()) {
+                outcome.tryComplete();
+            } else {
+                outcome.tryFail(result.cause());
+            }
+        }
+
+        private void expire() {
+            // An attempt in flight decides for itself: it either was admitted or comes back busy past the deadline.
+            if (ended || attempting) {
+                return;
+            }
+            end();
+            if (isCurrent(lifecycle)) {
+                log.warn(
+                        "Cron job '{}' misfire catch-up abandoned — the job was still busy locally or in the"
+                                + " cluster, or membership was unavailable after {}ms (missed fire {}); its remaining missed fires are not recovered",
+                        forLog(job.id()),
+                        limitMs,
+                        scheduledAt);
+            }
+            outcome.tryFail(new CronMisfireRecovery.CatchUpAbandonedException());
+        }
+
+        private void cancel() {
+            if (ended) {
+                return;
+            }
+            end();
+            outcome.tryFail(new CronMisfireRecovery.CatchUpAbandonedException());
+        }
+
+        private void end() {
+            ended = true;
+            vertx.cancelTimer(timerId);
+            if (retryTimerId != -1L) {
+                vertx.cancelTimer(retryTimerId);
+            }
+            guardWaits.remove(this);
+            concurrency.cancelOnRelease(job.id());
+        }
     }
 
     /**
@@ -370,9 +986,10 @@ public class CronScheduler {
      * cleaning up per-execution resources, and taking a final cutoff snapshot of each in-flight
      * execution's job logs.
      *
-     * <p>Cancels all job schedule timers, drains queued dispatches, unregisters in-flight
-     * completion consumers, and cancels any per-execution timeout timers, progress-flush timers,
-     * and cancel consumers. Also clears {@code jobs} so a subsequent re-registration cycle
+     * <p>Cancels all job schedule timers, discards queued dispatches, keeps only completion consumers
+     * needed for ownership release, and cancels any per-execution timeout timers, progress-flush timers,
+     * and cancel consumers. Cancels missed fires that wait for their job's in-flight guard, and logs the won
+     * ticks of selected jobs that are discarded before dispatch. Also clears {@code jobs} so a subsequent re-registration cycle
      * (e.g. after the lifecycle verticle is undeployed and redeployed) starts from a clean
      * slate rather than colliding with the previous registrations.
      *
@@ -381,17 +998,38 @@ public class CronScheduler {
      * those later entries are lost. The snapshot bounds what a graceful shutdown loses — it does
      * not eliminate loss.
      *
-     * @return a future that succeeds once all timers are cancelled and every cutoff log flush has
-     *     settled or hit its per-execution timeout bound
+     * <p>Alongside the log drain, wait up to two seconds in total for outstanding single-instance
+     * replies and releases. An unsettled owner remains protected after this wait.
+     *
+     * @return a future that succeeds when both bounded drains have finished
      */
     public Future<Void> stop() {
         running = false;
+        generation.incrementAndGet();
+        Runnable registration = heartbeatRegistration;
+        heartbeatRegistration = null;
+        if (registration != null) {
+            registration.run();
+        }
+        // First, so no admission or late repository answer can dispatch or release a guard while the rest is torn down.
+        if (management != null) {
+            management.close();
+        }
         activeTimers.forEach((id, timerId) -> {
             vertx.cancelTimer(timerId);
             log.debug("Cancelled timer for cron job '{}'", id);
         });
         activeTimers.clear();
+        List.copyOf(guardWaits).forEach(GuardWait::cancel);
         concurrency.drainQueue();
+        undispatchedWinners.values().forEach(winner -> {
+            SingleInstanceGuard.revoke(cronRepository, winner.jobId(), winner.id());
+            if (management != null && management.isSelected(winner.jobId())) {
+                logNotDispatched(winner, "admitted-discarded-on-stop");
+            }
+        });
+        undispatchedWinners.clear();
+        reportedStreaks.clear();
         Future<Void> cutoffFlushes = dispatcher.shutdown();
         concurrency.reset();
         jobs.clear();
@@ -419,12 +1057,13 @@ public class CronScheduler {
      * <p>A planning failure is caught, logged, and the job is <em>not</em> rescheduled — the same
      * contract this method has always had for a throwing {@link CronExpression}.
      *
+     * @param lifecycle           the lifecycle generation the timer belongs to
      * @param job                 the cron job to schedule
      * @param previousScheduledAt the nominal fire instant of the tick this call re-arms after, or
      *                            {@code null} when called from {@link #start()}
      */
-    private void scheduleNext(CronJobDefinition job, @Nullable Instant previousScheduledAt) {
-        if (!running) {
+    private void scheduleNext(long lifecycle, CronJobDefinition job, @Nullable Instant previousScheduledAt) {
+        if (!isCurrent(lifecycle)) {
             return;
         }
         Instant now = Instant.now();
@@ -439,10 +1078,10 @@ public class CronScheduler {
         log.debug("Scheduling cron job '{}' to fire in {}ms (at {})", job.id(), tick.delayMs(), tick.scheduledAt());
 
         long timerId = vertx.setTimer(tick.delayMs(), id -> {
-            if (running) {
-                scheduleNext(job, tick.scheduledAt());
+            if (isCurrent(lifecycle)) {
+                scheduleNext(lifecycle, job, tick.scheduledAt());
                 try {
-                    fire(job, tick.scheduledAt());
+                    fire(lifecycle, job, tick.scheduledAt());
                 } catch (Exception e) {
                     log.error("Cron job '{}' fire() threw unexpected exception", job.id(), e);
                 }
@@ -459,15 +1098,19 @@ public class CronScheduler {
      * abandoned without holding the guard). Timer ticks ignore the future; {@link
      * MisfirePolicy#FIRE_ALL} recovery chains it so catch-up fires run sequentially.
      *
+     * @param lifecycle   the lifecycle generation the fire originates from; a stale one does nothing
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      * @return a future that completes when this fire no longer blocks the next admission
      */
-    private Future<Void> fire(CronJobDefinition job, Instant scheduledAt) {
-        if (job.mode() == ExecutionMode.SINGLE_INSTANCE) {
-            return fireSingleInstance(job, scheduledAt);
+    private Future<Void> fire(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        if (!isCurrent(lifecycle)) {
+            return Future.succeededFuture();
         }
-        fireEveryInstance(job, scheduledAt);
+        if (job.mode() == ExecutionMode.SINGLE_INSTANCE) {
+            return fireSingleInstance(lifecycle, job, scheduledAt);
+        }
+        fireEveryInstance(lifecycle, job, scheduledAt);
         // EVERY_INSTANCE is never used by misfire recovery; timer ticks ignore this future.
         return Future.succeededFuture();
     }
@@ -486,7 +1129,7 @@ public class CronScheduler {
      * and <em>before</em> any row is written, so an unresolvable target never persists an
      * execution record. See {@link #resolveEffectiveAddress(CronJobDefinition)}.
      *
-     * <p>A <em>synchronous</em> failure of the leader-election insert — a {@link JobRepository}
+     * <p>A <em>synchronous</em> failure of the leader-election insert — a {@link CronRepository}
      * implementation that throws or returns {@code null} instead of a failed future — releases the
      * in-flight guard and abandons this fire; the next tick retries. Only the in-flight guard is
      * released, because no concurrency slot has been acquired yet.
@@ -495,23 +1138,74 @@ public class CronScheduler {
      * the fire was skipped / abandoned without holding it), so callers such as {@link
      * MisfirePolicy#FIRE_ALL} recovery can admit the next catch-up fire only after this one.
      *
+     * <p>Local membership is checked before the guard is taken and again after resolution, before the store is called.
+     * A failed check and a {@link CronRepository.TickOutcome#NOT_READY} answer write nothing: they skip a live tick
+     * and defer a missed fire. A failed admission call is never deferred, because it may have committed. For a job
+     * outside administration that includes an election left unanswered; see {@link #electWithinDeadline}.
+     *
+     * <p>A guard that is already held skips the fire here; a missed fire of misfire recovery waits for it before
+     * calling in (see {@link #fireMissed}). For a selected job the admission deadline starts at the session gate,
+     * before target resolution.
+     *
+     * @param lifecycle   the lifecycle generation the fire originates from
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      * @return a future that completes when this fire no longer blocks the next admission
      */
-    private Future<Void> fireSingleInstance(CronJobDefinition job, Instant scheduledAt) {
-        // Local in-flight guard — prevent overlapping executions on this node
-        if (!concurrency.tryAcquireInFlight(job.id())) {
-            log.debug("SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node", job.id());
-            return Future.succeededFuture();
+    private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        return tryFireSingleInstance(lifecycle, job, scheduledAt, false)
+                .map(attempt -> attempt.recover(err -> {
+                    if (err instanceof AdmissionDeferredException deferred) {
+                        reportSkippedTick(lifecycle, job, deferred.reason);
+                        return Future.<Void>succeededFuture();
+                    }
+                    return Future.failedFuture(err);
+                }))
+                .orElseGet(() -> {
+                    reportSkippedTick(lifecycle, job, Blocked.LOCAL_WORK);
+                    return Future.succeededFuture();
+                });
+    }
+
+    /** Empty means busy. Only startup recovery waits and retries, with a fresh session and admission budget. */
+    private Optional<Future<Void>> tryFireSingleInstance(
+            long lifecycle, CronJobDefinition job, Instant scheduledAt, boolean catchUp) {
+        if (!canAdmit()) {
+            return Optional.of(Future.failedFuture(new AdmissionDeferredException(Blocked.MEMBERSHIP)));
         }
+        ManagedCronControl.Session admission = null;
+        long startedNanos = 0;
+        if (management != null && management.isSelected(job.id())) {
+            startedNanos = nanoTime.getAsLong();
+            admission = management.admittingSession();
+            if (admission == null) {
+                return Optional.of(Future.succeededFuture());
+            }
+        }
+        // A run that timed out or lost its ownership has given up the in-flight guard while its handler still runs.
+        if (dispatcher.unsettledWork(job.id()) != null || !concurrency.tryAcquireInFlight(job.id())) {
+            return Optional.empty();
+        }
+        if (!catchUp) {
+            endStreak(job, false, Blocked.LOCAL_WORK);
+        }
+        return Optional.of(fireSingleInstanceWithGuard(lifecycle, job, scheduledAt, catchUp, admission, startedNanos));
+    }
+
+    private Future<Void> fireSingleInstanceWithGuard(
+            long lifecycle,
+            CronJobDefinition job,
+            Instant scheduledAt,
+            boolean catchUp,
+            @Nullable ManagedCronControl.Session admission,
+            long admissionStartedNanos) {
         String effectiveAddress = resolveEffectiveAddress(job);
         if (effectiveAddress == null) {
             // Release what we took; no slot was acquired and no row has been written yet.
             concurrency.removeInFlight(job.id());
             return Future.succeededFuture();
         }
-        // JobRepository is an application-implemented SPI: tryInsert may throw synchronously or
+        // CronRepository is an application-implemented SPI: electTick may throw synchronously or
         // return null instead of a failed future, and the onFailure handler below catches neither.
         // Only the in-flight guard is held here — no slot has been acquired and no row is written —
         // so the failure path releases exactly that. Scoped to just these statements: the handlers
@@ -519,11 +1213,18 @@ public class CronScheduler {
         // wider try would also catch a dispatch throw that acquireSlotAndRun has already released,
         // producing a double release.
         final JobExecution execution;
-        final Future<Optional<UUID>> insert;
+        final Future<CronRepository.TickOutcome> insert;
         try {
             execution = buildExecution(job, scheduledAt, effectiveAddress);
-            insert = repository.tryInsert(execution);
-            java.util.Objects.requireNonNull(insert, "JobRepository.tryInsert must not return a null Future");
+            // Rechecked here: resolution and preparation take time, and membership can lapse during them.
+            if (!canAdmit()) {
+                insert = Future.succeededFuture(CronRepository.TickOutcome.NOT_READY);
+            } else if (admission != null) {
+                insert = management.admitTick(admission, admissionStartedNanos, execution);
+            } else {
+                insert = electWithinDeadline(execution);
+            }
+            java.util.Objects.requireNonNull(insert, "CronRepository.electTick must not return a null Future");
         } catch (Exception e) {
             concurrency.removeInFlight(job.id());
             log.error(
@@ -534,42 +1235,209 @@ public class CronScheduler {
             return Future.failedFuture(e);
         }
         Promise<Void> done = Promise.promise();
-        insert.onSuccess(optId -> {
-                    if (optId.isPresent()) {
-                        log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
-                        concurrency.acquireSlotAndRun(job.id(), () -> {
-                            try {
-                                dispatcher.dispatch(job, scheduledAt, execution, effectiveAddress, completedJob -> {
-                                    // SINGLE_INSTANCE requires SKIP, so markCompleted always
-                                    // releases the in-flight guard (QUEUE_ONE never arms).
-                                    // Complete only after that release so FIRE_ALL can admit
-                                    // the next catch-up fire.
-                                    markCompleted(completedJob);
-                                    done.tryComplete();
-                                });
-                            } catch (RuntimeException e) {
-                                // runContained also releases the guards on a sync throw; fail the
-                                // admission future so FIRE_ALL sequencing cannot hang.
-                                done.tryFail(e);
-                                throw e;
+        insert.onSuccess(outcome -> {
+                    boolean elected = outcome == CronRepository.TickOutcome.ELECTED;
+                    if (!isCurrent(lifecycle)) {
+                        // Stopped while the admission was pending: the guards are already reset, and any guard
+                        // held now belongs to a later start.
+                        if (elected) {
+                            SingleInstanceGuard.revoke(cronRepository, job.id(), execution.id());
+                            if (admission != null) {
+                                logNotDispatched(execution, "admitted-after-stop");
                             }
-                        });
+                        }
+                        done.tryComplete();
+                        return;
+                    }
+                    if (outcome != CronRepository.TickOutcome.NOT_READY) {
+                        endStreak(job, catchUp, Blocked.MEMBERSHIP);
+                    }
+                    if (elected || outcome == CronRepository.TickOutcome.LOST) {
+                        endStreak(job, catchUp, Blocked.CLUSTER_OWNER);
+                    }
+                    if (elected) {
+                        log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
+                        undispatchedWinners.put(execution.id(), execution);
+                        Context context = owner;
+                        concurrency.acquireSlotAndRun(
+                                job.id(),
+                                () -> onContext(context, () -> {
+                                    if (!isCurrent(lifecycle) || undispatchedWinners.remove(execution.id()) == null) {
+                                        // stop() revoked this win and reset the guards.
+                                        done.tryComplete();
+                                        return;
+                                    }
+                                    try {
+                                        dispatcher.dispatch(
+                                                job, scheduledAt, execution, effectiveAddress, completedJob -> {
+                                                    // SINGLE_INSTANCE requires SKIP, so markCompleted always
+                                                    // releases the in-flight guard (QUEUE_ONE never arms).
+                                                    // Complete only after that release so FIRE_ALL can admit
+                                                    // the next catch-up fire.
+                                                    markCompleted(completedJob);
+                                                    done.tryComplete();
+                                                });
+                                    } catch (RuntimeException e) {
+                                        // A slot handed over from another context can outlive runContained's stack.
+                                        // Release here once in either case, then let FIRE_ALL advance.
+                                        concurrency.dispatchFailed(job.id(), e);
+                                        done.tryFail(e);
+                                    }
+                                }));
+                    } else if (outcome == CronRepository.TickOutcome.BUSY
+                            || outcome == CronRepository.TickOutcome.NOT_READY) {
+                        concurrency.removeInFlight(job.id());
+                        done.tryFail(new AdmissionDeferredException(
+                                outcome == CronRepository.TickOutcome.BUSY
+                                        ? Blocked.CLUSTER_OWNER
+                                        : Blocked.MEMBERSHIP));
                     } else {
-                        log.debug("SINGLE_INSTANCE cron '{}' skipped — another node won", job.id());
+                        log.debug("SINGLE_INSTANCE cron '{}' skipped — tick lost or refused ({})", job.id(), outcome);
                         concurrency.removeInFlight(job.id());
                         done.tryComplete();
                     }
                 })
                 .onFailure(err -> {
+                    // The admission may have committed without its answer. Nothing will be dispatched under it.
+                    SingleInstanceGuard.revoke(cronRepository, job.id(), execution.id());
+                    if (!isCurrent(lifecycle)) {
+                        // A selected job's unconfirmed admission is reported where its deadline is enforced.
+                        done.tryComplete();
+                        return;
+                    }
                     concurrency.removeInFlight(job.id());
-                    // Log the throwable, not just its message: the repository wraps the driver
+                    // A selected job's failed admission was already reported without its cause. For an ordinary
+                    // election, log the throwable, not just its message: the repository wraps the driver
                     // failure, so the message alone names the statement but not the constraint or
                     // SQL state that actually rejected it — which is the only thing that tells an
                     // operator whether the leader election is failing on data or on the schema.
-                    log.warn("SINGLE_INSTANCE insert failed for '{}'", forLog(job.id()), err);
+                    if (err instanceof ElectionUnansweredException) {
+                        logNotDispatched(execution, "unconfirmed-timeout");
+                    } else if (admission == null) {
+                        log.warn("SINGLE_INSTANCE insert failed for '{}'", forLog(job.id()), err);
+                    }
                     done.tryFail(err);
                 });
         return done.future();
+    }
+
+    /**
+     * Elects a tick of a job outside administration, waiting at most {@link #ELECTION_DEADLINE_MS} for the answer. The
+     * answer and the deadline compete once, when the answer arrives. The outcome is delivered on the lifecycle's
+     * context, inline when the answer is already there. It may belong to a lifecycle that has ended by then.
+     *
+     * <p>If the deadline wins, the future fails with {@link ElectionUnansweredException} and the answer is not passed
+     * on. A late win or a late failure is revoked here, because the revoke made on expiry may have preceded its commit.
+     *
+     * @param execution the candidate execution
+     * @return the election's outcome
+     */
+    private Future<CronRepository.TickOutcome> electWithinDeadline(JobExecution execution) {
+        Context context = owner;
+        long startedNanos = nanoTime.getAsLong();
+        Future<CronRepository.TickOutcome> answer = java.util.Objects.requireNonNull(
+                cronRepository.electTick(execution), "CronRepository.electTick must not return a null Future");
+        Promise<CronRepository.TickOutcome> outcome = Promise.promise();
+        AtomicBoolean decided = new AtomicBoolean();
+        Runnable expire = () -> onContext(context, () -> outcome.fail(new ElectionUnansweredException()));
+        // Raw timer: deadline bound to this one election, cancelled when its answer arrives.
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - startedNanos);
+        long timerId = vertx.setTimer(Math.max(1L, ELECTION_DEADLINE_MS - elapsedMs), id -> {
+            if (decided.compareAndSet(false, true)) {
+                expire.run();
+            }
+        });
+        answer.onComplete(ar -> {
+            long arrived = nanoTime.getAsLong();
+            if (decided.compareAndSet(false, true)) {
+                vertx.cancelTimer(timerId);
+                // The deadline timer may be overdue without having run yet, so the clock decides.
+                if (arrived - startedNanos < TimeUnit.MILLISECONDS.toNanos(ELECTION_DEADLINE_MS)) {
+                    onContext(context, () -> settle(outcome, ar));
+                    return;
+                }
+                expire.run();
+            }
+            if (ar.failed() || ar.result() == CronRepository.TickOutcome.ELECTED) {
+                onContext(context, () -> {
+                    SingleInstanceGuard.revoke(cronRepository, execution.jobId(), execution.id());
+                    logNotDispatched(execution, ar.failed() ? "late-answer-failed" : "late-answer-admitted");
+                });
+            }
+        });
+        return outcome.future();
+    }
+
+    /** An election that was not answered in time. It may or may not have committed. */
+    private static final class ElectionUnansweredException extends RuntimeException {
+        private ElectionUnansweredException() {
+            super("Cron election was not answered in time", null, false, false);
+        }
+    }
+
+    /** Reports a nominal admission that will not be dispatched by this lifecycle. Log only: no guard is touched. */
+    private static void logNotDispatched(JobExecution execution, String outcome) {
+        log.error(
+                "Scheduled cron admission was not dispatched: job '{}', candidate execution {}, node '{}', tick {},"
+                        + " outcome {}",
+                forLog(execution.jobId()),
+                execution.id(),
+                execution.lockedBy(),
+                execution.scheduledAt(),
+                outcome);
+    }
+
+    // --- Manual runs of managed jobs ---
+
+    /**
+     * Reserves the job's in-flight guard and one immediately available concurrency slot, or neither. Refused while an
+     * earlier run of the job may still be running on this node.
+     *
+     * @param job the managed job
+     * @return {@code true} if both were reserved
+     */
+    boolean tryReserve(CronJobDefinition job) {
+        if (dispatcher.unsettledWork(job.id()) != null || !concurrency.tryAcquireInFlight(job.id())) {
+            return false;
+        }
+        if (!concurrency.tryAcquireSlot()) {
+            concurrency.removeInFlight(job.id());
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Releases what {@link #tryReserve} took, for a reservation that was never handed to the dispatcher.
+     *
+     * @param job the managed job
+     */
+    void releaseReservation(CronJobDefinition job) {
+        concurrency.removeInFlight(job.id());
+        concurrency.releaseSlot();
+    }
+
+    /**
+     * Dispatches a committed manual admission. The reservation passes to the dispatcher's completion latch.
+     *
+     * @param job              the managed job
+     * @param admittedAt       the admission instant, used as the dispatch context's time
+     * @param execution        the committed execution
+     * @param effectiveAddress the resolved event bus address
+     */
+    void dispatchManual(CronJobDefinition job, Instant admittedAt, JobExecution execution, String effectiveAddress) {
+        dispatcher.dispatch(job, admittedAt, execution, effectiveAddress, this::markCompleted);
+    }
+
+    /**
+     * Builds the record of a manual run: a tracked cron execution without a nominal tick.
+     *
+     * @param job              the managed job
+     * @param effectiveAddress the resolved event bus address
+     * @return the execution to admit
+     */
+    JobExecution buildManualExecution(CronJobDefinition job, String effectiveAddress) {
+        return buildExecution(UUIDV7.randomUUID(), job, null, effectiveAddress);
     }
 
     // --- EVERY_INSTANCE: local in-flight guard + overlap policy ---
@@ -593,10 +1461,11 @@ public class CronScheduler {
      * {@link #markCompleted(CronJobDefinition)}, {@code pendingFires} has already been drained and
      * that one queued tick is discarded. See {@link #resolveEffectiveAddress(CronJobDefinition)}.
      *
+     * @param lifecycle   the lifecycle generation the fire originates from
      * @param job         the cron job to fire
      * @param scheduledAt the time this execution was scheduled for
      */
-    private void fireEveryInstance(CronJobDefinition job, Instant scheduledAt) {
+    private void fireEveryInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
         if (!concurrency.tryAcquireInFlight(job.id())) {
             concurrency.handleOverlap(job, scheduledAt);
             return;
@@ -631,11 +1500,19 @@ public class CronScheduler {
                         e);
                 return;
             }
-            saved.onSuccess(id -> concurrency.acquireSlotAndRun(
-                            job.id(),
-                            () -> dispatcher.dispatch(
-                                    job, scheduledAt, execution, effectiveAddress, this::markCompleted)))
+            saved.onSuccess(id -> {
+                        if (!isCurrent(lifecycle)) {
+                            return;
+                        }
+                        concurrency.acquireSlotAndRun(
+                                job.id(),
+                                () -> dispatcher.dispatch(
+                                        job, scheduledAt, execution, effectiveAddress, this::markCompleted));
+                    })
                     .onFailure(err -> {
+                        if (!isCurrent(lifecycle)) {
+                            return;
+                        }
                         log.warn("Failed to persist execution for '{}' — dispatching in-memory", forLog(job.id()), err);
                         concurrency.acquireSlotAndRun(job.id(), dispatchUntracked);
                     });
@@ -654,7 +1531,7 @@ public class CronScheduler {
      * the queued fire.
      *
      * <p>A queued fire is a <em>new</em> fire, so it resolves its own effective event bus address
-     * — this path bypasses {@link #fire(CronJobDefinition, Instant)} entirely and therefore needs
+     * — this path bypasses {@link #fire(long, CronJobDefinition, Instant)} entirely and therefore needs
      * the resolution gate independently. When resolution fails, <b>both</b> guards are released:
      * {@link CronConcurrencyManager#markCompleted(String)} deliberately retains the in-flight
      * entry when a pending fire exists, and the concurrency slot is still held for reuse. A
@@ -689,6 +1566,7 @@ public class CronScheduler {
                 // registered after the try: dispatcher.dispatch() contains its own synchronous
                 // failures and releases through this same callback, so catching an inline handler's
                 // throw here would double-release.
+                final long lifecycle = generation.get();
                 final JobExecution queuedExecution;
                 final Future<UUID> saved;
                 try {
@@ -705,9 +1583,16 @@ public class CronScheduler {
                             e);
                     return;
                 }
-                saved.onSuccess(id -> dispatcher.dispatch(
-                                job, pending, queuedExecution, effectiveAddress, this::markCompleted))
+                saved.onSuccess(id -> {
+                            if (isCurrent(lifecycle)) {
+                                dispatcher.dispatch(
+                                        job, pending, queuedExecution, effectiveAddress, this::markCompleted);
+                            }
+                        })
                         .onFailure(err -> {
+                            if (!isCurrent(lifecycle)) {
+                                return;
+                            }
                             log.warn(
                                     "Failed to persist queued execution for '{}' — dispatching in-memory: {}",
                                     job.id(),
@@ -767,7 +1652,7 @@ public class CronScheduler {
      * @return the non-blank effective event bus address, or {@code null} when the target cannot be
      *         resolved to one
      */
-    private String resolveEffectiveAddress(CronJobDefinition job) {
+    String resolveEffectiveAddress(CronJobDefinition job) {
         // Never dereference job.target() unguarded, including in the log statements below. This
         // method's contract is "return null, never throw": a throw would escape into
         // fireSingleInstance/fireEveryInstance *after* they acquired the in-flight guard, leaking
@@ -876,7 +1761,11 @@ public class CronScheduler {
      * @return the constructed execution record
      */
     private JobExecution buildExecution(CronJobDefinition job, Instant scheduledAt, String effectiveAddress) {
-        UUID executionId = UUID.randomUUID();
+        return buildExecution(UUID.randomUUID(), job, scheduledAt, effectiveAddress);
+    }
+
+    private JobExecution buildExecution(
+            UUID executionId, CronJobDefinition job, @Nullable Instant scheduledAt, String effectiveAddress) {
         return new JobExecution(
                 executionId,
                 job.id(),

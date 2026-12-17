@@ -11,7 +11,7 @@ package dev.vertique.job.cron;
  * job with a persisted schedule. It compares {@code job_schedules.last_fired_at} with the most
  * recent expected fire time computed from the cron expression.
  *
- * <p>Misfire detection requires a {@link dev.vertique.job.JobRepository} binding. Jobs without
+ * <p>Misfire detection requires a {@link dev.vertique.job.CronRepository} binding. Jobs without
  * a repository or with {@code tracked=false} cannot detect misfires and always behave as
  * {@link #SKIP}.
  *
@@ -29,7 +29,7 @@ public enum MisfirePolicy {
     /**
      * Ignore missed fires and wait for the next scheduled tick. This is the default for
      * {@link ExecutionMode#EVERY_INSTANCE} jobs, and the effective behaviour for any job that
-     * lacks a {@link dev.vertique.job.JobRepository} or has {@code tracked=false}.
+     * lacks a {@link dev.vertique.job.CronRepository} or has {@code tracked=false}.
      */
     SKIP,
 

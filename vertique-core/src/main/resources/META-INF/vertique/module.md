@@ -562,6 +562,39 @@ public surface and application code may use them like any other core type.
 - **`dev.vertique.core.util.UUIDV7`** — time-ordered RFC 9562 UUIDv7 identifiers; see
   [`UUIDV7`](#uuidv7).
 
+### `Page<T>` and `PageRequest`
+
+`dev.vertique.core.pagination` holds the backend-neutral vocabulary for cursor-based pagination.
+Core executes nothing here: a backend such as `dev.vertique:vertique-db-core` turns a request into
+a query and returns a page.
+
+| Member | Meaning |
+|---|---|
+| `PageRequest.first(int limit)` | The first page; the `cursor` component is `null` |
+| `PageRequest.after(String cursor, int limit)` | The page the backend's cursor token addresses |
+| `Page.items()`, `size()` | The items on the page, never null |
+| `Page.nextCursorToken()`, `hasMore()` | Token of the following page, or `null` and `false` |
+| `Page.previousCursorToken()`, `hasPrevious()` | Token of the preceding page, or `null` and `false` |
+| `Page.of(items, next, previous)`, `Page.empty()` | Immutable pages. `of` copies items and rejects blank tokens |
+
+- `PageRequest` rejects a limit below 1, a blank cursor, and a null cursor passed to `after`, each
+  with a `ValidationException` that does not contain the cursor. It imposes no maximum limit; the
+  endpoint or the backend applies its own bounds.
+- Cursor tokens are the backend's raw tokens. They are opaque to the caller, and neither type signs
+  or encrypts them.
+
+### `OffsetRequest` and `OffsetResult<T>`
+
+Use `dev.vertique.core.pagination.OffsetRequest(page, pageSize)` for numbered pages with a total.
+Page numbers start at zero. A negative page or a size below one raises `ValidationException`.
+Choose the ordering separately.
+
+`OffsetResult<T>` exposes `items()`, `totalItems()`, `page()` and `pageSize()`. The defaults compute
+`size()`, `isEmpty()`, `totalPages()`, `first()` and `last()`. The page count rounds up and caps at
+`Integer.MAX_VALUE`. An empty result has zero pages and is last. Only page zero is first.
+Implement the interface directly or use `OffsetResult.of(items, totalItems, page, pageSize)`
+and `OffsetResult.empty(page, pageSize)` for immutable results.
+
 ### `UUIDV7`
 
 Time-ordered identifiers (RFC 9562 `UUIDv7`) as plain `java.util.UUID` values, for keys that should

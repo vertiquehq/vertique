@@ -5,9 +5,11 @@ package dev.vertique.rest.core.pagination;
 
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.rest.core.request.RequestParams;
 import jakarta.annotation.Nullable;
 import jakarta.ws.rs.QueryParam;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -30,7 +32,8 @@ import java.util.Optional;
  * }
  * }</pre>
  *
- * <p>This record has no dependency on {@code db-core}. Conversion to backend-specific
+ * <p>This record has no dependency on {@code db-core}. For a service that pages with
+ * {@link PageRequest}, use {@link #toPageRequest(CursorCodec, int, int)}. Conversion to backend-specific
  * cursor types (e.g., {@code PageCursor}) is the caller's responsibility.
  *
  * <p>Because this type is annotated with {@link RequestParams}, the framework automatically
@@ -75,6 +78,35 @@ public record CursorPageRequest(
      */
     public Optional<String> decodeCursor() {
         return decodeCursor(PlainCursorCodec.INSTANCE);
+    }
+
+    /**
+     * Converts these query parameters into a {@link PageRequest}: the cursor is decoded with the given codec
+     * and the page size is bounded as by {@link #pageSize(int, int)}. A missing or blank {@code cursor}
+     * requests the first page.
+     *
+     * <p>There is deliberately no overload without a codec. The decoded cursor stays opaque here; whoever
+     * serves the page validates it.
+     *
+     * @param codec       the codec that decodes the client's cursor; required even when no cursor was supplied
+     * @param defaultSize the page size when the client did not specify one
+     * @param maxSize     the maximum allowed page size
+     * @return the page request
+     * @throws NullPointerException   if {@code codec} is {@code null}
+     * @throws InvalidCursorException if the codec rejects the token or decodes it to a blank value
+     */
+    public PageRequest toPageRequest(CursorCodec codec, int defaultSize, int maxSize) {
+        Objects.requireNonNull(codec, "codec");
+        int size = pageSize(defaultSize, maxSize);
+        Optional<String> decoded = decodeCursor(codec);
+        if (decoded.isEmpty()) {
+            return PageRequest.first(size);
+        }
+        String raw = decoded.get();
+        if (raw.isBlank()) {
+            throw new InvalidCursorException("Invalid cursor");
+        }
+        return PageRequest.after(raw, size);
     }
 
     /**

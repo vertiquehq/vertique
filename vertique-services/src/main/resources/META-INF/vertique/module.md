@@ -120,6 +120,10 @@ failure.
 means only that the message was submitted to the event bus. It does not prove that a consumer
 received or processed it, and server failures cannot reach the caller.
 
+### Guarded local invocation
+
+A local infrastructure sender can supply an `InvocationGuard` under its fully qualified class name in dispatch metadata. The receiver calls it around each underlying method attempt inside the resilience pipeline. This lets a single-instance cron job retain ownership after a policy timeout. The invoker closes pending entry before policy error recovery. A method already running remains protected. The guard is local to this delivery. Never serialize it, copy it into another request or install it in application context. The handler must return a future that covers all protected work.
+
 ### Reply-address delivery
 
 `DispatchEnvelope` may additionally carry an optional reply address alongside the payload and

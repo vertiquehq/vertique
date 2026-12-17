@@ -23,8 +23,9 @@ import java.util.List;
  * inbox and outbox tables to a schema in its {@code db.schemas} setting; the migrations and
  * {@link PgInboxOutboxRepository} then place and read both tables in that one schema.
  *
- * <p>{@link TransactionalMessagingPostgresqlModule} includes this module, so an application that
- * wires the inbox/outbox repository contributes the definition automatically. A component that
+ * <p>{@link InboxPostgresqlModule} includes this module, and {@link TransactionalMessagingPostgresqlModule}
+ * includes that one, so an application that wires the inbox or the inbox/outbox repository contributes
+ * the definition automatically. A component that
  * only runs migrations can include this module on its own.
  */
 @Module

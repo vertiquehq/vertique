@@ -304,6 +304,7 @@ page exists, without a `COUNT(*)`.
 |---|---|
 | `.page()` | `Future<PagedResult<T>>` — first page at the default size |
 | `.page(PageCursor)` | `Future<PagedResult<T>>` — the page the cursor addresses |
+| `.page(PageRequest)` | `Future<Page<T>>` — the page a backend-neutral `dev.vertique.core.pagination.PageRequest` asks for; the value is the same `PagedResult` |
 
 ```java
 Future<PagedResult<Item>> first = this.<Item>pagedQuery(
@@ -324,6 +325,14 @@ Future<PagedResult<Item>> second = this.<Item>pagedQuery(
         .uniqueKey("id")
         .page(next);
 ```
+
+**`page(PageRequest)` treats the request as client input.** It converts the request with
+`PageCursor.from(...)`, so the request's limit replaces the page size in the token. A malformed
+token, a token without keyset values, a token whose value count or null values do not fit the order
+keys, and a limit of `Integer.MAX_VALUE` each fail the future with a `ValidationException` that does
+not contain the token, before any statement is sent. `page(PageCursor)` keeps its
+`IllegalArgumentException` failures. A well-formed token with a value of the wrong type for its
+column is not detected here and fails when the statement runs.
 
 **`orderBy` rejects bad input when it is called**, the same way on keyset and offset queries: a null argument or column name fails with `NullPointerException`, an empty column list or a duplicate column with `IllegalArgumentException`, and, on the `String...` overloads, a blank or unsafe column name with `InvalidDataAccessUsageException` (an `OrderKey` rejects its own column when it is built).
 
@@ -362,6 +371,7 @@ owned by the `PagedQuery`, not by the cursor.
 | `PageCursor.of(List<Object>, int, boolean, CursorCodecs)` | …with an explicit codec set |
 | `PageCursor.fromToken(String)` | Decode a token |
 | `PageCursor.fromToken(String, CursorCodecs)` | …with an explicit codec set |
+| `PageCursor.from(PageRequest)` | First-page cursor, or the decoded token with the request's limit and the token's direction, using the global codec set; rejects bad input with `ValidationException` |
 | `toToken()` / `toToken(CursorCodecs)` | Encode to a Base64URL token |
 | `isFirstPage()`, `keysetValues()`, `pageSize()`, `backward()` | Accessors |
 | `withPageSize(int)` | Copy with a different page size |
@@ -394,7 +404,11 @@ Anything else needs a `CursorValueCodec` — see [Extension Points](#extension-p
 
 ```java
 public record PagedResult<T>(List<T> items, String nextCursorToken, String previousCursorToken)
+        implements Page<T>
 ```
+
+`Page` is `dev.vertique.core.pagination.Page`, so a `PagedResult` can be returned wherever a
+backend-neutral page is expected.
 
 | Member | Type | Meaning |
 |---|---|---|
@@ -432,10 +446,15 @@ offsetPagedQuery("SELECT id, name FROM items")
         .page(2, 15);
 ```
 
+A service using `dev.vertique.core.pagination` can pass `new OffsetRequest(2, 15)` to
+`.page(request)` on the builder or query. This returns `Future<OffsetResult<T>>` with the same
+database result object and runs the same data and count statements as `.page(2, 15)`.
+
 ### `OffsetPagedResult<T>`
 
 ```java
 public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int pageSize)
+        implements OffsetResult<T>
 ```
 
 | Member | Type | Meaning |

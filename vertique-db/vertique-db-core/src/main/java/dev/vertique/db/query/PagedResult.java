@@ -4,6 +4,7 @@
 package dev.vertique.db.query;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.vertique.core.pagination.Page;
 import java.util.List;
 
 /**
@@ -40,34 +41,7 @@ import java.util.List;
  * @see PageCursor
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record PagedResult<T>(List<T> items, String nextCursorToken, String previousCursorToken) {
-
-    /**
-     * Returns {@code true} if there are more items after this page.
-     *
-     * @return true if a next page exists
-     */
-    public boolean hasMore() {
-        return nextCursorToken != null;
-    }
-
-    /**
-     * Returns {@code true} if there are items before this page.
-     *
-     * @return true if a previous page exists
-     */
-    public boolean hasPrevious() {
-        return previousCursorToken != null;
-    }
-
-    /**
-     * Returns the number of items on this page.
-     *
-     * @return the item count
-     */
-    public int size() {
-        return items.size();
-    }
+public record PagedResult<T>(List<T> items, String nextCursorToken, String previousCursorToken) implements Page<T> {
 
     /**
      * Returns an empty result with no cursor tokens.

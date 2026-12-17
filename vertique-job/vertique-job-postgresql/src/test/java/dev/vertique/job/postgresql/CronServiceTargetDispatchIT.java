@@ -18,6 +18,8 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.JobCoordinator;
+import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.cron.CronExpression;
 import dev.vertique.job.cron.CronJobDefinition;
 import dev.vertique.job.cron.CronScheduler;
@@ -27,6 +29,7 @@ import dev.vertique.job.cron.MisfirePolicy;
 import dev.vertique.job.cron.OverlapPolicy;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceTargetResolver;
+import dev.vertique.services.dispatch.InvocationGuard;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.junit5.VertxExtension;
@@ -99,8 +102,10 @@ public class CronServiceTargetDispatchIT {
 
     static Pool pool;
     static PgJobRepository repository;
+    static PgCronRepository cronRepository;
 
     private CronScheduler scheduler;
+    private JobCoordinator coordinator;
 
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
@@ -116,6 +121,7 @@ public class CronServiceTargetDispatchIT {
                 .using(vertx)
                 .build();
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+        cronRepository = new PgCronRepository(repository);
         ctx.completeNow();
     }
 
@@ -139,7 +145,9 @@ public class CronServiceTargetDispatchIT {
     @AfterEach
     void stopScheduler() {
         if (scheduler != null) {
-            scheduler.stop();
+            scheduler.stop().onComplete(done -> coordinator.stop());
+        } else if (coordinator != null) {
+            coordinator.stop();
         }
     }
 
@@ -162,33 +170,24 @@ public class CronServiceTargetDispatchIT {
 
         vertx.eventBus().consumer(RESOLVED_ADDRESS, msg -> {
             DispatchEnvelope<?> body = (DispatchEnvelope<?>) msg.body();
-            body.replyAddress().ifPresent(replyAddress -> vertx.eventBus()
-                    .send(
-                            replyAddress,
-                            DispatchEnvelope.of("done"),
-                            new DeliveryOptions().setCodecName("dispatch.envelope")));
-
-            // The consumer firing already proves the first half of the composition: the
-            // SINGLE_INSTANCE leader-election INSERT succeeded against the real NOT NULL
-            // job_executions.handler column. The second half — that the persisted row carries the
-            // resolved address, not null — is proven by the query below, chained off arrival.
-            pool.preparedQuery("SELECT COUNT(*) FROM job_executions WHERE job_id = $1")
-                    .execute(Tuple.of(jobId))
-                    .compose(countRows -> {
-                        ctx.verify(() -> assertEquals(
-                                1L,
-                                countRows.iterator().next().getLong(0),
-                                "exactly one job_executions row must exist for job_id=" + jobId));
-                        return pool.preparedQuery("SELECT handler FROM job_executions WHERE job_id = $1")
-                                .execute(Tuple.of(jobId));
-                    })
-                    .onSuccess(handlerRows -> ctx.verify(() -> {
-                        assertEquals(
-                                RESOLVED_ADDRESS,
-                                handlerRows.iterator().next().getString("handler"),
-                                "persisted handler must equal the resolved service-target address, not null");
-                        ctx.completeNow();
+            var guard = (InvocationGuard) body.metadata().dispatchContext().get(InvocationGuard.class.getName());
+            guard.invoke(() -> pool.preparedQuery("""
+                                    SELECT e.handler FROM job_executions e
+                                    JOIN job_cron_owners o ON o.job_id = e.job_id AND o.execution_id = e.id
+                                    WHERE e.job_id = $1 AND o.reserved_until IS NULL
+                                    """).execute(Tuple.of(jobId)).map(rows -> {
+                        assertEquals(1, rows.size(), "the recovered tick must own the job at entry");
+                        assertEquals(RESOLVED_ADDRESS, rows.iterator().next().getString("handler"));
+                        return (Object) "done";
                     }))
+                    .onSuccess(result -> {
+                        vertx.eventBus()
+                                .send(
+                                        body.replyAddress().orElseThrow(),
+                                        DispatchEnvelope.of(result),
+                                        new DeliveryOptions().setCodecName("dispatch.envelope"));
+                        ctx.completeNow();
+                    })
                     .onFailure(ctx::failNow);
         });
 
@@ -218,19 +217,25 @@ public class CronServiceTargetDispatchIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
-        repository
-                .saveSchedule(schedule)
+        coordinator = new JobCoordinator(
+                vertx, repository, JobCoordinatorConfig.builder().build(), "test-node");
+        coordinator
+                .start()
+                .compose(registered -> cronRepository.saveSchedule(schedule))
                 // saveSchedule's upsert does not touch last_fired_at/next_fire_at (see
-                // PgJobRepository.SQL_SAVE_SCHEDULE) — updateScheduleFireTimes is required to make
+                // PgCronRepository's save statement) — updateScheduleFireTimes is required to make
                 // a stale lastFiredAt visible to misfire recovery's findSchedule() read.
-                .compose(v -> repository.updateScheduleFireTimes(jobId, twoDaysAgo, nextFireHint))
+                .compose(v -> cronRepository.updateScheduleFireTimes(jobId, twoDaysAgo, nextFireHint))
                 .onSuccess(v -> {
                     scheduler = new CronScheduler(
                             vertx,
                             Set.of(),
                             repository,
+                            cronRepository,
                             resolver,
                             new EventBusClient(vertx, new EventBusExceptionMapper()),
                             CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -238,8 +243,9 @@ public class CronServiceTargetDispatchIT {
                             0L,
                             DispatchEnvelopeBuilder.forTesting(),
                             "test-node");
+                    scheduler.enableOwnershipRecovery(coordinator);
                     scheduler.register(job);
-                    scheduler.start();
+                    scheduler.start().onFailure(ctx::failNow);
                 })
                 .onFailure(ctx::failNow);
     }

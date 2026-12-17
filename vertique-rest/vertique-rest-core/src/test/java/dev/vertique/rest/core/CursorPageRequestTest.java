@@ -5,14 +5,18 @@ package dev.vertique.rest.core;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.rest.core.pagination.CursorCodec;
 import dev.vertique.rest.core.pagination.CursorPageRequest;
+import dev.vertique.rest.core.pagination.HmacCursorCodec;
 import dev.vertique.rest.core.pagination.InvalidCursorException;
 import dev.vertique.rest.core.pagination.PlainCursorCodec;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.DisplayName;
@@ -108,6 +112,71 @@ class CursorPageRequestTest {
 
         assertTrue(result.isPresent());
         assertEquals("my-cursor", result.get());
+    }
+
+    // --- toPageRequest(codec, defaultSize, maxSize) ---
+
+    private static final CursorCodec SIGNING =
+            new HmacCursorCodec("k1", "0123456789abcdef0123456789abcdef", Duration.ofMinutes(5));
+
+    @Test
+    @DisplayName("toPageRequest() should request the first page when no cursor is supplied")
+    void toPageRequestFirstPage() {
+        for (String cursor : new String[] {null, "   "}) {
+            PageRequest page = new CursorPageRequest(cursor, null).toPageRequest(SIGNING, 20, 100);
+
+            assertNull(page.cursor());
+            assertEquals(20, page.limit());
+        }
+    }
+
+    @Test
+    @DisplayName("toPageRequest() should carry the decoded token unchanged")
+    void toPageRequestDecodesSignedToken() {
+        CursorPageRequest req = new CursorPageRequest(SIGNING.encode("opaque:not-a-database-cursor"), 25);
+
+        PageRequest page = req.toPageRequest(SIGNING, 20, 100);
+
+        assertEquals("opaque:not-a-database-cursor", page.cursor());
+        assertEquals(25, page.limit());
+    }
+
+    @Test
+    @DisplayName("toPageRequest() should clamp the page size to [1, maxSize]")
+    void toPageRequestClampsSize() {
+        assertEquals(
+                1,
+                new CursorPageRequest(null, -5).toPageRequest(SIGNING, 20, 100).limit());
+        assertEquals(
+                100,
+                new CursorPageRequest(null, 200).toPageRequest(SIGNING, 20, 100).limit());
+        assertEquals(
+                10,
+                new CursorPageRequest(null, null).toPageRequest(SIGNING, 20, 10).limit());
+    }
+
+    @Test
+    @DisplayName("toPageRequest() should require a codec even when no cursor is supplied")
+    void toPageRequestRequiresCodec() {
+        CursorPageRequest req = new CursorPageRequest(null, null);
+
+        assertThrows(NullPointerException.class, () -> req.toPageRequest(null, 20, 100));
+    }
+
+    @Test
+    @DisplayName("toPageRequest() should reject a token the signing codec did not issue")
+    void toPageRequestRejectsUnsignedToken() {
+        CursorPageRequest req = new CursorPageRequest("unsigned", null);
+
+        assertThrows(InvalidCursorException.class, () -> req.toPageRequest(SIGNING, 20, 100));
+    }
+
+    @Test
+    @DisplayName("toPageRequest() should reject a token that decodes to a blank value")
+    void toPageRequestRejectsBlankDecodedToken() {
+        CursorPageRequest req = new CursorPageRequest(SIGNING.encode("   "), null);
+
+        assertThrows(InvalidCursorException.class, () -> req.toPageRequest(SIGNING, 20, 100));
     }
 
     // --- pageSize(defaultValue) ---

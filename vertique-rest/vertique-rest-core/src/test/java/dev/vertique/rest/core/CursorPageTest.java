@@ -6,13 +6,17 @@ package dev.vertique.rest.core;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.pagination.Page;
 import dev.vertique.rest.core.pagination.CursorCodec;
 import dev.vertique.rest.core.pagination.CursorPage;
+import dev.vertique.rest.core.pagination.HmacCursorCodec;
 import io.vertx.core.json.jackson.DatabindCodec;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -81,6 +85,51 @@ class CursorPageTest {
         mutable.add("c");
 
         assertEquals(2, page.items().size(), "Items list should not reflect mutations after construction");
+    }
+
+    // --- from(page, codec) ---
+
+    @Test
+    @DisplayName("from() should keep the items and encode both tokens via codec")
+    void fromShouldEncodeBothTokens() {
+        CursorPage<String> page = CursorPage.from(Page.of(List.of("a", "b"), "next-raw", "prev-raw"), UPPER_CODEC);
+
+        assertEquals(List.of("a", "b"), page.items());
+        assertEquals("NEXT-RAW", page.nextCursor());
+        assertEquals("PREV-RAW", page.previousCursor());
+    }
+
+    @Test
+    @DisplayName("from() should leave absent tokens null")
+    void fromShouldLeaveAbsentTokensNull() {
+        CursorPage<String> page = CursorPage.from(Page.empty(), UPPER_CODEC);
+
+        assertTrue(page.items().isEmpty());
+        assertNull(page.nextCursor());
+        assertNull(page.previousCursor());
+    }
+
+    @Test
+    @DisplayName("from() should issue signed tokens with a signing codec")
+    void fromShouldSignTokens() {
+        CursorCodec codec = new HmacCursorCodec("k1", "0123456789abcdef0123456789abcdef", Duration.ofMinutes(5));
+
+        CursorPage<String> page = CursorPage.from(Page.of(List.of("a"), "opaque:next", "opaque:prev"), codec);
+
+        assertEquals("opaque:next", codec.decode(page.nextCursor()));
+        assertEquals("opaque:prev", codec.decode(page.previousCursor()));
+    }
+
+    @Test
+    @DisplayName("from() should require a codec even when the page has no tokens")
+    void fromShouldRequireCodecWithoutTokens() {
+        assertThrows(NullPointerException.class, () -> CursorPage.from(Page.<String>empty(), null));
+    }
+
+    @Test
+    @DisplayName("from() should require a page")
+    void fromShouldRequirePage() {
+        assertThrows(NullPointerException.class, () -> CursorPage.from(null, UPPER_CODEC));
     }
 
     // --- hasMore / hasPrevious ---

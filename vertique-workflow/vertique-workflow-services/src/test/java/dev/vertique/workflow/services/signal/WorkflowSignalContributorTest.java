@@ -154,11 +154,12 @@ class WorkflowSignalContributorTest {
                     .withTransaction(any());
 
             // inboxService.processOnce calls the supplier and returns Processed
-            when(inboxService.processOnce(any(), any(), any(), any())).thenAnswer(invocation -> {
-                java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
-                Future<Void> workResult = work.get();
-                return workResult.map(v -> new InboxResult.Processed<>(v));
-            });
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
+                    .thenAnswer(invocation -> {
+                        java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
+                        Future<Void> workResult = work.get();
+                        return workResult.map(v -> new InboxResult.Processed<>(v));
+                    });
 
             when(txOps.signal(
                             eq(workflowId),
@@ -192,11 +193,12 @@ class WorkflowSignalContributorTest {
                     .when(pool)
                     .withTransaction(any());
 
-            when(inboxService.processOnce(any(), any(), any(), any())).thenAnswer(invocation -> {
-                java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
-                Future<Void> workResult = work.get();
-                return workResult.map(v -> new InboxResult.Processed<>(v));
-            });
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
+                    .thenAnswer(invocation -> {
+                        java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
+                        Future<Void> workResult = work.get();
+                        return workResult.map(v -> new InboxResult.Processed<>(v));
+                    });
 
             when(txOps.signal(any(), any(), any(), any(), any(), any(), any())).thenReturn(Future.succeededFuture());
 
@@ -226,7 +228,7 @@ class WorkflowSignalContributorTest {
                     .withTransaction(any());
 
             // processOnce returns Duplicate without invoking work
-            when(inboxService.processOnce(any(), any(), any(), any()))
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
                     .thenReturn(Future.succeededFuture(new InboxResult.Duplicate<>()));
 
             Future<Void> result = contributor.handleSignal(req);
@@ -261,10 +263,11 @@ class WorkflowSignalContributorTest {
                     })
                     .when(pool)
                     .withTransaction(any());
-            when(inboxService.processOnce(any(), any(), any(), any())).thenAnswer(invocation -> {
-                java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
-                return work.get().map(v -> new InboxResult.Processed<>(v));
-            });
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
+                    .thenAnswer(invocation -> {
+                        java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
+                        return work.get().map(v -> new InboxResult.Processed<>(v));
+                    });
         }
 
         @Test
@@ -357,10 +360,13 @@ class WorkflowSignalContributorTest {
             // inside a Future.compose() handler, so Vert.x's own compose contract (Transformation
             // .complete wraps the mapper invocation in a try/catch) converts a synchronous throw
             // from the decode into a failed Future — no manual try/catch needed here.
-            when(inboxService.processOnce(any(), any(), any(), any())).thenAnswer(invocation -> {
-                java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
-                return Future.<Void>succeededFuture().compose(v -> work.get()).map(v -> new InboxResult.Processed<>(v));
-            });
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
+                    .thenAnswer(invocation -> {
+                        java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
+                        return Future.<Void>succeededFuture()
+                                .compose(v -> work.get())
+                                .map(v -> new InboxResult.Processed<>(v));
+                    });
 
             Future<Void> result = contributor.handleSignal(req);
 
@@ -389,7 +395,7 @@ class WorkflowSignalContributorTest {
             // Simulates a redelivery of the same message after the first delivery's inbox row
             // committed: processOnce reports Duplicate WITHOUT invoking the work supplier, so the
             // carrier is never touched a second time.
-            when(inboxService.processOnce(any(), any(), any(), any()))
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
                     .thenReturn(Future.succeededFuture(new InboxResult.Duplicate<>()));
 
             Future<Void> result = contributor.handleSignal(req);
@@ -415,11 +421,12 @@ class WorkflowSignalContributorTest {
                     .when(pool)
                     .withTransaction(any());
 
-            when(inboxService.processOnce(any(), any(), any(), any())).thenAnswer(invocation -> {
-                java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
-                Future<Void> workResult = work.get();
-                return workResult.map(v -> new InboxResult.Processed<>(v));
-            });
+            when(inboxService.processOnce(any(), any(), any(SqlClient.class), any()))
+                    .thenAnswer(invocation -> {
+                        java.util.function.Supplier<Future<Void>> work = invocation.getArgument(3);
+                        Future<Void> workResult = work.get();
+                        return workResult.map(v -> new InboxResult.Processed<>(v));
+                    });
 
             when(txOps.signal(
                             eq(workflowId),

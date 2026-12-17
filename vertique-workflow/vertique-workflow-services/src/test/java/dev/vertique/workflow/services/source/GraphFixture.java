@@ -79,7 +79,7 @@ final class GraphFixture {
         @SuppressWarnings({"unchecked", "rawtypes"})
         static InboxService inboxService() {
             InboxService inbox = mock(InboxService.class);
-            when(inbox.processOnce(any(), any(), any(), any()))
+            when(inbox.processOnce(any(), any(), any(SqlClient.class), any()))
                     .thenAnswer(invocation ->
                             ((Supplier<Future>) invocation.getArgument(3)).get().map(InboxResult.Processed::new));
             return inbox;

@@ -458,6 +458,7 @@ public record OffsetPage<T>(
         List<T> items, long totalItems, int totalPages, int page, int pageSize,
         boolean first, boolean last) {
 
+    public static <T> OffsetPage<T> from(OffsetResult<T> result) { … }
     public static <T> OffsetPage<T> of(List<T> items, long totalItems, int page, int pageSize) { … }
 }
 
@@ -487,6 +488,34 @@ public Future<CursorPage<Item>> listItems(CursorPageRequest request) {
             .map(rows -> CursorPage.of(rows.items(), rows.nextKey(), rows.previousKey(), cursorCodec));
 }
 ```
+
+For a service using `dev.vertique.core.pagination.OffsetRequest` and `OffsetResult<T>`, use
+`toOffsetRequest(defaultSize, maxSize)`. The first page defaults to zero. Map `sortOrders()`
+separately to the fields your service accepts. `OffsetPage.from` builds the same seven response
+members as `OffsetPage.of`. Offset pages use no cursor codec.
+
+```java
+public Future<OffsetPage<Item>> listNumberedItems(OffsetPageRequest request) {
+    return service.list(request.toOffsetRequest(20, 100))
+            .map(OffsetPage::from);
+}
+```
+
+A service that pages with `dev.vertique.core.pagination.PageRequest` and `Page` needs no manual
+conversion. `request.toPageRequest(codec, defaultSize, maxSize)` decodes the cursor and bounds the
+size as `pageSize(defaultSize, maxSize)` does, and `CursorPage.from(page, codec)` encodes the page's
+next and previous tokens:
+
+```java
+public Future<CursorPage<Item>> listItems(CursorPageRequest request) {
+    return service.list(request.toPageRequest(cursorCodec, 20, 100))
+            .map(page -> CursorPage.from(page, cursorCodec));
+}
+```
+
+Both require a non-null codec, also for a first page or a page without tokens, and neither has a
+codec-less overload. The decoded token stays opaque: the service validates it. `CursorPage` is the
+JSON response type and does not implement `Page`.
 
 Encode cursors with `HmacCursorCodec` on any endpoint whose cursor encodes internal keys — it signs
 the token, supports key rotation by id, and enforces an optional TTL. `PlainCursorCodec.INSTANCE` is
@@ -1511,7 +1540,8 @@ public interface CursorCodec {
 }
 ```
 
-Bind `HmacCursorCodec` (or your own) as a `@Singleton` and pass it to `CursorPage.of(...)` and
+Bind `HmacCursorCodec` (or your own) as a `@Singleton` and pass it to `CursorPage.from(...)` and
+`CursorPageRequest.toPageRequest(...)`, or to `CursorPage.of(...)` and
 `CursorPageRequest.decodeCursor(...)`. It is an ordinary binding, not a multibinding.
 
 ---

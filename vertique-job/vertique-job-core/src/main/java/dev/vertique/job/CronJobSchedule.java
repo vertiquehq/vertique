@@ -3,16 +3,16 @@
 
 package dev.vertique.job;
 
+import jakarta.annotation.Nullable;
 import java.time.Instant;
 
 /**
  * Immutable record representing a cron job schedule definition persisted in the
  * {@code job_schedules} table for dashboard visibility.
  *
- * <p>Schedule definitions are written by {@link dev.vertique.job.JobRepository#saveSchedule} at
- * application startup using an UPSERT — code (annotations + config) is always the source of
- * truth. The dashboard reads this table to display which jobs are configured, when they last
- * fired, and when they will fire next.
+ * <p>Schedule definitions are written by {@link dev.vertique.job.CronRepository#saveSchedule} at
+ * application startup. Registration refreshes the definition but preserves the enabled flag
+ * of a managed schedule so a restart cannot undo an operator pause.
  *
  * @param jobId          unique job identifier
  * @param cronExpression cron expression string (e.g. {@code "0 0 8 * * *"})
@@ -30,6 +30,10 @@ import java.time.Instant;
  * @param tracked        whether individual executions are persisted to {@code job_executions}
  * @param lastFiredAt    the instant this job last fired, or {@code null} if it has never fired
  * @param nextFireAt     the computed next fire instant, or {@code null} if not yet computed
+ * @param revision       the control revision of a managed schedule, or {@code null} if the schedule is not managed;
+ *                       the {@code enabled} flag of a managed schedule is the inverse of its paused state
+ * @param resumedAt      the resume boundary of a managed schedule, or {@code null} if it was never resumed or is not
+ *                       managed
  */
 public record CronJobSchedule(
         String jobId,
@@ -42,4 +46,16 @@ public record CronJobSchedule(
         String overlapPolicy,
         boolean tracked,
         Instant lastFiredAt,
-        Instant nextFireAt) {}
+        Instant nextFireAt,
+        @Nullable Long revision,
+        @Nullable Instant resumedAt) {
+
+    /**
+     * Returns whether the schedule is managed, that is, whether it carries a control revision.
+     *
+     * @return {@code true} if {@code revision} is not {@code null}
+     */
+    public boolean managed() {
+        return revision != null;
+    }
+}

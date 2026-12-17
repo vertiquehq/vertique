@@ -3,6 +3,9 @@
 
 package dev.vertique.db.query;
 
+import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.pagination.Page;
+import dev.vertique.core.pagination.PageRequest;
 import dev.vertique.db.DbExceptionMapper;
 import dev.vertique.db.RowMapper;
 import io.vertx.core.Future;
@@ -212,22 +215,9 @@ public abstract class PagedQuery<T> {
         boolean hasKeysetValues = !cursor.isFirstPage();
         List<Object> keysetValues = cursor.keysetValues();
 
-        if (hasKeysetValues && keysetValues.size() != orderKeys.size()) {
-            return Future.failedFuture(new IllegalArgumentException("Cursor keyset values count (" + keysetValues.size()
-                    + ") does not match order keys count (" + orderKeys.size() + ")"));
-        }
-
-        // Validate null keyset values against DISALLOW policy
-        if (hasKeysetValues) {
-            for (int i = 0; i < orderKeys.size(); i++) {
-                if (keysetValues.get(i) == null
-                        && !orderKeys.get(i).nullHandling().allowsNulls()) {
-                    return Future.failedFuture(
-                            new IllegalArgumentException("Null keyset value at position " + i + " for column '"
-                                    + orderKeys.get(i).column()
-                                    + "' but null handling is DISALLOW"));
-                }
-            }
+        String keysetViolation = keysetViolation(cursor);
+        if (keysetViolation != null) {
+            return Future.failedFuture(new IllegalArgumentException(keysetViolation));
         }
 
         // Reverse each key's direction for backward navigation
@@ -288,7 +278,54 @@ public abstract class PagedQuery<T> {
                 .recover(t -> translated(t, "PagedQuery.page() failed: " + finalSql));
     }
 
+    /**
+     * Executes the paginated query for a backend-neutral page request. The request is converted with
+     * {@link PageCursor#from(PageRequest)} and run like {@link #page(PageCursor)}; the returned page
+     * is the {@link PagedResult} of that run.
+     *
+     * <p>A request that cannot address a page of this query fails the future with a
+     * {@link ValidationException} before any statement is sent: a malformed token, a token without
+     * keyset values, a token whose value count or null values do not fit the order keys, or a limit
+     * of {@link Integer#MAX_VALUE}. The failure does not contain the token.
+     *
+     * @param request the page request
+     * @return a future with the page
+     * @throws NullPointerException if {@code request} is null
+     */
+    public Future<Page<T>> page(PageRequest request) {
+        PageCursor cursor;
+        try {
+            cursor = PageCursor.from(request);
+        } catch (ValidationException e) {
+            return Future.failedFuture(e);
+        }
+        if (keysetViolation(cursor) != null) {
+            return Future.failedFuture(new ValidationException(PageCursor.INVALID_CURSOR));
+        }
+        return page(cursor).map(result -> result);
+    }
+
     // -- Internal helpers --
+
+    /** Describes why the cursor's keyset values do not fit the order keys, or returns null if they do. */
+    private String keysetViolation(PageCursor cursor) {
+        if (cursor.isFirstPage()) {
+            return null;
+        }
+        List<Object> keysetValues = cursor.keysetValues();
+        if (keysetValues.size() != orderKeys.size()) {
+            return "Cursor keyset values count (" + keysetValues.size() + ") does not match order keys count ("
+                    + orderKeys.size() + ")";
+        }
+        for (int i = 0; i < orderKeys.size(); i++) {
+            if (keysetValues.get(i) == null && !orderKeys.get(i).nullHandling().allowsNulls()) {
+                return "Null keyset value at position " + i + " for column '"
+                        + orderKeys.get(i).column()
+                        + "' but null handling is DISALLOW";
+            }
+        }
+        return null;
+    }
 
     private Tuple buildParams(boolean hasKeysetValues, List<Object> keysetValues) {
         if (!hasKeysetValues) {
@@ -461,6 +498,17 @@ public abstract class PagedQuery<T> {
          */
         public Future<PagedResult<T>> page(PageCursor cursor) {
             return build().page(cursor);
+        }
+
+        /**
+         * Executes the paged query for a backend-neutral page request. See
+         * {@link PagedQuery#page(PageRequest)}.
+         *
+         * @param request the page request
+         * @return a future with the page
+         */
+        public Future<Page<T>> page(PageRequest request) {
+            return build().page(request);
         }
     }
 }

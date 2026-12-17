@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.rest.core.pagination.OffsetPage;
 import io.vertx.core.json.jackson.DatabindCodec;
 import java.util.List;
@@ -113,6 +114,45 @@ class OffsetPageTest {
 
         assertFalse(page.first());
         assertFalse(page.last());
+    }
+
+    // --- from() ---
+
+    @Test
+    @DisplayName("from() produces the same page as of() for the result's values")
+    void shouldMatchOfWhenCreatedFromResult() {
+        OffsetResult<String> result = OffsetResult.of(List.of("a", "b"), 25L, 1, 10);
+
+        assertEquals(OffsetPage.of(List.of("a", "b"), 25L, 1, 10), OffsetPage.from(result));
+    }
+
+    @Test
+    @DisplayName("from() maps an empty result to an empty first and last page")
+    void shouldMapEmptyResult() {
+        OffsetPage<String> page = OffsetPage.from(OffsetResult.empty(0, 10));
+
+        assertEquals(new OffsetPage<String>(List.of(), 0L, 0, 0, 10, true, true), page);
+    }
+
+    @Test
+    @DisplayName("from() saturates totalPages for a total that does not fit in an int")
+    void shouldSaturateTotalPagesFromResult() {
+        OffsetPage<String> page = OffsetPage.from(OffsetResult.of(List.of(), Long.MAX_VALUE, 0, 1));
+
+        assertEquals(Long.MAX_VALUE, page.totalItems());
+        assertEquals(Integer.MAX_VALUE, page.totalPages());
+        assertFalse(page.last());
+    }
+
+    @Test
+    @DisplayName("from() keeps the wire fields of of()")
+    void shouldKeepWireFieldsFromResult() {
+        ObjectMapper mapper = DatabindCodec.mapper();
+
+        JsonNode fromResult = mapper.valueToTree(OffsetPage.from(OffsetResult.of(List.of("a"), 25L, 1, 10)));
+        JsonNode fromValues = mapper.valueToTree(OffsetPage.of(List.of("a"), 25L, 1, 10));
+
+        assertEquals(fromValues, fromResult);
     }
 
     // --- Defensive copy ---

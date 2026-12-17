@@ -14,7 +14,7 @@ package dev.vertique.job.cron;
  *       checks, or any work that is scoped to the individual instance.</li>
  *   <li>{@code SINGLE_INSTANCE} is appropriate for cluster-wide jobs that must run exactly once
  *       (e.g., database maintenance, report generation, scheduled notifications). Requires a
- *       {@link dev.vertique.job.JobRepository} binding for INSERT ON CONFLICT leader election.</li>
+ *       {@link dev.vertique.job.CronRepository} binding for INSERT ON CONFLICT leader election.</li>
  * </ul>
  */
 public enum ExecutionMode {
@@ -27,7 +27,7 @@ public enum ExecutionMode {
 
     /**
      * Runs on exactly one instance cluster-wide per fire time. Requires a
-     * {@link dev.vertique.job.JobRepository} binding for INSERT ON CONFLICT leader election.
+     * {@link dev.vertique.job.CronRepository} binding for INSERT ON CONFLICT leader election.
      * Only {@link OverlapPolicy#SKIP} is supported.
      */
     SINGLE_INSTANCE

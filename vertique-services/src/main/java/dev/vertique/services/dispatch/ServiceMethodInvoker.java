@@ -270,7 +270,13 @@ public class ServiceMethodInvoker implements Handler<Message<DispatchEnvelope<?>
         // decodeDispatchContext catches decoder exceptions itself and treats them as throttled
         // drops.
         final ContextHolder.Scope contextScope;
-        Map<String, Object> sanitized = decodeDispatchContext(body.metadata().dispatchContext());
+        Map<String, Object> carrier = body.metadata().dispatchContext();
+        // This one-hop capability must never become ambient handler context.
+        if (carrier.containsKey(InvocationGuard.class.getName())) {
+            carrier = new java.util.HashMap<>(carrier);
+            carrier.remove(InvocationGuard.class.getName());
+        }
+        Map<String, Object> sanitized = decodeDispatchContext(carrier);
         Map<String, Object> withOrigin = withInvocationOrigin(sanitized, DispatchBoundary.SERVICE_DISPATCH);
         contextScope = inboundExecScope != null
                 ? inboundExecScope.installDispatch(withOrigin, DispatchBoundary.SERVICE_DISPATCH)
@@ -672,7 +678,25 @@ public class ServiceMethodInvoker implements Handler<Message<DispatchEnvelope<?>
      * @return a future of the raw invocation result
      */
     private Future<Object> execute(DispatchEnvelope<?> body) {
-        return pipeline == null ? invokeMethod(body) : pipeline.execute(() -> invokeMethod(body));
+        Object supplied = body.metadata().dispatchContext().get(InvocationGuard.class.getName());
+        if (supplied == null) {
+            return pipeline == null ? invokeMethod(body) : pipeline.execute(() -> invokeMethod(body));
+        }
+        if (!(supplied instanceof InvocationGuard guard)) {
+            return Future.failedFuture(new IllegalArgumentException("Invalid local invocation guard"));
+        }
+        // A policy timeout can finish before the method. Guard each underlying attempt.
+        if (pipeline == null) {
+            return guard.invoke(() -> invokeMethod(body));
+        }
+        try {
+            // Recovery may itself stall or lose the reply. Close pending entry here.
+            return pipeline.execute(() -> guard.invoke(() -> invokeMethod(body)))
+                    .andThen(done -> guard.close());
+        } catch (RuntimeException failure) {
+            guard.close();
+            throw failure;
+        }
     }
 
     /**

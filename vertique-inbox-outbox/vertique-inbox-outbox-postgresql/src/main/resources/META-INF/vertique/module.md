@@ -41,7 +41,9 @@ Mapped or not, `tryInsert` and `insert` run on the `SqlClient` the caller passes
 
 **Inbox operations:**
 - `tryInsert(String messageId, String source, SqlClient tx)` — inserts the inbox row in the caller's transaction; returns `true` for new messages, `false` when the `(messageId, source)` pair was already recorded
-- `cleanup(int retentionDays, int batchSize)` — batch-deletes inbox rows older than the retention threshold
+- `cleanup(int retentionDays, int batchSize)` — batch-deletes inbox rows older than the retention threshold, together with any recorded `result_id`
+
+The statements that write and read `inbox.result_id` are package-private and used only by `DefaultInboxService`. They address the same, possibly schema-qualified, `inbox` table.
 
 **Outbox operations.** Every `mark*` method carries a `claimed_by` owner guard and returns
 `Future<Boolean>`: `false` means this node no longer owns the row, so a node whose lease was reclaimed
@@ -84,7 +86,18 @@ The read path uses `DestinationType.of(...)` (lenient factory) when mapping rows
 
 ### `DefaultInboxService`
 
-Default `InboxService` implementation backed by `PgInboxOutboxRepository`.
+Default `InboxService` implementation backed by `PgInboxOutboxRepository`. It supports all four `processOnce` overloads; the API contract, including transaction ownership and identifier rules, is documented in `dev.vertique:vertique-inbox-outbox-core`.
+
+| Call | Inbox data statements, new message | Inbox data statements, duplicate |
+|------|------------------------------------|----------------------------------|
+| Without `referenceId` | Claim `INSERT` | Claim `INSERT` |
+| With `referenceId` | Claim `INSERT`, then `UPDATE` of `result_id` | Claim `INSERT`, then `SELECT` of `result_id` |
+
+The managed and reference overloads reject a message ID, source or result ID that cannot be stored
+unchanged in `VARCHAR(255)`. This includes excess trailing spaces. These failures are nonretryable
+`InboxOutboxPersistenceException`s. A null or empty extracted ID fails with `IllegalStateException`.
+
+The overloads without a client open their transaction on the injected `Pool`. At READ COMMITTED a duplicate that waited for a concurrent winner reads the identifier the winner committed; stronger isolation levels can fail with a serialization error instead, and the caller decides whether to repeat the whole transaction.
 
 ```java
 pool.withTransaction(tx ->
@@ -160,7 +173,7 @@ The relay releases the entry's in-flight slot and schedules the next poll as soo
 
 The exception message names only the destination TYPE and reason category — never the offending target value — and carries no cause, so the relay's full-throwable failure log cannot leak target ids into observability pipelines. `ClaimScopeException` is not routed through `PgDbExceptionMapper`; callers can distinguish a misconfigured handler from a transient database error.
 
-**`PgInboxOutboxExceptionMapper` (stage-2, package-private):** `DefaultOutboxService.publish` and `DefaultInboxService.processOnce` wrap any `DataAccessException` that escapes the repository into `InboxOutboxPersistenceException` (via `PgInboxOutboxExceptionMapper.translate`), so these public APIs never expose raw `DataAccessException` to callers. The `retryable()` signal on `InboxOutboxPersistenceException` is `true` for transient and locking failures (deadlock, optimistic/pessimistic lock) and `false` for all other data-access failures. In `processOnce`, the wrapping `recover` is chained on the `tryInsert` future **before** the `.compose` that runs the caller's `work` supplier — so a business-logic failure from `work` propagates unwrapped. `OutboxMaintenanceException` (an INTERNAL seam, raised by the maintenance service for cleanup failures) extends `InboxOutboxTechnicalException` directly and is not processed by `PgInboxOutboxExceptionMapper`.
+**`PgInboxOutboxExceptionMapper` (stage-2, package-private):** `DefaultOutboxService.publish` and `DefaultInboxService.processOnce` wrap any `DataAccessException` that escapes the repository, and `processOnce` also a failure to acquire, begin or commit a transaction it owns, into `InboxOutboxPersistenceException` (via `PgInboxOutboxExceptionMapper.translate`), so these public APIs never expose raw `DataAccessException` to callers. The `retryable()` signal on `InboxOutboxPersistenceException` is `true` for transient and locking failures (deadlock, optimistic/pessimistic lock) and `false` for all other data-access failures. In `processOnce`, the wrapping `recover` is chained on the `tryInsert` future **before** the `.compose` that runs the caller's `work` supplier — so a failure from `work` or from a reference extractor propagates unwrapped; the same placement is used for the `result_id` update and read. `OutboxMaintenanceException` (an INTERNAL seam, raised by the maintenance service for cleanup failures) extends `InboxOutboxTechnicalException` directly and is not processed by `PgInboxOutboxExceptionMapper`.
 
 **Stale lease recovery:** A background cron job calls `reclaimStale(leaseTimeout)` to return rows stuck in `PROCESSING` beyond `leaseTimeoutMs`. Multiple relay nodes may share the same database safely.
 
@@ -241,6 +254,16 @@ this module's compile dependency on `dev.vertique:vertique-job-cron`); it delega
 `PgInboxOutboxRepository`; a failure message says how many of the four failed. `OutboxMaintenanceContract` is the service contract the cron target
 resolves.
 
+Scheduled maintenance fails with `CancellationException` if it observes cancellation before starting.
+A deadline that already recorded `ABANDONED` keeps that result. The cleanups run concurrently and the job
+awaits all four once launched. Progress counts settled operations, including failures. Stale lease
+recovery reports one operation. Each job buffers a summary in the execution log. A summary
+written after the deadline's final drain may never reach the database.
+
+Each PostgreSQL cleanup and stale lease recovery uses a separate transaction. The statement limit
+is 60 seconds and the idle transaction limit is 10 seconds. Shorter server limits still apply.
+These limits also apply to direct repository calls and do not limit connection acquisition.
+
 ## Database Schema
 
 The Flyway migration creates two tables and associated indexes. **`V1__create_inbox_outbox_tables.sql`
@@ -249,7 +272,7 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 
 - `V1__create_inbox_outbox_tables.sql` — the `outbox` and `inbox` tables, their indexes and the `LISTEN/NOTIFY` trigger.
 - `V002__add_outbox_scope.sql` — adds `outbox.scope_key VARCHAR(255) NOT NULL DEFAULT 'default'`, so every existing row reads `default`. The default is a constant, so PostgreSQL 11 and later add the column without rewriting the table. The script sets `lock_timeout` to 30 s, which bounds only the wait for the table lock, and is safe to rerun. No index and no check constraint are added; `inbox` is unchanged.
-- `V003__add_outbox_listing_indexes.sql` — adds three partial indexes and nothing else: `idx_outbox_listing_updated` on `(updated_at DESC, id DESC)` and `idx_outbox_listing_created` on `(created_at DESC, id DESC)`, both for the states `DEAD_LETTER` and `DISCARDED` only, and `idx_outbox_discarded` on `updated_at` for `DISCARDED`. Rows enter those two states rarely, so the indexes add no cost to the relay's insert, claim and publish path. `PENDING` and `PROCESSING` listings use the relay's existing indexes and a sort, and `PUBLISHED` rows are deliberately not indexed, and cannot be listed. `state` has no check constraint, so the new `DISCARDED` value needs no change to existing columns. The index builds hold a lock that blocks inserts for the duration of the scan and `lock_timeout` bounds only the wait for it; a very large installation can create the indexes concurrently, under the same names, before it applies the script. The script sets `lock_timeout` to 30 s and is safe to rerun.
+- `V003__add_outbox_listing_indexes.sql` — adds the nullable column `inbox.result_id VARCHAR(255)` (no default, no index, no row rewrite; its short exclusive lock on `inbox` is taken last in the script) and three partial indexes: `idx_outbox_listing_updated` on `(updated_at DESC, id DESC)` and `idx_outbox_listing_created` on `(created_at DESC, id DESC)`, both for the states `DEAD_LETTER` and `DISCARDED` only, and `idx_outbox_discarded` on `updated_at` for `DISCARDED`. Rows enter those two states rarely, so the indexes add no cost to the relay's insert, claim and publish path. `PENDING` and `PROCESSING` listings use the relay's existing indexes and a sort, and `PUBLISHED` rows are deliberately not indexed, and cannot be listed. `state` has no check constraint, so the new `DISCARDED` value needs no change to existing columns. The index builds hold a lock that blocks inserts for the duration of the scan and `lock_timeout` bounds only the wait for it; a very large installation can create the indexes concurrently, under the same names, before it applies the script. The script sets `lock_timeout` to 30 s and is safe to rerun.
 
 **`outbox` table** — relay rows:
 
@@ -288,6 +311,7 @@ Indexes: `idx_outbox_pending` (partial, `state = 'PENDING'`, on `available_at AS
 | `message_id` | `VARCHAR(255) NOT NULL` | Inbound message id; primary key is the composite `(message_id, source)` |
 | `source` | `VARCHAR(255) NOT NULL` | Logical source name; part of the composite primary key |
 | `processed_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | When the message was first seen |
+| `result_id` | `VARCHAR(255)` | Identifier recorded by a `processOnce` call with a reference extractor; `NULL` otherwise. Added by `V003` |
 
 Index: `idx_inbox_processed_at` (for cleanup queries).
 
@@ -407,7 +431,12 @@ look in a schema the migration never filled.
 
 ## Dagger Wiring
 
-`TransactionalMessagingPostgresqlModule` includes `TransactionalMessagingModule` (core), `ContextRuntimeModule`, `LoggingContextModule`, `InboxOutboxMigrationsModule` (the `inbox-outbox` migration declaration) and `DbSchemasModule` (the optional `DbSchemas` binding), and provides:
+Two modules are available:
+
+- **`InboxPostgresqlModule`** (`dev.vertique.inboxoutbox.postgresql`) — the inbox only. It provides `InboxService`, `InboxRepository` and `PgInboxOutboxRepository`, and includes `InboxOutboxMigrationsModule` and `DbSchemasModule`. It needs the database bindings (`Pool`, `PgDbExceptionMapper`) and no cron wiring, and starts no relay and no scheduled job. Nothing deletes expired inbox rows in such a component: arrange periodic calls to `InboxRepository.cleanup`, or run the full module in a separate maintenance deployment against the same schema, or accept unbounded growth. Apply the migrations before using a `processOnce` overload with a reference extractor.
+- **`TransactionalMessagingPostgresqlModule`** — inbox, outbox, relay and maintenance. It includes `InboxPostgresqlModule`, so installing both yields the same single bindings.
+
+`TransactionalMessagingPostgresqlModule` includes `InboxPostgresqlModule`, `TransactionalMessagingModule` (core), `ContextRuntimeModule`, `LoggingContextModule` and `DbSchemasModule` (the optional `DbSchemas` binding), and provides, directly or through `InboxPostgresqlModule`:
 
 | Binding | Type | Description |
 |---------|------|-------------|

@@ -7,8 +7,11 @@ import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * SPI for persisting job execution state.
@@ -19,7 +22,8 @@ import java.util.UUID;
  *
  * <p>The cron module works without a {@code JobRepository}: executions are tracked in-memory
  * only. Bind an implementation in your Dagger component to enable persistent tracking,
- * heartbeat monitoring, and retry coordination.
+ * heartbeat monitoring, and retry coordination. Cron schedules and tick election are persisted
+ * through {@link CronRepository}.
  *
  * <p>Future-scheduled jobs use a single {@link JobState#ENQUEUED} state with a future
  * {@code scheduled_at} value. The {@link #claimNextJob(String, int)} implementation must
@@ -57,7 +61,9 @@ public interface JobRepository {
      * Claims the next available jobs from the given queue for processing.
      *
      * <p>Claiming atomically transitions matching executions from {@code ENQUEUED} to
-     * {@code PROCESSING} so no two workers process the same execution.
+     * {@code PROCESSING} so no two workers process the same execution. Coordinated claims must serialize
+     * with removal of this worker's heartbeat marker. If removal wins, leave the batch enqueued
+     * until membership is restored, even if a poller is still deployed during shutdown.
      *
      * @param queue     the queue name to poll
      * @param batchSize maximum number of executions to claim
@@ -66,7 +72,8 @@ public interface JobRepository {
     Future<List<JobExecution>> claimNextJob(String queue, int batchSize);
 
     /**
-     * Updates the heartbeat timestamp and progress snapshot for a running execution.
+     * Updates the heartbeat timestamp and progress snapshot for a running execution. Ignore a late
+     * heartbeat for a cron execution that has left PROCESSING so its final snapshot survives.
      *
      * @param executionId the execution to heartbeat
      * @param progress    the latest progress snapshot
@@ -257,55 +264,6 @@ public interface JobRepository {
             Instant nextScheduledAt,
             int nextAttempt);
 
-    /**
-     * Attempts to insert a {@link JobExecution} row, returning the generated ID on success or
-     * {@link java.util.Optional#empty()} when a conflict prevents the insert (e.g., the
-     * {@code ON CONFLICT DO NOTHING} clause matched an existing row).
-     *
-     * <p>This is the entry point for {@link dev.vertique.job.cron.ExecutionMode#SINGLE_INSTANCE}
-     * leader election: all nodes race to insert a row for the same {@code (job_id, scheduled_at)};
-     * only one wins and proceeds with dispatch.
-     *
-     * @param execution the execution to insert
-     * @return a future of {@link java.util.Optional} containing the ID of the inserted row, or
-     *         {@link java.util.Optional#empty()} if the insert was suppressed by a conflict
-     */
-    Future<Optional<UUID>> tryInsert(JobExecution execution);
-
-    /**
-     * Inserts or updates a cron job schedule definition in the {@code job_schedules} table for
-     * dashboard visibility.
-     *
-     * <p>This is an UPSERT: if a row for {@code schedule.jobId()} already exists, it is updated
-     * with the latest annotation-derived values. Code is always the source of truth — the DB
-     * entry is overwritten on every deploy.
-     *
-     * @param schedule the schedule definition to persist
-     * @return a succeeded future when the upsert is applied
-     */
-    Future<Void> saveSchedule(CronJobSchedule schedule);
-
-    /**
-     * Updates the {@code last_fired_at} and {@code next_fire_at} timestamps for the given
-     * schedule entry. Called after each cron fire to keep the dashboard view current.
-     *
-     * @param jobId       the job identifier whose schedule to update
-     * @param lastFiredAt the instant this fire just occurred
-     * @param nextFireAt  the computed next fire time
-     * @return a succeeded future when the update is applied
-     */
-    Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt);
-
-    /**
-     * Loads a cron job schedule by job ID. Used for misfire detection to read
-     * {@code last_fired_at} at startup.
-     *
-     * @param jobId the job identifier to look up
-     * @return a future of the schedule wrapped in {@link Optional}, or {@code Optional.empty()}
-     *         if no schedule row has been persisted for this job yet
-     */
-    Future<Optional<CronJobSchedule>> findSchedule(String jobId);
-
     // --- Node heartbeat ---
 
     /**
@@ -322,26 +280,125 @@ public interface JobRepository {
     Future<Void> serverHeartbeat(String serverId);
 
     /**
-     * Finds server IDs whose {@code last_heartbeat} is older than the given timeout.
+     * Registers or updates this server's heartbeat timestamp together with the timeout after which
+     * the server is to be considered dead. This is the write {@link dev.vertique.job.JobCoordinator}
+     * uses.
+     *
+     * <p>An implementation must store {@code heartbeatTimeout} with the heartbeat, in the same atomic
+     * write. That writer-supplied duration decides when this server has expired, whatever timeout
+     * another node is configured with: in peer scans ({@link #findDeadServers}), in the recheck under
+     * the row lock ({@link #recoverCronOwners}) and in dead-server cleanup
+     * ({@link #removeServerIfIdle}). The timeout those methods receive applies only to legacy rows
+     * that carry no stored duration.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the unique identifier for this application instance
+     * @param heartbeatTimeout the age after which this server's heartbeat has expired; positive
+     * @return a succeeded future when the heartbeat and its timeout have been recorded
+     */
+    Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout);
+
+    /**
+     * Writes the same heartbeat as {@link #serverHeartbeat(String, Duration)}, then releases cron job
+     * ownership this server no longer needs and reports the ownership it still holds.
+     * {@link dev.vertique.job.JobCoordinator} uses this instead of the two-argument write while it
+     * tracks cron job ownership of its node.
+     *
+     * <p>An implementation must do the following, in order:
+     * <ol>
+     *   <li>Commit the heartbeat and its timeout. A failure here fails the returned future, and no
+     *       cleanup is attempted.
+     *   <li>Attempt to release each ownership named in {@code finished}, only where this server, the
+     *       job ID and the execution ID (the ownership token) all match. Ownership held by another
+     *       server, for another job or under another token is left alone.
+     *   <li>Return the tokens of all cron job ownership this server holds after that attempt, read as
+     *       one snapshot.
+     * </ol>
+     *
+     * <p>A failure after the heartbeat has committed does not fail the future: it succeeds with
+     * {@link Optional#empty()}, from which the caller draws no conclusion about any token. A present
+     * but empty set is a known answer: this server holds no cron job ownership. The caller bounds the
+     * wait for the whole call and counts a late answer as a failed heartbeat.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the unique identifier for this application instance
+     * @param heartbeatTimeout the age after which this server's heartbeat has expired; positive
+     * @param finished         ownership to release, as execution ID (the ownership token) to job ID;
+     *                         may be empty
+     * @return the tokens of the ownership this server still holds, or {@link Optional#empty()} when
+     *         the heartbeat was recorded but the remaining ownership is unknown; failed when the
+     *         heartbeat was not recorded
+     */
+    Future<Optional<Set<UUID>>> serverHeartbeat(String serverId, Duration heartbeatTimeout, Map<UUID, String> finished);
+
+    /**
+     * Finds server IDs whose {@code last_heartbeat} is older than the timeout their own heartbeat
+     * recorded.
      *
      * <p>Used by the {@link dev.vertique.job.JobCoordinator} during periodic dead-node scans.
-     * A server is considered dead when no heartbeat update has arrived within the timeout window.
+     * A server is considered dead when no heartbeat update has arrived within the timeout it wrote
+     * through {@link #serverHeartbeat(String, Duration)}.
      *
-     * @param heartbeatTimeout the maximum age before a heartbeat is considered stale
+     * @param heartbeatTimeout the maximum age before a legacy heartbeat row, one with no stored
+     *                         timeout, is considered stale
      * @return a future of server IDs for nodes that are presumed dead
      */
     Future<List<String>> findDeadServers(Duration heartbeatTimeout);
 
     /**
-     * Removes a dead server's heartbeat row after all of its orphaned executions have been
-     * recovered.
+     * Reclaims the cron job ownership held by a server whose heartbeat has expired.
      *
-     * <p>Deleting the row prevents the server from appearing in repeated dead-node scans. The
-     * {@link dev.vertique.job.JobCoordinator} calls this after recovering every execution that
-     * was locked by {@code serverId}.
+     * <p>The {@link dev.vertique.job.JobCoordinator} calls this after taking a snapshot of the server's claims
+     * or after that snapshot failed. An implementation must do all of the following in one transaction: lock the server's heartbeat
+     * row, recheck that the scanner remains qualified and that the heartbeat is older, by the database
+     * clock, than the timeout stored with it (or than {@code heartbeatTimeout} for a legacy row with no
+     * stored timeout),
+     * remove every owner held by the server whether or not its execution history still exists, and mark
+     * each matching {@link JobType#CRON} execution that is still {@link JobState#PROCESSING} as
+     * {@link JobState#ABANDONED}. The heartbeat row is left in place.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the identity of the server presumed dead
+     * @param heartbeatTimeout the age a legacy heartbeat row with no stored timeout must exceed for the
+     *                         server to be recovered
+     * @param qualified pass the effective peer timeout to this nonblocking predicate under the lock before reclaiming
+     * @return {@link Optional#empty()} when no longer qualified or the marker is missing or fresh, in which case nothing
+     *         was changed; otherwise the executions this call marked {@code ABANDONED}, which may be none
+     */
+    Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified);
+
+    /**
+     * Removes a dead server's heartbeat row if the server is still expired and idle.
+     *
+     * <p>The {@link dev.vertique.job.JobCoordinator} calls this after every recovery step for the server
+     * has succeeded. An implementation must atomically recheck that the heartbeat is older than the
+     * timeout stored with it (or than {@code heartbeatTimeout} for a legacy row with no stored timeout)
+     * and that the server holds no cron job ownership and no
+     * {@link JobState#PROCESSING} execution. When any of these does not hold, the row is kept.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the identifier of the server whose heartbeat row should be removed
+     * @param heartbeatTimeout the age a legacy heartbeat row with no stored timeout must exceed for the
+     *                         row to be removed
+     * @return a succeeded future when the row has been deleted, did not exist, or was kept
+     */
+    Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout);
+
+    /**
+     * Removes a server's heartbeat row on that server's own clean shutdown, regardless of the
+     * heartbeat's age.
+     *
+     * <p>The row is kept while the server still holds cron job ownership or a
+     * {@link JobState#PROCESSING} execution, because dead-node recovery finds the server through it.
+     * Recovery of another server uses {@link #removeServerIfIdle} instead.
      *
      * @param serverId the identifier of the server whose heartbeat row should be removed
-     * @return a succeeded future when the row has been deleted (or did not exist)
+     * @return a succeeded future when the row has been deleted, did not exist, or was kept
      */
     Future<Void> removeServer(String serverId);
 

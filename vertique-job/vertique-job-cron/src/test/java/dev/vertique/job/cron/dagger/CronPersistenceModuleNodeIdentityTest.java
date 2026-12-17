@@ -14,6 +14,8 @@ import static org.mockito.Mockito.when;
 import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.EventBusExceptionMapper;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
@@ -33,7 +35,6 @@ import java.time.ZoneId;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -51,23 +52,37 @@ class CronPersistenceModuleNodeIdentityTest {
     @DisplayName("the provided scheduler stamps the node identity it is given as lockedBy")
     void providedSchedulerStampsNodeIdentity(Vertx vertx) {
         JobRepository repository = mock(JobRepository.class);
-        when(repository.tryInsert(any(JobExecution.class)))
-                .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+        CronRepository cronRepository = mock(CronRepository.class);
+        when(cronRepository.electTick(any(JobExecution.class)))
+                .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
+        when(cronRepository.activate(anyString(), any())).thenReturn(Future.succeededFuture(true));
+        when(cronRepository.release(anyString(), any())).thenReturn(Future.succeededFuture());
+        when(cronRepository.revoke(anyString(), any())).thenReturn(Future.succeededFuture());
         ServiceTargetResolver resolver = mock(ServiceTargetResolver.class);
         when(resolver.resolve(anyString())).thenAnswer(inv -> {
             String targetId = inv.getArgument(0);
             return new ResolvedServiceTarget(targetId, null, "", targetId, targetId, null, targetId);
         });
 
+        JobCoordinator coordinator = mock(JobCoordinator.class);
+        when(coordinator.serverId()).thenReturn("node-a-1234abcd");
+        when(coordinator.config()).thenReturn(JobCoordinatorConfig.builder().build());
+        when(coordinator.hasFreshHeartbeat()).thenReturn(true);
+        when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+        when(coordinator.trackCronOwner(any(), any(), any(), any())).thenReturn(() -> {});
+
         CronScheduler scheduler = CronPersistenceModule.cronScheduler(
                 vertx,
                 Set.of(),
                 repository,
+                cronRepository,
                 resolver,
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 JobCoordinatorConfig.builder().build(),
+                coordinator,
                 DispatchEnvelopeBuilder.forTesting(),
-                "node-a-1234abcd");
+                "node-a-1234abcd",
+                Optional.empty());
         try {
             scheduler.register(new CronJobDefinition(
                     "node-identity-job",
@@ -84,7 +99,7 @@ class CronPersistenceModuleNodeIdentityTest {
             scheduler.start();
 
             ArgumentCaptor<JobExecution> captor = ArgumentCaptor.forClass(JobExecution.class);
-            verify(repository, timeout(5000)).tryInsert(captor.capture());
+            verify(cronRepository, timeout(5000)).electTick(captor.capture());
             assertEquals("node-a-1234abcd", captor.getValue().lockedBy());
         } finally {
             scheduler.stop();

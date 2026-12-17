@@ -33,6 +33,18 @@ import org.junit.jupiter.api.Test;
 @DisplayName("CronConcurrencyManager")
 class CronConcurrencyManagerTest {
 
+    @Test
+    void releaseBeforeSubscriptionStillWakesTheWaiterExactlyOnce() {
+        var manager = new CronConcurrencyManager(1);
+        assertTrue(manager.tryAcquireInFlight(JOB_ID));
+        manager.removeInFlight(JOB_ID);
+        AtomicBoolean notified = new AtomicBoolean();
+        manager.onRelease(JOB_ID, () -> assertFalse(notified.getAndSet(true)));
+        assertTrue(notified.get());
+        assertTrue(manager.tryAcquireInFlight(JOB_ID));
+        manager.removeInFlight(JOB_ID);
+    }
+
     private static final String JOB_ID = "overlap-job";
 
     /** Second tick — arrives while the first execution is still running. */

@@ -22,7 +22,8 @@ import jakarta.annotation.Nullable;
  * this record only carries the parsed fields.
  *
  * <p>The override-capable fields — {@code cron}, {@code timezone}, {@code mode},
- * {@code overlapPolicy}, {@code misfirePolicy}, {@code tracked}, and {@code target} — are deliberately
+ * {@code overlapPolicy}, {@code misfirePolicy}, {@code tracked}, {@code executionTimeoutMs}, and
+ * {@code target} — are deliberately
  * left {@code null} when absent (no eager defaulting). The registrar relies on {@code null} meaning
  * "not configured" so it can fall through to the annotation value (override path) or the config-only
  * default (config-only path). Eagerly defaulting these here would erase the distinction between
@@ -55,6 +56,9 @@ import jakarta.annotation.Nullable;
  *     job, or {@code null} for an annotation-override-only entry
  * @param parameters the open user payload passed to the handler; never {@code null}
  *     after construction (empty when no parameters configured)
+ * @param executionTimeoutMs the per-job reply deadline in milliseconds, or {@code null} to inherit
+ *     {@code job.coordinator.executionTimeoutMs}; {@code 0} disables the deadline, negative values are
+ *     rejected
  */
 public record CronJobConfig(
         String id,
@@ -66,19 +70,53 @@ public record CronJobConfig(
         String misfirePolicy,
         Boolean tracked,
         String target,
-        JsonObject parameters) {
+        JsonObject parameters,
+        Long executionTimeoutMs) {
 
     /**
-     * Compact validator: {@code id} must be non-blank (it is the injected keyed-object identity), and
-     * {@code parameters} is normalized to a non-{@code null} empty object.
+     * Compact validator: {@code id} must be non-blank (it is the injected keyed-object identity),
+     * {@code executionTimeoutMs} must not be negative, and {@code parameters} is normalized to a
+     * non-{@code null} empty object.
      *
-     * @throws ConfigurationException if {@code id} is {@code null} or blank
+     * @throws ConfigurationException if {@code id} is {@code null} or blank, or
+     *     {@code executionTimeoutMs} is negative
      */
     public CronJobConfig {
         if (id == null || id.isBlank()) {
             throw new ConfigurationException("cron.jobs.<id> must be non-blank");
         }
+        if (executionTimeoutMs != null && executionTimeoutMs < 0) {
+            throw new ConfigurationException("cron.jobs." + id + ".executionTimeoutMs must be >= 0");
+        }
         parameters = parameters != null ? parameters : new JsonObject();
+    }
+
+    /**
+     * Creates a job config without a per-job execution timeout.
+     *
+     * @param id the job identifier; never blank
+     * @param enabled whether the job is enabled
+     * @param cron the cron expression override, or {@code null}
+     * @param timezone the timezone override, or {@code null}
+     * @param mode the execution mode override, or {@code null}
+     * @param overlapPolicy the overlap policy override, or {@code null}
+     * @param misfirePolicy the misfire policy override, or {@code null}
+     * @param tracked the per-job tracked override, or {@code null}
+     * @param target the target reference, or {@code null}
+     * @param parameters the open user payload, or {@code null} for none
+     */
+    public CronJobConfig(
+            String id,
+            boolean enabled,
+            String cron,
+            String timezone,
+            String mode,
+            String overlapPolicy,
+            String misfirePolicy,
+            Boolean tracked,
+            String target,
+            JsonObject parameters) {
+        this(id, enabled, cron, timezone, mode, overlapPolicy, misfirePolicy, tracked, target, parameters, null);
     }
 
     /**
@@ -95,6 +133,7 @@ public record CronJobConfig(
      * @param tracked the per-job tracked override; passed through (nullable — inherits global)
      * @param target the target reference; passed through (nullable)
      * @param parameters the open user payload; defaults to an empty object when {@code null}
+     * @param executionTimeoutMs the per-job reply deadline; passed through (nullable — inherits)
      * @return the deserialized config with the scalar default applied
      */
     @JsonCreator
@@ -108,7 +147,8 @@ public record CronJobConfig(
             @JsonProperty("misfirePolicy") @Nullable String misfirePolicy,
             @JsonProperty("tracked") @Nullable Boolean tracked,
             @JsonProperty("target") @Nullable String target,
-            @JsonProperty("parameters") @Nullable JsonObject parameters) {
+            @JsonProperty("parameters") @Nullable JsonObject parameters,
+            @JsonProperty("executionTimeoutMs") @Nullable Long executionTimeoutMs) {
         return new CronJobConfig(
                 id,
                 enabled != null ? enabled : true,
@@ -119,7 +159,8 @@ public record CronJobConfig(
                 misfirePolicy,
                 tracked,
                 target,
-                parameters != null ? parameters : new JsonObject());
+                parameters != null ? parameters : new JsonObject(),
+                executionTimeoutMs);
     }
 
     // --- Log-safe rendering ---
@@ -140,7 +181,8 @@ public record CronJobConfig(
     public String toString() {
         return "CronJobConfig[id=" + id + ", enabled=" + enabled + ", cron=" + cron + ", timezone=" + timezone
                 + ", mode=" + mode + ", overlapPolicy=" + overlapPolicy + ", misfirePolicy=" + misfirePolicy
-                + ", tracked=" + tracked + ", target=" + target + ", parameters="
+                + ", tracked=" + tracked + ", target=" + target + ", executionTimeoutMs=" + executionTimeoutMs
+                + ", parameters="
                 + ConfigSecretRenderer.redactBag(parameters) + "]";
     }
 }

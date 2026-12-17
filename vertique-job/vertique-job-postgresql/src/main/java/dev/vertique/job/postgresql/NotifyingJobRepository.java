@@ -4,7 +4,6 @@
 package dev.vertique.job.postgresql;
 
 import dev.vertique.core.async.Combinators;
-import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -16,9 +15,11 @@ import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -30,8 +31,9 @@ import lombok.extern.slf4j.Slf4j;
  * Listeners are isolated: a {@link RuntimeException} thrown by one listener is caught, logged as a
  * warning, and does not prevent later listeners from running or cause the future to fail.
  *
- * <p>Three methods add this post-write notification: {@link #completeExecution} (terminal / abandoned
- * outcomes) and the two atomic retry operations {@link #failAndScheduleRetry} and
+ * <p>These methods add this post-write notification: {@link #completeExecution} and its claimed variant
+ * (terminal / abandoned outcomes), {@link #recoverCronOwners} (one event per abandoned execution, after its
+ * transaction has committed), and the atomic retry operations {@link #failAndScheduleRetry} and
  * {@link #abandonAndScheduleRetry} (each fires the {@code FAILED} / {@code ABANDONED} mark snapshot,
  * not the final {@code ENQUEUED} state). All other {@link JobRepository} methods are delegated verbatim
  * to the decorated {@code raw} repository without modification.
@@ -225,38 +227,46 @@ final class NotifyingJobRepository implements JobRepository {
 
     /** {@inheritDoc} */
     @Override
-    public Future<Optional<UUID>> tryInsert(JobExecution execution) {
-        return delegate.tryInsert(execution);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> saveSchedule(CronJobSchedule schedule) {
-        return delegate.saveSchedule(schedule);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt) {
-        return delegate.updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
-        return delegate.findSchedule(jobId);
-    }
-
-    /** {@inheritDoc} */
-    @Override
     public Future<Void> serverHeartbeat(String serverId) {
         return delegate.serverHeartbeat(serverId);
     }
 
     /** {@inheritDoc} */
     @Override
+    public Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout) {
+        return delegate.serverHeartbeat(serverId, heartbeatTimeout);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public Future<Optional<Set<UUID>>> serverHeartbeat(
+            String serverId, Duration heartbeatTimeout, Map<UUID, String> finished) {
+        return delegate.serverHeartbeat(serverId, heartbeatTimeout, finished);
+    }
+
+    /** {@inheritDoc} */
+    @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return delegate.findDeadServers(heartbeatTimeout);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The delegate's future succeeds only after its transaction has committed. Each execution it reports as
+     * changed is then delivered to the listeners; a fresh or missing heartbeat, and an empty list, fire nothing.
+     */
+    @Override
+    public Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified) {
+        return delegate.recoverCronOwners(serverId, heartbeatTimeout, qualified)
+                .onSuccess(recovered -> recovered.ifPresent(changed -> changed.forEach(this::notifyListeners)));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout) {
+        return delegate.removeServerIfIdle(serverId, heartbeatTimeout);
     }
 
     /** {@inheritDoc} */
@@ -296,6 +306,16 @@ final class NotifyingJobRepository implements JobRepository {
                 exec.completedAt(),
                 exec.metadata(),
                 exec.scopeKey());
+        dispatch(listeners, event);
+    }
+
+    /**
+     * Delivers one committed transition event to each listener in order, isolating listener failures.
+     *
+     * @param listeners the listeners to notify
+     * @param event     the event describing the persisted transition
+     */
+    static void dispatch(List<JobExecutionStateTransitionListener> listeners, JobExecutionStateTransitionEvent event) {
         // Deliberate observer-isolation broadening: forEachSwallowSync catches Exception (broader
         // than this site's original RuntimeException). For a conforming listener (no checked
         // exceptions) the behaviour is identical; a sneak-thrown checked exception now logs-and-
@@ -306,7 +326,6 @@ final class NotifyingJobRepository implements JobRepository {
                 (listener, e) -> log.warn(
                         "JobExecutionStateTransitionListener {} threw during onStateTransition: {}",
                         listener.getClass().getName(),
-                        e.toString(),
-                        e));
+                        e.getClass().getName()));
     }
 }

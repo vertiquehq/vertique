@@ -5,14 +5,19 @@ package dev.vertique.job.cron.dagger;
 
 import dagger.Module;
 import dagger.Provides;
+import dagger.multibindings.IntoSet;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.eventbus.EventBusClient;
+import dev.vertique.core.lifecycle.ApplicationShutdownStep;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobNodeId;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.cron.CronJobRegistrar;
+import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.cron.config.CronConfig;
 import dev.vertique.job.dagger.JobCoordinatorModule;
@@ -22,6 +27,7 @@ import dev.vertique.services.ServiceTargetResolver;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Singleton;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -30,8 +36,8 @@ import java.util.Set;
  * <p>Includes {@link CronBaseModule} which pulls in {@link dev.vertique.job.dagger.JobModule}
  * for the job interceptor multibinding.
  *
- * <p>Use this module instead of {@link CronModule} when a {@link JobRepository} binding is
- * available. Enables:
+ * <p>Use this module instead of {@link CronModule} when {@link JobRepository} and
+ * {@link CronRepository} bindings are available. Both are required. Enables:
  * <ul>
  *   <li>{@link dev.vertique.job.cron.ExecutionMode#SINGLE_INSTANCE} — INSERT ON CONFLICT
  *       leader election ensures only one node fires per schedule time</li>
@@ -44,7 +50,8 @@ import java.util.Set;
  * <p>Provides:
  * <ul>
  *   <li>{@link CronScheduler} — manages all job timers, fires interceptors, and coordinates
- *       with the repository for leader election and tracking</li>
+ *       with the {@link CronRepository} for leader election and the {@link JobRepository} for
+ *       tracking</li>
  *   <li>{@link CronJobRegistrar} — scans service registry for
  *       {@link dev.vertique.job.cron.CronJob} annotations and persists schedule definitions</li>
  * </ul>
@@ -52,7 +59,7 @@ import java.util.Set;
  * <p>Include this module in your application Dagger component instead of {@link CronModule}:
  * <pre>{@code
  * @Component(modules = {VertxModule.class, DispatchModule.class,
- *                       DbPostgresqlModule.class, CronPersistenceModule.class})
+ *                       DbPostgresqlModule.class, JobPostgresqlModule.class, CronPersistenceModule.class})
  * public interface AppComponent { ... }
  * }</pre>
  */
@@ -84,11 +91,15 @@ public abstract class CronPersistenceModule {
      *
      * @param vertx                 the Vert.x instance
      * @param interceptors          the set of job interceptors contributed via Dagger multibinding
-     * @param repository            the job repository for leader election and execution tracking
+     * @param repository            the job repository for execution tracking
+     * @param cronRepository        the cron repository for schedules, leader election and cron control
      * @param serviceTargetResolver resolver for stable service target ids to event bus addresses
      * @param config                the coordinator configuration supplying timeout and flush interval
+     * @param coordinator           the node's coordinator, whose heartbeats drive the ownership checks of
+     *                              {@code SINGLE_INSTANCE} runs
      * @param nodeId                this node's job-scheduling identity, stamped as {@code locked_by}
      *                              on tracked executions so the coordinator can recover them
+     * @param management            cron administration settings, if included
      * @return the singleton cron scheduler
      */
     @Provides
@@ -97,15 +108,19 @@ public abstract class CronPersistenceModule {
             Vertx vertx,
             Set<JobInterceptor> interceptors,
             JobRepository repository,
+            CronRepository cronRepository,
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             JobCoordinatorConfig config,
+            JobCoordinator coordinator,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
-            @JobNodeId String nodeId) {
-        return new CronScheduler(
+            @JobNodeId String nodeId,
+            Optional<CronManagement> management) {
+        CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
                 repository,
+                cronRepository,
                 serviceTargetResolver,
                 eventBusClient,
                 CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -113,6 +128,22 @@ public abstract class CronPersistenceModule {
                 config.progressFlushIntervalMs(),
                 envelopeBuilder,
                 nodeId);
+        management.ifPresent(scheduler::enableAdministration);
+        scheduler.enableOwnershipRecovery(coordinator);
+        return scheduler;
+    }
+
+    /**
+     * Contributes the step that stops the scheduler during planned application shutdown, while service
+     * verticles are still deployed and the database pool is still open.
+     *
+     * @param step the singleton step the cron lifecycle verticle registers with
+     * @return the shutdown step contribution
+     */
+    @Provides
+    @IntoSet
+    static ApplicationShutdownStep cronShutdownStep(CronShutdownStep step) {
+        return step;
     }
 
     /**
@@ -139,7 +170,7 @@ public abstract class CronPersistenceModule {
      * @param registry              the service contract registry to scan
      * @param serviceTargetResolver resolver for stable service target ids to event bus addresses
      * @param cronConfig            the typed cron configuration
-     * @param repository            the job repository for schedule persistence
+     * @param cronRepository        the cron repository for schedule persistence
      * @return the singleton cron job registrar
      */
     @Provides
@@ -149,7 +180,7 @@ public abstract class CronPersistenceModule {
             ServiceContractRegistry registry,
             ServiceTargetResolver serviceTargetResolver,
             CronConfig cronConfig,
-            JobRepository repository) {
-        return new CronJobRegistrar(scheduler, registry, serviceTargetResolver, cronConfig, repository);
+            CronRepository cronRepository) {
+        return new CronJobRegistrar(scheduler, registry, serviceTargetResolver, cronConfig, cronRepository);
     }
 }

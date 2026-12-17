@@ -4,6 +4,7 @@
 package dev.vertique.job.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -29,10 +30,13 @@ import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -230,6 +234,110 @@ class NotifyingJobRepositoryTest {
         }
     }
 
+    // --- node recovery and removal ---
+
+    @Nested
+    @DisplayName("node recovery and removal")
+    class NodeRecovery {
+
+        private final Duration timeout = Duration.ofSeconds(30);
+        private final java.util.function.Predicate<java.time.Duration> qualified = peer -> true;
+        private final List<JobExecutionStateTransitionEvent> received = new ArrayList<>();
+
+        private NotifyingJobRepository repo() {
+            return new NotifyingJobRepository(delegate, Set.of(received::add));
+        }
+
+        private JobExecution abandoned() {
+            return new JobExecution(
+                    UUID.randomUUID(),
+                    "cron-job",
+                    JobType.CRON,
+                    "h",
+                    "cron",
+                    JobState.ABANDONED,
+                    0,
+                    1,
+                    null,
+                    0,
+                    "dead-node",
+                    Instant.now(),
+                    Instant.now(),
+                    Instant.now(),
+                    Instant.now(),
+                    "crashed",
+                    "NodeCrashException",
+                    ProgressSnapshot.EMPTY,
+                    null,
+                    null,
+                    DurableMetadata.empty());
+        }
+
+        @Test
+        @DisplayName("fires one event per changed execution, only after the delegate has completed")
+        void notifiesAfterCommit() {
+            JobExecution first = abandoned();
+            JobExecution second = abandoned();
+            Promise<Optional<List<JobExecution>>> committed = Promise.promise();
+            when(delegate.recoverCronOwners("dead-node", timeout, qualified)).thenReturn(committed.future());
+
+            Future<Optional<List<JobExecution>>> result = repo().recoverCronOwners("dead-node", timeout, qualified);
+
+            assertTrue(received.isEmpty(), "nothing is fired before the recovery has committed");
+            committed.complete(Optional.of(List.of(first, second)));
+
+            assertTrue(result.succeeded(), "Future must succeed");
+            assertEquals(Optional.of(List.of(first, second)), result.result());
+            assertEquals(
+                    List.of(first.id(), second.id()),
+                    received.stream()
+                            .map(JobExecutionStateTransitionEvent::executionId)
+                            .toList());
+            assertTrue(received.stream().allMatch(event -> event.newState() == JobState.ABANDONED));
+        }
+
+        @Test
+        @DisplayName("an empty result and an empty list are passed through and fire nothing")
+        void nothingChanged() {
+            when(delegate.recoverCronOwners("fresh-node", timeout, qualified))
+                    .thenReturn(Future.succeededFuture(Optional.empty()));
+            when(delegate.recoverCronOwners("idle-node", timeout, qualified))
+                    .thenReturn(Future.succeededFuture(Optional.of(List.of())));
+
+            assertEquals(
+                    Optional.empty(),
+                    repo().recoverCronOwners("fresh-node", timeout, qualified).result());
+            assertEquals(
+                    Optional.of(List.of()),
+                    repo().recoverCronOwners("idle-node", timeout, qualified).result());
+            assertTrue(received.isEmpty());
+        }
+
+        @Test
+        @DisplayName("a failed recovery propagates and fires nothing")
+        void failurePropagates() {
+            RuntimeException failure = new RuntimeException("rolled back");
+            when(delegate.recoverCronOwners("dead-node", timeout, qualified)).thenReturn(Future.failedFuture(failure));
+
+            Future<Optional<List<JobExecution>>> result = repo().recoverCronOwners("dead-node", timeout, qualified);
+
+            assertTrue(result.failed());
+            assertSame(failure, result.cause());
+            assertTrue(received.isEmpty());
+        }
+
+        @Test
+        @DisplayName("idle removal delegates with its timeout")
+        void removeServerIfIdleDelegates() {
+            when(delegate.removeServerIfIdle("dead-node", timeout)).thenReturn(Future.succeededFuture());
+
+            assertTrue(repo().removeServerIfIdle("dead-node", timeout).succeeded());
+
+            verify(delegate).removeServerIfIdle("dead-node", timeout);
+            verify(delegate, never()).removeServer(any());
+        }
+    }
+
     // --- delegation of other methods ---
 
     @Nested
@@ -248,6 +356,21 @@ class NotifyingJobRepositoryTest {
 
             assertTrue(result.succeeded(), "Future must succeed");
             verify(delegate).findById(eq(id));
+        }
+
+        @Test
+        @DisplayName("serverHeartbeat with finished executions delegates and returns the delegate's answer")
+        void serverHeartbeatWithFinishedDelegates() {
+            Duration timeout = Duration.ofSeconds(30);
+            Map<UUID, String> finished = Map.of(UUID.randomUUID(), "job");
+            Future<Optional<Set<UUID>>> answer = Future.succeededFuture(Optional.of(Set.of(UUID.randomUUID())));
+            when(delegate.serverHeartbeat("node", timeout, finished)).thenReturn(answer);
+
+            Future<Optional<Set<UUID>>> result =
+                    new NotifyingJobRepository(delegate, Set.of()).serverHeartbeat("node", timeout, finished);
+
+            assertSame(answer, result);
+            verify(delegate).serverHeartbeat("node", timeout, finished);
         }
 
         @Test
@@ -710,20 +833,10 @@ class NotifyingJobRepositoryTest {
                     "SLF4J message template must match verbatim");
 
             Object[] args = event.getArgumentArray();
-            // SLF4J receives three args: className, e.toString(), throwable.
-            // Logback strips the trailing Throwable from getArgumentArray() — it is available
-            // separately via getThrowableProxy(). So the array holds exactly two elements.
-            assertEquals(ThrowingListener.class.getName(), args[0], "first arg must be listener class name");
-            assertEquals(boom.toString(), args[1], "second arg must be e.toString()");
-            // The trailing throwable is accessible via the throwable proxy, not via the arg array.
-            assertEquals(
-                    boom.getClass().getName(),
-                    event.getThrowableProxy().getClassName(),
-                    "throwable proxy class must match the thrown exception class");
-            assertEquals(
-                    boom.getMessage(),
-                    event.getThrowableProxy().getMessage(),
-                    "throwable proxy message must match the thrown exception message");
+            assertEquals(ThrowingListener.class.getName(), args[0]);
+            assertEquals(boom.getClass().getName(), args[1]);
+            assertNull(event.getThrowableProxy(), "listener exceptions may include event metadata");
+            assertFalse(event.getFormattedMessage().contains(boom.getMessage()));
         }
 
         @Test

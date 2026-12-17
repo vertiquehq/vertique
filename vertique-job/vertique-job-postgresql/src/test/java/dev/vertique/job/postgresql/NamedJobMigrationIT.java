@@ -45,6 +45,8 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -54,6 +56,7 @@ import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -107,9 +110,12 @@ class NamedJobMigrationIT {
     private static final String APP_HISTORY = "flyway_schema_history_app";
 
     private static final List<String> JOB_TABLES =
-            List.of("job_executions", "job_logs", "job_schedules", "job_server_heartbeats");
+            List.of("job_cron_owners", "job_executions", "job_logs", "job_schedules", "job_server_heartbeats");
 
     private static final int MALFORMED_PLACEMENT_VALUE = 424242;
+
+    /** The node that owns this class's cron admissions. */
+    private static final String CRON_NODE = "cron-node";
 
     static final PostgresContainer db = new PostgresContainer().withDatabaseName("named_job");
 
@@ -143,7 +149,7 @@ class NamedJobMigrationIT {
 
             // When: the runtime-only component serves every repository operation
             // Then: each one succeeds against the mapped schema, which the decoy shape would not allow
-            exerciseEveryRawRepositoryOperation(runtime);
+            exerciseEveryRawRepositoryOperation(vertx, runtime);
             assertScopedRepositoryIdentity(runtime);
             assertDecoratorUsesMappedRawRepositoryAndNotifies(runtime);
             assertApplicationBoundPlacementIsUsed(runtime);
@@ -214,6 +220,8 @@ class NamedJobMigrationIT {
         Optional<DbSchemas> optionalDbSchemas();
 
         PgJobRepository pgJobRepository();
+
+        CronRepository cronRepository();
 
         @RawJobRepository
         JobRepository rawJobRepository();
@@ -537,7 +545,7 @@ class NamedJobMigrationIT {
 
     // --- Repository assertions ---
 
-    private static void exerciseEveryRawRepositoryOperation(RuntimeComponent runtime) throws Exception {
+    private static void exerciseEveryRawRepositoryOperation(Vertx vertx, RuntimeComponent runtime) throws Exception {
         PgJobRepository repository = runtime.pgJobRepository();
         String queue = "mapped-" + UUID.randomUUID();
         JobExecution first = delayed(queue);
@@ -639,24 +647,26 @@ class NamedJobMigrationIT {
                 JobState.ENQUEUED,
                 await(repository.findById(first.id())).orElseThrow().state());
 
-        // tryInsert elects exactly one winner per fire time
+        // electTick elects exactly one winner per fire time
+        CronRepository cronRepository = runtime.cronRepository();
         String cronJobId = "cron-" + UUID.randomUUID();
         Instant fireTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        await(repository.serverHeartbeat(CRON_NODE, Duration.ofHours(1)));
         JobExecution cronWinner = cron(cronJobId, fireTime);
-        assertEquals(Optional.of(cronWinner.id()), await(repository.tryInsert(cronWinner)));
-        assertTrue(await(repository.tryInsert(cron(cronJobId, fireTime))).isEmpty());
+        assertEquals(TickOutcome.ELECTED, await(elect(vertx, cronRepository, cronWinner)));
+        assertEquals(TickOutcome.LOST, await(elect(vertx, cronRepository, cron(cronJobId, fireTime))));
 
         // saveSchedule, findSchedule, updateScheduleFireTimes
-        await(repository.saveSchedule(schedule(cronJobId)));
+        await(cronRepository.saveSchedule(schedule(cronJobId)));
         CronJobSchedule savedSchedule =
-                await(repository.findSchedule(cronJobId)).orElseThrow();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow();
         assertEquals("0 0 8 * * *", savedSchedule.cronExpression());
         assertNull(savedSchedule.lastFiredAt());
         Instant lastFired = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant nextFire = lastFired.plusSeconds(3600);
-        await(repository.updateScheduleFireTimes(cronJobId, lastFired, nextFire));
+        await(cronRepository.updateScheduleFireTimes(cronJobId, lastFired, nextFire));
         CronJobSchedule firedSchedule =
-                await(repository.findSchedule(cronJobId)).orElseThrow();
+                await(cronRepository.findSchedule(cronJobId)).orElseThrow();
         assertEquals(lastFired, firedSchedule.lastFiredAt());
         assertEquals(nextFire, firedSchedule.nextFireAt());
 
@@ -670,7 +680,10 @@ class NamedJobMigrationIT {
         List<String> dead = await(repository.findDeadServers(Duration.ofMinutes(1)));
         assertTrue(dead.contains(deadServer));
         assertFalse(dead.contains(liveServer));
-        await(repository.removeServer(deadServer));
+        Promise<Void> removed = Promise.promise();
+        vertx.getOrCreateContext()
+                .runOnContext(ignored -> repository.removeServer(deadServer).onComplete(removed));
+        await(removed.future());
         assertEquals(
                 List.of("0"),
                 column(
@@ -883,7 +896,7 @@ class NamedJobMigrationIT {
                 3,
                 null,
                 0,
-                "node-" + UUID.randomUUID(),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -907,6 +920,8 @@ class NamedJobMigrationIT {
                 true,
                 "SKIP",
                 true,
+                null,
+                null,
                 null,
                 null);
     }
@@ -939,6 +954,13 @@ class NamedJobMigrationIT {
             }
         }
         return values;
+    }
+
+    private static Future<TickOutcome> elect(Vertx vertx, CronRepository repository, JobExecution execution) {
+        Promise<TickOutcome> result = Promise.promise();
+        vertx.getOrCreateContext()
+                .runOnContext(ignored -> repository.electTick(execution).onComplete(result));
+        return result.future();
     }
 
     private static <T> T await(Future<T> future) throws Exception {

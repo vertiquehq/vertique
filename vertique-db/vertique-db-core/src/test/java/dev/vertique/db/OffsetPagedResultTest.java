@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.core.pagination.OffsetResult;
 import dev.vertique.db.query.OffsetPagedResult;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +25,49 @@ import org.junit.jupiter.api.Test;
  * copying behaviour.
  */
 class OffsetPagedResultTest {
+
+    // --- JSON representation ---
+
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test
+    @DisplayName("serializes the components and empty=false for a non-empty page")
+    void json_nonEmpty() throws Exception {
+        var result = new OffsetPagedResult<>(List.of("a", "b"), 25L, 1, 2);
+        assertEquals("""
+                {"items":["a","b"],"totalItems":25,"page":1,"pageSize":2,"empty":false}""", mapper.writeValueAsString(result));
+    }
+
+    @Test
+    @DisplayName("serializes the components and empty=true for an empty page")
+    void json_empty() throws Exception {
+        assertEquals("""
+                {"items":[],"totalItems":0,"page":0,"pageSize":10,"empty":true}""", mapper.writeValueAsString(OffsetPagedResult.empty(0, 10)));
+    }
+
+    // --- Backend-neutral view ---
+
+    @Test
+    @DisplayName("is usable as a backend-neutral OffsetResult with the same values")
+    void implementsOffsetResult() {
+        OffsetResult<String> result = new OffsetPagedResult<>(List.of("a", "b"), 25L, 2, 10);
+        OffsetResult<String> expected = OffsetResult.of(List.of("a", "b"), 25L, 2, 10);
+
+        assertEquals(expected.items(), result.items());
+        assertEquals(expected.totalItems(), result.totalItems());
+        assertEquals(expected.totalPages(), result.totalPages());
+        assertEquals(expected.first(), result.first());
+        assertEquals(expected.last(), result.last());
+        assertEquals(expected.size(), result.size());
+        assertEquals(expected.isEmpty(), result.isEmpty());
+    }
+
+    @Test
+    @DisplayName("saturates totalPages at Integer.MAX_VALUE")
+    void totalPages_saturates() {
+        var result = new OffsetPagedResult<>(List.of("a"), Long.MAX_VALUE, 0, 1);
+        assertEquals(Integer.MAX_VALUE, result.totalPages());
+    }
 
     // --- totalPages ---
 

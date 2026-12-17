@@ -4,7 +4,7 @@
 package dev.vertique.job.cron;
 
 import dev.vertique.job.CronJobSchedule;
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.cron.config.CronConfig;
 import dev.vertique.job.cron.config.CronJobConfig;
 import dev.vertique.services.ServiceContractRegistry;
@@ -35,7 +35,7 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>The cron expression is valid.</li>
  *   <li>The timezone ID is valid.</li>
  *   <li>No duplicate job IDs are present.</li>
- *   <li>{@link ExecutionMode#SINGLE_INSTANCE} is only used when a {@link JobRepository} is
+ *   <li>{@link ExecutionMode#SINGLE_INSTANCE} is only used when a {@link CronRepository} is
  *       available and the overlap policy is {@link OverlapPolicy#SKIP}.</li>
  * </ul>
  *
@@ -93,6 +93,9 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>{@code tracked} — override whether executions are persisted (default: global
  *       {@code cron.tracked} setting)
  *   <li>{@code parameters} — key-value metadata passed to the handler (config-only jobs)
+ *   <li>{@code executionTimeoutMs} — per-job reply deadline in milliseconds; absent inherits
+ *       {@code job.coordinator.executionTimeoutMs}, {@code 0} disables it; requires a
+ *       {@link CronRepository}
  * </ul>
  */
 @Slf4j
@@ -107,7 +110,7 @@ public class CronJobRegistrar {
      * Optional repository for persisting schedule definitions and enabling SINGLE_INSTANCE mode.
      * May be {@code null} for in-memory-only operation.
      */
-    private final JobRepository repository;
+    private final CronRepository repository;
 
     /**
      * Creates a new registrar.
@@ -121,7 +124,7 @@ public class CronJobRegistrar {
      *                       config-only targets are not checked for resolvability at registration
      * @param cronConfig     the typed cron configuration (parsed from the {@code cron} subtree at the
      *                       module boundary)
-     * @param repository     optional job repository for schedule persistence and SINGLE_INSTANCE
+     * @param repository     optional cron repository for schedule persistence and SINGLE_INSTANCE
      *                       mode; may be {@code null} for in-memory-only operation
      */
     public CronJobRegistrar(
@@ -129,7 +132,7 @@ public class CronJobRegistrar {
             ServiceContractRegistry registry,
             @SuppressWarnings("unused") ServiceTargetResolver targetResolver,
             CronConfig cronConfig,
-            JobRepository repository) {
+            CronRepository repository) {
         this.scheduler = scheduler;
         this.registry = registry;
         this.cronConfig = cronConfig;
@@ -141,7 +144,7 @@ public class CronJobRegistrar {
      * Scans all service implementations for {@link CronJob} annotations and registers
      * discovered jobs with the {@link CronScheduler}. After all annotation-discovered jobs are
      * processed, also registers any config-only jobs (entries in {@code cron.jobs.*} that carry a
-     * {@code target} and have no matching annotation). If a {@link JobRepository} is available,
+     * {@code target} and have no matching annotation). If a {@link CronRepository} is available,
      * persists all schedule definitions for dashboard visibility.
      *
      * <p>Transactional: validation happens first, registration second. If any violation is
@@ -271,11 +274,18 @@ public class CronJobRegistrar {
                     overlapPolicy = annotation.overlapPolicy();
                 }
 
+                Long executionTimeoutMs = jobConfig != null ? jobConfig.executionTimeoutMs() : null;
+                if (executionTimeoutMs != null && repository == null) {
+                    violations.add("cron.jobs." + jobId + ".executionTimeoutMs requires a CronRepository binding"
+                            + " (include CronPersistenceModule instead of CronModule)");
+                    continue;
+                }
+
                 // Validate SINGLE_INSTANCE constraints
                 if (mode == ExecutionMode.SINGLE_INSTANCE) {
                     if (repository == null) {
                         violations.add("@CronJob '" + jobId
-                                + "': SINGLE_INSTANCE requires a JobRepository binding"
+                                + "': SINGLE_INSTANCE requires a CronRepository binding"
                                 + " (include CronPersistenceModule instead of CronModule)");
                         continue;
                     }
@@ -334,7 +344,8 @@ public class CronJobRegistrar {
                         overlapPolicy,
                         tracked,
                         Map.of(),
-                        misfirePolicy);
+                        misfirePolicy,
+                        executionTimeoutMs);
 
                 registeredIds.add(jobId);
                 pending.add(annotatedRegistration(
@@ -434,11 +445,17 @@ public class CronJobRegistrar {
                 }
             }
 
+            if (jobConfig.executionTimeoutMs() != null && repository == null) {
+                violations.add("cron.jobs." + configJobId + ".executionTimeoutMs requires a CronRepository binding"
+                        + " (include CronPersistenceModule instead of CronModule)");
+                continue;
+            }
+
             // Validate SINGLE_INSTANCE constraints
             if (mode == ExecutionMode.SINGLE_INSTANCE) {
                 if (repository == null) {
                     violations.add("Config-only cron job '" + configJobId
-                            + "': SINGLE_INSTANCE requires a JobRepository binding");
+                            + "': SINGLE_INSTANCE requires a CronRepository binding");
                     continue;
                 }
                 if (overlapPolicy != OverlapPolicy.SKIP) {
@@ -475,7 +492,8 @@ public class CronJobRegistrar {
                     overlapPolicy,
                     tracked,
                     parameters,
-                    misfirePolicy);
+                    misfirePolicy,
+                    jobConfig.executionTimeoutMs());
 
             registeredIds.add(configJobId);
             pending.add(configRegistration(
@@ -573,10 +591,11 @@ public class CronJobRegistrar {
     /**
      * Persists a cron job schedule definition to the repository for dashboard visibility.
      * This is a fire-and-forget operation — failures are logged as warnings but do not
-     * prevent the job from running.
+     * prevent the job from running. Jobs selected for administration do not depend on it: the
+     * scheduler provisions their rows itself on start, and fails to start if it cannot.
      *
      * <p>Wrapped in a top-level {@code try/catch (Exception)} so a synchronous throw from a custom
-     * {@link JobRepository} (e.g. NPE, {@code IllegalStateException} from a closed pool) cannot
+     * {@link CronRepository} (e.g. NPE, {@code IllegalStateException} from a closed pool) cannot
      * escape into {@link #scan()} and fail the lifecycle verticle's start promise — that would
      * leave the scheduler with all jobs registered but {@code start()} never called, opening the
      * partial-state window the lifecycle rollback is meant to close. {@code Error}s are not
@@ -611,7 +630,9 @@ public class CronJobRegistrar {
                 def.overlapPolicy().name(),
                 def.tracked(),
                 null,
-                nextFire);
+                nextFire,
+                null,
+                null);
         repository
                 .saveSchedule(schedule)
                 .onFailure(err -> log.warn("Failed to persist schedule for '{}': {}", def.id(), err.getMessage()));

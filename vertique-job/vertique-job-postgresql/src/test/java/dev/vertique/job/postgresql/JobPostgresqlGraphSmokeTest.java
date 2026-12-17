@@ -4,6 +4,7 @@
 package dev.vertique.job.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -11,6 +12,7 @@ import dagger.Component;
 import dagger.Module;
 import dagger.Provides;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecutionStateTransitionListener;
 import dev.vertique.job.JobRepository;
 import io.vertx.sqlclient.Pool;
@@ -27,7 +29,7 @@ import org.junit.jupiter.api.Test;
  * {@link TestStubsModule} that provides the infrastructure dependencies ({@link Pool} and
  * {@link PgDbExceptionMapper}) as Mockito mocks — no real database connection is made.
  *
- * <p>Two invariants are asserted:
+ * <p>Three invariants are asserted:
  * <ol>
  *   <li>The unqualified {@link JobRepository} binding resolves to a {@link NotifyingJobRepository}
  *       — proving the decorator is wired correctly as the public binding.</li>
@@ -35,6 +37,8 @@ import org.junit.jupiter.api.Test;
  *       when no listener has been contributed — proving that {@link JobPostgresqlModule}'s
  *       {@code includes = JobModule.class} satisfies the {@code @Multibinds} declaration without
  *       requiring external contributions.</li>
+ *   <li>{@link CronRepository} resolves to one {@link PgCronRepository} from the same module, with no
+ *       additional module to include.</li>
  * </ol>
  */
 class JobPostgresqlGraphSmokeTest {
@@ -62,6 +66,14 @@ class JobPostgresqlGraphSmokeTest {
         assertTrue(listeners.isEmpty(), "listener set must be empty when no @IntoSet contribution is present");
     }
 
+    @Test
+    @DisplayName("CronRepository resolves to one PgCronRepository without a further module")
+    void cronRepositoryIsPairedSingleton() {
+        CronRepository cron = component.cronRepository();
+        assertInstanceOf(PgCronRepository.class, cron);
+        assertSame(cron, component.cronRepository());
+    }
+
     // --- Test Dagger component ---
 
     /**
@@ -80,6 +92,13 @@ class JobPostgresqlGraphSmokeTest {
          * @return the repository; non-null when the graph resolves
          */
         JobRepository jobRepository();
+
+        /**
+         * Returns the cron repository paired with the PostgreSQL job repository.
+         *
+         * @return the cron repository
+         */
+        CronRepository cronRepository();
 
         /**
          * Returns the multibinding set of {@link JobExecutionStateTransitionListener}s.

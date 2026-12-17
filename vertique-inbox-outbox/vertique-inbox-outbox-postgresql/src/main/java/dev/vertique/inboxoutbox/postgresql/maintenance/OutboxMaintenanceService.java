@@ -7,6 +7,7 @@ import dev.vertique.inboxoutbox.InboxOutboxCleanupConfig;
 import dev.vertique.inboxoutbox.InboxRepository;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
 import dev.vertique.inboxoutbox.OutboxRepository;
+import dev.vertique.job.JobContext;
 import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import jakarta.inject.Inject;
@@ -14,6 +15,10 @@ import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,11 +51,23 @@ import org.slf4j.LoggerFactory;
  *
  * <p>This makes the cron tracking record accurately reflect partial failures — silently logging
  * and returning success would mark failed maintenance as successful in {@code cron_execution}.
+ *
+ * <h2>Job context</h2>
+ *
+ * <p>The cron entry point passes the {@link JobContext} of its execution to the package-private
+ * overloads; the public methods run without one. With a context, each operation first checks
+ * {@link JobContext#isCancelled()} and fails with a {@link CancellationException} without touching
+ * the database when cancellation was already requested. Operations already started always run to
+ * completion and are awaited, because they are bounded single statements. Progress counts operations
+ * as they settle, and the job log receives one non-sensitive summary line per call: counts, labels
+ * and exception class names only.
  */
 @Singleton
 public final class OutboxMaintenanceService {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxMaintenanceService.class);
+
+    private static final String[] LABELS = {"published", "deadLetter", "discarded", "inbox"};
 
     private final OutboxRepository outboxRepository;
     private final InboxRepository inboxRepository;
@@ -86,7 +103,36 @@ public final class OutboxMaintenanceService {
      *         on error
      */
     public Future<Void> recoverStaleLeases() {
-        return outboxRepository.reclaimStale(Duration.ofMillis(relayConfig.leaseTimeoutMs()));
+        return recoverStaleLeases(null);
+    }
+
+    /**
+     * Runs {@link #recoverStaleLeases()} for one job execution.
+     *
+     * @param context the execution's context, or {@code null} when there is none
+     * @return the outcome of the reclaim, or a failure with a {@link CancellationException} when the
+     *         execution was already cancelled and nothing ran
+     */
+    Future<Void> recoverStaleLeases(JobContext context) {
+        if (isCancelled(context)) {
+            return cancelled(context, "Outbox stale lease recovery");
+        }
+        report(context, c -> c.progress().setTotal(1));
+        return outboxRepository
+                .reclaimStale(Duration.ofMillis(relayConfig.leaseTimeoutMs()))
+                .andThen(ar -> report(context, c -> {
+                    if (ar.succeeded()) {
+                        c.progress().incrementSucceeded();
+                        c.progress().setStatus("Stale lease recovery finished");
+                        c.logger().info("Outbox stale lease recovery finished");
+                    } else {
+                        c.progress().incrementFailed();
+                        c.progress().setStatus("Stale lease recovery failed");
+                        c.logger()
+                                .warn("Outbox stale lease recovery failed: "
+                                        + ar.cause().getClass().getSimpleName());
+                    }
+                }));
     }
 
     /**
@@ -98,38 +144,75 @@ public final class OutboxMaintenanceService {
      *         exception
      */
     public Future<Void> cleanup() {
-        Future<Integer> published = outboxRepository.cleanupPublished(
-                cleanupConfig.publishedRetentionDays(), cleanupConfig.cleanupBatchSize());
-        Future<Integer> deadLetter = outboxRepository.cleanupDeadLetter(
-                cleanupConfig.deadLetterRetentionDays(), cleanupConfig.cleanupBatchSize());
-        Future<Integer> discarded = outboxRepository.cleanupDiscarded(
-                cleanupConfig.discardedRetentionDays(), cleanupConfig.cleanupBatchSize());
-        Future<Integer> inbox =
-                inboxRepository.cleanup(cleanupConfig.inboxRetentionDays(), cleanupConfig.cleanupBatchSize());
+        return cleanup(null);
+    }
+
+    /**
+     * Runs {@link #cleanup()} for one job execution.
+     *
+     * @param context the execution's context, or {@code null} when there is none
+     * @return the composite outcome of the four cleanups, or a failure with a
+     *         {@link CancellationException} when the execution was already cancelled and none of them
+     *         ran
+     */
+    Future<Void> cleanup(JobContext context) {
+        if (isCancelled(context)) {
+            return cancelled(context, "Outbox cleanup");
+        }
+        report(context, c -> c.progress().setTotal(LABELS.length));
+        AtomicInteger settled = new AtomicInteger();
+        Future<Integer> published = tracked(
+                () -> outboxRepository.cleanupPublished(
+                        cleanupConfig.publishedRetentionDays(), cleanupConfig.cleanupBatchSize()),
+                context,
+                settled);
+        Future<Integer> deadLetter = tracked(
+                () -> outboxRepository.cleanupDeadLetter(
+                        cleanupConfig.deadLetterRetentionDays(), cleanupConfig.cleanupBatchSize()),
+                context,
+                settled);
+        Future<Integer> discarded = tracked(
+                () -> outboxRepository.cleanupDiscarded(
+                        cleanupConfig.discardedRetentionDays(), cleanupConfig.cleanupBatchSize()),
+                context,
+                settled);
+        Future<Integer> inbox = tracked(
+                () -> inboxRepository.cleanup(cleanupConfig.inboxRetentionDays(), cleanupConfig.cleanupBatchSize()),
+                context,
+                settled);
 
         CompositeFuture joined = Future.join(published, deadLetter, discarded, inbox);
         return joined.transform(ar -> {
-            String[] labels = {"published", "deadLetter", "discarded", "inbox"};
             List<Throwable> failures = new ArrayList<>();
             List<String> failedLabels = new ArrayList<>();
+            long removed = 0;
             for (int idx = 0; idx < joined.size(); idx++) {
                 Throwable cause = joined.cause(idx);
                 if (cause != null) {
-                    log.warn("Outbox cleanup '{}' failed: {}", labels[idx], cause.getMessage());
+                    log.warn("Outbox cleanup '{}' failed: {}", LABELS[idx], cause.getMessage());
                     failures.add(cause);
-                    failedLabels.add(labels[idx]);
+                    failedLabels.add(LABELS[idx]);
                 } else {
                     Integer rows = joined.resultAt(idx);
                     if (rows != null && rows > 0) {
-                        log.info("Outbox cleanup '{}' removed {} rows", labels[idx], rows);
+                        removed += rows;
+                        log.info("Outbox cleanup '{}' removed {} rows", LABELS[idx], rows);
                     } else {
-                        log.debug("Outbox cleanup '{}' removed 0 rows", labels[idx]);
+                        log.debug("Outbox cleanup '{}' removed 0 rows", LABELS[idx]);
                     }
                 }
             }
+            long total = removed;
             if (failures.isEmpty()) {
+                report(context, c -> c.logger().info("Outbox cleanup finished, removed " + total + " rows"));
                 return Future.succeededFuture();
             }
+            report(context, c -> c.logger()
+                    .warn("Outbox cleanup failed for [" + String.join(", ", failedLabels) + "] ("
+                            + failures.size() + " of " + LABELS.length + "), removed " + total + " rows: "
+                            + failures.stream()
+                                    .map(t -> t.getClass().getSimpleName())
+                                    .toList()));
             // Wire the first failure as the primary cause so log formatters and the cron tracking
             // record's error_type column surface a concrete repository error rather than only the
             // composite wrapper. Remaining failures attach as suppressed.
@@ -143,5 +226,57 @@ public final class OutboxMaintenanceService {
             }
             return Future.failedFuture(composite);
         });
+    }
+
+    /** Counts one cleanup operation into the execution's progress when it settles; the outcome is unchanged. */
+    private static Future<Integer> tracked(Supplier<Future<Integer>> start, JobContext context, AtomicInteger settled) {
+        // A synchronous throw must not bypass the join or prevent another cleanup from starting.
+        Future<Integer> operation;
+        try {
+            operation = start.get();
+        } catch (RuntimeException failure) {
+            operation = Future.failedFuture(failure);
+        }
+        return operation.andThen(ar -> report(context, c -> {
+            if (ar.succeeded()) {
+                c.progress().incrementSucceeded();
+            } else {
+                c.progress().incrementFailed();
+            }
+            c.progress().setStatus("Cleanup: " + settled.incrementAndGet() + " of " + LABELS.length + " settled");
+        }));
+    }
+
+    private static boolean isCancelled(JobContext context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            return context.isCancelled();
+        } catch (RuntimeException e) {
+            log.debug(
+                    "Reading the job cancellation flag failed: {}", e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private static <T> Future<T> cancelled(JobContext context, String operation) {
+        report(context, c -> {
+            c.progress().setStatus(operation + " cancelled before it started");
+            c.logger().warn(operation + " cancelled before it started");
+        });
+        return Future.failedFuture(new CancellationException(operation + " cancelled before it started"));
+    }
+
+    /** Reports to the job context, if any; reporting never changes the maintenance outcome. */
+    private static void report(JobContext context, Consumer<JobContext> action) {
+        if (context == null) {
+            return;
+        }
+        try {
+            action.accept(context);
+        } catch (RuntimeException e) {
+            log.debug("Reporting to the job context failed: {}", e.getClass().getSimpleName());
+        }
     }
 }

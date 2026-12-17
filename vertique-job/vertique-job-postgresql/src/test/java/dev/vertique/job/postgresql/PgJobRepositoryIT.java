@@ -17,6 +17,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
@@ -24,7 +25,9 @@ import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -43,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -59,8 +63,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * Integration tests for {@link PgJobRepository} against a real PostgreSQL instance.
  *
  * <p>Verifies: save, claim (no duplicates, priority order, SKIP LOCKED), state transitions,
- * completion, retry scheduling, heartbeat, stale detection, log persistence, transactional save,
- * tryInsert (SINGLE_INSTANCE leader election), saveSchedule (upsert), and updateScheduleFireTimes.
+ * completion, retry scheduling, heartbeat, stale detection, log persistence and transactional save, and the
+ * paired {@link PgCronRepository}: electTick (SINGLE_INSTANCE leader election), saveSchedule (upsert) and
+ * updateScheduleFireTimes.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
 @Timeout(value = 20, unit = TimeUnit.SECONDS)
@@ -71,6 +76,11 @@ public class PgJobRepositoryIT {
 
     static Pool pool;
     static PgJobRepository repository;
+    static PgCronRepository cronRepository;
+    static Context context;
+
+    /** The node that owns this class's cron admissions; its heartbeat row is registered before the tests. */
+    private static final String CRON_NODE = "node-test";
 
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
@@ -86,7 +96,12 @@ public class PgJobRepositoryIT {
                 .using(vertx)
                 .build();
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
-        ctx.completeNow();
+        cronRepository = new PgCronRepository(repository);
+        context = vertx.getOrCreateContext();
+        repository
+                .serverHeartbeat(CRON_NODE, Duration.ofHours(1))
+                .onSuccess(v -> ctx.completeNow())
+                .onFailure(ctx::failNow);
     }
 
     @AfterAll
@@ -164,7 +179,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -191,6 +206,8 @@ public class PgJobRepositoryIT {
                 true,
                 "SKIP",
                 true,
+                null,
+                null,
                 null,
                 null);
     }
@@ -235,7 +252,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -804,12 +821,24 @@ public class PgJobRepositoryIT {
         Instant later = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant earlier = later.minusSeconds(120);
         Instant next = later.plusSeconds(60);
-        repository
+        cronRepository
                 .saveSchedule(new CronJobSchedule(
-                        jobId, "0 * * * * *", "h", null, "SINGLE_INSTANCE", "UTC", true, "SKIP", true, null, null))
-                .compose(v -> repository.updateScheduleFireTimes(jobId, later, next))
-                .compose(v -> repository.updateScheduleFireTimes(jobId, earlier, next))
-                .compose(v -> repository.findSchedule(jobId))
+                        jobId,
+                        "0 * * * * *",
+                        "h",
+                        null,
+                        "SINGLE_INSTANCE",
+                        "UTC",
+                        true,
+                        "SKIP",
+                        true,
+                        null,
+                        null,
+                        null,
+                        null))
+                .compose(v -> cronRepository.updateScheduleFireTimes(jobId, later, next))
+                .compose(v -> cronRepository.updateScheduleFireTimes(jobId, earlier, next))
+                .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(schedule -> ctx.verify(() -> {
                     assertEquals(later, schedule.orElseThrow().lastFiredAt());
                     ctx.completeNow();
@@ -818,38 +847,39 @@ public class PgJobRepositoryIT {
     }
 
     @Test
-    @DisplayName("tryInsert succeeds on first insert and returns the execution ID")
-    void tryInsertSucceedsOnFirstInsert(VertxTestContext ctx) {
+    @DisplayName("electTick succeeds on first insert and returns the execution ID")
+    void electTickSucceedsOnFirstInsert(VertxTestContext ctx) {
         String jobId = "cron-si-" + UUID.randomUUID();
         Instant scheduledAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         JobExecution execution = newCronExecution(jobId, scheduledAt);
 
-        repository
-                .tryInsert(execution)
-                .onSuccess(optId -> ctx.verify(() -> {
-                    assertTrue(optId.isPresent(), "tryInsert should return the ID on first insert");
-                    assertEquals(execution.id(), optId.get(), "Returned ID must match execution ID");
+        elect(execution)
+                .compose(outcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, outcome));
+                    return repository.findById(execution.id());
+                })
+                .onSuccess(stored -> ctx.verify(() -> {
+                    assertTrue(stored.isPresent(), "the election must store the execution under the supplied ID");
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
     }
 
     @Test
-    @DisplayName("tryInsert returns empty on conflict (same job_id + scheduled_at)")
-    void tryInsertReturnsEmptyOnConflict(VertxTestContext ctx) {
+    @DisplayName("electTick returns empty on conflict (same job_id + scheduled_at)")
+    void electTickReturnsEmptyOnConflict(VertxTestContext ctx) {
         String jobId = "cron-si-conflict-" + UUID.randomUUID();
         Instant scheduledAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         JobExecution first = newCronExecution(jobId, scheduledAt);
         JobExecution second = newCronExecution(jobId, scheduledAt);
 
-        repository
-                .tryInsert(first)
-                .compose(optFirst -> {
-                    assertTrue(optFirst.isPresent(), "First insert should succeed");
-                    return repository.tryInsert(second);
+        elect(first)
+                .compose(firstOutcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, firstOutcome));
+                    return elect(second);
                 })
-                .onSuccess(optSecond -> ctx.verify(() -> {
-                    assertFalse(optSecond.isPresent(), "Second insert with same (job_id, scheduled_at) must be empty");
+                .onSuccess(secondOutcome -> ctx.verify(() -> {
+                    assertEquals(TickOutcome.LOST, secondOutcome);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -877,10 +907,9 @@ public class PgJobRepositoryIT {
         repository
                 .save(nullHandlerCronExecution(jobId, scheduledAt))
                 .onSuccess(id -> ctx.failNow("save must reject a null handler, but returned id " + id))
-                .onFailure(saveFailure -> repository
-                        .tryInsert(nullHandlerCronExecution(jobId, scheduledAt.plusSeconds(1)))
-                        .onSuccess(opt -> ctx.failNow("tryInsert must reject a null handler, but returned " + opt))
-                        .onFailure(tryInsertFailure -> ctx.completeNow()));
+                .onFailure(saveFailure -> elect(nullHandlerCronExecution(jobId, scheduledAt.plusSeconds(1)))
+                        .onSuccess(opt -> ctx.failNow("electTick must reject a null handler, but returned " + opt))
+                        .onFailure(electTickFailure -> ctx.completeNow()));
     }
 
     /**
@@ -902,7 +931,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -916,22 +945,22 @@ public class PgJobRepositoryIT {
     }
 
     @Test
-    @DisplayName("tryInsert allows different scheduled_at for the same job_id")
-    void tryInsertAllowsDifferentScheduledAt(VertxTestContext ctx) {
+    @DisplayName("electTick allows different scheduled_at for the same job_id")
+    void electTickAllowsDifferentScheduledAt(VertxTestContext ctx) {
         String jobId = "cron-si-diff-time-" + UUID.randomUUID();
         Instant time1 = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant time2 = time1.plus(1, ChronoUnit.HOURS);
         JobExecution exec1 = newCronExecution(jobId, time1);
         JobExecution exec2 = newCronExecution(jobId, time2);
 
-        repository
-                .tryInsert(exec1)
-                .compose(opt1 -> {
-                    assertTrue(opt1.isPresent(), "First insert should succeed");
-                    return repository.tryInsert(exec2);
+        elect(exec1)
+                .compose(firstOutcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, firstOutcome));
+                    return onContext(() -> cronRepository.release(jobId, exec1.id()));
                 })
-                .onSuccess(opt2 -> ctx.verify(() -> {
-                    assertTrue(opt2.isPresent(), "Second insert with different scheduled_at should also succeed");
+                .compose(released -> elect(exec2))
+                .onSuccess(secondOutcome -> ctx.verify(() -> {
+                    assertEquals(TickOutcome.ELECTED, secondOutcome);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -953,9 +982,11 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
+                null,
+                null,
                 null);
 
-        repository
+        cronRepository
                 .saveSchedule(original)
                 .compose(v -> pool.preparedQuery("SELECT cron_expression, execution_mode, timezone, tracked"
                                 + " FROM job_schedules WHERE job_id = $1")
@@ -968,7 +999,7 @@ public class PgJobRepositoryIT {
                         assertEquals("UTC", row.getString("timezone"));
                         assertTrue(row.getBoolean("tracked"));
                     });
-                    return repository.saveSchedule(updated);
+                    return cronRepository.saveSchedule(updated);
                 })
                 .compose(v -> pool.preparedQuery("SELECT cron_expression, execution_mode, timezone, tracked"
                                 + " FROM job_schedules WHERE job_id = $1")
@@ -1001,11 +1032,13 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                nextFireAt);
+                nextFireAt,
+                null,
+                null);
 
-        repository
+        cronRepository
                 .saveSchedule(schedule)
-                .compose(v -> repository.findSchedule(jobId))
+                .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(found -> ctx.verify(() -> {
                     assertEquals(nextFireAt, found.orElseThrow().nextFireAt(), "next_fire_at should be stored");
                     ctx.completeNow();
@@ -1030,7 +1063,9 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                first);
+                first,
+                null,
+                null);
         CronJobSchedule refreshed = new CronJobSchedule(
                 jobId,
                 base.cronExpression(),
@@ -1042,7 +1077,9 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
-                second);
+                second,
+                null,
+                null);
         CronJobSchedule withoutInstant = new CronJobSchedule(
                 jobId,
                 base.cronExpression(),
@@ -1054,15 +1091,17 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 false,
                 null,
+                null,
+                null,
                 null);
 
-        repository
+        cronRepository
                 .saveSchedule(base)
-                .compose(v -> repository.saveSchedule(refreshed))
-                .compose(v -> repository.findSchedule(jobId))
+                .compose(v -> cronRepository.saveSchedule(refreshed))
+                .compose(v -> cronRepository.findSchedule(jobId))
                 .compose(found -> {
                     ctx.verify(() -> assertEquals(second, found.orElseThrow().nextFireAt(), "new instant replaces"));
-                    return repository.saveSchedule(withoutInstant).compose(v -> repository.findSchedule(jobId));
+                    return cronRepository.saveSchedule(withoutInstant).compose(v -> cronRepository.findSchedule(jobId));
                 })
                 .onSuccess(found -> ctx.verify(() -> {
                     assertEquals(second, found.orElseThrow().nextFireAt(), "null keeps the stored instant");
@@ -1079,9 +1118,9 @@ public class PgJobRepositoryIT {
         Instant lastFiredAt = Instant.now().minus(1, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MILLIS);
         Instant nextFireAt = Instant.now().plus(1, ChronoUnit.HOURS).truncatedTo(ChronoUnit.MILLIS);
 
-        repository
+        cronRepository
                 .saveSchedule(schedule)
-                .compose(v -> repository.updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt))
+                .compose(v -> cronRepository.updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt))
                 .compose(v -> pool.preparedQuery(
                                 "SELECT last_fired_at, next_fire_at FROM job_schedules WHERE job_id = $1")
                         .execute(Tuple.of(jobId))
@@ -1115,9 +1154,11 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
-        repository
+        cronRepository
                 .saveSchedule(schedule)
                 .compose(v -> pool.preparedQuery("SELECT handler, target, execution_mode, timezone"
                                 + " FROM job_schedules WHERE job_id = $1")
@@ -1148,11 +1189,13 @@ public class PgJobRepositoryIT {
                 "SKIP",
                 true,
                 null,
+                null,
+                null,
                 null);
 
-        repository
+        cronRepository
                 .saveSchedule(schedule)
-                .compose(v -> repository.findSchedule(jobId))
+                .compose(v -> cronRepository.findSchedule(jobId))
                 .onSuccess(opt -> ctx.verify(() -> {
                     assertTrue(opt.isPresent(), "schedule must be found");
                     CronJobSchedule found = opt.get();
@@ -1225,7 +1268,7 @@ public class PgJobRepositoryIT {
                         .map(rows -> rows.iterator().next().getLong(0)))
                 .compose(countBefore -> {
                     assertEquals(1L, countBefore, "Row should exist after serverHeartbeat");
-                    return repository.removeServer(serverId);
+                    return onContext(() -> repository.removeServer(serverId));
                 })
                 .compose(v -> pool.preparedQuery("SELECT COUNT(*) FROM job_server_heartbeats WHERE server_id = $1")
                         .execute(Tuple.of(serverId))
@@ -1544,15 +1587,14 @@ public class PgJobRepositoryIT {
                 .compose(v -> repository.claimNextJob(queue, 5))
                 .compose(claimed -> {
                     claimOrder.addAll(claimed.stream().map(JobExecution::id).toList());
-                    return repository.tryInsert(acmeFire);
+                    return elect(acmeFire);
                 })
-                .compose(first -> repository.tryInsert(globexFire).map(second -> List.of(first, second)))
+                .compose(first -> elect(globexFire).map(second -> List.of(first, second)))
                 .onSuccess(inserts -> ctx.verify(() -> {
                     // Then: claim order is by priority then schedule regardless of scope
                     assertEquals(expectedClaimOrder, claimOrder);
                     // And: the first cron insert wins and the second, in another scope, returns empty
-                    assertTrue(inserts.get(0).isPresent(), "first cron insert must succeed");
-                    assertFalse(inserts.get(1).isPresent(), "second cron insert of the same fire must be empty");
+                    assertEquals(List.of(TickOutcome.ELECTED, TickOutcome.LOST), inserts);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -1566,9 +1608,9 @@ public class PgJobRepositoryIT {
         JobExecution cron = newScopedCronExecution(
                 "cron-scope-insert-" + UUID.randomUUID(), Instant.now().truncatedTo(ChronoUnit.MILLIS), "globex");
 
-        // When: one is saved through a caller-supplied transaction and the other through tryInsert
+        // When: one is saved through a caller-supplied transaction and the other through electTick
         pool.withTransaction(connection -> repository.save(transactional, connection))
-                .compose(id -> repository.tryInsert(cron))
+                .compose(id -> elect(cron))
                 .compose(inserted -> storedScopeKeys(transactional.id(), cron.id()))
                 .onSuccess(stored -> ctx.verify(() -> {
                     // Then: the column holds each scope key
@@ -1576,6 +1618,17 @@ public class PgJobRepositoryIT {
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
+    }
+
+    private static Future<TickOutcome> elect(JobExecution execution) {
+        return onContext(() -> cronRepository.electTick(execution));
+    }
+
+    /** Runs a cron store call on a Vert.x context, which its bounded transactions require. */
+    private static <T> Future<T> onContext(Supplier<Future<T>> operation) {
+        Promise<T> result = Promise.promise();
+        context.runOnContext(ignored -> operation.get().onComplete(result));
+        return result.future();
     }
 
     /** Reads {@code scope_key} straight from the table, so the proof does not depend on the row mapper. */

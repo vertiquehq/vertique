@@ -4,6 +4,7 @@
 package dev.vertique.db.query;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.vertique.core.pagination.OffsetResult;
 import java.util.List;
 
 /**
@@ -31,7 +32,7 @@ import java.util.List;
  * @see OffsetPagedQuery
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int pageSize) {
+public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int pageSize) implements OffsetResult<T> {
 
     /**
      * Compact constructor. Makes a defensive copy of the items list and normalises a {@code null}
@@ -50,63 +51,6 @@ public record OffsetPagedResult<T>(List<T> items, long totalItems, int page, int
         if (pageSize < 1) {
             throw new IllegalArgumentException("pageSize must be >= 1, got: " + pageSize);
         }
-    }
-
-    // --- Derived navigation methods ---
-
-    /**
-     * Returns the total number of pages. Computed as {@code ceil(totalItems / pageSize)}, returning
-     * 0 when {@code totalItems == 0}. Clamped to {@link Integer#MAX_VALUE} for extremely large
-     * total item counts.
-     *
-     * @return the total number of pages
-     */
-    public int totalPages() {
-        if (totalItems == 0) {
-            return 0;
-        }
-        // Overflow-safe ceiling division: avoids (totalItems + pageSize - 1) which can wrap long
-        long pages = totalItems / pageSize + (totalItems % pageSize == 0 ? 0 : 1);
-        return (int) Math.min(pages, Integer.MAX_VALUE);
-    }
-
-    /**
-     * Returns {@code true} if this is the first page (page index 0).
-     *
-     * @return true when page is 0
-     */
-    public boolean first() {
-        return page == 0;
-    }
-
-    /**
-     * Returns {@code true} if this is the last page (no further pages exist).
-     *
-     * @return true when page &gt;= totalPages - 1, or when totalItems is 0
-     */
-    public boolean last() {
-        int tp = totalPages();
-        return tp == 0 || page >= tp - 1;
-    }
-
-    // --- Convenience methods ---
-
-    /**
-     * Returns the number of items on this page.
-     *
-     * @return the item count
-     */
-    public int size() {
-        return items.size();
-    }
-
-    /**
-     * Returns {@code true} if this page contains no items.
-     *
-     * @return true if the items list is empty
-     */
-    public boolean isEmpty() {
-        return items.isEmpty();
     }
 
     // --- Factory methods ---

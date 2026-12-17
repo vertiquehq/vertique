@@ -13,7 +13,7 @@ import static org.mockito.Mockito.when;
 
 import dev.vertique.config.parser.DefaultConfigMapper;
 import dev.vertique.config.parser.DefaultConfigParser;
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronRepository;
 import dev.vertique.job.cron.CronJobDefinition;
 import dev.vertique.job.cron.CronJobRegistrar;
 import dev.vertique.job.cron.CronScheduler;
@@ -61,6 +61,7 @@ class OutboxMaintenanceCronWiringTest {
                     null,
                     Set.of(),
                     null,
+                    null,
                     resolver,
                     null,
                     CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -95,9 +96,9 @@ class OutboxMaintenanceCronWiringTest {
                 ServiceContractRegistry.build(Set.of(impl), new DefaultConfigParser(DefaultConfigMapper.lenient()));
         ServiceTargetResolver resolver = stubTargetResolver();
         CapturingScheduler scheduler = new CapturingScheduler(resolver);
-        // SINGLE_INSTANCE requires a JobRepository binding. Stub saveSchedule so the
+        // SINGLE_INSTANCE requires a CronRepository binding. Stub saveSchedule so the
         // fire-and-forget persistence path inside scan() does not NPE.
-        JobRepository repository = mock(JobRepository.class);
+        CronRepository repository = mock(CronRepository.class);
         when(repository.saveSchedule(any())).thenReturn(Future.succeededFuture());
 
         new CronJobRegistrar(

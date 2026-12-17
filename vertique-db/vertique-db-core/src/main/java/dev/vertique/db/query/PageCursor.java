@@ -3,6 +3,8 @@
 
 package dev.vertique.db.query;
 
+import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.pagination.PageRequest;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import java.math.BigDecimal;
@@ -12,15 +14,17 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Stateless cursor for keyset pagination. Encodes the keyset column values from the boundary row,
  * page size, and navigation direction into an opaque Base64URL token that survives HTTP
  * round-trips. Sort direction is owned by the {@link PagedQuery}, not the cursor.
  *
- * <p>Cursors are created in three ways:
+ * <p>Cursors are created in four ways:
  *
  * <ul>
+ *   <li>{@link #from(PageRequest)} — from a backend-neutral request, with client-input failures
  *   <li>{@link #first(int)} — for the first page (no keyset values)
  *   <li>{@link #fromToken(String)} — decode a cursor token returned in {@link PagedResult}
  *   <li>{@link #of(List, int, boolean)} — construct directly (used internally by {@link
@@ -60,6 +64,9 @@ import java.util.List;
  * @see CursorValueCodec
  */
 public final class PageCursor {
+
+    /** Message of every rejection of a client-supplied cursor token. */
+    static final String INVALID_CURSOR = "Invalid cursor";
 
     // --- Global codec state ---
 
@@ -190,6 +197,44 @@ public final class PageCursor {
         } catch (Exception e) {
             throw new IllegalArgumentException("Invalid cursor token", e);
         }
+    }
+
+    /**
+     * Converts a backend-neutral page request to a cursor, using the global codec set. A request
+     * without a cursor gives a first-page cursor. Otherwise the request's token is decoded, keeping
+     * its keyset values and direction, and the request's limit replaces the page size in the token.
+     *
+     * <p>The request is treated as client input: every rejection is a {@link ValidationException}
+     * with a fixed message and no cause, so no part of the token appears in the failure.
+     *
+     * @param request the page request
+     * @return the cursor addressing the requested page
+     * @throws NullPointerException if {@code request} is null
+     * @throws ValidationException  if the token cannot be decoded or carries no keyset values, or if
+     *     the limit is {@link Integer#MAX_VALUE}, which leaves no room for the extra row that detects
+     *     a further page
+     */
+    public static PageCursor from(PageRequest request) {
+        Objects.requireNonNull(request, "request must not be null");
+        int limit = request.limit();
+        if (limit == Integer.MAX_VALUE) {
+            throw new ValidationException("Page limit is too large");
+        }
+        String token = request.cursor();
+        if (token == null) {
+            return first(limit);
+        }
+        PageCursor decoded;
+        try {
+            decoded = fromToken(token);
+        } catch (RuntimeException e) {
+            // The cause is dropped: decoder and codec messages can quote token content.
+            throw new ValidationException(INVALID_CURSOR);
+        }
+        if (decoded.isFirstPage()) {
+            throw new ValidationException(INVALID_CURSOR);
+        }
+        return decoded.withPageSize(limit);
     }
 
     // --- Token encoding ---

@@ -3,11 +3,15 @@
 
 package dev.vertique.job.cron;
 
-import dev.vertique.job.JobRepository;
+import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository;
 import io.vertx.core.Future;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -16,12 +20,13 @@ import lombok.extern.slf4j.Slf4j;
  * Recovers missed cron job fires at startup based on each job's {@link MisfirePolicy}.
  *
  * <p>Only {@link ExecutionMode#SINGLE_INSTANCE} jobs with a non-{@link MisfirePolicy#SKIP} policy
- * are eligible. For each eligible job the persisted {@code last_fired_at} is loaded from the
- * repository and any fires that should have occurred since then are dispatched via the provided
+ * are eligible. For each eligible job one read supplies the instant missed ticks are computed after
+ * (by default the persisted {@code last_fired_at}), and any fires that should have occurred since then are dispatched via the provided
  * callback.
  *
  * <p>Recovery is fire-and-forget: failures are logged as warnings but do not prevent the
- * scheduler from operating normally.
+ * scheduler from operating normally. A fire callback can end its job's remaining catch-up by
+ * failing with {@link CatchUpAbandonedException}.
  */
 @Slf4j
 final class CronMisfireRecovery {
@@ -33,14 +38,24 @@ final class CronMisfireRecovery {
      */
     static final int MAX_MISFIRE_FIRES = CronScheduler.MAX_MISFIRE_FIRES;
 
-    private final JobRepository repository;
+    /**
+     * Fails a fire callback's future to end the job's remaining catch-up. Whoever raises it has already reported
+     * why, or has nothing to report.
+     */
+    static final class CatchUpAbandonedException extends RuntimeException {
+        CatchUpAbandonedException() {
+            super("Misfire catch-up abandoned", null, false, false);
+        }
+    }
+
+    private final CronRepository repository;
 
     /**
      * Creates a new misfire recovery helper.
      *
-     * @param repository the job repository used to read persisted schedule state
+     * @param repository the cron repository used to read persisted schedule state
      */
-    CronMisfireRecovery(JobRepository repository) {
+    CronMisfireRecovery(CronRepository repository) {
         this.repository = repository;
     }
 
@@ -59,13 +74,44 @@ final class CronMisfireRecovery {
      * <p>The callback must return a future that completes when that fire has finished enough for
      * the next catch-up fire to be admitted (typically when the per-job in-flight guard is
      * released). {@link MisfirePolicy#FIRE_ALL} chains those futures so missed ticks run oldest
-     * to newest instead of racing the in-flight guard in a synchronous loop.
+     * to newest instead of racing the in-flight guard in a synchronous loop. A future failed with
+     * {@link CatchUpAbandonedException} ends that job's catch-up; any other failure moves on to the next tick.
      *
      * @param jobs         the full list of registered cron job definitions
      * @param fireCallback callback invoked for each missed fire; receives the job definition and
      *                     the scheduled-at time that was missed, and returns a completion future
      */
     void recover(List<CronJobDefinition> jobs, BiFunction<CronJobDefinition, Instant, Future<Void>> fireCallback) {
+        recover(jobs, fireCallback, this::lastFiredAt, () -> true);
+    }
+
+    /**
+     * Reads the persisted last fire time of a job that is not under administration. Control state is ignored.
+     *
+     * @param job the job being recovered
+     * @return the last fire time, or empty when no schedule is persisted or the job has never fired
+     */
+    Future<Optional<Instant>> lastFiredAt(CronJobDefinition job) {
+        return repository.findSchedule(job.id()).map(found -> found.map(CronJobSchedule::lastFiredAt));
+    }
+
+    /**
+     * Runs misfire recovery that belongs to one scheduler lifecycle. {@code recoverAfter} performs the only read for
+     * a job. That read can settle after the lifecycle ended; once {@code active} answers {@code false}, recovery does
+     * not continue. The lower bound is applied before the catch-up limit, so ticks it excludes do not use up
+     * {@link #MAX_MISFIRE_FIRES}.
+     *
+     * @param jobs         the full list of registered cron job definitions
+     * @param fireCallback callback invoked for each missed fire
+     * @param recoverAfter reads the instant after which the job's missed ticks are eligible, or empty to skip the
+     *                     job's recovery
+     * @param active       whether the lifecycle that requested this recovery is still running
+     */
+    void recover(
+            List<CronJobDefinition> jobs,
+            BiFunction<CronJobDefinition, Instant, Future<Void>> fireCallback,
+            Function<CronJobDefinition, Future<Optional<Instant>>> recoverAfter,
+            BooleanSupplier active) {
         for (CronJobDefinition job : jobs) {
             if (job.misfirePolicy() == MisfirePolicy.SKIP) {
                 continue;
@@ -74,25 +120,19 @@ final class CronMisfireRecovery {
                 // EVERY_INSTANCE fires on every node independently — no shared tracking state
                 continue;
             }
-            repository
-                    .findSchedule(job.id())
-                    .onSuccess(optSchedule -> {
-                        if (optSchedule.isEmpty()) {
-                            // New job — no persisted history, nothing to recover
-                            return;
-                        }
-                        dev.vertique.job.CronJobSchedule schedule = optSchedule.get();
-                        if (schedule.lastFiredAt() == null) {
-                            // Never fired — nothing to recover
+            recoverAfter
+                    .apply(job)
+                    .onSuccess(bound -> bound.ifPresent(after -> {
+                        if (!active.getAsBoolean()) {
                             return;
                         }
                         Instant now = Instant.now();
                         if (job.misfirePolicy() == MisfirePolicy.FIRE_NOW) {
-                            recoverFireNow(job, schedule.lastFiredAt(), now, fireCallback);
+                            recoverFireNow(job, after, now, fireCallback);
                         } else if (job.misfirePolicy() == MisfirePolicy.FIRE_ALL) {
-                            recoverFireAll(job, schedule.lastFiredAt(), now, fireCallback);
+                            recoverFireAll(job, after, now, fireCallback);
                         }
-                    })
+                    }))
                     .onFailure(
                             err -> log.warn("Misfire check failed for cron job '{}': {}", job.id(), err.getMessage()));
         }
@@ -144,7 +184,8 @@ final class CronMisfireRecovery {
      * <p>Sequencing is required because {@code SINGLE_INSTANCE} admission takes a per-job
      * in-flight guard that is released only when that fire finishes. A synchronous loop would
      * see the guard still held on iterations 2..N and skip them, collapsing {@link
-     * MisfirePolicy#FIRE_ALL} into {@link MisfirePolicy#FIRE_NOW}.
+     * MisfirePolicy#FIRE_ALL} into {@link MisfirePolicy#FIRE_NOW}. A fire that fails with
+     * {@link CatchUpAbandonedException} stops the chain; other failures do not.
      *
      * @param job          the cron job to recover
      * @param lastFiredAt  the last time this job successfully fired
@@ -170,6 +211,9 @@ final class CronMisfireRecovery {
         for (Instant missed : missedFires) {
             Instant scheduledAt = missed;
             chain = chain.compose(v -> fireCallback.apply(job, scheduledAt).recover(err -> {
+                if (err instanceof CatchUpAbandonedException) {
+                    return Future.failedFuture(err);
+                }
                 log.warn(
                         "FIRE_ALL catch-up fire failed for cron job '{}' at {} — continuing with remaining"
                                 + " missed fires: {}",

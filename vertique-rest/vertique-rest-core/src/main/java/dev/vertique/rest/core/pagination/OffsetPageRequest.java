@@ -5,6 +5,7 @@ package dev.vertique.rest.core.pagination;
 
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import dev.vertique.core.pagination.OffsetRequest;
 import dev.vertique.rest.core.request.RequestParams;
 import jakarta.annotation.Nullable;
 import jakarta.ws.rs.QueryParam;
@@ -81,6 +82,20 @@ public record OffsetPageRequest(
     public int pageSize(int defaultValue, int maxValue) {
         int raw = pageSize != null ? pageSize : defaultValue;
         return Math.min(Math.max(1, raw), maxValue);
+    }
+
+    /**
+     * Converts the page number and page size into a backend-neutral {@link OffsetRequest}, applying the bounds of
+     * {@link #page(int)} with a default of 0 and of {@link #pageSize(int, int)}. The {@code sort} parameter is not
+     * part of the result; read it with {@link #sortOrders()}.
+     *
+     * @param defaultSize the page size to use when the client did not specify one
+     * @param maxSize     the maximum allowed page size, at least 1
+     * @return the bounded page request
+     * @throws dev.vertique.core.exception.ValidationException if {@code maxSize} is less than 1
+     */
+    public OffsetRequest toOffsetRequest(int defaultSize, int maxSize) {
+        return new OffsetRequest(page(0), pageSize(defaultSize, maxSize));
     }
 
     /**

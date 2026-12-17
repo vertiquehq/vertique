@@ -13,13 +13,16 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.postgresql.maintenance.JobRetentionConfig;
 import dev.vertique.job.postgresql.maintenance.JobRetentionService;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -66,8 +69,13 @@ public class PgJobRepositoryRetentionIT {
 
     private static final Duration RETENTION = Duration.ofDays(7);
 
+    static Context context;
+    static Vertx vertx;
+
     @BeforeAll
-    static void setUp(Vertx vertx) {
+    static void setUp(Vertx runtime) {
+        vertx = runtime;
+        context = vertx.getOrCreateContext();
         DbPoolConfig config = db.toPoolConfig();
         pool = PgBuilder.pool()
                 .with(new PoolOptions().setMaxSize(5))
@@ -86,6 +94,8 @@ public class PgJobRepositoryRetentionIT {
     void truncate(VertxTestContext ctx) {
         pool.query("TRUNCATE TABLE job_executions, job_schedules CASCADE")
                 .execute()
+                // The cron election below is admitted only for a registered node.
+                .compose(v -> repository.serverHeartbeat("test-node", Duration.ofHours(1)))
                 .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }
@@ -174,6 +184,28 @@ public class PgJobRepositoryRetentionIT {
                             });
                             return null;
                         })))
+                .onSuccess(v -> ctx.completeNow())
+                .onFailure(ctx::failNow);
+    }
+
+    @Test
+    @DisplayName("deletes an expired manual cron execution while keeping a nominal one of a never-fired schedule")
+    void deletesManualCronExecutionOfNeverFiredSchedule(VertxTestContext ctx) {
+        OffsetDateTime finished = ago(Duration.ofDays(10));
+        pool.query("INSERT INTO job_schedules(job_id, cron_expression) VALUES ('never-fired', '0 0 3 * * *')")
+                .execute()
+                .compose(v -> seed("never-fired", "CRON", JobState.SUCCEEDED, null, finished, finished))
+                .compose(manual -> seed("never-fired", "CRON", JobState.SUCCEEDED, finished, finished, finished)
+                        .compose(nominal -> repository
+                                .purgeTerminalExecutions(RETENTION, 100)
+                                .compose(deleted -> remaining().map(left -> {
+                                    ctx.verify(() -> {
+                                        assertEquals(1, deleted);
+                                        assertFalse(left.contains(manual), "a manual run occupies no tick");
+                                        assertTrue(left.contains(nominal), "a nominal tick could still be recovered");
+                                    });
+                                    return null;
+                                }))))
                 .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }
@@ -309,11 +341,18 @@ public class PgJobRepositoryRetentionIT {
                 .compose(v -> seed("cron-b", "CRON", JobState.SUCCEEDED, at(keptTick), finished, finished))
                 .compose(kept -> repository
                         .purgeTerminalExecutions(RETENTION, 100)
-                        .compose(deleted -> repository.tryInsert(cronExecution("cron-b", keptTick)))
-                        .map(inserted -> {
+                        .compose(deleted -> {
+                            Promise<TickOutcome> elected = Promise.promise();
+                            context.runOnContext(ignored -> new PgCronRepository(repository)
+                                    .electTick(cronExecution("cron-b", keptTick))
+                                    .onComplete(elected));
+                            return elected.future();
+                        })
+                        .map(outcome -> {
                             ctx.verify(
-                                    () -> assertTrue(
-                                            inserted.isEmpty(),
+                                    () -> assertEquals(
+                                            TickOutcome.LOST,
+                                            outcome,
                                             "a fire time after last_fired_at is a tick a recovery may fire; its row must still dedup"));
                             return null;
                         }))
@@ -442,6 +481,134 @@ public class PgJobRepositoryRetentionIT {
                 .onFailure(ctx::failNow);
     }
 
+    // --- Transaction limits ---
+
+    private static final String PROBE_SETUP = """
+            CREATE TABLE purge_probe(statement_timeout text, idle_timeout text);
+            CREATE FUNCTION purge_probe_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO purge_probe
+                SELECT (SELECT setting FROM pg_settings WHERE name = 'statement_timeout'),
+                       (SELECT setting FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout');
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER purge_probe_trg BEFORE DELETE ON job_executions
+                FOR EACH STATEMENT EXECUTE FUNCTION purge_probe_fn();
+            """;
+
+    private static final String PROBE_FAILING_SETUP = """
+            CREATE FUNCTION purge_probe_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'purge probe';
+            END $$;
+            CREATE TRIGGER purge_probe_trg BEFORE DELETE ON job_executions
+                FOR EACH STATEMENT EXECUTE FUNCTION purge_probe_fn();
+            """;
+
+    private static final String PROBE_TEARDOWN = """
+            DROP TRIGGER IF EXISTS purge_probe_trg ON job_executions;
+            DROP FUNCTION IF EXISTS purge_probe_fn();
+            DROP TABLE IF EXISTS purge_probe;
+            """;
+
+    /** A pool of one connection, so every call below uses the connection whose settings are inspected. */
+    private static Pool singleConnectionPool() {
+        DbPoolConfig config = db.toPoolConfig();
+        return PgBuilder.pool()
+                .with(new PoolOptions().setMaxSize(1))
+                .connectingTo(new PgConnectOptions()
+                        .setHost(config.host())
+                        .setPort(config.port())
+                        .setDatabase(config.database())
+                        .setUser(config.user())
+                        .setPassword(config.password()))
+                .using(vertx)
+                .build();
+    }
+
+    private static <T> T await(Future<T> future) throws Exception {
+        return future.toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS);
+    }
+
+    private static String setting(Pool pool, String name) throws Exception {
+        return await(pool.preparedQuery("SELECT setting FROM pg_settings WHERE name = $1")
+                        .execute(Tuple.of(name)))
+                .iterator()
+                .next()
+                .getString(0);
+    }
+
+    private static List<String> recordedLimits() throws Exception {
+        List<String> recorded = new ArrayList<>();
+        await(pool.query("SELECT statement_timeout, idle_timeout FROM purge_probe")
+                        .execute())
+                .forEach(row -> recorded.add(row.getString(0) + "/" + row.getString(1)));
+        return recorded;
+    }
+
+    @Test
+    @DisplayName("a batch runs with a 60 second statement limit and a 10 second idle-in-transaction limit")
+    void batchRunsUnderTheLocalLimits() throws Exception {
+        await(pool.query(PROBE_SETUP).execute());
+        try {
+            assertEquals(0, await(repository.purgeTerminalExecutions(RETENTION, 100)));
+
+            assertEquals(List.of("60000/10000"), recordedLimits());
+        } finally {
+            await(pool.query(PROBE_TEARDOWN).execute());
+        }
+    }
+
+    @Test
+    @DisplayName("shorter limits set by the server are kept")
+    void shorterServerLimitsAreKept() throws Exception {
+        await(pool.query(PROBE_SETUP).execute());
+        Pool fresh = singleConnectionPool();
+        try {
+            await(fresh.query("SET statement_timeout = '5s'").execute());
+            await(fresh.query("SET idle_in_transaction_session_timeout = '3s'").execute());
+            PgJobRepository limited =
+                    new PgJobRepository(fresh, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+
+            assertEquals("5000", setting(fresh, "statement_timeout"));
+            assertEquals(0, await(limited.purgeTerminalExecutions(RETENTION, 100)));
+
+            assertEquals(List.of("5000/3000"), recordedLimits());
+        } finally {
+            await(fresh.close());
+            await(pool.query(PROBE_TEARDOWN).execute());
+        }
+    }
+
+    @Test
+    @DisplayName("the limits do not outlive a batch, whether it commits or fails")
+    void limitsDoNotLeakOntoTheConnection() throws Exception {
+        Pool single = singleConnectionPool();
+        try {
+            PgJobRepository repo =
+                    new PgJobRepository(single, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+
+            assertEquals(0, await(repo.purgeTerminalExecutions(RETENTION, 100)));
+            assertEquals("0", setting(single, "statement_timeout"));
+            assertEquals("0", setting(single, "idle_in_transaction_session_timeout"));
+
+            await(pool.query(PROBE_FAILING_SETUP).execute());
+            try {
+                assertTrue(repo.purgeTerminalExecutions(RETENTION, 100)
+                        .toCompletionStage()
+                        .toCompletableFuture()
+                        .handle((deleted, failure) -> failure != null)
+                        .get(20, TimeUnit.SECONDS));
+            } finally {
+                await(pool.query(PROBE_TEARDOWN).execute());
+            }
+            assertEquals("0", setting(single, "statement_timeout"));
+            assertEquals("0", setting(single, "idle_in_transaction_session_timeout"));
+        } finally {
+            await(single.close());
+        }
+    }
+
     private static JobExecution cronExecution(String jobId, Instant scheduledAt) {
         return new JobExecution(
                 UUID.randomUUID(),
@@ -454,7 +621,7 @@ public class PgJobRepositoryRetentionIT {
                 3,
                 null,
                 0,
-                null,
+                "test-node",
                 scheduledAt,
                 null,
                 null,

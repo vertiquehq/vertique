@@ -10,10 +10,10 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgLockMode;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
-import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
+import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
 import io.vertx.core.Future;
@@ -30,9 +30,13 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -80,14 +84,28 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private final String sqlTryInsert;
     private final String sqlInsertKeyed;
     private final String sqlFindUnfinishedByKey;
-    private final String sqlSaveSchedule;
-    private final String sqlUpdateScheduleFireTimes;
-    private final String sqlFindSchedule;
     private final String sqlServerHeartbeat;
+    private final String sqlServerHeartbeatWithTimeout;
     private final String sqlFindDeadServers;
-    private final String sqlRemoveServer;
     private final String sqlFindByLockedBy;
     private final String sqlPurgeTerminal;
+
+    /** How long one retention batch may run: the server's own shorter limit is kept. */
+    private static final long PURGE_STATEMENT_TIMEOUT_MS =
+            Duration.ofSeconds(60).toMillis();
+
+    /** Ends a retention transaction its client abandoned between statements, which would keep its row locks. */
+    private static final long PURGE_IDLE_TIMEOUT_MS = Duration.ofSeconds(10).toMillis();
+
+    // Transaction-local (is_local = true), so nothing outlives the batch on the pooled connection. LEAST ignores
+    // NULL, so an unset (0) server limit yields the new limit and a shorter server limit is kept.
+    private static final String SQL_PURGE_LIMITS = """
+            SELECT set_config('statement_timeout', LEAST($1::bigint, NULLIF(s.setting::bigint, 0))::text, true),
+                   set_config('idle_in_transaction_session_timeout',
+                       LEAST($2::bigint, NULLIF(i.setting::bigint, 0))::text, true)
+            FROM pg_settings s, pg_settings i
+            WHERE s.name = 'statement_timeout' AND i.name = 'idle_in_transaction_session_timeout'
+            """;
 
     // --- Node identity ---
 
@@ -96,6 +114,16 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * heartbeat under the same value for dead-node recovery to find this node's claims.
      */
     private final String nodeId;
+
+    // A standalone queue may run without a coordinator. Once this worker starts heartbeating,
+    // a missing marker must suspend its claims until the next successful heartbeat.
+    private volatile boolean coordinated;
+
+    /** The schema placement, shared with the {@link PgCronRepository} derived from this repository. */
+    private final DbSchemas schemas;
+
+    /** Runs the node recovery and removal transactions, which span heartbeats, cron owners and executions. */
+    private final PgCronRepository cron;
 
     // --- Constructor ---
 
@@ -124,6 +152,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
             throw new IllegalArgumentException("nodeId must not be null or blank");
         }
         this.nodeId = nodeId;
+        this.schemas = schemas;
 
         String executions = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_executions");
         String logs = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_logs");
@@ -191,7 +220,12 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + "started_at = NULL, completed_at = NULL, locked_by = NULL, updated_at = NOW() "
                 + "WHERE id = $1 AND state IN ('FAILED', 'ABANDONED') AND locked_by = $4 AND attempt = $5";
 
-        this.sqlHeartbeat = "UPDATE " + executions + " SET updated_at = NOW(), progress = $2::jsonb WHERE id = $1";
+        // A CRON execution is written only while it is PROCESSING: the periodic progress flush reads its snapshot
+        // before the completion commits, and a late flush must not replace the terminal progress the completion
+        // stored. Under READ COMMITTED a flush that waited on the completion's row lock re-evaluates this predicate
+        // against the committed row and matches nothing. Other job types keep the unconditional write.
+        this.sqlHeartbeat = "UPDATE " + executions + " SET updated_at = NOW(), progress = $2::jsonb"
+                + " WHERE id = $1 AND (job_type <> 'CRON' OR state = 'PROCESSING')";
 
         this.sqlFindStale =
                 sqlSelectAllCols + "WHERE state = 'PROCESSING' AND updated_at < NOW() - ($1 * interval '1 second')";
@@ -230,34 +264,21 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + " WHERE handler = $1 AND scope_key = $2 AND idempotency_key = $3"
                 + " AND state NOT IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')";
 
-        this.sqlSaveSchedule = """
-                INSERT INTO %s (job_id, cron_expression, handler, target, execution_mode, timezone,
-                    enabled, overlap_policy, tracked, next_fire_at, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
-                ON CONFLICT (job_id) DO UPDATE SET
-                    cron_expression = $2, handler = $3, target = $4, execution_mode = $5, timezone = $6,
-                    enabled = $7, overlap_policy = $8, tracked = $9,
-                    next_fire_at = COALESCE($10, %1$s.next_fire_at), updated_at = NOW()
-                """.formatted(jobSchedules);
-
-        this.sqlUpdateScheduleFireTimes = "UPDATE " + jobSchedules
-                + " SET last_fired_at = GREATEST(COALESCE(last_fired_at, $2), $2), next_fire_at = $3,"
-                + " updated_at = NOW() WHERE job_id = $1";
-
-        this.sqlFindSchedule = """
-                SELECT job_id, cron_expression, handler, target, execution_mode, timezone, enabled,
-                       overlap_policy, tracked, last_fired_at, next_fire_at
-                FROM %s WHERE job_id = $1
-                """.formatted(jobSchedules);
-
+        // The update leaves heartbeat_timeout_ms alone: a write without a timeout must not erase a published one.
         this.sqlServerHeartbeat = "INSERT INTO " + heartbeats + " (server_id, last_heartbeat, started_at) "
-                + "VALUES ($1, NOW(), NOW()) "
-                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()";
+                + "VALUES ($1, clock_timestamp(), clock_timestamp()) "
+                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp()";
 
-        this.sqlFindDeadServers =
-                "SELECT server_id FROM " + heartbeats + " WHERE last_heartbeat < NOW() - ($1 * interval '1 second')";
+        this.sqlServerHeartbeatWithTimeout = "INSERT INTO " + heartbeats
+                + " (server_id, last_heartbeat, started_at, heartbeat_timeout_ms) "
+                + "VALUES ($1, clock_timestamp(), clock_timestamp(), $2) "
+                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp(),"
+                + " heartbeat_timeout_ms = EXCLUDED.heartbeat_timeout_ms";
 
-        this.sqlRemoveServer = "DELETE FROM " + heartbeats + " WHERE server_id = $1";
+        // A row expires by the timeout its writer published. $1 judges only a row without one.
+        this.sqlFindDeadServers = "SELECT server_id FROM " + heartbeats
+                + " WHERE last_heartbeat < clock_timestamp()"
+                + " - (COALESCE(heartbeat_timeout_ms, $1::bigint) * interval '1 millisecond')";
 
         this.sqlFindByLockedBy = sqlSelectAllCols + "WHERE locked_by = $1 AND state = 'PROCESSING'";
 
@@ -265,22 +286,32 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         // index idx_job_executions_retention is built on. SUCCEEDED, CANCELLED and DEAD_LETTER have no outgoing
         // transition. FAILED and ABANDONED can be re-enqueued, except on a CRON execution: the cron dispatcher
         // writes both through completeExecution and re-fires on the next tick as a new row, so nothing moves
-        // them again. ENQUEUED and PROCESSING are live and never match. A CRON row is kept while a misfire
-        // recovery could still fire its tick: recovery fires only ticks after the schedule's last_fired_at, and
-        // idx_job_executions_cron_dedup is what stops such a tick from running twice, so a row whose tick is not
-        // after last_fired_at is the only kind whose deletion cannot re-run a fire. job_logs rows go with their
-        // execution through ON DELETE CASCADE.
+        // them again. ENQUEUED and PROCESSING are live and never match. A CRON row without a scheduled_at is a
+        // manual run: it occupies no tick and ages out like any finished row. A nominal CRON row is kept while
+        // its tick is after last_fired_at: a misfire recovery that reads the schedule now could fire that tick,
+        // and idx_job_executions_cron_dedup is what stops it from running twice. The rule covers only such fresh
+        // recovery snapshots; ticks a FIRE_ALL recovery queued from an earlier read are not protected by it.
+        // job_logs rows go with their execution through ON DELETE CASCADE.
         this.sqlPurgeTerminal = "WITH batch AS (SELECT e.id FROM " + executions + " e"
                 + " WHERE (e.state IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')"
                 + "        OR (e.job_type = 'CRON' AND e.state IN ('FAILED', 'ABANDONED')))"
                 + "   AND COALESCE(e.completed_at, e.updated_at) < NOW() - ($1 * interval '1 second')"
-                + "   AND (e.job_type <> 'CRON' OR NOT EXISTS (SELECT 1 FROM " + jobSchedules + " s"
+                + "   AND (e.job_type <> 'CRON' OR e.scheduled_at IS NULL OR NOT EXISTS (SELECT 1 FROM "
+                + jobSchedules + " s"
                 + "        WHERE s.job_id = e.job_id"
                 + "          AND (s.last_fired_at IS NULL OR s.last_fired_at < e.scheduled_at)))"
                 + " ORDER BY COALESCE(e.completed_at, e.updated_at)"
                 + " LIMIT $2"
                 + " FOR UPDATE OF e SKIP LOCKED)"
                 + " DELETE FROM " + executions + " USING batch WHERE " + executions + ".id = batch.id";
+
+        // Last: it reads the pool, exception mapper and schema placement of this repository.
+        this.cron = new PgCronRepository(this);
+    }
+
+    /** The same cron store handles worker recovery and the scheduler's ownership operations. */
+    PgCronRepository cronRepository() {
+        return cron;
     }
 
     /**
@@ -293,6 +324,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         return nodeId;
     }
 
+    /**
+     * Returns the schema placement this repository qualifies its table references with.
+     *
+     * @return the schema placement
+     */
+    DbSchemas schemas() {
+        return schemas;
+    }
+
     // --- JobRepository ---
 
     /**
@@ -303,6 +343,17 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     @Override
     public Future<UUID> save(JobExecution execution) {
+        // Tracked EVERY_INSTANCE fires have no owner. Serialize their processing row with idle
+        // removal so shutdown cannot leave an invisible orphan if this save answers after stop.
+        if (coordinated
+                && execution.jobType() == JobType.CRON
+                && execution.state() == JobState.PROCESSING
+                && nodeId.equals(execution.lockedBy())) {
+            return transaction().execute(conn -> cron.holdMembership(conn, nodeId)
+                    .compose(held -> held
+                            ? save(execution, conn)
+                            : Future.failedFuture(new IllegalStateException("Cron worker membership is missing"))));
+        }
         if (execution.idempotencyKey() != null) {
             return saveKeyed(execution, null);
         }
@@ -399,6 +450,14 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                     .queryClause(PgLockMode.FOR_UPDATE_SKIP_LOCKED)
                     .list()
                     .compose(claimed -> {
+                        // Lock membership only for a nonempty batch. A concurrent cleanup that won
+                        // the lock leaves the jobs enqueued until this worker heartbeats again.
+                        return coordinated && !claimed.isEmpty()
+                                ? cron.holdMembership(conn, nodeId)
+                                        .map(held -> held ? claimed : List.<JobExecution>of())
+                                : Future.succeededFuture(claimed);
+                    })
+                    .compose(claimed -> {
                         if (claimed.isEmpty()) {
                             return Future.succeededFuture(claimed);
                         }
@@ -419,7 +478,13 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         });
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A {@code CRON} execution that is no longer {@code PROCESSING} is left as it is, so a progress
+     * flush that lost the race with the completion cannot replace the terminal progress; that call still
+     * succeeds. Other job types are always written.
+     */
     @Override
     public Future<Void> heartbeat(UUID executionId, ProgressSnapshot progress) {
         return this.<Void>query(sqlHeartbeat)
@@ -670,116 +735,157 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     }
 
     /**
-     * {@inheritDoc}
+     * Checks that an execution's values can be stored, without reaching the database.
      *
-     * <p>Uses {@code ON CONFLICT (job_id, scheduled_at) WHERE ... DO NOTHING RETURNING id} to
-     * implement a PostgreSQL-native leader election: the first node to INSERT wins, subsequent
-     * nodes get an empty RETURNING result and receive {@link java.util.Optional#empty()}.
+     * @param execution the execution to check
+     * @return a completed future, failed with {@link IllegalArgumentException} if a JSONB value cannot be serialized
      */
-    @Override
-    public Future<Optional<UUID>> tryInsert(JobExecution execution) {
+    Future<Void> checkInsertable(JobExecution execution) {
+        return withInsertParams(execution, params -> Future.succeededFuture());
+    }
+
+    /**
+     * Inserts a nominal cron execution unless its tick is already taken, on the given client, so it commits or
+     * rolls back with the caller's transaction.
+     *
+     * <p>Uses {@code ON CONFLICT (job_id, scheduled_at) WHERE ... DO NOTHING RETURNING id}: the first node to
+     * INSERT gets the id, subsequent nodes receive {@link Optional#empty()}.
+     *
+     * @param execution the nominal cron execution to insert
+     * @param client    the pool, or the connection of the caller's transaction
+     * @return a future of the inserted execution id, or empty when the tick is already taken
+     */
+    Future<Optional<UUID>> tryInsert(JobExecution execution, SqlClient client) {
         return withInsertParams(execution, params -> this.<UUID>query(sqlTryInsert)
+                .on(client)
                 .params(params)
                 .mapping(row -> row.getUUID(JobExecutionMapper.COL_ID))
                 .returningOptional());
     }
 
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Uses an UPSERT so that every application restart refreshes the schedule definition from
-     * code (annotation + config). The database entry is never the source of truth for schedule
-     * configuration — only for dashboard visibility.
-     */
-    @Override
-    public Future<Void> saveSchedule(CronJobSchedule schedule) {
-        return this.<Void>query(sqlSaveSchedule)
-                .params(Tuple.of(
-                        schedule.jobId(),
-                        schedule.cronExpression(),
-                        schedule.handler(),
-                        schedule.target(),
-                        schedule.executionMode(),
-                        schedule.timezone(),
-                        schedule.enabled(),
-                        schedule.overlapPolicy(),
-                        schedule.tracked(),
-                        toOffsetDateTime(schedule.nextFireAt())))
-                .execute()
-                .mapEmpty();
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public Future<Void> updateScheduleFireTimes(String jobId, Instant lastFiredAt, Instant nextFireAt) {
-        return this.<Void>query(sqlUpdateScheduleFireTimes)
-                .params(Tuple.of(jobId, toOffsetDateTime(lastFiredAt), toOffsetDateTime(nextFireAt)))
-                .execute()
-                .mapEmpty();
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Reads the {@code job_schedules} row for the given job ID and maps it to a
-     * {@link CronJobSchedule} record. Returns {@link Optional#empty()} if no row is found —
-     * this is expected for new jobs that have not yet been persisted via {@link #saveSchedule}.
-     */
-    @Override
-    public Future<Optional<CronJobSchedule>> findSchedule(String jobId) {
-        return this.<CronJobSchedule>query(sqlFindSchedule)
-                .params(Tuple.of(jobId))
-                .mapping(row -> {
-                    OffsetDateTime lastFiredOdt = row.getOffsetDateTime("last_fired_at");
-                    OffsetDateTime nextFireOdt = row.getOffsetDateTime("next_fire_at");
-                    String handler = row.getString("handler");
-                    String target = row.getString("target");
-                    // For legacy rows written before the target column was added, derive
-                    // the canonical eventbus: form from the handler address.
-                    String resolvedTarget = (target != null) ? target : ("eventbus:" + handler);
-                    return new CronJobSchedule(
-                            row.getString("job_id"),
-                            row.getString("cron_expression"),
-                            handler,
-                            resolvedTarget,
-                            row.getString("execution_mode"),
-                            row.getString("timezone"),
-                            row.getBoolean("enabled"),
-                            row.getString("overlap_policy"),
-                            row.getBoolean("tracked"),
-                            lastFiredOdt != null ? lastFiredOdt.toInstant() : null,
-                            nextFireOdt != null ? nextFireOdt.toInstant() : null);
-                })
-                .one();
-    }
-
     // --- Node heartbeat ---
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Publishes no timeout: a new row has none, and an existing row keeps the one it has.
+     */
     @Override
     public Future<Void> serverHeartbeat(String serverId) {
+        noteHeartbeat(serverId);
         return this.<Void>query(sqlServerHeartbeat)
                 .params(Tuple.of(serverId))
                 .execute()
                 .mapEmpty();
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Stores {@code heartbeatTimeout}, in whole milliseconds, with the heartbeat. A value shorter than one
+     * millisecond fails the future with {@link IllegalArgumentException}.
+     */
+    @Override
+    public Future<Void> serverHeartbeat(String serverId, Duration heartbeatTimeout) {
+        long timeoutMs = heartbeatTimeout.toMillis();
+        if (timeoutMs <= 0) {
+            return Future.failedFuture(new IllegalArgumentException("heartbeatTimeout must be at least 1 ms"));
+        }
+        noteHeartbeat(serverId);
+        return this.<Void>query(sqlServerHeartbeatWithTimeout)
+                .params(Tuple.of(serverId, timeoutMs))
+                .execute()
+                .mapEmpty();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Commits the heartbeat first. A bounded transaction on the same connection then releases
+     * finished owners by node, job and execution id and returns the node's remaining tokens. A failed
+     * cleanup keeps the heartbeat committed and returns {@link Optional#empty()}.
+     */
+    @Override
+    public Future<Optional<Set<UUID>>> serverHeartbeat(
+            String serverId, Duration heartbeatTimeout, Map<UUID, String> finished) {
+        long timeoutMs = heartbeatTimeout.toMillis();
+        if (timeoutMs <= 0) {
+            return Future.failedFuture(new IllegalArgumentException("heartbeatTimeout must be at least 1 ms"));
+        }
+        // Copied before the connection wait: the caller may change its map meanwhile.
+        Map<UUID, String> candidates = Map.copyOf(finished);
+        noteHeartbeat(serverId);
+        return pool.withConnection(conn -> this.<Void>query(sqlServerHeartbeatWithTimeout)
+                        .on(conn)
+                        .params(Tuple.of(serverId, timeoutMs))
+                        .execute()
+                        .compose(marked -> Future.<Void>succeededFuture()
+                                .compose(ignored -> cron.releaseFinished(conn, serverId, candidates))
+                                .map(Optional::of)
+                                .recover(failure -> {
+                                    // Only the type: a driver message can quote stored values.
+                                    log.warn(
+                                            "Cron owner cleanup failed after the heartbeat was recorded ({})",
+                                            failure.getClass().getName());
+                                    return Future.succeededFuture(Optional.<Set<UUID>>empty());
+                                })))
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "job serverHeartbeat")));
+    }
+
+    private void noteHeartbeat(String serverId) {
+        if (nodeId.equals(serverId)) {
+            coordinated = true;
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A row is judged by the timeout its writer published; {@code heartbeatTimeout} applies only to a row without
+     * one.
+     */
     @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return this.<String>query(sqlFindDeadServers)
-                .params(Tuple.of(heartbeatTimeout.toSeconds()))
+                .params(Tuple.of(heartbeatTimeout.toMillis()))
                 .mapping(row -> row.getString("server_id"))
                 .list();
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The heartbeat row is locked {@code FOR UPDATE}, its expiry is rechecked after the lock, and the cron owners
+     * and {@code PROCESSING} cron executions of the node change in the same short transaction. Expiry is judged by the
+     * timeout the row's writer published; {@code heartbeatTimeout} applies only to a row without one.
+     */
+    @Override
+    public Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, Predicate<Duration> qualified) {
+        return cron.recoverOwners(serverId, heartbeatTimeout, qualified);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Under the row's lock, rechecks that the heartbeat has expired and that no cron owner and no
+     * {@code PROCESSING} execution names the server; otherwise the row is kept. Expiry is judged by the timeout the
+     * row's writer published; {@code heartbeatTimeout} applies only to a row without one.
+     */
+    @Override
+    public Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout) {
+        return cron.removeNode(serverId, Objects.requireNonNull(heartbeatTimeout, "heartbeatTimeout must not be null"));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Under the row's lock, the row is deleted only if no cron owner and no {@code PROCESSING} execution names the
+     * server, whatever the heartbeat's age. A kept row expires and is handled by dead-node recovery.
+     */
     @Override
     public Future<Void> removeServer(String serverId) {
-        return this.<Void>query(sqlRemoveServer)
-                .params(Tuple.of(serverId))
-                .execute()
-                .mapEmpty();
+        return cron.removeNode(serverId, null);
     }
 
     /** {@inheritDoc} */
@@ -807,9 +913,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * or retry and is never deleted. An execution qualifies only once it has been finished for at
      * least {@code retention}: the age is {@code completed_at}, or {@code updated_at} for a state
      * change that did not set it. A {@code CRON} execution is also kept while its fire time is after
-     * the schedule's {@code last_fired_at}, because that is the only range a misfire recovery can
-     * fire again, and the row is what keeps such a fire from running twice. Rows another transaction
+     * the schedule's {@code last_fired_at}, because that is the range a misfire recovery reading the
+     * schedule afresh can fire, and the row is what keeps such a fire from running twice. This does not
+     * cover ticks a {@code FIRE_ALL} recovery already queued from an earlier read. A {@code CRON} execution
+     * without a fire time (a manual run) is not held back by that rule. Rows another transaction
      * holds are skipped. The scan follows {@code idx_job_executions_retention}.
+     *
+     * <p>The batch runs in one transaction whose {@code statement_timeout} is at most 60 seconds and whose
+     * {@code idle_in_transaction_session_timeout} is at most 10 seconds, both local to that transaction. A
+     * shorter limit the server or connection already sets is kept.
      *
      * <p>The batch limits executions, not their logs: the logs of each deleted execution go with it.
      *
@@ -820,11 +932,12 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     public Future<Integer> purgeTerminalExecutions(Duration retention, int batchSize) {
         // Not the query builder: it rejects a base statement that contains FOR UPDATE, and this one locks inside
-        // the batch subquery.
-        return pool.preparedQuery(sqlPurgeTerminal)
-                .execute(Tuple.of(retention.toSeconds(), batchSize))
-                .map(rs -> rs.rowCount())
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "job purgeTerminalExecutions")));
+        // the batch subquery. The transaction carries the local limits and translates a failure itself.
+        return transaction().execute("job purgeTerminalExecutions", conn -> conn.preparedQuery(SQL_PURGE_LIMITS)
+                .execute(Tuple.of(PURGE_STATEMENT_TIMEOUT_MS, PURGE_IDLE_TIMEOUT_MS))
+                .compose(ignored -> conn.preparedQuery(sqlPurgeTerminal)
+                        .execute(Tuple.of(retention.toSeconds(), batchSize))
+                        .map(rs -> rs.rowCount())));
     }
 
     // --- Internal helpers ---
@@ -926,6 +1039,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private static IllegalArgumentException unserializablePayload(Object payload) {
         return new IllegalArgumentException(
                 "Job payload of type " + payload.getClass().getName() + " does not serialize to a JSON value");
+    }
+
+    /** PostgreSQL jsonb rejects NUL even when escaped. A status message must not prevent completion. */
+    private static JsonObject toJsonObject(ProgressSnapshot progress) {
+        JsonObject json = toJsonObject((Object) progress);
+        if (progress != null && progress.status() != null && progress.status().indexOf('\0') >= 0) {
+            json.put("status", progress.status().replace("\0", ""));
+        }
+        return json;
     }
 
     /**

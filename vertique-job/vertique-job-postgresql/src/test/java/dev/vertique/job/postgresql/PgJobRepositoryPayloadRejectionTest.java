@@ -123,8 +123,8 @@ class PgJobRepositoryPayloadRejectionTest {
 
     @ParameterizedTest
     @MethodSource("unstorablePayloads")
-    @DisplayName("tryInsert fails the future")
-    void tryInsertFailsTheFuture(Object payload) {
-        assertRejected(repository.tryInsert(executionWith(payload)));
+    @DisplayName("electTick fails the future")
+    void electTickFailsTheFuture(Object payload) {
+        assertRejected(new PgCronRepository(repository).electTick(executionWith(payload)));
     }
 }

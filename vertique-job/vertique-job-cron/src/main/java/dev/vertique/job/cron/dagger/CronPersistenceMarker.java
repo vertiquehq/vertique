@@ -16,8 +16,8 @@ package dev.vertique.job.cron.dagger;
  *
  * <p>{@link CronJobRegistrar} / {@link CronScheduler} bindings on their own are not sufficient
  * to prove the persistence flavor because both cron modules provide them — {@link CronModule}
- * just passes a {@code null} {@link dev.vertique.job.JobRepository} to the constructor.
- * {@link dev.vertique.job.JobRepository} on its own is also not sufficient because it is typically
+ * just passes {@code null} repositories to the constructor. A {@link dev.vertique.job.JobRepository} or
+ * {@link dev.vertique.job.CronRepository} binding on its own is also not sufficient because it is typically
  * bound by an unrelated module (e.g. {@code JobPostgresqlModule}) and can coexist with
  * {@link CronModule}.
  *
