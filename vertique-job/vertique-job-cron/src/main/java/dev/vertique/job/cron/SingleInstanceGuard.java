@@ -65,8 +65,12 @@ final class SingleInstanceGuard implements InvocationGuard {
     private enum State {
         /** No activation has been attempted, so the token can only be reserved. */
         UNUSED,
+        /** The service requested activation, but the scheduler has not started the store call. */
+        REQUESTED,
         /** The activation is outstanding; the token may or may not be running. */
         ACTIVATING,
+        /** The scheduler received a grant. The service must still claim entry on its own context. */
+        GRANTED,
         /** Activated for a send; no method has entered through the guard. */
         PERMITTED,
         /** The underlying method has entered and has not settled. */
@@ -103,7 +107,6 @@ final class SingleInstanceGuard implements InvocationGuard {
     private boolean closed;
     private boolean lost;
     private Throwable attemptFailure;
-    private long activationTimer = NO_TIMER;
     private ReleasePhase releasePhase;
     private int releaseAttempts;
     private int releaseUnanswered;
@@ -113,6 +116,7 @@ final class SingleInstanceGuard implements InvocationGuard {
     private long releaseTimer = NO_TIMER;
     private long releaseBackoffMs = RELEASE_RETRY_INITIAL_MS;
     private boolean releaseWarned;
+    private boolean parkedWarned;
     private boolean released;
 
     /**
@@ -148,7 +152,7 @@ final class SingleInstanceGuard implements InvocationGuard {
             if (closed) {
                 refusal = refusal();
             } else if (activateOnInvoke && state == State.UNUSED) {
-                state = State.ACTIVATING;
+                state = State.REQUESTED;
             } else if (!activateOnInvoke && state == State.PERMITTED) {
                 state = State.ENTERED;
                 permitted = true;
@@ -163,22 +167,59 @@ final class SingleInstanceGuard implements InvocationGuard {
             return run(work, context);
         }
         Promise<Object> result = Promise.promise();
-        long started = watchActivation(() -> onContext(context, () -> result.fail(new EntryRefusedException())));
-        activate()
-                .onComplete(ar -> onContext(context, () -> {
-                    State decided = decideActivation(ar, State.ENTERED, started);
-                    if (decided == null) {
-                        return;
-                    }
-                    if (decided == State.ENTERED) {
-                        run(work, context).onComplete(result);
-                        return;
-                    }
-                    releaseIfPossiblyRunning(ar.succeeded(), ar.result(), context);
-                    workEnded.tryComplete();
-                    result.fail(new EntryRefusedException());
-                }));
+        try {
+            onContext(owner, () -> activateService(context, work, result));
+        } catch (RuntimeException rejected) {
+            close();
+            result.tryFail(new EntryRefusedException());
+        }
         return result.future();
+    }
+
+    /** Issue and judge activation on the scheduler, independently of the service worker's queue. */
+    private void activateService(@Nullable Context service, Supplier<Future<Object>> work, Promise<Object> result) {
+        boolean start;
+        synchronized (this) {
+            start = state == State.REQUESTED;
+            if (start) {
+                state = State.ACTIVATING;
+            }
+        }
+        if (!start) {
+            deliver(service, work, result, new EntryRefusedException());
+            return;
+        }
+        activate(
+                State.GRANTED,
+                () -> deliver(service, work, result, null),
+                failure -> deliver(service, work, result, failure));
+    }
+
+    /** A timeout, reply, stop or confirmed loss can close a grant while it waits for this worker. */
+    private void deliver(
+            @Nullable Context service,
+            Supplier<Future<Object>> work,
+            Promise<Object> result,
+            @Nullable Exception failure) {
+        try {
+            onContext(service, () -> {
+                boolean enter;
+                synchronized (this) {
+                    enter = state == State.GRANTED && !closed;
+                    if (enter) {
+                        state = State.ENTERED;
+                    }
+                }
+                if (enter) {
+                    run(work, service).onComplete(result);
+                } else {
+                    result.tryFail(failure != null ? failure : new EntryRefusedException());
+                }
+            });
+        } catch (RuntimeException rejected) {
+            close();
+            result.tryFail(new EntryRefusedException());
+        }
     }
 
     /**
@@ -202,36 +243,17 @@ final class SingleInstanceGuard implements InvocationGuard {
             notSent.accept(new EntryRefusedException());
             return;
         }
-        long started = watchActivation(() -> notSent.accept(new EntryRefusedException()));
-        activate()
-                .onComplete(ar -> onContext(owner, () -> {
-                    State decided = decideActivation(ar, State.PERMITTED, started);
-                    if (decided == null) {
-                        return;
-                    }
-                    if (decided == State.ENDED) {
-                        releaseIfPossiblyRunning(ar.succeeded(), ar.result(), owner);
-                        workEnded.tryComplete();
-                        notSent.accept(new EntryRefusedException());
-                        return;
-                    }
+        activate(
+                State.PERMITTED,
+                () -> {
                     try {
                         send.run();
                     } catch (RuntimeException e) {
-                        boolean unused;
-                        synchronized (this) {
-                            unused = state == State.PERMITTED;
-                            if (unused) {
-                                state = State.ENDED;
-                            }
-                        }
-                        if (unused) {
-                            startRelease(owner);
-                            workEnded.tryComplete();
-                        }
+                        replied();
                         notSent.accept(e);
                     }
-                }));
+                },
+                notSent);
     }
 
     /**
@@ -240,12 +262,22 @@ final class SingleInstanceGuard implements InvocationGuard {
      * settles, because a service can reply from a policy timeout while its method is still running.
      */
     void replied() {
+        close(true);
+    }
+
+    /** Closes entry and returns an unused grant. Only an actual reply can end a sent message. */
+    @Override
+    public void close() {
+        close(false);
+    }
+
+    private void close(boolean reply) {
         boolean revoke;
         boolean release;
         synchronized (this) {
             closed = true;
-            revoke = state == State.UNUSED;
-            release = state == State.PERMITTED;
+            revoke = state == State.UNUSED || state == State.REQUESTED;
+            release = state == State.GRANTED || (reply && state == State.PERMITTED);
             if (revoke || release) {
                 state = State.ENDED;
             }
@@ -258,27 +290,6 @@ final class SingleInstanceGuard implements InvocationGuard {
             startRelease(owner);
         }
         if (revoke || release) {
-            workEnded.tryComplete();
-        }
-    }
-
-    /**
-     * Prevents any later entry or send, for a timeout, a scheduler stop or a failed dispatch. Revokes a token that
-     * never reached activation and leaves every other token alone.
-     */
-    @Override
-    public void close() {
-        boolean revoke;
-        synchronized (this) {
-            closed = true;
-            revoke = state == State.UNUSED;
-            if (revoke) {
-                state = State.ENDED;
-            }
-        }
-        if (revoke) {
-            revoke(repository, jobId, executionId);
-            settled.tryComplete();
             workEnded.tryComplete();
         }
     }
@@ -301,7 +312,7 @@ final class SingleInstanceGuard implements InvocationGuard {
             }
             lost = true;
             closed = true;
-            unused = state == State.UNUSED;
+            unused = state == State.UNUSED || state == State.REQUESTED || state == State.GRANTED;
             if (unused) {
                 state = State.ENDED;
             }
@@ -418,101 +429,52 @@ final class SingleInstanceGuard implements InvocationGuard {
         return attemptFailure != null ? attemptFailure : new EntryRefusedException();
     }
 
-    private Future<Boolean> activate() {
-        return call(() -> repository.activate(jobId, executionId));
-    }
-
     /**
-     * Arms the deadline of the pending activation on the scheduler's context, so undeploying the target service's
-     * verticle does not cancel it.
-     *
-     * @param refuse reports that nothing was entered or sent, if the deadline decides the activation
-     * @return the start of the activation budget on the monotonic clock
+     * The scheduler watches one store request. Only the first answer or deadline can authorize a handoff or
+     * start cleanup. A delayed timer does not extend the budget, even for an answer that reports a refusal.
      */
-    private long watchActivation(Runnable refuse) {
-        boolean handoff = owner != null && owner != Vertx.currentContext();
+    private void activate(State grant, Runnable accepted, Consumer<Exception> refused) {
         long started = System.nanoTime();
-        onContext(owner, () -> {
-            synchronized (this) {
-                if (state != State.ACTIVATING) {
-                    return;
-                }
-            }
-            // Raw timer: deadline of this one execution's activation call, cancelled when the call answers.
-            long elapsedMs = handoff ? TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) : 0L;
-            long timer = vertx.setTimer(Math.max(1L, STORE_DEADLINE_MS - elapsedMs), id -> activationTimedOut(refuse));
-            boolean answered;
-            synchronized (this) {
-                answered = state != State.ACTIVATING;
-                if (!answered) {
-                    activationTimer = timer;
-                }
-            }
-            if (answered) {
-                cancelTimer(timer);
-            }
-        });
-        return started;
+        // Raw timer: this activation only. It belongs to the scheduler, so a service redeploy cannot cancel it.
+        long timer = vertx.setTimer(STORE_DEADLINE_MS, id -> decideActivation(null, grant, accepted, refused));
+        call(() -> repository.activate(jobId, executionId))
+                .onComplete(answer -> onContext(owner, () -> {
+                    cancelTimer(timer);
+                    boolean late = System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(STORE_DEADLINE_MS);
+                    decideActivation(late ? null : answer, grant, accepted, refused);
+                }));
     }
 
-    /** Ends a still-pending activation: nothing can enter or be sent, and the possibly running token is released. */
-    private void activationTimedOut(Runnable refuse) {
+    /** A null answer means that activation expired, including when a late answer beats the timer. */
+    private void decideActivation(
+            @Nullable AsyncResult<Boolean> answer, State grant, Runnable accepted, Consumer<Exception> refused) {
+        boolean authorized;
         synchronized (this) {
             if (state != State.ACTIVATING) {
                 return;
             }
-            state = State.ENDED;
-            activationTimer = NO_TIMER;
+            authorized = answer != null && answer.succeeded() && Boolean.TRUE.equals(answer.result()) && !closed;
+            state = authorized ? grant : State.ENDED;
         }
-        startRelease(owner);
+        if (authorized) {
+            accepted.run();
+            return;
+        }
+        if (answer != null && answer.succeeded() && Boolean.FALSE.equals(answer.result())) {
+            settled.tryComplete();
+        } else {
+            startRelease(owner);
+        }
         workEnded.tryComplete();
-        refuse.run();
-    }
-
-    /**
-     * Decides the pending activation from the store's answer, unless its deadline decided first.
-     *
-     * @param answer  the store's answer
-     * @param granted the state a confirmed activation of an open guard leads to
-     * @param started the start of the activation budget on the monotonic clock
-     * @return {@code granted} or {@link State#ENDED}, or {@code null} when the answer is late and must be ignored
-     */
-    @Nullable
-    private State decideActivation(AsyncResult<Boolean> answer, State granted, long started) {
-        State decided;
-        long timer;
-        synchronized (this) {
-            if (state != State.ACTIVATING) {
-                return null;
-            }
-            // A stalled event loop can deliver the grant before its overdue timer.
-            boolean timely = System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(STORE_DEADLINE_MS);
-            decided = timely && answer.succeeded() && Boolean.TRUE.equals(answer.result()) && !closed
-                    ? granted
-                    : State.ENDED;
-            state = decided;
-            timer = activationTimer;
-            activationTimer = NO_TIMER;
-        }
-        cancelTimer(timer);
-        return decided;
+        refused.accept(
+                answer == null
+                        ? new EntryRefusedException("Cron ownership activation timed out")
+                        : new EntryRefusedException());
     }
 
     private void cancelTimer(long timer) {
         if (timer != NO_TIMER) {
             vertx.cancelTimer(timer);
-        }
-    }
-
-    /**
-     * After an activation that did not lead to entry or a send. A failed call may still have committed a running token,
-     * and a confirmed one certainly did; only a definite refusal leaves nothing to release.
-     */
-    private void releaseIfPossiblyRunning(boolean answered, @Nullable Boolean activated, @Nullable Context context) {
-        if (!answered || !Boolean.FALSE.equals(activated)) {
-            startRelease(context);
-        } else {
-            settled.tryComplete();
         }
     }
 
@@ -603,6 +565,7 @@ final class SingleInstanceGuard implements InvocationGuard {
     /** Schedules a retry for an unanswered attempt, or parks the sequence at the unanswered limit. */
     private void releaseDeadlinePassed(@Nullable Context retries, long step) {
         boolean warn;
+        boolean warnParked = false;
         Backoff backoff = null;
         synchronized (this) {
             if (step != releaseStep) {
@@ -613,6 +576,8 @@ final class SingleInstanceGuard implements InvocationGuard {
             releaseWarned = true;
             if (releaseUnanswered >= RELEASE_MAX_UNANSWERED) {
                 releasePhase = ReleasePhase.PARKED;
+                warnParked = !parkedWarned;
+                parkedWarned = true;
                 releaseStep++;
             } else {
                 backoff = nextBackoff();
@@ -620,6 +585,14 @@ final class SingleInstanceGuard implements InvocationGuard {
         }
         if (warn) {
             warnReleaseRetry();
+        }
+        if (warnParked) {
+            log.warn(
+                    "Cron ownership release paused after {} unanswered attempts for job '{}', execution {}."
+                            + " The job may stay blocked until a request answers",
+                    RELEASE_MAX_UNANSWERED,
+                    CronScheduler.forLog(jobId),
+                    executionId);
         }
         if (backoff != null) {
             armBackoff(retries, backoff);

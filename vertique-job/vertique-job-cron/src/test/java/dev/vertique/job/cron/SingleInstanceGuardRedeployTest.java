@@ -15,10 +15,13 @@ import static org.mockito.Mockito.when;
 import dev.vertique.job.CronRepository;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -28,6 +31,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Proofs on real deployments that ownership cleanup outlives the service verticle it started on: a failed or
@@ -77,15 +82,14 @@ class SingleInstanceGuardRedeployTest {
     @DisplayName("a release that follows completion on the service's context is retried after the undeploy")
     void completionFromService() throws Exception {
         when(repository.activate(JOB, id)).thenReturn(Future.succeededFuture(true));
-        assertRetrySurvivesUndeploy();
+        assertRetrySurvivesUndeploy(true);
     }
 
     @Test
-    @DisplayName(
-            "a release that follows an unconfirmed activation on the service's context is retried after the undeploy")
+    @DisplayName("a release after an unconfirmed activation survives a service undeploy")
     void unconfirmedActivationFromService() throws Exception {
         when(repository.activate(JOB, id)).thenReturn(Future.failedFuture("commit reply lost"));
-        assertRetrySurvivesUndeploy();
+        assertRetrySurvivesUndeploy(false);
     }
 
     @Test
@@ -141,17 +145,75 @@ class SingleInstanceGuardRedeployTest {
         assertEquals(0, entries.get(), "a late grant does not enter");
     }
 
-    private void assertRetrySurvivesUndeploy() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"enter", "close", "lost", "reply"})
+    @DisplayName("a timely grant survives a busy worker but only an open guard can enter")
+    void queuedGrant(String action) throws Exception {
+        Deployed scheduler = deploy();
+        Deployed service = deploy(new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER));
+        SingleInstanceGuard guard =
+                await(on(scheduler.context(), () -> new SingleInstanceGuard(vertx, repository, JOB, id, true)));
+        Promise<Boolean> activation = Promise.promise();
+        Promise<String> requested = Promise.promise();
+        when(repository.activate(JOB, id)).thenAnswer(call -> {
+            requested.complete(Vertx.currentContext().deploymentID());
+            return activation.future();
+        });
+        doReturn(Future.succeededFuture()).when(repository).release(JOB, id);
+        AtomicInteger entries = new AtomicInteger();
+        Future<Object> result = await(on(
+                service.context(),
+                () -> guard.invoke(() -> {
+                    entries.incrementAndGet();
+                    return Future.succeededFuture(Vertx.currentContext().deploymentID());
+                })));
+        String activationContext = await(requested.future());
+        CountDownLatch resume = new CountDownLatch(1);
+        Promise<Void> blocked = Promise.promise();
+        Future<Boolean> worker = on(service.context(), () -> {
+            blocked.complete();
+            try {
+                return resume.await(WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        });
+        try {
+            await(blocked.future());
+            await(on(scheduler.context(), () -> activation.tryComplete(true)));
+            switch (action) {
+                case "close" -> guard.close();
+                case "lost" -> assertTrue(guard.ownershipLost());
+                case "reply" -> guard.replied();
+                default -> Thread.sleep(SingleInstanceGuard.STORE_DEADLINE_MS + 100);
+            }
+            assertEquals(0, entries.get());
+            assertEquals(!action.equals("enter"), guard.workEnded().isComplete());
+        } finally {
+            resume.countDown();
+        }
+        assertTrue(await(worker));
+        if (action.equals("enter")) {
+            assertEquals(service.id(), await(result));
+            assertEquals(1, entries.get());
+        } else {
+            await(result.transform(answer -> Future.succeededFuture()));
+            assertTrue(result.failed());
+            assertEquals(0, entries.get());
+        }
+        await(guard.settled());
+        assertEquals(scheduler.id(), activationContext);
+        verify(repository, times(action.equals("lost") ? 0 : 1)).release(JOB, id);
+    }
+
+    private void assertRetrySurvivesUndeploy(boolean entered) throws Exception {
         Deployed scheduler = deploy();
         Deployed service = deploy();
         SingleInstanceGuard guard =
                 await(on(scheduler.context(), () -> new SingleInstanceGuard(vertx, repository, JOB, id, true)));
 
         await(on(service.context(), () -> guard.invoke(() -> Future.succeededFuture("done"))));
-        assertEquals(
-                service.id(), await(firstReleaseOn.future()), "the first attempt is issued where the invocation ended");
-
-        // Failed on the service's context, so any retry timer the failure arms is armed before the undeploy begins.
+        assertEquals(entered ? service.id() : scheduler.id(), await(firstReleaseOn.future()));
         await(on(service.context(), () -> firstRelease.tryFail("unavailable")));
         await(vertx.undeploy(service.id()));
         serviceUndeployed.set(true);
@@ -162,13 +224,19 @@ class SingleInstanceGuardRedeployTest {
     }
 
     private Deployed deploy() throws Exception {
+        return deploy(new DeploymentOptions());
+    }
+
+    private Deployed deploy(DeploymentOptions options) throws Exception {
         AtomicReference<Context> deployedContext = new AtomicReference<>();
-        String deploymentId = await(vertx.deployVerticle(new AbstractVerticle() {
-            @Override
-            public void start() {
-                deployedContext.set(Vertx.currentContext());
-            }
-        }));
+        String deploymentId = await(vertx.deployVerticle(
+                new AbstractVerticle() {
+                    @Override
+                    public void start() {
+                        deployedContext.set(Vertx.currentContext());
+                    }
+                },
+                options));
         return new Deployed(deploymentId, deployedContext.get());
     }
 

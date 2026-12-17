@@ -1333,7 +1333,10 @@ public class CronScheduler {
                 expire.run();
             }
             if (ar.failed() || ar.result() == CronRepository.TickOutcome.ELECTED) {
-                onContext(context, () -> SingleInstanceGuard.revoke(cronRepository, execution.jobId(), execution.id()));
+                onContext(context, () -> {
+                    SingleInstanceGuard.revoke(cronRepository, execution.jobId(), execution.id());
+                    logNotDispatched(execution, ar.failed() ? "late-answer-failed" : "late-answer-admitted");
+                });
             }
         });
         return outcome.future();

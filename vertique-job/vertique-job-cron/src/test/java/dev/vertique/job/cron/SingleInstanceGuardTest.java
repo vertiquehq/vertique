@@ -16,6 +16,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import dev.vertique.job.CronRepository;
 import dev.vertique.services.dispatch.NonRecoverableDispatchFailure;
 import io.vertx.core.Future;
@@ -33,6 +36,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 
 /**
  * Race proofs for {@link SingleInstanceGuard}. Every store answer and every unit of work is a promise the test
@@ -763,13 +769,16 @@ class SingleInstanceGuardTest {
             assertTrue(guard.settled().succeeded());
         }
 
-        @Test
-        @DisplayName("grants delivered after the deadline authorize nothing, though neither deadline timer has run")
-        void lateGrantsBeforeTheirTimersRun() throws InterruptedException {
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        @DisplayName("overdue activation answers cannot authorize entry or confirm release before the timer runs")
+        void lateAnswersBeforeTheirTimersRun(boolean granted) throws InterruptedException {
             UUID rawId = UUID.randomUUID();
             Promise<Boolean> rawActivation = Promise.promise();
+            Promise<Void> release = Promise.promise();
             when(repository.activate(JOB, rawId)).thenReturn(rawActivation.future());
-            when(repository.release(JOB, rawId)).thenReturn(Future.succeededFuture());
+            when(repository.release(JOB, rawId)).thenReturn(release.future());
+            when(repository.release(JOB, id)).thenReturn(release.future());
 
             SingleInstanceGuard service = guard(true);
             Future<Object> result = service.invoke(method);
@@ -781,8 +790,8 @@ class SingleInstanceGuardTest {
 
             // The guard measures elapsed time, so this is the one real wait. Both activations share it.
             Thread.sleep(DEADLINE_MS + 100);
-            activation.complete(true);
-            rawActivation.complete(true);
+            activation.complete(granted);
+            rawActivation.complete(granted);
 
             assertInstanceOf(NonRecoverableDispatchFailure.class, result.cause());
             assertEquals(0, entries.get());
@@ -791,6 +800,9 @@ class SingleInstanceGuardTest {
             assertFalse(raw.awaitingReply());
             assertTrue(service.workEnded().isComplete());
             assertTrue(raw.workEnded().isComplete());
+            assertFalse(service.settled().isComplete());
+            assertFalse(raw.settled().isComplete());
+            release.complete();
             assertTrue(service.settled().succeeded());
             assertTrue(raw.settled().succeeded());
             assertTrue(timers.isEmpty());
@@ -1095,13 +1107,27 @@ class SingleInstanceGuardTest {
         @Test
         @DisplayName("a resumed chain parks again at three unanswered attempts")
         void resumedChainParksAgain() {
-            parked();
-            attempts.get(0).fail("unavailable");
-            timers.fireOnly();
-            assertEquals(4, attempts.size());
+            Logger logger = (Logger) LoggerFactory.getLogger(SingleInstanceGuard.class);
+            ListAppender<ILoggingEvent> logs = new ListAppender<>();
+            logs.start();
+            logger.addAppender(logs);
+            try {
+                parked();
+                attempts.get(0).fail("unavailable");
+                timers.fireOnly();
+                assertEquals(4, attempts.size());
+                timers.fire(DEADLINE_MS);
+            } finally {
+                logger.detachAppender(logs);
+                logs.stop();
+            }
 
-            timers.fire(DEADLINE_MS);
-
+            assertEquals(
+                    1,
+                    logs.list.stream()
+                            .map(ILoggingEvent::getFormattedMessage)
+                            .filter(message -> message.contains("release paused") && message.contains(id.toString()))
+                            .count());
             assertTrue(timers.isEmpty());
             assertEquals(4, attempts.size());
         }
