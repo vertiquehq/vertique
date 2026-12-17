@@ -25,7 +25,8 @@ import lombok.extern.slf4j.Slf4j;
  * callback.
  *
  * <p>Recovery is fire-and-forget: failures are logged as warnings but do not prevent the
- * scheduler from operating normally.
+ * scheduler from operating normally. A fire callback can end its job's remaining catch-up by
+ * failing with {@link CatchUpAbandonedException}.
  */
 @Slf4j
 final class CronMisfireRecovery {
@@ -36,6 +37,16 @@ final class CronMisfireRecovery {
      * prolonged outage.
      */
     static final int MAX_MISFIRE_FIRES = CronScheduler.MAX_MISFIRE_FIRES;
+
+    /**
+     * Fails a fire callback's future to end the job's remaining catch-up. Whoever raises it has already reported
+     * why, or has nothing to report.
+     */
+    static final class CatchUpAbandonedException extends RuntimeException {
+        CatchUpAbandonedException() {
+            super("Misfire catch-up abandoned", null, false, false);
+        }
+    }
 
     private final CronRepository repository;
 
@@ -63,7 +74,8 @@ final class CronMisfireRecovery {
      * <p>The callback must return a future that completes when that fire has finished enough for
      * the next catch-up fire to be admitted (typically when the per-job in-flight guard is
      * released). {@link MisfirePolicy#FIRE_ALL} chains those futures so missed ticks run oldest
-     * to newest instead of racing the in-flight guard in a synchronous loop.
+     * to newest instead of racing the in-flight guard in a synchronous loop. A future failed with
+     * {@link CatchUpAbandonedException} ends that job's catch-up; any other failure moves on to the next tick.
      *
      * @param jobs         the full list of registered cron job definitions
      * @param fireCallback callback invoked for each missed fire; receives the job definition and
@@ -172,7 +184,8 @@ final class CronMisfireRecovery {
      * <p>Sequencing is required because {@code SINGLE_INSTANCE} admission takes a per-job
      * in-flight guard that is released only when that fire finishes. A synchronous loop would
      * see the guard still held on iterations 2..N and skip them, collapsing {@link
-     * MisfirePolicy#FIRE_ALL} into {@link MisfirePolicy#FIRE_NOW}.
+     * MisfirePolicy#FIRE_ALL} into {@link MisfirePolicy#FIRE_NOW}. A fire that fails with
+     * {@link CatchUpAbandonedException} stops the chain; other failures do not.
      *
      * @param job          the cron job to recover
      * @param lastFiredAt  the last time this job successfully fired
@@ -198,6 +211,9 @@ final class CronMisfireRecovery {
         for (Instant missed : missedFires) {
             Instant scheduledAt = missed;
             chain = chain.compose(v -> fireCallback.apply(job, scheduledAt).recover(err -> {
+                if (err instanceof CatchUpAbandonedException) {
+                    return Future.failedFuture(err);
+                }
                 log.warn(
                         "FIRE_ALL catch-up fire failed for cron job '{}' at {} — continuing with remaining"
                                 + " missed fires: {}",

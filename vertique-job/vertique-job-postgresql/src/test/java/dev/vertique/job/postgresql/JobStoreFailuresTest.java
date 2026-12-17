@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
-import dev.vertique.core.exception.ValidationException;
 import dev.vertique.db.exception.ConnectionException;
 import dev.vertique.db.exception.DataAccessException;
 import dev.vertique.db.exception.DeadlockException;
@@ -16,8 +15,6 @@ import dev.vertique.db.exception.PessimisticLockingFailureException;
 import dev.vertique.db.exception.QueryTimeoutException;
 import dev.vertique.db.exception.TransactionDeadlineExceededException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
-import dev.vertique.job.exception.JobExecutionNotFoundException;
-import dev.vertique.job.exception.JobPayloadTooLargeException;
 import dev.vertique.job.exception.JobStoreException;
 import dev.vertique.job.exception.JobStoreUnavailableException;
 import java.util.List;
@@ -81,14 +78,10 @@ class JobStoreFailuresTest {
     }
 
     @Test
-    @DisplayName("already classified failures pass through unchanged")
+    @DisplayName("already mapped store failures pass through unchanged")
     void passThrough() {
-        List<Throwable> failures = List.of(
-                new ValidationException("x"),
-                new JobExecutionNotFoundException(),
-                new JobPayloadTooLargeException(),
-                new JobStoreException("x", null),
-                new JobStoreUnavailableException("x", null));
+        List<Throwable> failures =
+                List.of(new JobStoreException("x", null), new JobStoreUnavailableException("x", null));
 
         for (Throwable failure : failures) {
             assertSame(failure, JobStoreFailures.translate(mapper, failure, "op"));

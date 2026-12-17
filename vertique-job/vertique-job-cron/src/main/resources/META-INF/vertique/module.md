@@ -112,6 +112,8 @@ Applied at startup during misfire recovery, which runs only for `SINGLE_INSTANCE
 
 Live status and managed recovery use `CronRepository.findSchedule(jobId, timeout)` to read one `CronJobSchedule` within two seconds. A missing row or null revision makes status unavailable. For a selected job, recovery skips a failed or late read, a missing or unmanaged row, a paused job or a stopped scheduler. Otherwise missed ticks start after the later of `last_fired_at` and `resumed_at`. Ordinary recovery uses only the last fire time. That read only plans the catch-up: every tick is checked again for pause and resume boundary under the row lock when it is admitted.
 
+If the job is already running on this node when a missed fire is due, for example through a live tick or a manual run, that fire waits up to two seconds for the run to end and is then admitted as usual. If the job is still busy after two seconds, the scheduler logs one `WARN` and abandons the rest of that job's catch-up. `stop()` cancels the wait. Timer ticks do not wait: they follow the overlap policy. The wait is local to the node and does not coordinate with other nodes.
+
 | Constant | Description |
 |----------|-------------|
 | `FIRE_NOW` | Execute the most recent missed fire immediately (only one, even if multiple ticks were missed). Default for `SINGLE_INSTANCE`. |
@@ -185,7 +187,7 @@ One behavior worth knowing: a job whose handler or repository fails on every fir
 |--------|-------------|
 | `register(CronJobDefinition)` | Registers a job definition |
 | `start()` | Schedules first timers for all registered jobs; runs misfire recovery |
-| `stop()` | Cancels timers, unregisters reply consumers and takes a bounded cutoff drain of in-flight job logs. Across managed and unmanaged jobs, a timer, recovery read, election or save that finishes after stop cannot dispatch through a later start. A write already in progress may still commit. |
+| `stop()` | Cancels timers and missed fires waiting for a running job, unregisters reply consumers and takes a bounded cutoff drain of in-flight job logs. Across managed and unmanaged jobs, a timer, recovery read, election or save that finishes after stop cannot dispatch through a later start. A write already in progress may still commit. |
 
 ### `CronJobRegistrar`
 
@@ -286,6 +288,16 @@ execution id at `ERROR`. To recover:
 2. Before calling `trigger` again, establish that the work is still needed and that the earlier run had no
    unaccounted side effects, and resolve any orphaned execution through the application's normal procedure for stuck
    executions.
+
+**Unconfirmed scheduled admission.** A selected job's timer and misfire admissions have the same 2-second limit,
+measured from the start of the admission and including target resolution. A tick whose admission times out, fails,
+answers late or is still pending at `stop()` is not dispatched, although it may have committed and left a `PROCESSING`
+execution behind. The scheduler logs `Scheduled cron admission was not dispatched` with the job id, candidate execution
+id, node, nominal tick and an outcome such as `unconfirmed-timeout` or `late-answer-admitted`. One admission can produce
+two records: the timeout first and the store's late answer after it. A won tick that was still waiting for a
+concurrency slot at `stop()` is logged the same way, as `admitted-discarded-on-stop`. Recover as for an unconfirmed
+manual run. A recovery read that times out or fails skips the job's catch-up and logs one `WARN` with the job id,
+category and duration.
 
 **Authorization.** The API takes no principal and performs no access check. Code that exposes it (a REST resource,
 a console) authorizes the caller first.
@@ -441,7 +453,8 @@ abstract class JobsModule {
   cannot host selected jobs.
 - **Unselected jobs** are unaffected. A selected job's timer and misfire admissions lock its schedule row in the same
   transaction as the tick election, so they do not run while the `CronRepository` is unavailable. An admission that
-  does not complete within 2 seconds, or completes after the scheduler stopped, is not dispatched.
+  does not complete within 2 seconds, target resolution included, or completes after the scheduler stopped, is not
+  dispatched.
 - **Rollout.** Only nodes that select a job honor its pause. Deploy the selection to every node that schedules the
   job before relying on `pause`; a node on an older release, or without the selection, keeps firing.
 - **Rollback.** Removing the selection, the module or downgrading makes a paused job fire again, including misfire

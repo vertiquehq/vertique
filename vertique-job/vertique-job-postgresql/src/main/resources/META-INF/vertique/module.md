@@ -223,7 +223,9 @@ Flyway migration:
 
   Every application that applies the migration gets all of it, whether or not it uses the administration modules.
 
-  **Plan for the index builds.** The column changes rewrite no row, but the script takes all its locks before the first index build and holds them until it commits: `job_executions` and `job_schedules` against reads and writes, `job_logs` against writes. Without prebuilt indexes, enqueue, claim, completion, logging and schedule access therefore stop for as long as the builds take. On a large installation build all three ahead of the upgrade, outside a transaction, one at a time, in the job schema:
+  **Plan a quiet upgrade window.** Before changing the schema, V005 requests all three table locks with `NOWAIT`. It excludes reads and writes on `job_executions` and `job_schedules`, and writes on `job_logs`. Replacing an invalid log index also excludes log readers. Conflicting activity aborts the migration immediately with SQLSTATE `55P03` and can prevent application startup. Roll back, let conflicting transactions finish and retry the whole migration. This avoids a lock cycle with logging, cascading deletes or schedule admission.
+
+  **Plan for the index builds.** The column changes rewrite no row. The script holds the locks until commit. Without prebuilt indexes, enqueue, claim, completion, logging and schedule access therefore stop for as long as the builds take. On a large installation build all three ahead of the upgrade, outside a transaction, one at a time, in the job schema:
 
   ```sql
   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_executions_scope_created
@@ -234,7 +236,7 @@ Flyway migration:
       ON job_logs (execution_id, id DESC);
   ```
 
-  The script sets `lock_timeout` to 30 s, which bounds only the wait for each lock and not a build, drops an index of those names that a cancelled concurrent build left invalid, and can be rerun after a failure. During a rolling upgrade a node still on the earlier version reads and writes the dropped column at startup, when it persists its schedules and when its misfire recovery looks up the schedule of each single-instance job; both fail after the migration and are logged and ignored, so that node skips its misfire catch-up until it is upgraded.
+  The 30 s `lock_timeout` bounds incidental lock waits. It does not extend the initial `NOWAIT` checks or cap index build time. The script replaces invalid indexes left by a cancelled concurrent build and can be rerun after a failure. During a rolling upgrade a node still on the earlier version reads and writes the dropped column at startup, when it persists its schedules and when its misfire recovery looks up the schedule of each single-instance job; both fail after the migration and are logged and ignored, so that node skips its misfire catch-up until it is upgraded.
 
 **The `V1` schema is frozen.** `vertique-job-postgresql` is Stable, so every later schema change ships
 as a new `V2+` migration file; `V1` is not edited for a schema change. A database that applied an earlier `V1`

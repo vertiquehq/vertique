@@ -118,10 +118,26 @@ class JobAdministrationBudgetIT {
         var store = new PgCronRepository(new PgJobRepository(pool, mapper, DbSchemas.empty(), "budget-node"));
         hold("LOCK TABLE job_schedules IN ACCESS EXCLUSIVE MODE");
 
-        failureWithin(Duration.ofSeconds(2), () -> store.findSchedule(JOB, Duration.ofSeconds(10)));
+        assertInstanceOf(
+                TimeoutException.class,
+                failureWithin(Duration.ofSeconds(2), () -> store.findSchedule(JOB, Duration.ofSeconds(10))));
 
         blocker.rollback();
         assertEquals(DEPLOYMENT_LIMIT, show("lock_timeout"));
+    }
+
+    @Test
+    void scheduleReadReportsShorterStatementDeadlineAsTimeout() throws Exception {
+        pool = limitedPool("statement_timeout");
+        var store = new PgCronRepository(new PgJobRepository(pool, mapper, DbSchemas.empty(), "budget-node"));
+        hold("LOCK TABLE job_schedules IN ACCESS EXCLUSIVE MODE");
+
+        assertInstanceOf(
+                TimeoutException.class,
+                failureWithin(Duration.ofSeconds(2), () -> store.findSchedule(JOB, Duration.ofSeconds(10))));
+
+        blocker.rollback();
+        assertEquals(DEPLOYMENT_LIMIT, show("statement_timeout"));
     }
 
     // --- Helpers ---

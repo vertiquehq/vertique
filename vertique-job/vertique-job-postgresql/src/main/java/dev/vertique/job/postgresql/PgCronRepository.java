@@ -8,6 +8,9 @@ import static dev.vertique.db.query.Condition.in;
 
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.db.IsolationLevel;
+import dev.vertique.db.exception.PessimisticLockingFailureException;
+import dev.vertique.db.exception.QueryTimeoutException;
+import dev.vertique.db.exception.TransactionDeadlineExceededException;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgLockMode;
 import dev.vertique.db.postgresql.PgSqlRepository;
@@ -31,7 +34,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 
 /**
  * PostgreSQL {@link CronRepository} over the {@code job_schedules} table. A row with a non-null {@code revision} is
@@ -151,11 +153,12 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
     @Override
     public Future<Optional<CronJobSchedule>> findSchedule(String jobId, Duration timeout) {
-        return inTransaction("cron schedule read", timeout, conn -> this.<CronJobSchedule>query(sqlFindSchedule)
-                .on(conn)
-                .where(eq("job_id", jobId))
-                .mapping(PgCronRepository::toSchedule)
-                .one());
+        return inTransaction(
+                "cron schedule read", timeout, (conn, deadline) -> this.<CronJobSchedule>query(sqlFindSchedule)
+                        .on(conn)
+                        .where(eq("job_id", jobId))
+                        .mapping(PgCronRepository::toSchedule)
+                        .one());
     }
 
     @Override
@@ -173,10 +176,11 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .sorted(Comparator.comparing(CronJobSchedule::jobId))
                 .map(PgCronRepository::provisionParams)
                 .toList();
-        return inTransaction("cron control provision", timeout, conn -> this.<Void>query(sqlProvision)
+        return inTransaction("cron control provision", timeout, (conn, deadline) -> this.<Void>query(sqlProvision)
                 .on(conn)
                 .batch(batch)
                 .execute()
+                .compose(ignored -> limitWait(conn, deadline))
                 .compose(ignored -> verifyProvisioning(conn, schedules)));
     }
 
@@ -198,8 +202,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
     @Override
     public Future<ChangeOutcome> change(String jobId, long expectedRevision, boolean paused, Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return inTransaction("cron control change", timeout, conn -> lockSchedule(conn, jobId)
+        return inTransaction("cron control change", timeout, (conn, deadline) -> lockSchedule(conn, jobId)
                 .compose(schedule -> {
                     long revision = schedule.revision();
                     if (revision != expectedRevision) {
@@ -207,7 +210,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                     }
                     boolean alreadyPaused = !schedule.enabled();
                     if (alreadyPaused == paused) {
-                        return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Applied(schedule, false));
+                        return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Applied(schedule));
                     }
                     if (revision == Long.MAX_VALUE) {
                         return Future.<ChangeOutcome>succeededFuture(new ChangeOutcome.Stale());
@@ -219,15 +222,14 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                                     .mapping(PgCronRepository::toSchedule)
                                     .returning()
                                     .compose(updated -> requireManagedSchedule(Optional.of(updated))))
-                            .<ChangeOutcome>map(updated -> new ChangeOutcome.Applied(updated, true));
+                            .<ChangeOutcome>map(ChangeOutcome.Applied::new);
                 }));
     }
 
     @Override
     public Future<Optional<UUID>> admitManagedTick(JobExecution execution, Duration timeout) {
         Instant tick = Objects.requireNonNull(execution.scheduledAt(), "a nominal admission needs a tick");
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return inTransaction("cron tick admission", timeout, conn -> lock(conn, execution.jobId())
+        return inTransaction("cron tick admission", timeout, (conn, deadline) -> lock(conn, execution.jobId())
                 .compose(state -> {
                     boolean belowBoundary = state.resumedAt() != null && !tick.isAfter(state.resumedAt());
                     if (!state.enabled() || belowBoundary) {
@@ -239,8 +241,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
     @Override
     public Future<ManualOutcome> admitManual(JobExecution execution, Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return inTransaction("cron manual admission", timeout, conn -> lock(conn, execution.jobId())
+        return inTransaction("cron manual admission", timeout, (conn, deadline) -> lock(conn, execution.jobId())
                 .compose(state -> {
                     if (!state.enabled()) {
                         return Future.<ManualOutcome>succeededFuture(new ManualOutcome.Paused());
@@ -326,12 +327,31 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .compose(PgCronRepository::requireManagedSchedule);
     }
 
-    private <T> Future<T> inTransaction(String operation, Duration timeout, Function<SqlConnection, Future<T>> work) {
+    // The call's one absolute deadline: it bounds acquisition and every server-side limit set for the work.
+    private <T> Future<T> inTransaction(String operation, Duration timeout, TimedWork<T> work) {
         long deadline = System.nanoTime() + timeout.toNanos();
         return transaction()
                 .isolationLevel(IsolationLevel.READ_COMMITTED)
                 .deadline(timeout)
-                .execute(operation, conn -> limitWait(conn, deadline).compose(ignored -> work.apply(conn)));
+                .execute(operation, conn -> limitWait(conn, deadline).compose(ignored -> work.run(conn, deadline)))
+                .recover(failure -> {
+                    // The scheduler classifies timeouts without a dependency on database exceptions.
+                    if (failure instanceof QueryTimeoutException
+                            || failure instanceof TransactionDeadlineExceededException
+                            // These transactions wait for locks and never use NOWAIT.
+                            || (failure instanceof PessimisticLockingFailureException lock
+                                    && "55P03".equals(lock.sqlState()))) {
+                        return Future.failedFuture(
+                                new java.util.concurrent.TimeoutException("Cron admission deadline expired")
+                                        .initCause(failure));
+                    }
+                    return Future.failedFuture(failure);
+                });
+    }
+
+    @FunctionalInterface
+    private interface TimedWork<T> {
+        Future<T> run(SqlConnection conn, long deadline);
     }
 
     // PostgreSQL restarts statement_timeout for each statement. A lock already consumed part

@@ -141,12 +141,12 @@ public interface CronRepository {
     sealed interface ChangeOutcome {
 
         /**
-         * The command was accepted.
+         * The command was accepted, whether it changed the paused flag or the job already had it. The revision
+         * advances only on a change.
          *
          * @param schedule the stored schedule after the command
-         * @param changed  {@code false} if the job already had the desired flag
          */
-        record Applied(CronJobSchedule schedule, boolean changed) implements ChangeOutcome {}
+        record Applied(CronJobSchedule schedule) implements ChangeOutcome {}
 
         /** The expected revision is not current or cannot advance. */
         record Stale() implements ChangeOutcome {}

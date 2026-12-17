@@ -13,17 +13,30 @@
 --   * job_schedules.max_attempts is dropped. Cron never retries, so the limit was always 1 and nothing reads it: an
 --     execution records its own limit in job_executions.max_attempts, which this migration does not touch.
 --
--- Run the script in one transaction (Flyway does), or SET LOCAL has no effect. Adding the columns and dropping the
--- column rewrite no row; the revision check reads the schedule rows once. All locks are taken before the first index build and held until the
--- script commits:
+-- Run the script in one transaction (Flyway does). The locks must last until commit, and SET LOCAL has no effect
+-- otherwise. Adding the columns and dropping the column rewrite no row; the revision check reads the schedule rows once.
+--
+-- Every table lock is taken before the first DDL statement, with NOWAIT, and held until the script commits:
 --   * job_executions is locked against every read and write.
---   * job_logs is locked against every write. A log insert holds job_logs while its foreign key check waits for
---     job_executions, so taking this lock only at the index build would deadlock with it.
 --   * job_schedules is locked against every read and write.
--- Without prebuilt indexes, enqueue, claim, completion, logging and schedule access therefore stop for the duration of
--- the builds. Each lock is first waited for behind any open transaction that touched the table. Bound that wait: while
--- a statement waits, new statements on the table queue behind it for up to the timeout, then the migration fails,
--- before it has built anything, and can be rerun. The timeout does not bound a build.
+--   * job_logs is locked against every write. If idx_job_logs_execution_id was left invalid it is locked against reads
+--     too, because dropping that index needs the stronger lock.
+-- NOWAIT is what keeps the migration out of deadlocks. No order of waiting locks is safe here: a log insert holds
+-- job_logs and then needs job_executions for its foreign key check, a purge holds job_executions and then needs
+-- job_logs for its cascade, and a managed admission holds job_schedules and then needs job_executions.
+--
+-- Operational consequences:
+--   * If another session holds a conflicting lock on any of the three tables at that moment, the migration fails at
+--     once with SQLSTATE 55P03, is rolled back as a whole and applies nothing. A migration run at startup aborts the
+--     startup. Run it again when the other work has finished.
+--   * A conflicting lock is held by any open transaction that wrote to one of the tables or read job_executions or
+--     job_schedules, however short or idle, by a concurrent index build, and by autovacuum or ANALYZE. A NOWAIT request
+--     does not make autovacuum yield. On a busy installation quiesce job processing for the migration, or expect to
+--     retry.
+--   * The migration never queues for a table lock, so a refused attempt does not hold up job traffic behind it.
+--   * Once the locks are granted, and without prebuilt indexes, enqueue, claim, completion, logging and schedule access
+--     stop for the duration of the builds. lock_timeout is only a backstop for incidental locks and does not bound a
+--     build.
 --
 -- On a large installation build the indexes ahead of the upgrade, outside this transaction, one statement at a time.
 -- They use only columns that already exist, and the migration then builds nothing:
@@ -43,6 +56,28 @@
 -- it is upgraded, and the rows the upgraded nodes wrote stay current.
 SET LOCAL lock_timeout = '30s';
 
+-- In a block, because LOCK TABLE as a statement of its own is refused outside a transaction block.
+DO $$
+DECLARE
+    index_name TEXT;
+BEGIN
+    LOCK TABLE job_executions, job_schedules IN ACCESS EXCLUSIVE MODE NOWAIT;
+    LOCK TABLE job_logs IN SHARE MODE NOWAIT;
+    -- Checked under the SHARE lock, which excludes a concurrent build that would still be completing the index.
+    IF EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('idx_job_logs_execution_id') AND NOT indisvalid) THEN
+        LOCK TABLE job_logs IN ACCESS EXCLUSIVE MODE NOWAIT;
+    END IF;
+
+    FOREACH index_name IN ARRAY ARRAY[
+        'idx_job_executions_scope_created', 'idx_job_executions_created', 'idx_job_logs_execution_id']
+    LOOP
+        IF EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(index_name) AND NOT indisvalid) THEN
+            EXECUTE format('DROP INDEX %I', index_name);
+        END IF;
+    END LOOP;
+END
+$$;
+
 ALTER TABLE job_executions
     ADD COLUMN IF NOT EXISTS retry_of_execution_id UUID,
     ADD COLUMN IF NOT EXISTS retry_execution_id UUID;
@@ -53,22 +88,6 @@ ALTER TABLE job_schedules
     ADD COLUMN IF NOT EXISTS revision BIGINT
         CONSTRAINT job_schedules_revision_check CHECK (revision >= 0),
     ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
-
-DO $$
-DECLARE
-    index_name TEXT;
-BEGIN
-    -- In this block, because LOCK TABLE as a statement of its own is refused outside a transaction block.
-    LOCK TABLE job_logs IN SHARE MODE;
-    FOREACH index_name IN ARRAY ARRAY[
-        'idx_job_executions_scope_created', 'idx_job_executions_created', 'idx_job_logs_execution_id']
-    LOOP
-        IF EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(index_name) AND NOT indisvalid) THEN
-            EXECUTE format('DROP INDEX %I', index_name);
-        END IF;
-    END LOOP;
-END
-$$;
 
 CREATE INDEX IF NOT EXISTS idx_job_executions_scope_created
     ON job_executions (scope_key, created_at DESC, id DESC);

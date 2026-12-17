@@ -357,11 +357,9 @@ public class PgCronRepositoryIT {
     @DisplayName("pause advances the revision once, and pausing again at the new revision changes nothing")
     void pause() throws Exception {
         ChangeOutcome.Applied paused = assertInstanceOf(ChangeOutcome.Applied.class, change(0, true));
-        assertTrue(paused.changed());
         assertEquals(1L, paused.schedule().revision());
 
         ChangeOutcome.Applied again = assertInstanceOf(ChangeOutcome.Applied.class, change(1, true));
-        assertFalse(again.changed());
         assertEquals(1L, again.schedule().revision());
     }
 
@@ -440,7 +438,6 @@ public class PgCronRepositoryIT {
                 next,
                 1L,
                 null);
-        assertTrue(applied.changed());
         assertEquals(expected, applied.schedule());
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB)));
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB, TIMEOUT)));
@@ -471,7 +468,6 @@ public class PgCronRepositoryIT {
                 next,
                 2L,
                 boundary);
-        assertTrue(applied.changed());
         assertEquals(expected, applied.schedule());
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB)));
         assertEquals(Optional.of(expected), call(() -> store.findSchedule(JOB, TIMEOUT)));
@@ -492,7 +488,6 @@ public class PgCronRepositoryIT {
 
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(paused ? 1 : 2, paused));
 
-        assertFalse(applied.changed());
         assertEquals(before, applied.schedule());
         assertEquals(before, find());
         assertEquals(updatedAt, scheduleRow(JOB).getOffsetDateTime("updated_at"));

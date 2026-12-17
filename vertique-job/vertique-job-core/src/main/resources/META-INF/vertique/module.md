@@ -536,8 +536,8 @@ Obligations an implementation must honour:
 - `admitManagedTick` locks the job's row and, in the same transaction, refuses a tick while the job is
   paused or at or before the resume boundary and otherwise performs the same conflict insert. A refused
   or lost tick returns `Optional.empty()`; neither advances the revision.
-- `change` returns `ChangeOutcome.Applied(schedule, changed)` with the full schedule even on a no-op,
-  or `ChangeOutcome.Stale` on a revision conflict. `admitManual`
+- `change` returns `ChangeOutcome.Applied(schedule)` with the full schedule even on a no-op (only a
+  change advances the revision), or `ChangeOutcome.Stale` on a revision conflict. `admitManual`
   returns `ManualOutcome.Admitted(executionId, admittedAt)` or `ManualOutcome.Paused`; a failed
   `admitManual` says nothing about whether the run committed.
 - Every writing managed operation serializes on the job's row in one short `READ COMMITTED`

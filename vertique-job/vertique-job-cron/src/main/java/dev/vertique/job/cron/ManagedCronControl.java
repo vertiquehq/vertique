@@ -54,13 +54,20 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 final class ManagedCronControl implements CronAdministration {
 
-    /** Total time allowed for one admission, control call or recovery read, including connection and lock waits. */
+    /**
+     * Total time allowed for one admission, control call or recovery read, including connection and lock waits. A tick
+     * or manual admission's budget also includes target resolution.
+     */
     static final Duration DEADLINE = Duration.ofSeconds(2);
 
     /** Time allowed for creating missing control rows at startup. */
     private static final Duration PROVISION_TIMEOUT = Duration.ofSeconds(10);
 
     private static final String SCOPE_KEY = "default";
+
+    /** Log format for a nominal admission that produced no dispatch; carries identifiers and a fixed outcome only. */
+    private static final String TICK_NOT_DISPATCHED = "Scheduled cron admission was not dispatched: job '{}',"
+            + " candidate execution {}, node '{}', tick {}, outcome {}, {}ms";
 
     private final CronScheduler scheduler;
     private final Vertx vertx;
@@ -96,7 +103,9 @@ final class ManagedCronControl implements CronAdministration {
     static final class Session {
         private final Context owner;
         private final Map<String, Managed> jobs;
-        private final Set<Promise<?>> pending = ConcurrentHashMap.newKeySet();
+        /** Unsettled repository calls, each with the action that settles it when the session closes. */
+        private final Map<Promise<?>, Runnable> pending = new ConcurrentHashMap<>();
+
         private volatile boolean ready;
         private volatile boolean closed;
 
@@ -203,9 +212,7 @@ final class ManagedCronControl implements CronAdministration {
 
     private static void close(Session closing) {
         closing.closed = true;
-        for (Promise<?> call : List.copyOf(closing.pending)) {
-            call.tryFail(new CronControlUnavailableException());
-        }
+        List.copyOf(closing.pending.values()).forEach(Runnable::run);
     }
 
     // --- Scheduler gate ---
@@ -224,9 +231,78 @@ final class ManagedCronControl implements CronAdministration {
         return current != null && current.ready && !current.closed ? current : null;
     }
 
-    Future<Optional<UUID>> admitTick(Session admitting, JobExecution execution) {
+    /**
+     * Admits one nominal tick within what is left of the budget that started at {@code startedNanos}. An admission
+     * that yields no dispatch permit is logged here with its candidate execution, including an answer that arrives
+     * after the deadline or after stop. The returned future fails as unavailable in those cases.
+     *
+     * @param admitting    the session the fire was gated under
+     * @param startedNanos the monotonic time just before checking the session and reserving the guard
+     * @param execution    the candidate execution
+     * @return the winning execution id, or empty when the tick was not admitted
+     */
+    Future<Optional<UUID>> admitTick(Session admitting, long startedNanos, JobExecution execution) {
         return bounded(
-                admitting, nanoTime.getAsLong(), DEADLINE, timeout -> repository.admitManagedTick(execution, timeout));
+                admitting,
+                startedNanos,
+                DEADLINE,
+                timeout -> repository.admitManagedTick(execution, timeout),
+                new Observer<>() {
+                    @Override
+                    public void unavailable(Unavailable reason, long elapsedMs, @Nullable Optional<UUID> lateAnswer) {
+                        if (reason == Unavailable.NOT_ATTEMPTED) {
+                            log.warn(
+                                    TICK_NOT_DISPATCHED,
+                                    CronScheduler.forLog(execution.jobId()),
+                                    execution.id(),
+                                    execution.lockedBy(),
+                                    execution.scheduledAt(),
+                                    "timeout-before-store-call",
+                                    elapsedMs);
+                        } else if (lateAnswer != null && lateAnswer.isEmpty()) {
+                            log.warn(
+                                    TICK_NOT_DISPATCHED,
+                                    CronScheduler.forLog(execution.jobId()),
+                                    execution.id(),
+                                    execution.lockedBy(),
+                                    execution.scheduledAt(),
+                                    "late-answer-not-admitted",
+                                    elapsedMs);
+                        } else {
+                            log.error(
+                                    TICK_NOT_DISPATCHED,
+                                    CronScheduler.forLog(execution.jobId()),
+                                    execution.id(),
+                                    execution.lockedBy(),
+                                    execution.scheduledAt(),
+                                    lateAnswer != null ? "late-answer-admitted" : "unconfirmed-" + reason.category,
+                                    elapsedMs);
+                        }
+                    }
+
+                    @Override
+                    public void answeredAfter(Optional<UUID> answer, long elapsedMs) {
+                        if (answer.isPresent()) {
+                            log.error(
+                                    TICK_NOT_DISPATCHED,
+                                    CronScheduler.forLog(execution.jobId()),
+                                    execution.id(),
+                                    execution.lockedBy(),
+                                    execution.scheduledAt(),
+                                    "late-answer-admitted",
+                                    elapsedMs);
+                        } else {
+                            log.info(
+                                    TICK_NOT_DISPATCHED,
+                                    CronScheduler.forLog(execution.jobId()),
+                                    execution.id(),
+                                    execution.lockedBy(),
+                                    execution.scheduledAt(),
+                                    "late-answer-not-admitted",
+                                    elapsedMs);
+                        }
+                    }
+                });
     }
 
     /**
@@ -244,7 +320,22 @@ final class ManagedCronControl implements CronAdministration {
         if (admitting == null) {
             return Future.succeededFuture(Optional.empty());
         }
-        return bounded(admitting, nanoTime.getAsLong(), DEADLINE, timeout -> repository.findSchedule(job.id(), timeout))
+        return bounded(
+                        admitting,
+                        nanoTime.getAsLong(),
+                        DEADLINE,
+                        timeout -> repository.findSchedule(job.id(), timeout),
+                        (reason, elapsedMs, lateAnswer) -> {
+                            // A stop abandons recovery on purpose. Every other way out is reported once.
+                            if (reason != Unavailable.STOPPED) {
+                                log.warn(
+                                        "Managed cron misfire recovery was skipped: operation schedule-read, job '{}',"
+                                                + " category {}, {}ms",
+                                        CronScheduler.forLog(job.id()),
+                                        reason.category,
+                                        elapsedMs);
+                            }
+                        })
                 .map(found -> found.flatMap(ManagedCronControl::recoveryBound))
                 .otherwise(Optional.empty());
     }
@@ -463,22 +554,85 @@ final class ManagedCronControl implements CronAdministration {
         }
     }
 
+    /** Why a bounded repository call settled as unavailable, with the category it is logged under. */
+    private enum Unavailable {
+        /** The budget was used up before the call, so the repository was not called. */
+        NOT_ATTEMPTED("timeout"),
+        /** The deadline timer fired before an answer was handled. */
+        DEADLINE_TIMER("timeout"),
+        /** The repository failed with its own timeout. */
+        STORE_TIMEOUT("timeout"),
+        /** The repository failed for any other reason. */
+        STORE_FAILURE("store-failure"),
+        /** A successful answer was handled only after the deadline, ahead of the deadline timer. */
+        LATE_ANSWER("late-answer"),
+        /** The session closed. */
+        STOPPED("stopped");
+
+        private final String category;
+
+        Unavailable(String category) {
+            this.category = category;
+        }
+    }
+
+    /** Hears how a bounded repository call ended without a usable answer. */
+    @FunctionalInterface
+    private interface Observer<T> {
+        /**
+         * Called at most once, by whichever path settled the call as unavailable.
+         *
+         * @param reason     why the call is unavailable
+         * @param elapsedMs  time since the budget started
+         * @param lateAnswer the repository's answer for {@link Unavailable#LATE_ANSWER}, otherwise {@code null}
+         */
+        void unavailable(Unavailable reason, long elapsedMs, @Nullable T lateAnswer);
+
+        /**
+         * Called when the repository answers successfully after the deadline timer or a close already settled the call.
+         *
+         * @param answer    the dropped answer
+         * @param elapsedMs time since the budget started
+         */
+        default void answeredAfter(T answer, long elapsedMs) {}
+    }
+
+    private <T> Future<T> bounded(
+            Session current, long startedNanos, Duration budget, Function<Duration, Future<T>> call) {
+        return bounded(current, startedNanos, budget, call, (reason, elapsedMs, lateAnswer) -> {
+            // Category and duration only: a repository failure's message and cause can carry connection details.
+            switch (reason) {
+                case STORE_TIMEOUT, STORE_FAILURE, LATE_ANSWER ->
+                    log.warn("Cron control store call failed: category {}, {}ms", reason.category, elapsedMs);
+                default -> {}
+            }
+        });
+    }
+
     /**
      * Bounds one repository call by what is left of a budget that started at {@code startedNanos}. The call receives the
      * remaining time as its own timeout and is not made at all once less than a millisecond is left. The returned
      * future settles on the session's context exactly once: with the repository's result if it is handled inside the
-     * budget, or as unavailable on a repository failure, a late answer, a timeout or when the session closes.
+     * budget, or as unavailable on a repository failure, a late answer, a timeout or when the session closes. The
+     * observer hears about the unavailable outcomes.
      */
     private <T> Future<T> bounded(
-            Session current, long startedNanos, Duration budget, Function<Duration, Future<T>> call) {
+            Session current,
+            long startedNanos,
+            Duration budget,
+            Function<Duration, Future<T>> call,
+            Observer<T> observer) {
         long remainingMs = remainingMs(startedNanos, budget);
         if (current.closed || remainingMs < 1) {
+            observer.unavailable(
+                    current.closed ? Unavailable.STOPPED : Unavailable.NOT_ATTEMPTED, elapsedMs(startedNanos), null);
             return Future.failedFuture(new CronControlUnavailableException());
         }
         Promise<T> settled = Promise.promise();
-        current.pending.add(settled);
+        current.pending.put(settled, () -> fail(settled, observer, Unavailable.STOPPED, startedNanos, null));
         // Raw timer: admission deadline, bound to this one repository call and cancelled when it settles.
-        long timerId = vertx.setTimer(remainingMs, id -> settled.tryFail(new CronControlUnavailableException()));
+        long timerId = vertx.setTimer(
+                remainingMs, id -> fail(settled, observer, Unavailable.DEADLINE_TIMER, startedNanos, null));
         settled.future().onComplete(ar -> {
             vertx.cancelTimer(timerId);
             current.pending.remove(settled);
@@ -491,25 +645,29 @@ final class ManagedCronControl implements CronAdministration {
             answer = Future.failedFuture(e);
         }
         answer.onComplete(ar -> onContext(current.owner, () -> {
-            if (ar.failed()) {
-                if (settled.tryFail(new CronControlUnavailableException())) {
-                    // Category and duration only: a repository failure's message and cause can carry connection
-                    // details.
-                    log.warn(
-                            "Cron control store call failed: category {}, {}ms",
-                            ar.cause() instanceof TimeoutException ? "timeout" : "store-failure",
-                            elapsedMs(startedNanos));
+            if (settled.future().isComplete()) {
+                if (ar.succeeded()) {
+                    observer.answeredAfter(ar.result(), elapsedMs(startedNanos));
                 }
+            } else if (ar.failed()) {
+                Unavailable reason =
+                        ar.cause() instanceof TimeoutException ? Unavailable.STORE_TIMEOUT : Unavailable.STORE_FAILURE;
+                fail(settled, observer, reason, startedNanos, null);
             } else if (nanoTime.getAsLong() - startedNanos >= budget.toNanos()) {
                 // The deadline timer may be overdue without having run yet, so the clock decides.
-                if (settled.tryFail(new CronControlUnavailableException())) {
-                    log.warn("Cron control store call failed: category late-answer, {}ms", elapsedMs(startedNanos));
-                }
+                fail(settled, observer, Unavailable.LATE_ANSWER, startedNanos, ar.result());
             } else {
                 settled.tryComplete(ar.result());
             }
         }));
         return settled.future();
+    }
+
+    private <T> void fail(
+            Promise<T> settled, Observer<T> observer, Unavailable reason, long startedNanos, @Nullable T lateAnswer) {
+        if (settled.tryFail(new CronControlUnavailableException())) {
+            observer.unavailable(reason, elapsedMs(startedNanos), lateAnswer);
+        }
     }
 
     private long remainingMs(long startedNanos, Duration budget) {

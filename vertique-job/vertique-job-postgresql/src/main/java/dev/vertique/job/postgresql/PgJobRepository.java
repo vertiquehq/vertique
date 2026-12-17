@@ -246,11 +246,11 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
         // transition. FAILED and ABANDONED can be re-enqueued, except on a CRON execution: the cron dispatcher
         // writes both through completeExecution and re-fires on the next tick as a new row, so nothing moves
         // them again. ENQUEUED and PROCESSING are live and never match. A CRON row without a scheduled_at is a
-        // manual run: it occupies no tick and ages out like any finished row. A nominal CRON row is kept while a
-        // misfire recovery could still fire its tick. Recovery fires only ticks after last_fired_at, and
-        // idx_job_executions_cron_dedup is what stops such a tick from running twice, so a row whose tick is not
-        // after last_fired_at is the only kind whose deletion cannot re-run a fire. job_logs rows go with their
-        // execution through ON DELETE CASCADE.
+        // manual run: it occupies no tick and ages out like any finished row. A nominal CRON row is kept while
+        // its tick is after last_fired_at: a misfire recovery that reads the schedule now could fire that tick,
+        // and idx_job_executions_cron_dedup is what stops it from running twice. The rule covers only such fresh
+        // recovery snapshots; ticks a FIRE_ALL recovery queued from an earlier read are not protected by it.
+        // job_logs rows go with their execution through ON DELETE CASCADE.
         this.sqlPurgeTerminal = "WITH batch AS (SELECT e.id FROM " + executions + " e"
                 + " WHERE (e.state IN ('SUCCEEDED', 'CANCELLED', 'DEAD_LETTER')"
                 + "        OR (e.job_type = 'CRON' AND e.state IN ('FAILED', 'ABANDONED')))"
@@ -671,10 +671,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * @return a future of the inserted execution id, or empty when the tick is already taken
      */
     Future<Optional<UUID>> tryInsert(JobExecution execution) {
-        return withInsertParams(execution, params -> this.<UUID>query(sqlTryInsert)
-                .params(params)
-                .mapping(row -> row.getUUID(JobExecutionMapper.COL_ID))
-                .returningOptional());
+        return tryInsert(execution, pool);
     }
 
     /**
@@ -682,7 +679,7 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * with the caller's transaction.
      *
      * @param execution the nominal cron execution to insert
-     * @param client    the connection of the caller's transaction
+     * @param client    the pool, or the connection of the caller's transaction
      * @return a future of the inserted execution id, or empty when the tick is already taken
      */
     Future<Optional<UUID>> tryInsert(JobExecution execution, SqlClient client) {
@@ -747,8 +744,9 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      * or retry and is never deleted. An execution qualifies only once it has been finished for at
      * least {@code retention}: the age is {@code completed_at}, or {@code updated_at} for a state
      * change that did not set it. A {@code CRON} execution is also kept while its fire time is after
-     * the schedule's {@code last_fired_at}, because that is the only range a misfire recovery can
-     * fire again, and the row is what keeps such a fire from running twice. A {@code CRON} execution
+     * the schedule's {@code last_fired_at}, because that is the range a misfire recovery reading the
+     * schedule afresh can fire, and the row is what keeps such a fire from running twice. This does not
+     * cover ticks a {@code FIRE_ALL} recovery already queued from an earlier read. A {@code CRON} execution
      * without a fire time (a manual run) is not held back by that rule. Rows another transaction
      * holds are skipped. The scan follows {@code idx_job_executions_retention}.
      *

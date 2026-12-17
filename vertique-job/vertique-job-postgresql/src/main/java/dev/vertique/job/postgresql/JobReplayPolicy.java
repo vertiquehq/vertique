@@ -52,19 +52,10 @@ final class JobReplayPolicy {
             String scopeKey,
             String metadataJson,
             boolean oversized) {
-        if (oversized || !isTarget(targets, handler, queue)) {
+        if (oversized || handler == null || queue == null || !targets.contains(new JobRetryTarget(handler, queue))) {
             return false;
         }
         return metadataJson == null || admitsCarrier(metadataJson, scopeKey);
-    }
-
-    private static boolean isTarget(Set<JobRetryTarget> targets, String handler, String queue) {
-        for (JobRetryTarget target : targets) {
-            if (target.handler().equals(handler) && target.queue().equals(queue)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static boolean admitsCarrier(String text, String scopeKey) {

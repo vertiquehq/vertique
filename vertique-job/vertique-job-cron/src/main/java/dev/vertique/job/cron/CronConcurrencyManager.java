@@ -46,6 +46,9 @@ final class CronConcurrencyManager {
     /** Tracks jobs currently being executed on this instance. */
     private final Set<String> inFlightJobs = ConcurrentHashMap.newKeySet();
 
+    /** One-shot listener per job, run when that job's in-flight guard is next released. */
+    private final Map<String, Runnable> releaseListeners = new ConcurrentHashMap<>();
+
     /**
      * Stores the most recently skipped scheduled-at time per job when using
      * {@link OverlapPolicy#QUEUE_ONE}. Only one pending fire per job is kept.
@@ -81,12 +84,43 @@ final class CronConcurrencyManager {
 
     /**
      * Removes a job from the in-flight set without releasing a concurrency slot. Used when a job
-     * loses leader election (SINGLE_INSTANCE) or a slot was never acquired.
+     * loses leader election (SINGLE_INSTANCE) or a slot was never acquired. Every release of the
+     * guard passes through here and runs the job's {@link #onRelease} listener, if one is registered.
      *
      * @param jobId the cron job ID to remove
      */
     void removeInFlight(String jobId) {
         inFlightJobs.remove(jobId);
+        Runnable listener = releaseListeners.remove(jobId);
+        if (listener != null) {
+            listener.run();
+        }
+    }
+
+    /**
+     * Registers a one-shot listener for the next release of the job's in-flight guard, replacing any listener
+     * already registered for the job. The listener runs inside the releasing call, so it must only schedule work.
+     * {@link #reset()} drops listeners without running them.
+     *
+     * @param jobId    the cron job ID whose guard is awaited
+     * @param listener the listener to run on release
+     */
+    void onRelease(String jobId, Runnable listener) {
+        releaseListeners.put(jobId, listener);
+        // The guard can be released between failed acquisition and registration. Whichever
+        // side removes this exact listener owns the wake-up.
+        if (!inFlightJobs.contains(jobId) && releaseListeners.remove(jobId, listener)) {
+            listener.run();
+        }
+    }
+
+    /**
+     * Removes the job's release listener, if any, without running it.
+     *
+     * @param jobId the cron job ID whose listener is removed
+     */
+    void cancelOnRelease(String jobId) {
+        releaseListeners.remove(jobId);
     }
 
     /**
@@ -199,7 +233,7 @@ final class CronConcurrencyManager {
                             + " concurrency slot so a later fire can run",
                     CronScheduler.forLog(jobId),
                     e);
-            inFlightJobs.remove(jobId);
+            removeInFlight(jobId);
             releaseSlot();
         }
     }
@@ -234,7 +268,7 @@ final class CronConcurrencyManager {
             // Keep in-flight — slot is reused for the queued fire to avoid a decrement+increment race
             return pending;
         }
-        inFlightJobs.remove(jobId);
+        removeInFlight(jobId);
         return null;
     }
 
@@ -255,6 +289,7 @@ final class CronConcurrencyManager {
      */
     void reset() {
         inFlightJobs.clear();
+        releaseListeners.clear();
         pendingFires.clear();
         activeConcurrentCount.set(0);
         waitingForSlot.clear();

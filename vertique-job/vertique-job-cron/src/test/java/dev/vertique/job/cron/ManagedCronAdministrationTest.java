@@ -19,8 +19,11 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.AppenderBase;
 import ch.qos.logback.core.read.ListAppender;
 import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.core.eventbus.DispatchEnvelope;
@@ -64,6 +67,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1146,7 +1150,539 @@ class ManagedCronAdministrationTest {
         }
     }
 
+    @Nested
+    @DisplayName("timer admission budget")
+    class TimerAdmissionBudget {
+
+        private final AtomicLong nanos = new AtomicLong();
+        private final AtomicLong resolutionNanos = new AtomicLong();
+        private final AtomicLong resolutions = new AtomicLong();
+
+        private CronAdministration startWithOneTick() throws Exception {
+            when(resolver.resolve(anyString())).thenAnswer(invocation -> {
+                nanos.addAndGet(resolutionNanos.get());
+                resolutions.incrementAndGet();
+                return resolvedTo(ADDRESS);
+            });
+            scheduler = build(1, oneTick(JOB, 20L));
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))), nanos::get);
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+            eventually(() -> resolutions.get() == 1);
+            // Runs after the timer callback that resolved the target has returned.
+            drainSchedulerContext();
+            return scheduler.administration();
+        }
+
+        @Test
+        @DisplayName("a budget used up by target resolution abandons the tick before the store and releases the guard")
+        void exhaustedBeforeStore() throws Exception {
+            resolutionNanos.set(ManagedCronControl.DEADLINE.toNanos());
+
+            CronAdministration admin = startWithOneTick();
+
+            assertTrue(store.tickExecutions.isEmpty());
+            assertTrue(dispatched.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+
+            resolutionNanos.set(0);
+            // Refused as busy if the abandoned tick had kept the job's guard.
+            assertAdmits(admin);
+        }
+
+        @Test
+        @DisplayName("the store receives only the time that is left after target resolution")
+        void remainingTime() throws Exception {
+            resolutionNanos.set(Duration.ofMillis(1500).toNanos());
+
+            startWithOneTick();
+
+            assertEquals(List.of(Duration.ofMillis(500)), List.copyOf(store.tickTimeouts));
+            assertTrue(dispatchContexts.isEmpty());
+        }
+    }
+
+    @Nested
+    @DisplayName("recovery read diagnostics")
+    class RecoveryReadDiagnostics {
+
+        // Valid for administration (no ISO control characters), but altered by log sanitization.
+        private static final String JOB_ID = "managed\u2028job";
+
+        private final AtomicLong nanos = new AtomicLong();
+        private final Promise<Optional<CronJobSchedule>> held = Promise.promise();
+
+        private void startWithHeldRead() throws Exception {
+            store.row = firedAt(Instant.now().minus(5, ChronoUnit.HOURS));
+            store.heldRead = held;
+            scheduler = buildForRecovery();
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB_ID))), nanos::get);
+            scheduler.register(
+                    definition(JOB_ID, "0 0 * * * *", ExecutionMode.SINGLE_INSTANCE, true, MisfirePolicy.FIRE_NOW));
+            await(scheduler.start());
+            eventually(() -> store.managedReads.size() == 1);
+        }
+
+        private void assertOneSanitizedWarning(CapturedLogs logs) {
+            List<ILoggingEvent> warnings = logs.warnings();
+            assertEquals(1, warnings.size(), () -> describe(warnings));
+            String message = warnings.get(0).getFormattedMessage();
+            assertTrue(message.contains(CronScheduler.forLog(JOB_ID)), message);
+            assertTrue(message.contains("category timeout"), message);
+            assertTrue(message.toLowerCase(java.util.Locale.ROOT).contains("recover"), message);
+            assertFalse(message.contains("\u2028"), message);
+            assertFalse(message.contains("hunter2"), message);
+            assertNull(warnings.get(0).getThrowableProxy());
+        }
+
+        @Test
+        @DisplayName(
+                "an unanswered read logs one warning naming the operation and the job, and a late result adds none")
+        void expiryThenLateResult() throws Exception {
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWithHeldRead();
+
+                eventually(() -> !logs.warnings().isEmpty());
+                drainSchedulerContext();
+                assertOneSanitizedWarning(logs);
+                assertTrue(store.ticks.isEmpty());
+
+                nanos.addAndGet(ManagedCronControl.DEADLINE.toNanos());
+                held.complete(Optional.of(withControl(store.row, store.state)));
+                drainSchedulerContext();
+
+                assertOneSanitizedWarning(logs);
+                assertTrue(store.ticks.isEmpty());
+            }
+        }
+
+        @Test
+        @DisplayName("a failure that arrives after the timer expired adds no warning and leaks no detail")
+        void failureAfterExpiry() throws Exception {
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startWithHeldRead();
+                eventually(() -> !logs.warnings().isEmpty());
+
+                held.fail(new IllegalStateException("password=hunter2"));
+                drainSchedulerContext();
+
+                assertOneSanitizedWarning(logs);
+                assertTrue(store.ticks.isEmpty());
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("abandoned tick diagnostics")
+    class AbandonedTickDiagnostics {
+
+        private final AtomicLong nanos = new AtomicLong();
+        private final Promise<Optional<UUID>> held = Promise.promise();
+
+        private JobExecution startWithHeldTick() throws Exception {
+            store.heldTick = held;
+            scheduler = build(1, oneTick(JOB, 20L));
+            scheduler.enableAdministration(
+                    new CronManagement(Set.of(new ManagedCronJob(JOB), new ManagedCronJob("second", true))),
+                    nanos::get);
+            scheduler.register(definition(JOB));
+            scheduler.register(definition("second"));
+            await(scheduler.start());
+            eventually(() -> store.tickExecutions.size() == 1);
+            drainSchedulerContext();
+            JobExecution candidate = store.tickExecutions.get(0);
+            assertEquals(JOB, candidate.jobId());
+            assertEquals(ONE_TICK_NOMINAL, candidate.scheduledAt());
+            return candidate;
+        }
+
+        private void assertIdentifies(CapturedLogs logs, JobExecution candidate, String outcome) throws Exception {
+            String id = candidate.id().toString();
+            eventually(() -> logs.warnings().stream()
+                    .anyMatch(event -> event.getFormattedMessage().contains(id)
+                            && event.getFormattedMessage().contains(outcome)));
+            drainSchedulerContext();
+            List<ILoggingEvent> naming = logs.warnings().stream()
+                    .filter(event -> event.getFormattedMessage().contains(id))
+                    .toList();
+            // A stop and a later answer may each report the same candidate; every report must identify it fully.
+            for (ILoggingEvent event : naming) {
+                String message = event.getFormattedMessage();
+                assertTrue(message.contains(CronScheduler.forLog(candidate.jobId())), message);
+                assertTrue(message.contains("test-node"), message);
+                assertTrue(message.contains(ONE_TICK_NOMINAL.toString()), message);
+            }
+        }
+
+        @Test
+        @DisplayName("an unconfirmed admission logs the candidate execution, its node and its nominal instant")
+        void unconfirmed() throws Exception {
+            try (CapturedLogs logs = new CapturedLogs()) {
+                JobExecution candidate = startWithHeldTick();
+
+                held.fail(new IllegalStateException("password=hunter2"));
+
+                assertIdentifies(logs, candidate, "unconfirmed-store-failure");
+                for (ILoggingEvent event : logs.warnings()) {
+                    assertFalse(event.getFormattedMessage().contains("hunter2"));
+                    if (event.getThrowableProxy() != null) {
+                        assertFalse(ThrowableProxyUtil.asString(event.getThrowableProxy())
+                                .contains("hunter2"));
+                    }
+                }
+                assertTrue(dispatched.isEmpty());
+                assertTrue(dispatchContexts.isEmpty());
+            }
+        }
+
+        @Test
+        @DisplayName("shutdown during a pending election logs the candidate and a late win sends nothing")
+        void shutdownDuringElection() throws Exception {
+            try (CapturedLogs logs = new CapturedLogs()) {
+                JobExecution candidate = startWithHeldTick();
+
+                await(scheduler.stop());
+                assertIdentifies(logs, candidate, "unconfirmed-stopped");
+                held.complete(Optional.of(candidate.id()));
+                drainSchedulerContext();
+
+                assertIdentifies(logs, candidate, "late-answer-admitted");
+                assertTrue(dispatched.isEmpty());
+                assertTrue(dispatchContexts.isEmpty());
+            }
+        }
+
+        @Test
+        @DisplayName("shutdown that drops a committed dispatch waiting for a slot logs it and sends nothing")
+        void shutdownWithQueuedDispatch() throws Exception {
+            try (CapturedLogs logs = new CapturedLogs()) {
+                JobExecution candidate = startWithHeldTick();
+                reply = false;
+                await(scheduler.administration().trigger("second"));
+                eventually(() -> dispatched.size() == 1);
+
+                held.complete(Optional.of(candidate.id()));
+                drainSchedulerContext();
+                drainSchedulerContext();
+                assertTrue(
+                        logs.events().stream().anyMatch(event -> event.getFormattedMessage()
+                                .contains("waiting for concurrency slot")),
+                        "the won tick must be waiting for the occupied slot before stop");
+                assertEquals(1, dispatchContexts.size());
+
+                await(scheduler.stop());
+                finishRun(0);
+                drainSchedulerContext();
+
+                assertIdentifies(logs, candidate, "admitted-discarded-on-stop");
+                assertEquals(1, dispatched.size());
+                assertEquals(1, dispatchContexts.size());
+                assertEquals("second", dispatchContexts.get(0).jobId());
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("startup recovery behind a busy job")
+    class StartupRecoveryBehindBusyJob {
+
+        private final AtomicLong nanos = new AtomicLong();
+        private final Promise<Optional<CronJobSchedule>> held = Promise.promise();
+        private final Instant lastFiredAt =
+                Instant.now().truncatedTo(ChronoUnit.HOURS).minus(3, ChronoUnit.HOURS);
+
+        /** Starts with the recovery read pending, then occupies the job's guard with a run that has not replied. */
+        private CronAdministration occupyWhileReadIsPending(MisfirePolicy policy) throws Exception {
+            store.row = firedAt(lastFiredAt);
+            store.heldRead = held;
+            scheduler = buildIdle(1);
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))), nanos::get);
+            scheduler.register(hourly(policy));
+            await(scheduler.start());
+            eventually(() -> store.managedReads.size() == 1);
+            store.heldRead = null;
+            reply = false;
+            CronAdministration admin = scheduler.administration();
+            await(admin.trigger(JOB));
+            eventually(() -> dispatched.size() == 1);
+            return admin;
+        }
+
+        private void answerRead() throws Exception {
+            held.complete(Optional.of(withControl(store.row, store.state)));
+            drainSchedulerContext();
+        }
+
+        private List<ILoggingEvent> jobWarnings(CapturedLogs logs) {
+            // The announcement of the missed fires is itself a warning and is not the subject here.
+            return logs.warnings().stream()
+                    .filter(event -> event.getFormattedMessage().contains(JOB))
+                    .filter(event -> !event.getFormattedMessage().contains("executing all"))
+                    .filter(event -> !event.getFormattedMessage().contains("executing now"))
+                    .toList();
+        }
+
+        @Test
+        @DisplayName("FIRE_ALL waits for the guard and then admits every missed tick in order")
+        void fireAllAfterRelease() throws Exception {
+            CronAdministration admin = occupyWhileReadIsPending(MisfirePolicy.FIRE_ALL);
+            answerRead();
+            Thread.sleep(300);
+            assertTrue(store.ticks.isEmpty());
+
+            finishRun(0);
+
+            eventually(() -> store.ticks.size() >= 3);
+            drainSchedulerContext();
+            List<Instant> admitted = List.copyOf(store.ticks);
+            assertEquals(
+                    List.of(
+                            lastFiredAt.plus(1, ChronoUnit.HOURS),
+                            lastFiredAt.plus(2, ChronoUnit.HOURS),
+                            lastFiredAt.plus(3, ChronoUnit.HOURS)),
+                    admitted.subList(0, 3));
+            // One more is possible only if the wall clock crossed an hour during the test.
+            assertTrue(admitted.size() <= 4, admitted.toString());
+            assertEquals(admitted.stream().sorted().distinct().toList(), admitted);
+            assertGuardFree(admin);
+        }
+
+        @Test
+        @DisplayName("FIRE_NOW waits for the guard and then admits only the latest missed tick")
+        void fireNowAfterRelease() throws Exception {
+            CronAdministration admin = occupyWhileReadIsPending(MisfirePolicy.FIRE_NOW);
+            Instant before = Instant.now().truncatedTo(ChronoUnit.HOURS);
+            answerRead();
+            Instant after = Instant.now().truncatedTo(ChronoUnit.HOURS);
+            Thread.sleep(300);
+            assertTrue(store.ticks.isEmpty());
+
+            finishRun(0);
+
+            eventually(() -> !store.ticks.isEmpty());
+            drainSchedulerContext();
+            assertEquals(1, store.ticks.size());
+            assertTrue(List.of(before, after).contains(store.ticks.get(0)), store.ticks.toString());
+            assertGuardFree(admin);
+        }
+
+        @Test
+        @DisplayName("eligibility is checked again after the wait, so a pause taken meanwhile prevents dispatch")
+        void pausedWhileWaiting() throws Exception {
+            store.tickWins = true;
+            CronAdministration admin = occupyWhileReadIsPending(MisfirePolicy.FIRE_NOW);
+            answerRead();
+            await(admin.pause(JOB, 0));
+            assertTrue(store.ticks.isEmpty());
+
+            finishRun(0);
+
+            // Either form of recheck is acceptable: the locked admission, or a fresh bounded read.
+            eventually(() -> !store.ticks.isEmpty() || store.managedReads.size() > 1);
+            drainSchedulerContext();
+            Thread.sleep(200);
+            assertEquals(1, dispatched.size());
+            assertEquals(1, dispatchContexts.size());
+        }
+
+        @Test
+        @DisplayName("a release queued ahead of an overdue timer cannot restart catch-up")
+        void releaseAfterDeadlineBeforeTimer() throws Exception {
+            CronAdministration admin = occupyWhileReadIsPending(MisfirePolicy.FIRE_ALL);
+            try (CapturedLogs logs = new CapturedLogs()) {
+                answerRead();
+                nanos.addAndGet(ManagedCronControl.DEADLINE.toNanos());
+                finishRun(0);
+                eventually(() -> !jobWarnings(logs).isEmpty() || !store.ticks.isEmpty());
+                drainSchedulerContext();
+                assertEquals(1, jobWarnings(logs).size());
+                assertTrue(store.ticks.isEmpty());
+                assertGuardFree(admin);
+            }
+        }
+
+        @Test
+        @DisplayName("a guard held past the wait warns once and abandons the job's remaining backlog")
+        void waitTimesOut() throws Exception {
+            CronAdministration admin = occupyWhileReadIsPending(MisfirePolicy.FIRE_ALL);
+            try (CapturedLogs logs = new CapturedLogs()) {
+                answerRead();
+                assertTrue(jobWarnings(logs).isEmpty(), () -> describe(jobWarnings(logs)));
+
+                nanos.addAndGet(ManagedCronControl.DEADLINE.toNanos());
+
+                eventually(() -> !jobWarnings(logs).isEmpty());
+                drainSchedulerContext();
+                assertEquals(1, jobWarnings(logs).size(), () -> describe(jobWarnings(logs)));
+                assertTrue(store.ticks.isEmpty());
+
+                finishRun(0);
+                verify(repository, timeout(2000)).completeExecution(any(), any(), any(), any(), any());
+                Thread.sleep(500);
+                drainSchedulerContext();
+
+                assertTrue(store.ticks.isEmpty());
+                assertEquals(1, jobWarnings(logs).size(), () -> describe(jobWarnings(logs)));
+            }
+            assertGuardFree(admin);
+        }
+
+        @Test
+        @DisplayName("stop and restart invalidate the waiter: it admits nothing, warns nothing and takes no guard")
+        void restartInvalidatesWaiter() throws Exception {
+            occupyWhileReadIsPending(MisfirePolicy.FIRE_ALL);
+            answerRead();
+            Thread.sleep(200);
+            assertTrue(store.ticks.isEmpty());
+
+            await(scheduler.stop());
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+            CronAdministration admin = scheduler.administration();
+
+            try (CapturedLogs logs = new CapturedLogs()) {
+                // Refused as busy if the old waiter had taken the new lifecycle's guard or its single slot.
+                await(admin.trigger(JOB));
+                eventually(() -> dispatched.size() == 2);
+                nanos.addAndGet(ManagedCronControl.DEADLINE.toNanos());
+                // Held beyond the old wait's limit, on either clock.
+                Thread.sleep(2300);
+                drainSchedulerContext();
+                assertTrue(jobWarnings(logs).isEmpty(), () -> describe(jobWarnings(logs)));
+
+                finishRun(1);
+                Thread.sleep(300);
+                drainSchedulerContext();
+                assertTrue(store.ticks.isEmpty());
+            }
+            assertGuardFree(admin);
+        }
+
+        @Test
+        @DisplayName("stop without a restart invalidates the waiter")
+        void stopInvalidatesWaiter() throws Exception {
+            occupyWhileReadIsPending(MisfirePolicy.FIRE_ALL);
+            answerRead();
+            Thread.sleep(200);
+
+            await(scheduler.stop());
+            finishRun(0);
+            Thread.sleep(500);
+            drainSchedulerContext();
+
+            assertTrue(store.ticks.isEmpty());
+            assertEquals(1, dispatchContexts.size());
+        }
+
+        @Test
+        @DisplayName("an ordinary timer tick that meets the busy guard is skipped and never admitted later")
+        void ordinaryTickStillSkips() throws Exception {
+            CountDownLatch fired = new CountDownLatch(1);
+            CronTickPlanner once = oneTick(JOB, 800L);
+            scheduler = build(1, (job, previous, now) -> {
+                if (previous != null) {
+                    fired.countDown();
+                }
+                return once.plan(job, previous, now);
+            });
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))), nanos::get);
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+            reply = false;
+            CronAdministration admin = scheduler.administration();
+            await(admin.trigger(JOB));
+            eventually(() -> dispatched.size() == 1);
+            assertEquals(1, fired.getCount(), "the guard must be held before the tick fires");
+
+            assertTrue(fired.await(5, TimeUnit.SECONDS));
+            drainSchedulerContext();
+            assertTrue(store.ticks.isEmpty());
+
+            finishRun(0);
+            Thread.sleep(500);
+            drainSchedulerContext();
+
+            assertTrue(store.ticks.isEmpty());
+            assertGuardFree(admin);
+        }
+    }
+
     // --- Fixtures ---
+
+    private static final Instant ONE_TICK_NOMINAL = Instant.parse("2020-01-01T03:04:05Z");
+
+    /** Plans one tick of {@code jobId} after {@code delayMs}; every other tick is an hour away. */
+    private static CronTickPlanner oneTick(String jobId, long delayMs) {
+        return (job, previous, now) -> previous == null && job.id().equals(jobId)
+                ? new CronTickPlanner.Tick(ONE_TICK_NOMINAL, delayMs)
+                : new CronTickPlanner.Tick(now.plus(1, ChronoUnit.HOURS), 3_600_000L);
+    }
+
+    private CronScheduler buildIdle(int maxConcurrentJobs) {
+        return build(maxConcurrentJobs, oneTick(null, 0L));
+    }
+
+    /** Waits until the work already queued on the scheduler's context has run. */
+    private void drainSchedulerContext() throws Exception {
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        vertx.getOrCreateContext().runOnContext(v -> drained.complete(null));
+        drained.get(5, TimeUnit.SECONDS);
+    }
+
+    /** Replies to a dispatched run that the handler left unanswered, which completes the execution. */
+    private void finishRun(int index) {
+        dispatched.get(index).replyAddress().ifPresent(address -> vertx.eventBus()
+                .send(address, DispatchEnvelope.of("done"), new DeliveryOptions().setCodecName("dispatch.envelope")));
+    }
+
+    /** A manual run is refused as busy until the job's guard and the single slot are both free. */
+    private void assertGuardFree(CronAdministration admin) throws InterruptedException {
+        eventually(() -> {
+            try {
+                await(admin.trigger(JOB));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        });
+    }
+
+    private static String describe(List<ILoggingEvent> events) {
+        return events.stream().map(ILoggingEvent::getFormattedMessage).toList().toString();
+    }
+
+    /** Thread-safe capture of everything this package logs, whichever class logs it. */
+    private static final class CapturedLogs implements AutoCloseable {
+        private final Logger logger = (Logger) LoggerFactory.getLogger("dev.vertique.job.cron");
+        private final List<ILoggingEvent> events = new CopyOnWriteArrayList<>();
+        private final AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent event) {
+                events.add(event);
+            }
+        };
+
+        CapturedLogs() {
+            appender.start();
+            logger.addAppender(appender);
+        }
+
+        List<ILoggingEvent> events() {
+            return List.copyOf(events);
+        }
+
+        List<ILoggingEvent> warnings() {
+            return events.stream()
+                    .filter(event -> event.getLevel().isGreaterOrEqual(Level.WARN))
+                    .toList();
+        }
+
+        @Override
+        public void close() {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
 
     private static CronJobSchedule firedAt(Instant lastFiredAt) {
         return new CronJobSchedule(
@@ -1342,6 +1878,9 @@ class ManagedCronAdministrationTest {
         volatile int manualCalls;
         volatile Duration manualTimeout;
         volatile Runnable beforeTickAnswer;
+        volatile Promise<Optional<UUID>> heldTick;
+        final List<JobExecution> tickExecutions = new CopyOnWriteArrayList<>();
+        final List<Duration> tickTimeouts = new CopyOnWriteArrayList<>();
         final Instant admittedAt = Instant.parse("2030-01-01T00:00:00Z");
         final List<CronJobSchedule> provisioned = new CopyOnWriteArrayList<>();
         final List<JobExecution> manual = new CopyOnWriteArrayList<>();
@@ -1403,19 +1942,24 @@ class ManagedCronAdministrationTest {
                 return Future.succeededFuture(new ChangeOutcome.Stale());
             }
             if (state.paused() == paused) {
-                return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state), false));
+                return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state)));
             }
             state = new ControlState(paused, state.revision() + 1, paused ? state.resumedAt() : Instant.now());
-            return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state), true));
+            return Future.succeededFuture(new ChangeOutcome.Applied(withControl(row, state)));
         }
 
         @Override
         public Future<Optional<UUID>> admitManagedTick(JobExecution execution, Duration timeout) {
+            tickTimeouts.add(timeout);
+            tickExecutions.add(execution);
             tickJobs.add(execution.jobId());
             ticks.add(execution.scheduledAt());
             Runnable hook = beforeTickAnswer;
             if (hook != null) {
                 hook.run();
+            }
+            if (heldTick != null) {
+                return heldTick.future();
             }
             if (tickFailures > 0) {
                 tickFailures--;

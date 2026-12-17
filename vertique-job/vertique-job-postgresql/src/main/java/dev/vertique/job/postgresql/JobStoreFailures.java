@@ -3,9 +3,6 @@
 
 package dev.vertique.job.postgresql;
 
-import dev.vertique.core.exception.ConflictException;
-import dev.vertique.core.exception.NotFoundException;
-import dev.vertique.core.exception.ValidationException;
 import dev.vertique.db.exception.OptimisticLockingFailureException;
 import dev.vertique.db.exception.PessimisticLockingFailureException;
 import dev.vertique.db.exception.TransientDataAccessException;
@@ -16,8 +13,8 @@ import dev.vertique.job.exception.JobStoreUnavailableException;
 /**
  * Maps the failures of the job query and command services at their API boundary.
  *
- * <p>Validation, not-found and conflict failures and already mapped store failures pass through unchanged. Any other
- * failure is first translated to the database exception hierarchy and then becomes a
+ * <p>Already mapped store failures pass through unchanged. Callers raise validation, not-found and conflict outcomes
+ * outside the store access this class maps. Any other failure is first translated to the database exception hierarchy and then becomes a
  * {@link JobStoreUnavailableException} when it is transient or a locking failure, and a {@link JobStoreException}
  * otherwise, with the translated failure as the cause. The message carries only the operation and the category,
  * never SQL, driver text or stored content.
@@ -35,11 +32,7 @@ final class JobStoreFailures {
      * @return the failure to expose
      */
     static Throwable translate(PgDbExceptionMapper exceptionMapper, Throwable failure, String operation) {
-        if (failure instanceof ValidationException
-                || failure instanceof NotFoundException
-                || failure instanceof ConflictException
-                || failure instanceof JobStoreException
-                || failure instanceof JobStoreUnavailableException) {
+        if (failure instanceof JobStoreException || failure instanceof JobStoreUnavailableException) {
             return failure;
         }
         Throwable translated = exceptionMapper.translate(failure, operation);
