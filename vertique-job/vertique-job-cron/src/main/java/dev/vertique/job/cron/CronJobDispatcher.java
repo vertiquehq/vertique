@@ -959,8 +959,8 @@ final class CronJobDispatcher {
      * removes reply consumers and release retry timers. Reaching the deadline releases nothing.
      *
      * <p>A sent message's reply that arrives within that grace period also records the execution {@code SUCCEEDED} or
-     * {@code FAILED}, and the same bound covers that write. It does nothing else for the execution: the scheduler's
-     * guards were reset by the stop. A reply after the grace period only releases ownership.
+     * {@code FAILED}, runs completion interceptors and advances scheduled fire history. The same bound covers
+     * the writes. Stop has already reset local guards. A reply after the grace period only releases ownership.
      *
      * @return a future that succeeds once every cutoff drain has settled or hit its per-execution
      *     timeout bound, and outstanding ownership has settled or hit the shared grace period; never fails

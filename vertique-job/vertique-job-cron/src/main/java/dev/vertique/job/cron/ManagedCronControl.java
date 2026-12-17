@@ -422,12 +422,12 @@ final class ManagedCronControl implements CronAdministration {
         if (!scheduler.canAdmit()) {
             return Future.failedFuture(new CronControlUnavailableException());
         }
+        // Reservation, target resolution and confirmation share one admission budget.
+        long startedNanos = nanoTime.getAsLong();
         if (!scheduler.tryReserve(job)) {
             return Future.failedFuture(new CronControlConflictException(Reason.BUSY));
         }
 
-        // One budget from the reservation through the confirmation: target resolution spends part of it.
-        long startedNanos = nanoTime.getAsLong();
         String address = scheduler.resolveEffectiveAddress(job);
         if (address == null) {
             release(current, job);

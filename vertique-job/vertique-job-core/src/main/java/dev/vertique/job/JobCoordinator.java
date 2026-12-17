@@ -51,6 +51,8 @@ import lombok.extern.slf4j.Slf4j;
  * coordinator therefore scans only after its own heartbeats have succeeded without interruption for
  * one full heartbeat timeout, measured on a monotonic clock. A failed heartbeat, a gap of more than
  * two heartbeat intervals between confirmed heartbeats, and a restart each begin that period again.
+ * Under the peer lock the continuous period must cover the peer's timeout too. Each timeout
+ * must span at least three of the longest heartbeat intervals on the shared schema.
  * A recovery already under way stops before its next step when eligibility is lost.
  *
  * <h2>Recovery behaviour</h2>
@@ -247,13 +249,12 @@ public class JobCoordinator {
      * {@link #stop()}, so an application that installs a scheduling module does not call them itself.
      * If {@link JobCoordinatorConfig#enabled()} is {@code false}, this method is a no-op and returns
      * immediately. Calling it again while started is also a no-op. After a {@link #stop()}, the
-     * initial heartbeat waits until that stop has finished with the heartbeat row and until any
-     * earlier heartbeat write has settled.
+     * initial heartbeat waits for the bounded shutdown procedure. Unanswered writes from a
+     * previous deployment still count toward the outstanding write limit.
      *
-     * @return a future that succeeds once the initial heartbeat write has settled, so a caller that
-     *         waits for it claims nothing before this node's heartbeat row exists; a failed initial
-     *         write does not fail the future — it is logged as a warning and the periodic heartbeat
-     *         retries it
+     * @return a future that succeeds after the initial attempt, including failure, timeout or
+     *         saturation. Single-instance admission requires a confirmed write. Periodic heartbeats
+     *         continue trying to establish membership.
      */
     public Future<Void> start() {
         if (!config.enabled()) {
@@ -278,8 +279,7 @@ public class JobCoordinator {
 
         log.info("Starting JobCoordinator for server '{}'", serverId);
 
-        // Issue the initial heartbeat immediately (do not wait for the first timer tick) and complete
-        // once it settles, so the node's row exists before the claimers deploy
+        // Do not wait for the first timer tick to try to establish membership.
         return previousStop.transform(settled -> {
             synchronized (lock) {
                 if (epoch == current) {
@@ -679,10 +679,11 @@ public class JobCoordinator {
     Future<Void> scanTick() {
         Scan scan;
         synchronized (lock) {
-            if (activeScan != null || !started || !eligibleToScan()) {
+            long now = nanoClock.getAsLong();
+            if (activeScan != null || !started || !eligibleToScan(now)) {
                 return Future.succeededFuture();
             }
-            scan = new Scan(epoch, continuityRun, nanoClock.getAsLong());
+            scan = new Scan(epoch, continuityRun, now);
             activeScan = scan;
         }
         log.debug("Scanning for dead nodes (timeout={}ms)", config.nodeHeartbeatTimeoutMs());
@@ -745,12 +746,9 @@ public class JobCoordinator {
     }
 
     /** Whether this node's heartbeats have been confirmed for a full timeout. Called with {@link #lock} held. */
-    private boolean eligibleToScan() {
-        if (!continuous) {
-            return false;
-        }
-        long now = nanoClock.getAsLong();
-        return now - lastConfirmationNanos <= maxGapNanos()
+    private boolean eligibleToScan(long now) {
+        return continuous
+                && now - lastConfirmationNanos <= maxGapNanos()
                 && now - lastConfirmedSendNanos < heartbeatTimeout().toNanos()
                 && now - healthySinceNanos >= heartbeatTimeout().toNanos();
     }
@@ -762,17 +760,17 @@ public class JobCoordinator {
 
     private boolean mayRecover(Scan scan, Duration peerTimeout) {
         synchronized (lock) {
+            // The scan and heartbeat can expire just as the peer's longer qualification starts.
+            // Every condition must hold at the same instant.
+            long now = nanoClock.getAsLong();
             return activeScan == scan
-                    && nanoClock.getAsLong() - scan.startNanos
-                            < heartbeatTimeout().toNanos()
+                    && now - scan.startNanos < heartbeatTimeout().toNanos()
                     && started
                     && epoch == scan.epoch
                     && continuityRun == scan.run
-                    && eligibleToScan()
+                    && eligibleToScan(now)
                     // After a shared outage a slower peer must also have had time to renew.
-                    && Duration.ofNanos(nanoClock.getAsLong() - healthySinceNanos)
-                                    .compareTo(peerTimeout)
-                            >= 0;
+                    && Duration.ofNanos(now - healthySinceNanos).compareTo(peerTimeout) >= 0;
         }
     }
 

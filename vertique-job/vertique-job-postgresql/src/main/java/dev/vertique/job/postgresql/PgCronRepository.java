@@ -20,6 +20,9 @@ import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import io.vertx.core.http.ConnectionPoolTooBusyException;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
@@ -411,19 +414,49 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                                                 .map(ignored -> TickOutcome.ELECTED)));
     }
 
-    // A connection refusal before the work starts cannot have consumed the nominal tick. Once
-    // work starts, even a connection failure may be the lost acknowledgement of a committed run.
+    // Pool acquisition can outlast the caller's timer. Leave a tenth of the budget to report
+    // a definite refusal. Once admission starts, only its transaction can establish the outcome.
     private Future<TickOutcome> admittingTick(String operation, Duration timeout, AdmissionWork<TickOutcome> work) {
-        AtomicBoolean started = new AtomicBoolean();
-        return admitting(operation, timeout, TickOutcome.BUSY, TickOutcome.NOT_READY, (conn, deadline, refusal) -> {
-                    started.set(true);
-                    return work.run(conn, deadline, refusal);
-                })
-                .recover(failure -> !started.get()
-                                && (failure instanceof TransientDataAccessException
-                                        || failure instanceof java.util.concurrent.TimeoutException)
-                        ? Future.succeededFuture(TickOutcome.NOT_READY)
-                        : Future.failedFuture(failure));
+        var context = Vertx.currentContext();
+        if (context == null) {
+            return Future.failedFuture(new IllegalStateException("Cron admission requires a Vert.x context"));
+        }
+        AtomicBoolean pending = new AtomicBoolean(true);
+        Promise<TickOutcome> result = Promise.promise();
+        long waitMs = Math.max(1L, timeout.minus(timeout.dividedBy(10)).toMillis());
+        // Admission watchdog: prevent a late connection from starting work after a refusal.
+        long timer = context.owner().setTimer(waitMs, id -> {
+            if (pending.compareAndSet(true, false)) {
+                result.tryComplete(TickOutcome.NOT_READY);
+            }
+        });
+        try {
+            admitting(operation, timeout, TickOutcome.BUSY, TickOutcome.NOT_READY, (conn, deadline, refusal) -> {
+                        if (!pending.compareAndSet(true, false)) {
+                            return Future.failedFuture(
+                                    new TransactionDeadlineExceededException("Cron pool wait expired"));
+                        }
+                        return work.run(conn, deadline, refusal);
+                    })
+                    .onComplete(answer -> {
+                        context.owner().cancelTimer(timer);
+                        if (answer.failed()
+                                && pending.compareAndSet(true, false)
+                                && (answer.cause() instanceof TransientDataAccessException
+                                        || answer.cause() instanceof java.util.concurrent.TimeoutException
+                                        || answer.cause().getCause() instanceof ConnectionPoolTooBusyException)) {
+                            result.tryComplete(TickOutcome.NOT_READY);
+                        } else if (answer.failed()) {
+                            result.tryFail(answer.cause());
+                        } else {
+                            result.tryComplete(answer.result());
+                        }
+                    });
+        } catch (RuntimeException failure) {
+            context.owner().cancelTimer(timer);
+            throw failure;
+        }
+        return result.future();
     }
 
     private Future<Void> reserve(
@@ -684,7 +717,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private Future<Void> limitWait(SqlConnection conn, long deadline) {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) {
-            return Future.failedFuture(new java.util.concurrent.TimeoutException("Cron admission deadline expired"));
+            return Future.failedFuture(new TransactionDeadlineExceededException("Cron admission deadline expired"));
         }
         long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
         return this.<Void>query(SQL_TIMEOUTS)

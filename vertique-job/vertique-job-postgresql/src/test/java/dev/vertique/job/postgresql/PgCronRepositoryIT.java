@@ -82,9 +82,16 @@ public class PgCronRepositoryIT {
 
     @BeforeAll
     static void setUp(Vertx vertx) {
+        pool = openPool(vertx, new PoolOptions().setMaxSize(6));
+        context = vertx.getOrCreateContext();
+        repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
+        store = new PgCronRepository(repository);
+    }
+
+    private static Pool openPool(Vertx vertx, PoolOptions options) {
         DbPoolConfig config = db.toPoolConfig();
-        pool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(6))
+        return PgBuilder.pool()
+                .with(options)
                 .connectingTo(new PgConnectOptions()
                         .setHost(config.host())
                         .setPort(config.port())
@@ -93,9 +100,76 @@ public class PgCronRepositoryIT {
                         .setPassword(config.password()))
                 .using(vertx)
                 .build();
-        context = vertx.getOrCreateContext();
-        repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
-        store = new PgCronRepository(repository);
+    }
+
+    @Test
+    void saturatedPoolRefusesBeforeManagedDeadlineAndLateConnectionCannotElect(Vertx vertx) throws Exception {
+        Pool one = openPool(vertx, new PoolOptions().setMaxSize(1));
+        try {
+            PgCronRepository isolated = new PgCronRepository(
+                    new PgJobRepository(one, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+            JobExecution candidate = nominal(JOB, tick());
+            SqlConnection held = await(one.getConnection());
+            try {
+                Future<TickOutcome> attempt = start(() -> isolated.admitManagedTick(candidate, Duration.ofSeconds(2)));
+                assertEquals(
+                        TickOutcome.NOT_READY,
+                        attempt.toCompletionStage().toCompletableFuture().get(3, TimeUnit.SECONDS));
+            } finally {
+                await(held.close());
+            }
+            // The one connection serializes this query behind the expired attempt.
+            await(one.query("SELECT 1").execute());
+            assertEquals(0, executionCount());
+            assertEquals(TickOutcome.ELECTED, call(() -> isolated.admitManagedTick(candidate, TIMEOUT)));
+        } finally {
+            await(one.close());
+        }
+    }
+
+    @Test
+    void fullWaitQueueDefersAnUnstartedAdmission(Vertx vertx) throws Exception {
+        Pool bounded = openPool(vertx, new PoolOptions().setMaxSize(1).setMaxWaitQueueSize(1));
+        try {
+            PgCronRepository isolated = new PgCronRepository(
+                    new PgJobRepository(bounded, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+            SqlConnection held = await(bounded.getConnection());
+            Future<SqlConnection> queued = bounded.getConnection();
+            try {
+                assertEquals(TickOutcome.NOT_READY, call(() -> isolated.electTick(nominal(JOB, tick()))));
+                assertEquals(0, executionCount());
+            } finally {
+                await(held.close());
+                await(await(queued).close());
+            }
+        } finally {
+            await(bounded.close());
+        }
+    }
+
+    @Test
+    void setupConsumesDeadlineBeforeFirstStatement() throws Exception {
+        Pool slow = org.mockito.Mockito.mock(Pool.class);
+        SqlConnection conn = org.mockito.Mockito.mock(SqlConnection.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(
+                        conn.query(org.mockito.ArgumentMatchers.anyString()).execute())
+                .thenAnswer(call -> {
+                    // Complete setup on the same context before the delayed transaction timer gets a turn.
+                    Thread.sleep(100);
+                    return Future.succeededFuture();
+                });
+        org.mockito.Mockito.when(slow.withTransaction(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> {
+                    java.util.function.Function<SqlConnection, Future<Object>> work = call.getArgument(0);
+                    return work.apply(conn);
+                });
+        PgCronRepository isolated = new PgCronRepository(
+                new PgJobRepository(slow, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node"));
+        assertEquals(
+                TickOutcome.NOT_READY,
+                call(() -> isolated.admitManagedTick(nominal(JOB, tick()), Duration.ofMillis(50))));
+        org.mockito.Mockito.verify(conn, org.mockito.Mockito.never())
+                .preparedQuery(org.mockito.ArgumentMatchers.anyString());
     }
 
     @Test

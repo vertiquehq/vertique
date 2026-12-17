@@ -1038,6 +1038,35 @@ class JobCoordinatorTest {
         }
 
         @Test
+        @DisplayName("qualification cannot combine a timely heartbeat with a later peer deadline")
+        void qualificationUsesOneInstant(Vertx vertx) {
+            AtomicLong step = new AtomicLong();
+            coordinator = new JobCoordinator(
+                    vertx,
+                    repository,
+                    config(true, INTERVAL_MS, TIMEOUT_MS, INTERVAL_MS),
+                    SELF,
+                    () -> clock.getAndAdd(step.get()));
+            coordinators.add(coordinator);
+            becomeEligible();
+            deadServers(DEAD);
+            orphans();
+            AtomicReference<Predicate<Duration>> qualified = new AtomicReference<>();
+            when(repository.recoverCronOwners(eq(DEAD), eq(TIMEOUT), any())).thenAnswer(call -> {
+                qualified.set(call.getArgument(2));
+                return Promise.<Optional<List<JobExecution>>>promise().future();
+            });
+            coordinator.scanTick();
+            // The peer qualifies one millisecond after the local continuity window closes.
+            advanceMs(2 * INTERVAL_MS - 1);
+            step.set(TimeUnit.MILLISECONDS.toNanos(1));
+            Duration peer = TIMEOUT.plusMillis(2 * INTERVAL_MS + 1);
+            assertFalse(qualified.get().test(peer));
+            advanceMs(2);
+            assertFalse(qualified.get().test(peer));
+        }
+
+        @Test
         @DisplayName("the qualification expires with the scan deadline even while heartbeats stay healthy")
         void qualificationExpiresWithScanDeadline() {
             becomeEligible();

@@ -275,7 +275,7 @@ check and idle removal. A late claim read cannot initiate removal. A removal alr
 can still commit after restart. A late answer invalidates local readiness until the next confirmation.
 
 The scanner excludes itself and needs continuous confirmed heartbeats for the longer of its own timeout and the
-peer’s effective timeout before it can recover that peer. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After an outage this
+peer’s effective timeout before it can recover that peer. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After a detected outage this
 gives healthy workers time to refresh their markers. A worker returning later can still overlap a successor.
 The coordinator snapshots claims before the locked recheck. Cron recovery never depends on reading
 a processing execution, and no cron command is replayed. A failed snapshot keeps the marker for retry.
@@ -317,6 +317,11 @@ off only if no persistent single-instance jobs are registered.
 
 Use positive heartbeat and scan intervals and a positive heartbeat timeout of at least three heartbeat
 intervals. Invalid values fail construction of an enabled coordinator.
+
+**Shared schema requirement.** Set every worker’s timeout to at least three times the longest
+heartbeat interval on that schema, including delayed-only workers. Validation checks only local
+settings. Otherwise a short database outage can expire a fast worker between two successful
+heartbeats of a slow scanner, causing takeover while the fast worker is still running.
 
 Parsed from `job.coordinator`. Every field has a default, so the section may be omitted entirely.
 

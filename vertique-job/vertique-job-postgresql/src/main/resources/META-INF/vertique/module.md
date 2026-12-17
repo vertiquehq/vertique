@@ -213,6 +213,12 @@ or an expired marker refuses admission before the insert. Ticks report `NOT_READ
 
 #### Recovering a stranded owner
 
+Tick admission arms a timer at 90% of the supplied budget (1.8 s with the default 2 s). The timer
+and the start of admission compete for the same permit. A timer win returns `NOT_READY`, and any
+late connection rolls back without inserting. A full connection wait queue gives the same refusal.
+Once admission starts, the transaction keeps its original deadline. A lost commit reply remains
+uncertain. The timer does not cancel a queued pool request. Configure a finite pool wait.
+
 A coordinator with a full local timeout of uninterrupted heartbeats locks an expired peer’s marker
 `FOR UPDATE`, rechecks expiry using the database clock and verifies that its uninterrupted heartbeat period also covers the locked peer’s timeout. It removes
 all owners by node and marks processing cron rows abandoned in one transaction. Discovery, recovery
@@ -224,7 +230,7 @@ concurrent effects. Use idempotent handlers or enforce fencing at the resource t
 
 Drain old handlers and upgrade **all** coordinators sharing the schema, including delayed-only nodes.
 Resolve any pre-existing owners without a heartbeat row before rollout. The scanner cannot find them.
-A coordinated worker also holds its marker while inserting a tracked `EVERY_INSTANCE` processing row. This serializes the insert with idle marker removal at shutdown. These jobs never reserve ownership.
+A coordinated worker also holds its marker while inserting a tracked `EVERY_INSTANCE` processing row. This serializes the insert with idle marker removal at shutdown. If the marker is missing after the first heartbeat attempt, the tracking save fails and the scheduler runs in memory without a history row. These jobs never reserve ownership.
 
 A lost reply or hung handler on a healthy node can also leave a job blocked. For manual recovery,
 never delete by age or job ID alone. Use the following procedure only with independent proof of exit.
