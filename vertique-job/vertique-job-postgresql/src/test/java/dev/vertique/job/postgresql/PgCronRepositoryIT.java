@@ -20,6 +20,7 @@ import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
@@ -106,7 +107,8 @@ public class PgCronRepositoryIT {
 
     @BeforeEach
     void reset() throws Exception {
-        await(pool.query("TRUNCATE TABLE job_executions, job_schedules CASCADE").execute());
+        await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners CASCADE")
+                .execute());
         provision(JOB);
     }
 
@@ -520,10 +522,8 @@ public class PgCronRepositoryIT {
     void tickElection() throws Exception {
         Instant tick = tick();
 
-        assertTrue(
-                call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)).isPresent());
-        assertTrue(
-                call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)).isEmpty());
+        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
+        assertEquals(TickOutcome.LOST, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
 
         assertEquals(1, executionCount());
         assertEquals(0L, find().revision());
@@ -534,8 +534,7 @@ public class PgCronRepositoryIT {
     void pausedTick() throws Exception {
         change(0, true);
 
-        assertTrue(call(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT))
-                .isEmpty());
+        assertEquals(TickOutcome.REFUSED, call(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT)));
         assertEquals(0, executionCount());
     }
 
@@ -546,12 +545,13 @@ public class PgCronRepositoryIT {
         ChangeOutcome.Applied applied = assertInstanceOf(ChangeOutcome.Applied.class, change(1, false));
         Instant boundary = applied.schedule().resumedAt();
 
-        assertTrue(call(() -> store.admitManagedTick(nominal(JOB, boundary), TIMEOUT))
-                .isEmpty());
-        assertTrue(call(() -> store.admitManagedTick(nominal(JOB, boundary.minusSeconds(60)), TIMEOUT))
-                .isEmpty());
-        assertTrue(call(() -> store.admitManagedTick(nominal(JOB, boundary.plusSeconds(1)), TIMEOUT))
-                .isPresent());
+        assertEquals(TickOutcome.REFUSED, call(() -> store.admitManagedTick(nominal(JOB, boundary), TIMEOUT)));
+        assertEquals(
+                TickOutcome.REFUSED,
+                call(() -> store.admitManagedTick(nominal(JOB, boundary.minusSeconds(60)), TIMEOUT)));
+        assertEquals(
+                TickOutcome.ELECTED,
+                call(() -> store.admitManagedTick(nominal(JOB, boundary.plusSeconds(1)), TIMEOUT)));
         assertEquals(1, executionCount());
     }
 
@@ -559,7 +559,7 @@ public class PgCronRepositoryIT {
     @DisplayName("a tick waiting on the row lock loses to a pause that commits first")
     void pauseWinsAgainstWaitingTick() throws Exception {
         Held held = holdRow();
-        Future<Optional<UUID>> admission = start(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT));
+        Future<TickOutcome> admission = start(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT));
         Thread.sleep(300);
         assertFalse(admission.isComplete());
 
@@ -568,7 +568,7 @@ public class PgCronRepositoryIT {
                 .execute());
         held.commit();
 
-        assertTrue(await(admission).isEmpty());
+        assertEquals(TickOutcome.REFUSED, await(admission));
         assertEquals(0, executionCount());
     }
 
@@ -598,7 +598,8 @@ public class PgCronRepositoryIT {
     @Test
     @DisplayName("repeated manual runs are separate executions and do not change the revision")
     void repeatedManualAdmission() throws Exception {
-        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+        ManualOutcome.Admitted first = assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+        call(() -> store.release(JOB, first.executionId()));
         assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
 
         assertEquals(2, executionCount());
@@ -608,10 +609,10 @@ public class PgCronRepositoryIT {
     @Test
     @DisplayName("a manual run does not occupy a nominal slot")
     void manualLeavesTickFree() throws Exception {
-        assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+        ManualOutcome.Admitted admitted = assertInstanceOf(ManualOutcome.Admitted.class, admit(manual()));
+        call(() -> store.release(JOB, admitted.executionId()));
 
-        assertTrue(call(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT))
-                .isPresent());
+        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(nominal(JOB, tick()), TIMEOUT)));
         assertEquals(2, executionCount());
     }
 

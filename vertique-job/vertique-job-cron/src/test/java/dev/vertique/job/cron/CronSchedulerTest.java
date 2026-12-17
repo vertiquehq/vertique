@@ -154,6 +154,15 @@ class CronSchedulerTest {
         return resolver;
     }
 
+    /** A {@link CronRepository} mock whose ownership calls succeed, as they do for an uncontended job. */
+    private static CronRepository mockCronRepository() {
+        CronRepository repository = mock(CronRepository.class);
+        when(repository.activate(anyString(), any(UUID.class))).thenAnswer(inv -> Future.succeededFuture(true));
+        when(repository.release(anyString(), any(UUID.class))).thenAnswer(inv -> Future.succeededFuture());
+        when(repository.revoke(anyString(), any(UUID.class))).thenAnswer(inv -> Future.succeededFuture());
+        return repository;
+    }
+
     /**
      * Builds a minimal stub job repository that allows completeExecution calls, and stubs
      * {@code electTick} and the fire-time update on the given cron repository.
@@ -169,7 +178,7 @@ class CronSchedulerTest {
         when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
         // Used by SINGLE_INSTANCE jobs
         when(cronRepo.electTick(any(JobExecution.class)))
-                .thenAnswer(inv -> Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                .thenAnswer(inv -> Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
         when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
                 .thenAnswer(invocation -> {
                     capturedState.set(invocation.getArgument(1));
@@ -388,7 +397,7 @@ class CronSchedulerTest {
         // a closed pool) would escape start() unwrapped, bypass CronLifecycleVerticle's failed-
         // future rollback, and leave the singleton scheduler with running=true and timers armed.
         JobRepository repository = mock(JobRepository.class);
-        CronRepository cronRepository = mock(CronRepository.class);
+        CronRepository cronRepository = mockCronRepository();
         when(cronRepository.findSchedule(anyString())).thenThrow(new RuntimeException("repo boom"));
         CronScheduler dbScheduler = new CronScheduler(
                 vertx,
@@ -598,7 +607,7 @@ class CronSchedulerTest {
         AtomicReference<ContextHolder.Scope> bound = new AtomicReference<>();
         AtomicBoolean asserted = new AtomicBoolean(false);
 
-        CronRepository cronRepo = mock(CronRepository.class);
+        CronRepository cronRepo = mockCronRepository();
         JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
         when(repo.save(any(JobExecution.class))).thenAnswer(inv -> {
             JobExecution execution = inv.getArgument(0);
@@ -1024,7 +1033,7 @@ class CronSchedulerTest {
                     null);
             when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
             when(cronRepo.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
                     .thenReturn(Future.succeededFuture());
             when(repo.completeExecution(any(UUID.class), any(), any(), any(), any()))
@@ -1037,7 +1046,7 @@ class CronSchedulerTest {
         void fireNowDispatchesMostRecentMissedFire(Vertx vertx, VertxTestContext ctx) {
             // lastFiredAt is 2 days ago — the daily job should have fired yesterday
             Instant twoDaysAgo = Instant.now().minusSeconds(2 * 24 * 3600);
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepository(cronRepo, twoDaysAgo);
 
             scheduler = new CronScheduler(
@@ -1097,7 +1106,7 @@ class CronSchedulerTest {
         @DisplayName("SKIP: does not dispatch missed fires on startup")
         void skipPolicyDoesNotDispatchMissedFires(Vertx vertx, VertxTestContext ctx) {
             Instant twoDaysAgo = Instant.now().minusSeconds(2 * 24 * 3600);
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepository(cronRepo, twoDaysAgo);
 
             scheduler = new CronScheduler(
@@ -1153,7 +1162,7 @@ class CronSchedulerTest {
                     expectedMissed.size() >= 2,
                     "precondition: test window must contain at least 2 missed fires, got " + expectedMissed.size());
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             CronJobSchedule schedule = new CronJobSchedule(
                     "fire-all-job",
@@ -1171,7 +1180,7 @@ class CronSchedulerTest {
                     null);
             when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenAnswer(inv -> Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenAnswer(inv -> Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
             when(cronRepo.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
                     .thenReturn(Future.succeededFuture());
             when(repo.completeExecution(any(UUID.class), any(), any(), any(), any()))
@@ -1252,7 +1261,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("no misfire when schedule has no last_fired_at (new job)")
         void noMisfireForNewJobWithNoHistory(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             CronJobSchedule schedule = new CronJobSchedule(
                     "new-job",
@@ -1313,7 +1322,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("no misfire when schedule is not found in repository")
         void noMisfireWhenScheduleNotFound(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.empty()));
 
@@ -1361,7 +1370,7 @@ class CronSchedulerTest {
         @DisplayName("misfire check is skipped for EVERY_INSTANCE jobs")
         void misfireCheckSkippedForEveryInstance(Vertx vertx, VertxTestContext ctx) {
             // Even with FIRE_NOW policy, EVERY_INSTANCE jobs skip misfire recovery
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             // findSchedule should never be called for EVERY_INSTANCE jobs
 
@@ -1407,7 +1416,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("misfire check failure is handled gracefully (logged as warning)")
         void misfireCheckFailureIsHandledGracefully(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.findSchedule(anyString()))
                     .thenReturn(Future.failedFuture(new RuntimeException("DB unavailable")));
@@ -1562,10 +1571,10 @@ class CronSchedulerTest {
         @Test
         @DisplayName("SINGLE_INSTANCE service-target job persists the resolved handler address, not null")
         void singleInstanceServiceTargetPersistsResolvedHandler(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             scheduler = new CronScheduler(
                     vertx,
@@ -1595,10 +1604,10 @@ class CronSchedulerTest {
         @Test
         @DisplayName("a persisted cron execution records a single attempt")
         void persistedExecutionRecordsSingleAttempt(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             scheduler = new CronScheduler(
                     vertx,
@@ -1626,10 +1635,10 @@ class CronSchedulerTest {
         @Test
         @DisplayName("a scheduler built with a node identity stamps it as lockedBy on the persisted execution")
         void nodeIdentityIsStampedAsLockedBy(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             scheduler = new CronScheduler(
                     vertx,
@@ -1663,7 +1672,7 @@ class CronSchedulerTest {
                             vertx,
                             Set.of(),
                             mock(JobRepository.class),
-                            mock(CronRepository.class),
+                            mockCronRepository(),
                             resolverMapping(STABLE_TARGET_ID, RESOLVED_ADDRESS),
                             testEventBusClient(vertx),
                             CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -1677,7 +1686,7 @@ class CronSchedulerTest {
                             vertx,
                             Set.of(),
                             mock(JobRepository.class),
-                            mock(CronRepository.class),
+                            mockCronRepository(),
                             resolverMapping(STABLE_TARGET_ID, RESOLVED_ADDRESS),
                             testEventBusClient(vertx),
                             CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -1710,7 +1719,7 @@ class CronSchedulerTest {
                             vertx,
                             Set.of(),
                             null,
-                            mock(CronRepository.class),
+                            mockCronRepository(),
                             stubTargetResolver(),
                             testEventBusClient(vertx),
                             CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS,
@@ -1723,7 +1732,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("EVERY_INSTANCE service-target job persists the resolved handler address, not null")
         void everyInstanceServiceTargetPersistsResolvedHandler(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
 
@@ -1770,7 +1779,7 @@ class CronSchedulerTest {
                                 }
                             }));
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
@@ -1829,10 +1838,10 @@ class CronSchedulerTest {
             AtomicInteger hitCount = new AtomicInteger();
             vertx.eventBus().consumer(RESOLVED_ADDRESS, msg -> hitCount.incrementAndGet());
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             // Window closed on the SECOND resolver invocation: two invocations are two separate
             // admitted fires that both reached the resolution gate (release + skip) under test.
@@ -1874,10 +1883,10 @@ class CronSchedulerTest {
             // assertion needed, and completeNow() is idempotent if the consumer fires more than once.
             vertx.eventBus().consumer(RESOLVED_ADDRESS, msg -> ctx.completeNow());
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             ResolvedServiceTarget resolved =
                     new ResolvedServiceTarget(STABLE_TARGET_ID, null, "ns", "svc", "op", null, RESOLVED_ADDRESS);
@@ -1946,7 +1955,7 @@ class CronSchedulerTest {
                             },
                             new IllegalArgumentException("never resolves")));
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             scheduler = compressedScheduler(vertx, Set.of(), repo, cronRepo, resolver, testEventBusClient(vertx));
             scheduler.register(
@@ -1969,10 +1978,10 @@ class CronSchedulerTest {
         void serviceTargetDispatchLandsAtTheResolvedAddress(Vertx vertx, VertxTestContext ctx) {
             vertx.eventBus().consumer(RESOLVED_ADDRESS, msg -> ctx.completeNow());
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             scheduler = compressedScheduler(
                     vertx,
@@ -2042,7 +2051,7 @@ class CronSchedulerTest {
                 });
             });
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
@@ -2169,7 +2178,7 @@ class CronSchedulerTest {
                 }
             });
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
@@ -2310,11 +2319,11 @@ class CronSchedulerTest {
             // fireSingleInstance calls repository.electTick(...) while holding only the in-flight
             // guard (no slot acquired yet). A synchronous throw on the first call must still leave
             // the job firable on a later tick.
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenThrow(new IllegalStateException("insert boom"))
-                    .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                    .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
             vertx.eventBus().consumer("test.sync-insert-throw.address", msg -> {
                 var body = (DispatchEnvelope<?>) msg.body();
@@ -2357,7 +2366,7 @@ class CronSchedulerTest {
             // fireEveryInstance calls repository.save(...) while holding only the in-flight guard
             // (no slot acquired yet). A synchronous throw on the first call must still leave the
             // job firable on a later tick.
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class)))
                     .thenThrow(new IllegalStateException("save boom"))
@@ -2407,7 +2416,7 @@ class CronSchedulerTest {
             // throw there must not prevent that callback from running, or the guards it releases
             // (in-flight + concurrency slot) are stranded after the very first fire.
             AtomicInteger hitCount = new AtomicInteger();
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(), any(), any(), any(), any()))
@@ -2481,7 +2490,7 @@ class CronSchedulerTest {
             AtomicInteger hitCount = new AtomicInteger();
             AtomicInteger abandonPersistAttempts = new AtomicInteger();
 
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
@@ -2670,7 +2679,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("execution timeout marks tracked execution as ABANDONED when handler never replies")
         void executionTimeoutMarksAbandoned(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
             // The ABANDONED write is the terminal state transition itself, and it is mutually
             // exclusive with the only other way this fire can end (a reply, which the handler below
@@ -2729,7 +2738,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("execution timeout does not fire when handler replies within the timeout")
         void executionTimeoutCancelledOnReply(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
             when(repo.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
@@ -2922,7 +2931,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("flushes buffered log entries to the repository on the periodic progress tick")
         void flushesLogsOnProgressTick(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
 
             AtomicBoolean asserted = new AtomicBoolean(false);
@@ -2986,7 +2995,7 @@ class CronSchedulerTest {
         @DisplayName("flushes buffered log entries on the abandon-timeout path")
         void flushesOnAbandonTimeout(Vertx vertx, VertxTestContext ctx) {
             AtomicReference<JobState> capturedState = new AtomicReference<>();
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, capturedState);
 
             AtomicBoolean asserted = new AtomicBoolean(false);
@@ -3050,7 +3059,7 @@ class CronSchedulerTest {
             // A repository IS bound, so a flush would actually reach it. The fire is untracked
             // because tracked=false, which makes CronScheduler dispatch with execution == null —
             // exactly the case where job_logs.execution_id would violate its foreign key.
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
             when(repo.saveLogs(any(UUID.class), any())).thenReturn(Future.succeededFuture());
 
@@ -3108,7 +3117,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("persists entries appended while a tick write was still in flight when the fire ended")
         void persistsEntriesAppendedDuringAnInFlightTickWrite(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
 
             // The tick's saveLogs is held pending until the completion consumer is already inside
@@ -3202,7 +3211,7 @@ class CronSchedulerTest {
         @Test
         @DisplayName("stop() drains the buffered logs of a fire that is still in flight")
         void shutdownDrainsBufferedLogsOfInFlightExecutions(Vertx vertx, VertxTestContext ctx) {
-            CronRepository cronRepo = mock(CronRepository.class);
+            CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepoCapturingCompletion(cronRepo, new AtomicReference<>());
 
             AtomicBoolean asserted = new AtomicBoolean(false);

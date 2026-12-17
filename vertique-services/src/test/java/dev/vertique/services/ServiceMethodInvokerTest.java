@@ -15,9 +15,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.vertique.context.ServiceDispatchCodecs;
 import dev.vertique.context.ServiceDispatchContextRegistry;
 import dev.vertique.core.eventbus.DispatchEnvelope;
+import dev.vertique.core.eventbus.DispatchMetadata;
 import dev.vertique.core.eventbus.LocalMessageCodec;
 import dev.vertique.core.eventbus.Result;
 import dev.vertique.logging.MDCContexts;
+import dev.vertique.resilience.Resilience;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
 import dev.vertique.security.AuthenticationState;
 import dev.vertique.security.DefaultAuthMethod;
@@ -28,6 +30,7 @@ import dev.vertique.security.SecurityIdentity;
 import dev.vertique.security.authz.AuthorizationClaims;
 import dev.vertique.security.origin.RequestOrigin;
 import dev.vertique.services.dispatch.DispatchContext;
+import dev.vertique.services.dispatch.InvocationGuard;
 import dev.vertique.services.dispatch.ServiceMethodDescriptor;
 import dev.vertique.services.dispatch.ServiceMethodInvoker;
 import dev.vertique.services.dispatch.ServiceMethodMeta;
@@ -43,6 +46,7 @@ import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -51,6 +55,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -266,6 +271,110 @@ class ServiceMethodInvokerTest {
                     assertEquals("Hello World", result.get());
                     ctx.completeNow();
                 }));
+    }
+
+    @Test
+    @DisplayName("The local invocation guard observes the raw method and can refuse a second entry")
+    void guardedInvocation(Vertx vertx, VertxTestContext ctx) throws Exception {
+        String address = uniqueAddress("guard");
+        AtomicInteger calls = new AtomicInteger();
+        TestServiceImpl service = new TestServiceImpl() {
+            @Override
+            public Future<String> greet(String name) {
+                calls.incrementAndGet();
+                return super.greet(name);
+            }
+        };
+        vertx.eventBus()
+                .consumer(
+                        address,
+                        new ServiceMethodInvoker(greetMeta(service, address), emptyExceptionMapper(), List.of(), null));
+        AtomicBoolean entered = new AtomicBoolean();
+        InvocationGuard guard = work -> entered.compareAndSet(false, true)
+                ? work.get().map(value -> "Guarded " + value)
+                : Future.failedFuture("Entry refused");
+        String key = InvocationGuard.class.getName();
+        var body = DispatchEnvelope.of("World", DispatchMetadata.of(Map.of(key, guard)));
+        var invalid = DispatchEnvelope.of("World", DispatchMetadata.of(Map.of(key, "untrusted")));
+        vertx.eventBus()
+                .<Result<?>>request(address, body, BODY_OPTIONS)
+                .compose(first -> {
+                    assertEquals("Guarded Hello World", first.body().get());
+                    return vertx.eventBus().<Result<?>>request(address, body, BODY_OPTIONS);
+                })
+                .compose(second -> {
+                    assertFalse(second.body().isSuccess());
+                    return vertx.eventBus().<Result<?>>request(address, invalid, BODY_OPTIONS);
+                })
+                .onComplete(ctx.succeeding(third -> ctx.verify(() -> {
+                    assertFalse(third.body().isSuccess());
+                    assertEquals(1, calls.get());
+                    ctx.completeNow();
+                })));
+    }
+
+    @Test
+    @DisplayName("Policy timeout closes pending entry before asynchronous error recovery")
+    void timeoutClosesGuardBeforeRecovery(Vertx vertx, VertxTestContext ctx) throws Exception {
+        var resilience = Resilience.create(vertx);
+        var policy = resilience
+                .pipeline("guard-timeout")
+                .timeout(builder -> builder.duration(Duration.ofMillis(100)))
+                .build();
+        var activation = Promise.<Void>promise();
+        var recovering = Promise.<Void>promise();
+        var recovery = Promise.<Void>promise();
+        var attempt = Promise.<Object>promise();
+        var closed = new AtomicBoolean();
+        var entered = new AtomicBoolean();
+        InvocationGuard guard = new InvocationGuard() {
+            @Override
+            public Future<Object> invoke(Supplier<Future<Object>> work) {
+                activation
+                        .future()
+                        .compose(ignored -> {
+                            if (closed.get()) {
+                                return Future.<Object>failedFuture("Entry closed");
+                            }
+                            entered.set(true);
+                            return work.get();
+                        })
+                        .onComplete(attempt);
+                return attempt.future();
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        };
+        ServiceInterceptor interceptor = new ServiceInterceptor() {
+            @Override
+            public Future<Void> recoverError(ServiceDispatchContext context, Throwable failure) {
+                recovering.tryComplete();
+                return recovery.future();
+            }
+        };
+        String address = uniqueAddress("guard-timeout");
+        var invoker = new ServiceMethodInvoker(
+                greetMeta(new TestServiceImpl(), address), emptyExceptionMapper(), List.of(interceptor), policy);
+        vertx.eventBus().consumer(address, invoker);
+        var body = DispatchEnvelope.of("World", DispatchMetadata.of(Map.of(InvocationGuard.class.getName(), guard)));
+        var reply = vertx.eventBus().<Result<?>>request(address, body, BODY_OPTIONS);
+        recovering
+                .future()
+                .onSuccess(ignored -> ctx.verify(() -> {
+                    assertTrue(closed.get());
+                    assertFalse(reply.isComplete());
+                    activation.complete();
+                    attempt.future()
+                            .onComplete(result -> ctx.verify(() -> {
+                                assertTrue(result.failed());
+                                assertFalse(entered.get());
+                                recovery.complete();
+                            }));
+                }));
+        reply.compose(ignored -> resilience.close()).onComplete(ctx.succeeding(ignored -> ctx.completeNow()));
     }
 
     @Test

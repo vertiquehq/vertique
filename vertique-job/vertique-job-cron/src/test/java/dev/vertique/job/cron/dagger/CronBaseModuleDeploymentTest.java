@@ -52,6 +52,7 @@ class CronBaseModuleDeploymentTest {
     }
 
     private static VerticleDeployment deployment() {
-        return CronBaseModule.cronSchedulerDeployment(mock(CronJobRegistrar.class), mock(CronScheduler.class));
+        return CronBaseModule.cronSchedulerDeployment(
+                mock(CronJobRegistrar.class), mock(CronScheduler.class), new CronShutdownStep());
     }
 }

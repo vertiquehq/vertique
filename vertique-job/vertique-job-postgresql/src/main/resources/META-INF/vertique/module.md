@@ -13,7 +13,7 @@ SPDX-License-Identifier: EUPL-1.2
 > execution retention job. `dev.vertique:vertique-db-flyway` is test-scope here; the application
 > supplies the migration runner.
 
-PostgreSQL implementation of the `JobRepository` and `CronRepository` SPIs defined in `job-core`. Persists job execution state, logs, cron schedule definitions, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
+PostgreSQL implementation of the `JobRepository` and `CronRepository` SPIs defined in `job-core`. Persists job execution state, logs, cron schedule definitions, single-instance cron ownership, and node heartbeats. Uses `FOR UPDATE SKIP LOCKED` for concurrent-safe job claiming without external coordination. Provides a transactional `save(execution, SqlClient)` overload for outbox-pattern enqueue. Flyway migrations are bundled at `classpath:db/migration/job`. `JobMigrationsModule` declares them as the `job` migration instance for named Flyway instances, and the optional `db.schemas.job` setting places the job tables in one schema for both the migrations and the repository.
 
 It also provides opt-in [operator queries and commands](#operator-queries-and-commands) with their own
 Dagger module. The [cron repository](#cron-repository) needs no module of its own: `JobPostgresqlModule`
@@ -39,7 +39,7 @@ Stamps its node identity as `locked_by` on the executions it claims. `JobPostgre
 public PgJobRepository(Pool pool, PgDbExceptionMapper exceptionMapper, DbSchemas schemas, String nodeId)
 ```
 
-The constructor qualifies every job table (`job_executions`, `job_logs`, `job_schedules`, `job_server_heartbeats`) with the schema that `schemas` maps to `job`; with `DbSchemas.empty()` or no `job` entry the tables stay unqualified and resolve through the connection's default schema. It also takes the node identity to claim under and rejects a `null` or blank one with `IllegalArgumentException`. The mapping is validated when the repository is constructed: a schema that is not a single valid PostgreSQL identifier throws `IllegalArgumentException` before any query runs (see `PgTableNames` in `dev.vertique:vertique-db-postgresql`). SQL in this document is shown with unqualified table names.
+The constructor qualifies every job table (`job_executions`, `job_logs`, `job_schedules`, `job_server_heartbeats`, and through the cron repository `job_cron_owners`) with the schema that `schemas` maps to `job`; with `DbSchemas.empty()` or no `job` entry the tables stay unqualified and resolve through the connection's default schema. It also takes the node identity to claim under and rejects a `null` or blank one with `IllegalArgumentException`. The mapping is validated when the repository is constructed: a schema that is not a single valid PostgreSQL identifier throws `IllegalArgumentException` before any query runs (see `PgTableNames` in `dev.vertique:vertique-db-postgresql`). SQL in this document is shown with unqualified table names.
 
 **Scope:** `save`, the transactional `save` and `CronRepository.electTick` write `JobExecution.scopeKey()` to `job_executions.scope_key`, and every read maps it back, so a custom `JobRepository` implementation must also persist `scopeKey` and return it unchanged, or its rows read `default`. Applications select the scope with `DelayedJobClientFactory.client(...).scope(...)` or `DelayedJob.scopeKey`; an unselected job is in `default`. The scope is a label, not authorization: it is not checked at enqueue, by id, or under a service principal, and the claim, retry, retention and cron de-duplication queries do not read it. Row scope and the ambient `ScopeContext` are independent, so a handler that partitions data chooses one source, compares the other when both are present, fails on a mismatch, and authorizes access itself.
 
@@ -67,7 +67,7 @@ This guarantees no two callers process the same execution and attributes the wor
 
 **`completeClaimedExecution()`** and **`abandonClaimedAndScheduleRetry()`** are the fenced variants dead-node recovery uses. They run the same writes with `AND state = 'PROCESSING' AND locked_by = <dead server> AND attempt = <attempt read>` added (`SQL_COMPLETE_CLAIMED`, and `SQL_SCHEDULE_RETRY_CLAIMED` for the re-enqueue; both statements of the retry transaction carry the fence). An execution that another node has claimed again since the coordinator read it, or that the same node has re-enqueued and claimed at a new attempt, matches no row and yields `Optional.empty()`.
 
-**`CronRepository.electTick()`** uses `ON CONFLICT (job_id, scheduled_at) WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED') DO NOTHING RETURNING id` for SINGLE_INSTANCE leader election.
+**`CronRepository.electTick()`** uses `ON CONFLICT (job_id, scheduled_at) WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED') DO NOTHING RETURNING id` for SINGLE_INSTANCE leader election, then reserves the job in `job_cron_owners` in the same transaction (see [Single-instance ownership](#single-instance-ownership)).
 
 **`serverHeartbeat()`** uses UPSERT to maintain one heartbeat row per server:
 `INSERT INTO job_server_heartbeats ... ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()`
@@ -170,13 +170,13 @@ schedule persistence and tick election, and, with `CronAdministrationModule`, to
 cron jobs; job selection and operation are documented in `dev.vertique:vertique-job-cron`. The scheduler
 does not check that its two repositories belong together, so take both `JobRepository` and
 `CronRepository` from this module, or pair your own over the same store, schema placement and node
-identity.
+identity. It needs the job migrations through `V005`, including for cron jobs that are not administered.
 
 **Breaking change.** `CronControlPostgresqlModule` is removed without a deprecation cycle, and
 `PgJobRepository` no longer has the cron schedule and election methods. Replace the module with
 `JobPostgresqlModule` and inject `CronRepository` for those methods; the method mapping is in
 `dev.vertique:vertique-job-core`. A component that provides its own `CronRepository` next to this module
-sees a duplicate binding. The schema is unchanged.
+sees a duplicate binding.
 
 For managed jobs the repository locks the existing `job_schedules` row for pause, resume, tick election and manual admission.
 Each operation has a 2 s deadline. A managed job is paused when its persisted `enabled` flag is false.
@@ -186,16 +186,68 @@ A definition refresh preserves a managed row's enabled flag, revision and resume
 resume that changes the flag advances the revision. The result includes the full schedule from the locked
 read or update, so callers need no follow-up read.
 
-**Manual admission** needs no other module or table. One transaction locks the job's schedule row, refuses
-the run while the job is paused, inserts the execution without a nominal tick and reads the admission time
-from the database. It does not write the schedule row. Every admitted call is a separate execution: there
-is no request deduplication or replay, and a failed call does not tell whether the run was committed, so
-repeating it can run the job again. The lock is held only for the admission and is not a gate against
-executions that are already running; overlap handling stays with the scheduler on each node.
+**Manual admission** needs no other module. One transaction locks the job's schedule row, refuses the run
+while the job is paused, inserts the execution without a nominal tick, reserves the job and reads the
+admission time from the database. A job that another execution owns answers `Busy` and nothing is stored.
+The admission does not write the schedule row. Every admitted call is a separate execution: there is no
+request deduplication or replay, and a failed call does not tell whether the run was committed. The
+schedule lock is held only for the admission; exclusion of other runs comes from the owner row.
+
+### Single-instance ownership
+
+`job_cron_owners` holds at most one owner per job. Every `electTick`, `admitManagedTick` and `admitManual`
+inserts its execution and reserves the job in one `READ COMMITTED` transaction, on one connection. If the
+job is owned, the execution is rolled back with it.
+
+- **Reserved** rows have a `reserved_until` 60 seconds ahead on the database clock. An admission replaces
+  one only after that time. A node that died or lost the commit confirmation before starting the run
+  therefore blocks its job for at most 60 seconds.
+- **Running** rows have `reserved_until = NULL`. Activation locks the row before it reads the clock, so a
+  reservation that expired during a lock wait is refused. A running row is deleted only by `release` with
+  its token. Nothing in this module expires it: not execution completion or abandonment, not retention,
+  not heartbeat expiry or dead-node recovery. There is no foreign key to `job_executions`.
+- **Bounds.** `admitManagedTick` and `admitManual` use the caller's timeout. `electTick`, `activate`,
+  `release` and `revoke` allow 2 s for connection acquisition and lock waits. A shorter `lock_timeout` or
+  `statement_timeout` on the connection is kept. All of them must run on a Vert.x context.
+
+#### Recovering a stranded owner
+
+A running owner outlives a worker that crashed during the run or could not release afterwards, and its
+job answers `BUSY` until an operator removes the row. **Never delete owner rows by age, by job id alone or
+from an automated sweep**: a partitioned or paused worker looks dead and can still be running the handler.
+
+1. Read the owner in the job schema. Investigate repeated missed intervals with the same execution
+   ID. Correlate the scheduler startup log with process and deployment records. An alert is a reason
+   to investigate, never permission to delete the row.
+
+   ```sql
+   SELECT job_id, execution_id, node_id FROM job_cron_owners WHERE job_id = :job AND reserved_until IS NULL;
+   ```
+
+2. Verify independently of the database that the process `node_id` names has terminated, for example from
+   the orchestrator's record of that instance's exit. A stale heartbeat, an `ABANDONED` execution or an
+   unreachable host is not evidence. If termination cannot be established, stop the process first.
+3. Check what the run already did (`execution_id` in the execution row, its logs and the application's own
+   records) before allowing the job to run again. Retention may have purged the execution row; the owner
+   row remains valid.
+4. Delete exactly the owner that was verified, matching all three values:
+
+   ```sql
+   DELETE FROM job_cron_owners
+   WHERE job_id = :job AND execution_id = :execution AND node_id = :node AND reserved_until IS NULL
+   RETURNING job_id, execution_id, node_id;
+   ```
+
+   No returned row means the owner changed since step 1. Do not widen the statement; start again.
+5. Record who removed it, when, the three values and the evidence of termination in the deployment's
+   audit trail. The framework writes no record of a manual deletion.
 
 ### Rolling out
 
-1. Apply `V005` (see the locking note under [Database Schema](#database-schema)).
+1. **Drain before upgrading or rolling back.** Stop new admissions on every node. Confirm that all
+   earlier handlers finished or their exact processes exited. Stopping a scheduler alone can leave
+   work running. Earlier versions ignore ownership. Apply `V005` during the quiet window (see
+   [Database Schema](#database-schema)), then start only schedulers with the same ownership protocol.
 2. Add the query module and expose reads; contribute retry targets last, one handler at a time.
 3. For cron administration, deploy `CronAdministrationModule` and the same job selection to **every**
    scheduler that runs a selected job before allowing any pause. A scheduler without them keeps firing a
@@ -219,6 +271,7 @@ Flyway migration:
   - adds the nullable `job_executions.retry_of_execution_id` and `retry_execution_id` (no backfill, no foreign keys);
   - creates `idx_job_executions_scope_created`, `idx_job_executions_created` and `idx_job_logs_execution_id`;
   - adds nullable `revision` and `resumed_at` to `job_schedules`;
+  - creates `job_cron_owners`;
   - drops `job_schedules.max_attempts`, which nothing reads: cron never retries, and an execution records its own limit in `job_executions.max_attempts`, which is unchanged.
 
   Every application that applies the migration gets all of it, whether or not it uses the administration modules.
@@ -236,7 +289,7 @@ Flyway migration:
       ON job_logs (execution_id, id DESC);
   ```
 
-  The 30 s `lock_timeout` bounds incidental lock waits. It does not extend the initial `NOWAIT` checks or cap index build time. The script replaces invalid indexes left by a cancelled concurrent build and can be rerun after a failure. During a rolling upgrade a node still on the earlier version reads and writes the dropped column at startup, when it persists its schedules and when its misfire recovery looks up the schedule of each single-instance job; both fail after the migration and are logged and ignored, so that node skips its misfire catch-up until it is upgraded.
+  The 30 s `lock_timeout` bounds incidental lock waits. It does not extend the initial `NOWAIT` checks or cap index build time. The script replaces invalid indexes left by a cancelled concurrent build and can be rerun after a failure. Drain all old schedulers and handlers first. Older versions reference the dropped column and ignore ownership.
 
 **The `V1` schema is frozen.** `vertique-job-postgresql` is Stable, so every later schema change ships
 as a new `V2+` migration file; `V1` is not edited for a schema change. A database that applied an earlier `V1`
@@ -331,6 +384,18 @@ Registration updates cron definitions. Managed rows also carry operator state, p
 | `next_fire_at` | `TIMESTAMPTZ` | Next computed fire instant; stored by the startup upsert and refreshed after each tracked fire |
 | `created_at` | `TIMESTAMPTZ` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ` | Last update time |
+
+### `job_cron_owners`
+
+The owner of each single-instance cron job that has one. No foreign keys. See
+[Single-instance ownership](#single-instance-ownership).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `job_id` | `VARCHAR(255) PK` | The owned job |
+| `execution_id` | `UUID` | The owning execution and the owner's token; its row may already be purged |
+| `node_id` | `VARCHAR(255)` | The worker, from the execution's `lockedBy` at admission |
+| `reserved_until` | `TIMESTAMPTZ` | End of the reservation on the database clock; `NULL` once the run is activated |
 
 ### `job_server_heartbeats`
 
@@ -486,9 +551,8 @@ run has no fire time, is not held back by this rule, and ages out like any other
 **Batching.** One run deletes batch after batch until a batch comes back short, up to 100 batches (100 000
 executions at the default batch size). A batch limits executions, not logs: the logs of each deleted execution go
 with it, so a job that writes very many log lines makes a batch larger than its size suggests. The next run
-continues. A failed batch fails the run, which the cron tracking record shows. The job runs on one node at a
-time per tick; a run that outlasts the 15-minute cadence can overlap the next tick's run on another node, which
-is safe because the batches skip rows another transaction holds.
+continues. A failed batch fails the run, which the cron tracking record shows. A run that outlasts the 15-minute cadence holds ownership across nodes.
+The next tick skips while that run owns the job.
 
 **What reads old executions.** Misfire recovery reads `job_schedules`, not executions, and an audit listener sees
 each state transition when it happens, so neither is affected. Anything that shows history from `job_executions`,

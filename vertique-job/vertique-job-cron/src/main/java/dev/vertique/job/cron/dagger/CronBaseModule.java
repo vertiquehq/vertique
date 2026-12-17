@@ -57,14 +57,16 @@ public abstract class CronBaseModule {
      *
      * @param registrar the cron job registrar that scans the service registry on start
      * @param scheduler the cron scheduler that arms timers on start and cancels them on stop
+     * @param shutdownStep tracks the started verticle, so persistent cron can stop it during planned shutdown
      * @return a deployment descriptor for the cron lifecycle verticle
      */
     @Provides
     @IntoSet
-    static VerticleDeployment cronSchedulerDeployment(CronJobRegistrar registrar, CronScheduler scheduler) {
+    static VerticleDeployment cronSchedulerDeployment(
+            CronJobRegistrar registrar, CronScheduler scheduler, CronShutdownStep shutdownStep) {
         return VerticleDeployment.of(
                 CronLifecycleVerticle.DEPLOYMENT_NAME,
-                () -> new CronLifecycleVerticle(registrar, scheduler),
+                () -> new CronLifecycleVerticle(registrar, scheduler, shutdownStep),
                 LifecyclePhase.SERVICES,
                 100);
     }

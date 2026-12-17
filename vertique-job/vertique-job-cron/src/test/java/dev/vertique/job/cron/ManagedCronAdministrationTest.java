@@ -33,6 +33,7 @@ import dev.vertique.core.eventbus.LocalMessageCodec;
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobDispatchContext;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobInterceptor;
@@ -48,6 +49,7 @@ import dev.vertique.job.cron.exception.CronControlNotFoundException;
 import dev.vertique.job.cron.exception.CronControlUnavailableException;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceTargetResolver;
+import dev.vertique.services.dispatch.InvocationGuard;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -63,13 +65,17 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -103,6 +109,12 @@ class ManagedCronAdministrationTest {
     private final List<JobDispatchContext> dispatchContexts = new CopyOnWriteArrayList<>();
     private final AtomicReference<Context> dispatchThreadContext = new AtomicReference<>();
     private volatile boolean reply;
+    /** Whether the handler enters its work through the run's invocation guard, as a service handler does. */
+    private volatile boolean autoInvoke;
+    /** The unfinished handler work of each dispatched run, index-aligned with {@link #dispatched}. */
+    private final List<Promise<Object>> work = new CopyOnWriteArrayList<>();
+
+    private final AtomicInteger handlerEntries = new AtomicInteger();
 
     @BeforeEach
     void setUp(Vertx injected) {
@@ -113,6 +125,7 @@ class ManagedCronAdministrationTest {
             // Already registered.
         }
         reply = true;
+        autoInvoke = true;
         store = new FakeStore();
         resolver = mock(ServiceTargetResolver.class);
         when(resolver.resolve(anyString())).thenReturn(resolvedTo(ADDRESS));
@@ -122,7 +135,19 @@ class ManagedCronAdministrationTest {
                 .thenReturn(Future.succeededFuture(Optional.empty()));
         handler = vertx.eventBus().consumer(ADDRESS, message -> {
             DispatchEnvelope<?> body = (DispatchEnvelope<?>) message.body();
+            Promise<Object> run = Promise.promise();
+            if (reply) {
+                run.complete("done");
+            }
+            work.add(run);
             dispatched.add(body);
+            InvocationGuard guard = guardOf(body);
+            if (autoInvoke && guard != null) {
+                guard.invoke(() -> {
+                    handlerEntries.incrementAndGet();
+                    return run.future();
+                });
+            }
             if (reply) {
                 body.replyAddress().ifPresent(address -> vertx.eventBus()
                         .send(
@@ -670,6 +695,12 @@ class ManagedCronAdministrationTest {
         }
 
         @Test
+        @DisplayName("an admission refused because another run owns the job releases exactly once")
+        void busy() throws Exception {
+            assertReleasedOnce(new CronRepository.ManualOutcome.Busy());
+        }
+
+        @Test
         @DisplayName("a failed admission releases exactly once")
         void failed() throws Exception {
             assertReleasedOnce(null);
@@ -1118,7 +1149,7 @@ class ManagedCronAdministrationTest {
         @Test
         @DisplayName("an election won after stop, re-registration and start is not dispatched")
         void delayedElection() throws Exception {
-            Promise<Optional<UUID>> held = Promise.promise();
+            Promise<TickOutcome> held = Promise.promise();
             store.heldElection = held;
             store.row = firedHoursAgo();
             scheduler = build(10);
@@ -1127,7 +1158,7 @@ class ManagedCronAdministrationTest {
             eventually(() -> store.elected.contains(JOB));
 
             restartWith(definition(JOB));
-            held.complete(Optional.of(UUID.randomUUID()));
+            held.complete(TickOutcome.ELECTED);
             drainContext();
 
             assertTrue(dispatchContexts.isEmpty());
@@ -1277,7 +1308,7 @@ class ManagedCronAdministrationTest {
     class AbandonedTickDiagnostics {
 
         private final AtomicLong nanos = new AtomicLong();
-        private final Promise<Optional<UUID>> held = Promise.promise();
+        private final Promise<TickOutcome> held = Promise.promise();
 
         private JobExecution startWithHeldTick() throws Exception {
             store.heldTick = held;
@@ -1343,7 +1374,7 @@ class ManagedCronAdministrationTest {
 
                 await(scheduler.stop());
                 assertIdentifies(logs, candidate, "unconfirmed-stopped");
-                held.complete(Optional.of(candidate.id()));
+                held.complete(TickOutcome.ELECTED);
                 drainSchedulerContext();
 
                 assertIdentifies(logs, candidate, "late-answer-admitted");
@@ -1361,7 +1392,7 @@ class ManagedCronAdministrationTest {
                 await(scheduler.administration().trigger("second"));
                 eventually(() -> dispatched.size() == 1);
 
-                held.complete(Optional.of(candidate.id()));
+                held.complete(TickOutcome.ELECTED);
                 drainSchedulerContext();
                 drainSchedulerContext();
                 assertTrue(
@@ -1607,6 +1638,464 @@ class ManagedCronAdministrationTest {
         }
     }
 
+    @Nested
+    @DisplayName("cluster-wide single-instance ownership")
+    class Ownership {
+
+        private CronAdministration startWith(CronJobDefinition job, long executionTimeoutMs) throws Exception {
+            scheduler = build(1, oneTick(null, 0L), executionTimeoutMs);
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))));
+            scheduler.register(job);
+            await(scheduler.start());
+            return scheduler.administration();
+        }
+
+        private CronJobDefinition eventBusJob() {
+            return new CronJobDefinition(
+                    JOB,
+                    new CronExpression("0 0 3 1 1 *"),
+                    new CronTargetReference.EventBusTarget(ADDRESS),
+                    ADDRESS,
+                    ExecutionMode.SINGLE_INSTANCE,
+                    ZoneId.of("UTC"),
+                    null,
+                    OverlapPolicy.SKIP,
+                    true,
+                    Map.of(),
+                    MisfirePolicy.SKIP);
+        }
+
+        private UUID dispatchUnfinished(CronAdministration admin) throws Exception {
+            reply = false;
+            UUID executionId = await(admin.trigger(JOB));
+            eventually(() -> dispatched.size() == 1);
+            return executionId;
+        }
+
+        private void assertReleased(UUID executionId) throws Exception {
+            eventually(() -> store.released.contains(executionId));
+            drainSchedulerContext();
+            assertEquals(List.of(executionId), List.copyOf(store.released));
+        }
+
+        private void assertNotReleased() throws Exception {
+            Thread.sleep(300);
+            drainSchedulerContext();
+            assertTrue(store.released.isEmpty(), store.released.toString());
+        }
+
+        /** Waits for the timeout to free the local guard, so that the refusal observed comes from the store. */
+        private void assertStoreRefusesAsBusy(CronAdministration admin) throws InterruptedException {
+            int before = store.manualCalls;
+            eventually(() -> {
+                assertReason(Reason.BUSY, admin.trigger(JOB));
+                return store.manualCalls > before;
+            });
+            assertEquals(1, dispatched.size());
+        }
+
+        @Nested
+        @DisplayName("event bus target")
+        class EventBus {
+
+            @BeforeEach
+            void sendOnly() {
+                autoInvoke = false;
+            }
+
+            @Test
+            @DisplayName("nothing is sent until the reservation has been activated")
+            void activationPrecedesSend() throws Exception {
+                Promise<Boolean> activation = Promise.promise();
+                store.heldActivation = activation;
+                CronAdministration admin = startWith(eventBusJob(), 0L);
+                Future<UUID> pending = admin.trigger(JOB);
+
+                eventually(() -> store.activations.size() == 1);
+                Thread.sleep(300);
+                assertTrue(dispatched.isEmpty());
+
+                activation.complete(true);
+                UUID executionId = await(pending);
+                eventually(() -> dispatched.size() == 1);
+                assertEquals(List.of(executionId), List.copyOf(store.activations));
+            }
+
+            @Test
+            @DisplayName("a refused activation sends nothing and frees the local guard and slot")
+            void activationRefused() throws Exception {
+                store.heldActivation = Promise.promise();
+                store.heldActivation.complete(false);
+                CronAdministration admin = startWith(eventBusJob(), 0L);
+                admin.trigger(JOB);
+
+                eventually(() -> store.activations.size() == 1);
+                Thread.sleep(300);
+                drainSchedulerContext();
+                assertTrue(dispatched.isEmpty());
+
+                store.heldActivation = null;
+                assertGuardFree(admin);
+                eventually(() -> dispatched.size() == 1);
+            }
+
+            @Test
+            @DisplayName("an activation that cannot be confirmed sends nothing and frees the local guard and slot")
+            void activationFailed() throws Exception {
+                store.heldActivation = Promise.promise();
+                store.heldActivation.fail("commit reply lost");
+                CronAdministration admin = startWith(eventBusJob(), 0L);
+                admin.trigger(JOB);
+
+                eventually(() -> store.activations.size() == 1);
+                Thread.sleep(300);
+                drainSchedulerContext();
+                assertTrue(dispatched.isEmpty());
+
+                store.heldActivation = null;
+                assertGuardFree(admin);
+                eventually(() -> dispatched.size() == 1);
+            }
+
+            @Test
+            @DisplayName("ownership is kept until the consumer replies")
+            void releaseOnReply() throws Exception {
+                UUID executionId = dispatchUnfinished(startWith(eventBusJob(), 0L));
+                assertNotReleased();
+
+                finishRun(0);
+
+                assertReleased(executionId);
+            }
+
+            @Test
+            @DisplayName("an execution timeout keeps ownership, and the consumer's late reply releases it")
+            void timeoutThenLateReply() throws Exception {
+                store.enforceOwnership = true;
+                CronAdministration admin = startWith(eventBusJob(), 200L);
+                UUID executionId = dispatchUnfinished(admin);
+
+                verify(repository, timeout(3000))
+                        .completeExecution(
+                                argThat(executionId::equals), argThat(JobState.ABANDONED::equals), any(), any(), any());
+                assertStoreRefusesAsBusy(admin);
+                assertNotReleased();
+                assertFalse(store.revoked.contains(executionId));
+
+                finishRun(0);
+
+                assertReleased(executionId);
+                assertGuardFree(admin);
+            }
+
+            @Test
+            @DisplayName("stopping the scheduler does not release a run whose consumer has not replied")
+            void stopKeepsOwnership() throws Exception {
+                dispatchUnfinished(startWith(eventBusJob(), 0L));
+
+                await(scheduler.stop());
+
+                assertNotReleased();
+            }
+        }
+
+        @Nested
+        @DisplayName("service target")
+        class Service {
+
+            private CronAdministration startService(long executionTimeoutMs) throws Exception {
+                return startWith(definition(JOB), executionTimeoutMs);
+            }
+
+            @Test
+            @DisplayName(
+                    "the run is sent while still reserved, and the method is entered only once activation succeeds")
+            void activationAtEntry() throws Exception {
+                Promise<Boolean> activation = Promise.promise();
+                store.heldActivation = activation;
+                UUID executionId = dispatchUnfinished(startService(0L));
+
+                eventually(() -> List.of(executionId).equals(List.copyOf(store.activations)));
+                Thread.sleep(300);
+                assertEquals(0, handlerEntries.get());
+
+                activation.complete(true);
+                eventually(() -> handlerEntries.get() == 1);
+                assertNotReleased();
+                work.get(0).complete("done");
+                assertReleased(executionId);
+            }
+
+            @Test
+            @DisplayName("a refused activation never enters the method")
+            void activationRefused() throws Exception {
+                store.heldActivation = Promise.promise();
+                store.heldActivation.complete(false);
+                UUID executionId = dispatchUnfinished(startService(0L));
+
+                eventually(() -> List.of(executionId).equals(List.copyOf(store.activations)));
+                Thread.sleep(300);
+                drainSchedulerContext();
+                assertEquals(0, handlerEntries.get());
+            }
+
+            @Test
+            @DisplayName("work that fails releases ownership")
+            void failedWork() throws Exception {
+                UUID executionId = dispatchUnfinished(startService(0L));
+                eventually(() -> handlerEntries.get() == 1);
+
+                work.get(0).fail("boom");
+
+                assertReleased(executionId);
+            }
+
+            @Test
+            @DisplayName("a reply that arrives before the underlying work ends does not release ownership")
+            void replyDoesNotRelease() throws Exception {
+                UUID executionId = dispatchUnfinished(startService(0L));
+                eventually(() -> handlerEntries.get() == 1);
+
+                replyFor(0);
+
+                verify(repository, timeout(3000))
+                        .completeExecution(argThat(executionId::equals), any(JobState.class), any(), any(), any());
+                assertNotReleased();
+                work.get(0).complete("done");
+                assertReleased(executionId);
+            }
+
+            @Test
+            @DisplayName("an execution timeout keeps ownership until the underlying work finishes late")
+            void timeoutThenLateFinish() throws Exception {
+                store.enforceOwnership = true;
+                CronAdministration admin = startService(200L);
+                UUID executionId = dispatchUnfinished(admin);
+                eventually(() -> handlerEntries.get() == 1);
+
+                verify(repository, timeout(3000))
+                        .completeExecution(
+                                argThat(executionId::equals), argThat(JobState.ABANDONED::equals), any(), any(), any());
+                assertStoreRefusesAsBusy(admin);
+                assertNotReleased();
+
+                work.get(0).complete("late");
+
+                assertReleased(executionId);
+                assertGuardFree(admin);
+            }
+
+            @Test
+            @DisplayName("stopping the scheduler does not release running work, and its later end does")
+            void stopThenFinish() throws Exception {
+                UUID executionId = dispatchUnfinished(startService(0L));
+                eventually(() -> handlerEntries.get() == 1);
+
+                await(scheduler.stop());
+                assertNotReleased();
+
+                work.get(0).complete("done");
+
+                assertReleased(executionId);
+            }
+        }
+
+        @Test
+        @DisplayName("a manual run is busy while another run owns the job, and nothing is sent")
+        void manualBusy() throws Exception {
+            store.enforceOwnership = true;
+            UUID other = UUID.randomUUID();
+            store.owners.put(JOB, other);
+            CronAdministration admin = startWith(definition(JOB), 0L);
+
+            assertReason(Reason.BUSY, admin.trigger(JOB));
+            assertEquals(1, store.manualCalls);
+            assertTrue(dispatched.isEmpty());
+
+            store.owners.remove(JOB, other);
+            assertAdmits(admin);
+        }
+
+        @Test
+        @DisplayName("an EVERY_INSTANCE run takes no cluster ownership")
+        void everyInstance() throws Exception {
+            scheduler = build(1, oneTick(JOB, 20L));
+            scheduler.register(definition(JOB, ExecutionMode.EVERY_INSTANCE, false, MisfirePolicy.SKIP));
+            await(scheduler.start());
+
+            eventually(() -> dispatched.size() == 1);
+            assertNull(guardOf(dispatched.get(0)));
+            assertTrue(store.activations.isEmpty());
+            assertTrue(store.released.isEmpty());
+        }
+    }
+
+    @Nested
+    @DisplayName("nominal ticks while another run owns the job")
+    class BusyTicks {
+
+        private final AtomicLong nanos = new AtomicLong();
+        private final Instant lastFiredAt =
+                Instant.now().truncatedTo(ChronoUnit.HOURS).minus(3, ChronoUnit.HOURS);
+
+        private CronAdministration startManaged(CronJobDefinition job, CronTickPlanner planner) throws Exception {
+            scheduler = build(1, planner);
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true))), nanos::get);
+            scheduler.register(job);
+            await(scheduler.start());
+            return scheduler.administration();
+        }
+
+        private CronAdministration startRecovery(MisfirePolicy policy) throws Exception {
+            store.row = firedAt(lastFiredAt);
+            return startManaged(hourly(policy), oneTick(null, 0L));
+        }
+
+        @Test
+        @DisplayName("a live managed tick that is refused as busy is skipped, not retried")
+        void liveManagedTickSkips() throws Exception {
+            store.tickAnswers.add(TickOutcome.BUSY);
+            store.tickWins = true;
+            CronAdministration admin = startManaged(definition(JOB), oneTick(JOB, 20L));
+
+            eventually(() -> store.ticks.size() == 1);
+            Thread.sleep(1500);
+            drainSchedulerContext();
+
+            assertEquals(List.of(ONE_TICK_NOMINAL), List.copyOf(store.ticks));
+            assertTrue(dispatched.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+            assertGuardFree(admin);
+        }
+
+        @Test
+        @DisplayName("a live unmanaged tick that is refused as busy is skipped, not retried")
+        void liveUnmanagedTickSkips() throws Exception {
+            store.tickAnswers.add(TickOutcome.BUSY);
+            store.tickAnswer = TickOutcome.ELECTED;
+            scheduler = build(1, oneTick(JOB, 20L));
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+
+            eventually(() -> store.elected.size() == 1);
+            Thread.sleep(1500);
+            drainSchedulerContext();
+
+            assertEquals(List.of(JOB), List.copyOf(store.elected));
+            assertTrue(dispatched.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+        }
+
+        @Test
+        @DisplayName("FIRE_ALL retries the oldest missed tick with fresh candidates before admitting later ones")
+        void recoveryRetriesOldestFirst() throws Exception {
+            store.tickWins = true;
+            store.tickAnswers.add(TickOutcome.BUSY);
+
+            startRecovery(MisfirePolicy.FIRE_ALL);
+
+            eventually(() -> store.ticks.size() >= 4);
+            Instant oldest = lastFiredAt.plus(1, ChronoUnit.HOURS);
+            assertEquals(
+                    List.of(
+                            oldest,
+                            oldest,
+                            lastFiredAt.plus(2, ChronoUnit.HOURS),
+                            lastFiredAt.plus(3, ChronoUnit.HOURS)),
+                    List.copyOf(store.ticks).subList(0, 4));
+            List<UUID> candidates = store.tickExecutions.subList(0, 2).stream()
+                    .map(JobExecution::id)
+                    .toList();
+            assertEquals(2, Set.copyOf(candidates).size(), "every attempt must use a fresh token");
+            eventually(() -> dispatchContexts.size() >= 3);
+            assertEquals(
+                    List.of(oldest, lastFiredAt.plus(2, ChronoUnit.HOURS), lastFiredAt.plus(3, ChronoUnit.HOURS)),
+                    List.copyOf(dispatchContexts).subList(0, 3).stream()
+                            .map(JobDispatchContext::scheduledAt)
+                            .toList());
+        }
+
+        @Test
+        @DisplayName("unmanaged recovery retries a missed tick that was refused as busy")
+        void unmanagedRecoveryRetries() throws Exception {
+            store.row = firedAt(Instant.now().minus(5, ChronoUnit.HOURS));
+            store.tickAnswers.add(TickOutcome.BUSY);
+            store.tickAnswer = TickOutcome.ELECTED;
+            scheduler = buildIdle(1);
+            scheduler.register(hourly(MisfirePolicy.FIRE_NOW));
+            await(scheduler.start());
+
+            eventually(() -> dispatchContexts.size() == 1);
+            List<JobExecution> attempts = List.copyOf(store.electionExecutions);
+            assertEquals(2, attempts.size());
+            assertEquals(attempts.get(0).scheduledAt(), attempts.get(1).scheduledAt());
+            assertFalse(attempts.get(0).id().equals(attempts.get(1).id()));
+        }
+
+        @Test
+        @DisplayName("a retry observes a pause taken while it was waiting")
+        void retryRechecksPause() throws Exception {
+            store.tickWins = true;
+            store.tickAnswer = TickOutcome.BUSY;
+            CronAdministration admin = startRecovery(MisfirePolicy.FIRE_NOW);
+            eventually(() -> !store.ticks.isEmpty());
+
+            await(admin.pause(JOB, 0));
+            store.tickAnswer = null;
+            Thread.sleep(2500);
+            drainSchedulerContext();
+
+            assertTrue(dispatched.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+        }
+
+        @Test
+        @DisplayName("recovery against a job that stays busy eventually stops trying")
+        void recoveryRetryIsBounded() throws Exception {
+            store.tickAnswer = TickOutcome.BUSY;
+            try (CapturedLogs logs = new CapturedLogs()) {
+                startRecovery(MisfirePolicy.FIRE_ALL);
+                eventually(() -> store.ticks.size() >= 2);
+                drainSchedulerContext();
+                assertEquals(
+                        1,
+                        logs.warnings().stream()
+                                .filter(event -> event.getFormattedMessage().contains("another execution owns the job"))
+                                .count());
+            }
+
+            nanos.addAndGet(Duration.ofMinutes(5).toNanos());
+
+            int settled = -1;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (settled != store.ticks.size()) {
+                assertTrue(System.nanoTime() < deadline, "recovery kept retrying a busy tick");
+                settled = store.ticks.size();
+                Thread.sleep(2500);
+            }
+            assertTrue(dispatchContexts.isEmpty());
+        }
+
+        @Test
+        @DisplayName("stop fences a pending retry: nothing more is admitted or dispatched")
+        void stopFencesRetry() throws Exception {
+            store.tickAnswer = TickOutcome.BUSY;
+            startRecovery(MisfirePolicy.FIRE_ALL);
+            eventually(() -> store.ticks.size() >= 2);
+
+            await(scheduler.stop());
+            drainSchedulerContext();
+            int attempts = store.ticks.size();
+            store.tickAnswer = TickOutcome.ELECTED;
+            Thread.sleep(2500);
+            drainSchedulerContext();
+
+            assertEquals(attempts, store.ticks.size());
+            assertTrue(dispatched.isEmpty());
+            assertTrue(dispatchContexts.isEmpty());
+        }
+    }
+
     // --- Fixtures ---
 
     private static final Instant ONE_TICK_NOMINAL = Instant.parse("2020-01-01T03:04:05Z");
@@ -1629,10 +2118,20 @@ class ManagedCronAdministrationTest {
         drained.get(5, TimeUnit.SECONDS);
     }
 
-    /** Replies to a dispatched run that the handler left unanswered, which completes the execution. */
+    /** Ends the handler work of a dispatched run that was left unfinished, then replies for it. */
     private void finishRun(int index) {
+        work.get(index).tryComplete("done");
+        replyFor(index);
+    }
+
+    /** Sends a run's completion reply without ending its handler work. */
+    private void replyFor(int index) {
         dispatched.get(index).replyAddress().ifPresent(address -> vertx.eventBus()
                 .send(address, DispatchEnvelope.of("done"), new DeliveryOptions().setCodecName("dispatch.envelope")));
+    }
+
+    private static InvocationGuard guardOf(DispatchEnvelope<?> body) {
+        return (InvocationGuard) body.metadata().dispatchContext().get(InvocationGuard.class.getName());
     }
 
     /** A manual run is refused as busy until the job's guard and the single slot are both free. */
@@ -1774,6 +2273,10 @@ class ManagedCronAdministrationTest {
     }
 
     private CronScheduler build(int maxConcurrentJobs, CronTickPlanner planner) {
+        return build(maxConcurrentJobs, planner, 0L);
+    }
+
+    private CronScheduler build(int maxConcurrentJobs, CronTickPlanner planner, long executionTimeoutMs) {
         return new CronScheduler(
                 vertx,
                 Set.of(recordingInterceptor()),
@@ -1782,7 +2285,7 @@ class ManagedCronAdministrationTest {
                 resolver,
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 maxConcurrentJobs,
-                0L,
+                executionTimeoutMs,
                 0L,
                 DispatchEnvelopeBuilder.forTesting(),
                 planner,
@@ -1864,7 +2367,7 @@ class ManagedCronAdministrationTest {
         volatile Promise<Optional<CronJobSchedule>> heldRead;
         volatile Promise<Optional<CronJobSchedule>> heldPlainRead;
         volatile RuntimeException readFailure;
-        volatile Promise<Optional<UUID>> heldElection;
+        volatile Promise<TickOutcome> heldElection;
         final List<String> plainReads = new CopyOnWriteArrayList<>();
         final List<Duration> managedReads = new CopyOnWriteArrayList<>();
         final List<String> elected = new CopyOnWriteArrayList<>();
@@ -1878,7 +2381,7 @@ class ManagedCronAdministrationTest {
         volatile int manualCalls;
         volatile Duration manualTimeout;
         volatile Runnable beforeTickAnswer;
-        volatile Promise<Optional<UUID>> heldTick;
+        volatile Promise<TickOutcome> heldTick;
         final List<JobExecution> tickExecutions = new CopyOnWriteArrayList<>();
         final List<Duration> tickTimeouts = new CopyOnWriteArrayList<>();
         final Instant admittedAt = Instant.parse("2030-01-01T00:00:00Z");
@@ -1886,6 +2389,61 @@ class ManagedCronAdministrationTest {
         final List<JobExecution> manual = new CopyOnWriteArrayList<>();
         final List<String> tickJobs = new CopyOnWriteArrayList<>();
         final List<Instant> ticks = new CopyOnWriteArrayList<>();
+        final List<JobExecution> electionExecutions = new CopyOnWriteArrayList<>();
+        /** Scripted answers for nominal elections, managed or not, used first and in order. */
+        final Queue<TickOutcome> tickAnswers = new ConcurrentLinkedQueue<>();
+        /** Fixed answer for nominal elections once the script is used up; {@code null} for the default. */
+        volatile TickOutcome tickAnswer;
+        /** When set, admissions reserve the job and refuse as busy until the owning token is released or revoked. */
+        volatile boolean enforceOwnership;
+
+        final Map<String, UUID> owners = new ConcurrentHashMap<>();
+        final Set<UUID> running = ConcurrentHashMap.newKeySet();
+        volatile Promise<Boolean> heldActivation;
+        final List<UUID> activations = new CopyOnWriteArrayList<>();
+        final List<UUID> released = new CopyOnWriteArrayList<>();
+        final List<UUID> revoked = new CopyOnWriteArrayList<>();
+
+        private synchronized TickOutcome nominal(JobExecution execution, TickOutcome fallback) {
+            TickOutcome answer = tickAnswers.poll();
+            if (answer == null) {
+                answer = tickAnswer != null ? tickAnswer : fallback;
+            }
+            if (answer == TickOutcome.ELECTED && enforceOwnership) {
+                return owners.putIfAbsent(execution.jobId(), execution.id()) == null
+                        ? TickOutcome.ELECTED
+                        : TickOutcome.BUSY;
+            }
+            return answer;
+        }
+
+        @Override
+        public synchronized Future<Boolean> activate(String jobId, UUID executionId) {
+            activations.add(executionId);
+            if (heldActivation != null) {
+                return heldActivation.future();
+            }
+            if (enforceOwnership) {
+                return Future.succeededFuture(executionId.equals(owners.get(jobId)) && running.add(executionId));
+            }
+            return Future.succeededFuture(true);
+        }
+
+        @Override
+        public synchronized Future<Void> release(String jobId, UUID executionId) {
+            owners.remove(jobId, executionId);
+            released.add(executionId);
+            return Future.succeededFuture();
+        }
+
+        @Override
+        public synchronized Future<Void> revoke(String jobId, UUID executionId) {
+            if (!running.contains(executionId)) {
+                owners.remove(jobId, executionId);
+            }
+            revoked.add(executionId);
+            return Future.succeededFuture();
+        }
 
         @Override
         public Future<Void> saveSchedule(CronJobSchedule schedule) {
@@ -1899,9 +2457,12 @@ class ManagedCronAdministrationTest {
         }
 
         @Override
-        public Future<Optional<UUID>> electTick(JobExecution execution) {
+        public Future<TickOutcome> electTick(JobExecution execution) {
+            electionExecutions.add(execution);
             elected.add(execution.jobId());
-            return heldElection != null ? heldElection.future() : Future.succeededFuture(Optional.empty());
+            return heldElection != null
+                    ? heldElection.future()
+                    : Future.succeededFuture(nominal(execution, TickOutcome.LOST));
         }
 
         @Override
@@ -1949,7 +2510,7 @@ class ManagedCronAdministrationTest {
         }
 
         @Override
-        public Future<Optional<UUID>> admitManagedTick(JobExecution execution, Duration timeout) {
+        public Future<TickOutcome> admitManagedTick(JobExecution execution, Duration timeout) {
             tickTimeouts.add(timeout);
             tickExecutions.add(execution);
             tickJobs.add(execution.jobId());
@@ -1965,7 +2526,10 @@ class ManagedCronAdministrationTest {
                 tickFailures--;
                 return Future.failedFuture(new IllegalStateException("rolled back"));
             }
-            return Future.succeededFuture(tickWins && !state.paused() ? Optional.of(execution.id()) : Optional.empty());
+            if (state.paused()) {
+                return Future.succeededFuture(TickOutcome.REFUSED);
+            }
+            return Future.succeededFuture(nominal(execution, tickWins ? TickOutcome.ELECTED : TickOutcome.LOST));
         }
 
         @Override
@@ -1983,6 +2547,9 @@ class ManagedCronAdministrationTest {
             }
             if (state.paused()) {
                 return Future.succeededFuture(new ManualOutcome.Paused());
+            }
+            if (enforceOwnership && owners.putIfAbsent(execution.jobId(), execution.id()) != null) {
+                return Future.succeededFuture(new ManualOutcome.Busy());
             }
             manual.add(execution);
             return Future.succeededFuture(new ManualOutcome.Admitted(execution.id(), admittedAt));

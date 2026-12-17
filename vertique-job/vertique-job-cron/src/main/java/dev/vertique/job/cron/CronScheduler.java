@@ -16,6 +16,7 @@ import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.services.ServiceTargetResolver;
+import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -55,7 +56,9 @@ import lombok.extern.slf4j.Slf4j;
  * <p>{@link ExecutionMode#EVERY_INSTANCE} jobs fire on every application instance independently.
  * {@link ExecutionMode#SINGLE_INSTANCE} jobs use INSERT ON CONFLICT leader election via a
  * {@link CronRepository} — only one node per cluster executes the job per fire time. Jobs selected
- * for administration are elected through {@link CronRepository#admitManagedTick} instead.
+ * for administration are elected through {@link CronRepository#admitManagedTick} instead. The same
+ * admission reserves the job's cluster-wide ownership, which {@link SingleInstanceGuard} holds until
+ * the execution's work has ended; while it is held, no other fire of the job is admitted on any node.
  *
  * <p>Persistence takes two repositories, provided together or not at all: a {@link JobRepository}
  * for execution records and a {@link CronRepository} for schedules, election and cron control.
@@ -116,6 +119,9 @@ public class CronScheduler {
     /** How long one missed fire waits for its job's in-flight guard on this node before the catch-up is abandoned. */
     private static final long RECOVERY_GUARD_WAIT_MS = 2_000L;
 
+    /** Delay between admission attempts of a missed fire whose job is owned by another execution in the cluster. */
+    private static final long RECOVERY_BUSY_RETRY_MS = 100L;
+
     private final Vertx vertx;
     private final int maxConcurrentJobs;
 
@@ -139,9 +145,14 @@ public class CronScheduler {
     /** Missed fires waiting for their job's in-flight guard; cancelled by {@link #stop()}. */
     private final Set<GuardWait> guardWaits = ConcurrentHashMap.newKeySet();
 
+    private final Set<String> busyJobs = ConcurrentHashMap.newKeySet();
+
     private LongSupplier nanoTime = System::nanoTime;
 
-    /** Won nominal ticks of selected jobs that have not started dispatching yet, by execution id; reported if {@link #stop()} discards them. */
+    /**
+     * Won nominal ticks that have not started dispatching yet, by execution id. If {@link #stop()} discards them their
+     * reservations are revoked, and those of selected jobs are reported.
+     */
     private final Map<UUID, JobExecution> undispatchedWinners = new ConcurrentHashMap<>();
 
     /**
@@ -494,7 +505,11 @@ public class CronScheduler {
                 log.warn("Misfire recovery failed synchronously — skipping (jobs are still scheduled)", e);
             }
         }
-        log.info("CronScheduler started with {} job(s), maxConcurrent={}", jobs.size(), maxConcurrentJobs);
+        log.info(
+                "CronScheduler started on node {} with {} job(s), maxConcurrent={}",
+                forLog(nodeId),
+                jobs.size(),
+                maxConcurrentJobs);
     }
 
     private Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
@@ -512,14 +527,28 @@ public class CronScheduler {
         if (!isCurrent(lifecycle)) {
             return Future.succeededFuture();
         }
-        return tryFireSingleInstance(lifecycle, job, scheduledAt)
-                .orElseGet(() -> new GuardWait(lifecycle, job, scheduledAt).start());
+        Optional<Future<Void>> attempt = tryFireSingleInstance(lifecycle, job, scheduledAt);
+        if (attempt.isEmpty()) {
+            return new GuardWait(lifecycle, job, scheduledAt).start();
+        }
+        return attempt.get()
+                .recover(err -> err instanceof ClusterBusyException
+                        ? new GuardWait(lifecycle, job, scheduledAt).startAfterClusterBusy()
+                        : Future.failedFuture(err));
+    }
+
+    /** Fails a fire's future when its admission found the job owned by another execution. Only recovery retries. */
+    private static final class ClusterBusyException extends RuntimeException {
+        private ClusterBusyException() {
+            super("The job is owned by another execution", null, false, false);
+        }
     }
 
     /**
-     * One missed tick waiting for its job's in-flight guard. Woken by the guard's release rather than by polling. A
-     * guard that was taken again before this wait got to run is awaited again, against the same deadline. On expiry,
-     * or when the scheduler stops, the returned future ends the job's remaining catch-up.
+     * One missed tick waiting until it can be admitted: for its job's in-flight guard on this node, woken by the
+     * guard's release, or for the job's cluster-wide ownership, by retrying the admission. Both waits share one
+     * deadline, and every retry goes through a fresh admission. On expiry, or when the scheduler stops, the returned
+     * future ends the job's remaining catch-up. The deadline does not apply to an execution that was admitted.
      */
     private final class GuardWait {
         private final long lifecycle;
@@ -529,6 +558,8 @@ public class CronScheduler {
         private final Context context = vertx.getOrCreateContext();
         private final Promise<Void> outcome = Promise.promise();
         private long timerId;
+        private long retryTimerId = -1L;
+        private boolean attempting;
         private boolean ended;
 
         private GuardWait(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
@@ -538,11 +569,25 @@ public class CronScheduler {
         }
 
         private Future<Void> start() {
-            guardWaits.add(this);
-            // Raw timer: deadline bound to this one in-flight wait, cancelled when the wait ends and on stop().
-            timerId = vertx.setTimer(RECOVERY_GUARD_WAIT_MS, id -> expire());
+            arm();
             awaitRelease();
             return outcome.future();
+        }
+
+        private Future<Void> startAfterClusterBusy() {
+            arm();
+            if (isCurrent(lifecycle)) {
+                retryLater();
+            } else {
+                cancel();
+            }
+            return outcome.future();
+        }
+
+        private void arm() {
+            guardWaits.add(this);
+            // Raw timer: deadline bound to this one missed fire's wait, cancelled when the wait ends and on stop().
+            timerId = vertx.setTimer(RECOVERY_GUARD_WAIT_MS, id -> expire());
         }
 
         private void awaitRelease() {
@@ -550,15 +595,27 @@ public class CronScheduler {
             concurrency.onRelease(job.id(), () -> context.runOnContext(ignored -> retry()));
         }
 
+        private void retryLater() {
+            // Raw timer: retry backoff of this one missed fire's admission, cancelled when the wait ends and on stop().
+            retryTimerId = vertx.setTimer(RECOVERY_BUSY_RETRY_MS, id -> {
+                retryTimerId = -1L;
+                retry();
+            });
+        }
+
+        private boolean deadlinePassed() {
+            return nanoTime.getAsLong() - startedNanos >= TimeUnit.MILLISECONDS.toNanos(RECOVERY_GUARD_WAIT_MS);
+        }
+
         private void retry() {
-            if (ended) {
+            if (ended || attempting) {
                 return;
             }
             if (!isCurrent(lifecycle)) {
                 cancel();
                 return;
             }
-            if (nanoTime.getAsLong() - startedNanos >= TimeUnit.MILLISECONDS.toNanos(RECOVERY_GUARD_WAIT_MS)) {
+            if (deadlinePassed()) {
                 expire();
                 return;
             }
@@ -568,23 +625,47 @@ public class CronScheduler {
                     awaitRelease();
                     return;
                 }
-                end();
-                attempt.get().onComplete(outcome);
+                attempting = true;
+                attempt.get().onComplete(this::attemptEnded);
             } catch (RuntimeException e) {
                 end();
                 outcome.tryFail(e);
             }
         }
 
-        private void expire() {
+        private void attemptEnded(AsyncResult<Void> result) {
+            attempting = false;
             if (ended) {
+                return;
+            }
+            if (result.failed() && result.cause() instanceof ClusterBusyException) {
+                if (!isCurrent(lifecycle)) {
+                    cancel();
+                } else if (deadlinePassed()) {
+                    expire();
+                } else {
+                    retryLater();
+                }
+                return;
+            }
+            end();
+            if (result.succeeded()) {
+                outcome.tryComplete();
+            } else {
+                outcome.tryFail(result.cause());
+            }
+        }
+
+        private void expire() {
+            // An attempt in flight decides for itself: it either was admitted or comes back busy past the deadline.
+            if (ended || attempting) {
                 return;
             }
             end();
             if (isCurrent(lifecycle)) {
                 log.warn(
-                        "Cron job '{}' misfire catch-up abandoned — the job was still busy on this node after {}ms"
-                                + " (missed fire {}); its remaining missed fires are not recovered",
+                        "Cron job '{}' misfire catch-up abandoned — the job was still busy on this node or in the"
+                                + " cluster after {}ms (missed fire {}); its remaining missed fires are not recovered",
                         forLog(job.id()),
                         RECOVERY_GUARD_WAIT_MS,
                         scheduledAt);
@@ -603,6 +684,9 @@ public class CronScheduler {
         private void end() {
             ended = true;
             vertx.cancelTimer(timerId);
+            if (retryTimerId != -1L) {
+                vertx.cancelTimer(retryTimerId);
+            }
             guardWaits.remove(this);
             concurrency.cancelOnRelease(job.id());
         }
@@ -613,8 +697,8 @@ public class CronScheduler {
      * cleaning up per-execution resources, and taking a final cutoff snapshot of each in-flight
      * execution's job logs.
      *
-     * <p>Cancels all job schedule timers, drains queued dispatches, unregisters in-flight
-     * completion consumers, and cancels any per-execution timeout timers, progress-flush timers,
+     * <p>Cancels all job schedule timers, discards queued dispatches, keeps only completion consumers
+     * needed for ownership release, and cancels any per-execution timeout timers, progress-flush timers,
      * and cancel consumers. Cancels missed fires that wait for their job's in-flight guard, and logs the won
      * ticks of selected jobs that are discarded before dispatch. Also clears {@code jobs} so a subsequent re-registration cycle
      * (e.g. after the lifecycle verticle is undeployed and redeployed) starts from a clean
@@ -625,8 +709,10 @@ public class CronScheduler {
      * those later entries are lost. The snapshot bounds what a graceful shutdown loses — it does
      * not eliminate loss.
      *
-     * @return a future that succeeds once all timers are cancelled and every cutoff log flush has
-     *     settled or hit its per-execution timeout bound
+     * <p>Alongside the log drain, wait up to two seconds in total for outstanding single-instance
+     * replies and releases. An unsettled owner remains protected after this wait.
+     *
+     * @return a future that succeeds when both bounded drains have finished
      */
     public Future<Void> stop() {
         running = false;
@@ -642,8 +728,14 @@ public class CronScheduler {
         activeTimers.clear();
         List.copyOf(guardWaits).forEach(GuardWait::cancel);
         concurrency.drainQueue();
-        undispatchedWinners.values().forEach(winner -> logNotDispatched(winner, "admitted-discarded-on-stop"));
+        undispatchedWinners.values().forEach(winner -> {
+            SingleInstanceGuard.revoke(cronRepository, winner.jobId(), winner.id());
+            if (management != null && management.isSelected(winner.jobId())) {
+                logNotDispatched(winner, "admitted-discarded-on-stop");
+            }
+        });
         undispatchedWinners.clear();
+        busyJobs.clear();
         Future<Void> cutoffFlushes = dispatcher.shutdown();
         concurrency.reset();
         jobs.clear();
@@ -762,10 +854,14 @@ public class CronScheduler {
      * @return a future that completes when this fire no longer blocks the next admission
      */
     private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
-        return tryFireSingleInstance(lifecycle, job, scheduledAt).orElseGet(() -> {
-            log.debug("SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node", job.id());
-            return Future.succeededFuture();
-        });
+        return tryFireSingleInstance(lifecycle, job, scheduledAt)
+                .map(attempt -> attempt.recover(err -> err instanceof ClusterBusyException
+                        ? Future.<Void>succeededFuture()
+                        : Future.failedFuture(err)))
+                .orElseGet(() -> {
+                    log.debug("SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node", job.id());
+                    return Future.succeededFuture();
+                });
     }
 
     /** Empty means busy. Only startup recovery waits and retries, with a fresh session and admission budget. */
@@ -805,7 +901,7 @@ public class CronScheduler {
         // wider try would also catch a dispatch throw that acquireSlotAndRun has already released,
         // producing a double release.
         final JobExecution execution;
-        final Future<Optional<UUID>> insert;
+        final Future<CronRepository.TickOutcome> insert;
         try {
             execution = buildExecution(job, scheduledAt, effectiveAddress);
             insert = admission != null
@@ -822,21 +918,24 @@ public class CronScheduler {
             return Future.failedFuture(e);
         }
         Promise<Void> done = Promise.promise();
-        insert.onSuccess(optId -> {
+        insert.onSuccess(outcome -> {
+                    boolean elected = outcome == CronRepository.TickOutcome.ELECTED;
                     if (!isCurrent(lifecycle)) {
                         // Stopped while the admission was pending: the guards are already reset, and any guard
                         // held now belongs to a later start.
-                        if (admission != null && optId.isPresent()) {
-                            logNotDispatched(execution, "admitted-after-stop");
+                        if (elected) {
+                            SingleInstanceGuard.revoke(cronRepository, job.id(), execution.id());
+                            if (admission != null) {
+                                logNotDispatched(execution, "admitted-after-stop");
+                            }
                         }
                         done.tryComplete();
                         return;
                     }
-                    if (optId.isPresent()) {
+                    if (elected) {
+                        busyJobs.remove(job.id());
                         log.debug("SINGLE_INSTANCE cron '{}' won at {}", job.id(), scheduledAt);
-                        if (admission != null) {
-                            undispatchedWinners.put(execution.id(), execution);
-                        }
+                        undispatchedWinners.put(execution.id(), execution);
                         concurrency.acquireSlotAndRun(job.id(), () -> {
                             undispatchedWinners.remove(execution.id());
                             try {
@@ -855,13 +954,24 @@ public class CronScheduler {
                                 throw e;
                             }
                         });
+                    } else if (outcome == CronRepository.TickOutcome.BUSY) {
+                        if (busyJobs.add(job.id())) {
+                            log.warn(
+                                    "SINGLE_INSTANCE cron '{}' skipped on node {} because another execution owns the job",
+                                    forLog(job.id()),
+                                    forLog(nodeId));
+                        }
+                        concurrency.removeInFlight(job.id());
+                        done.tryFail(new ClusterBusyException());
                     } else {
-                        log.debug("SINGLE_INSTANCE cron '{}' skipped — another node won", job.id());
+                        log.debug("SINGLE_INSTANCE cron '{}' skipped — tick lost or refused ({})", job.id(), outcome);
                         concurrency.removeInFlight(job.id());
                         done.tryComplete();
                     }
                 })
                 .onFailure(err -> {
+                    // The admission may have committed without its answer. Nothing will be dispatched under it.
+                    SingleInstanceGuard.revoke(cronRepository, job.id(), execution.id());
                     if (!isCurrent(lifecycle)) {
                         // A selected job's unconfirmed admission is reported where its deadline is enforced.
                         done.tryComplete();

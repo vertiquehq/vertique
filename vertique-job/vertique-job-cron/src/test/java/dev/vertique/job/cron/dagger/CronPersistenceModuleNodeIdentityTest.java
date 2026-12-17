@@ -34,7 +34,6 @@ import java.time.ZoneId;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -54,7 +53,10 @@ class CronPersistenceModuleNodeIdentityTest {
         JobRepository repository = mock(JobRepository.class);
         CronRepository cronRepository = mock(CronRepository.class);
         when(cronRepository.electTick(any(JobExecution.class)))
-                .thenReturn(Future.succeededFuture(Optional.of(UUID.randomUUID())));
+                .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
+        when(cronRepository.activate(anyString(), any())).thenReturn(Future.succeededFuture(true));
+        when(cronRepository.release(anyString(), any())).thenReturn(Future.succeededFuture());
+        when(cronRepository.revoke(anyString(), any())).thenReturn(Future.succeededFuture());
         ServiceTargetResolver resolver = mock(ServiceTargetResolver.class);
         when(resolver.resolve(anyString())).thenAnswer(inv -> {
             String targetId = inv.getArgument(0);

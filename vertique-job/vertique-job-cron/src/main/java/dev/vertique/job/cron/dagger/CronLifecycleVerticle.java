@@ -6,8 +6,11 @@ package dev.vertique.job.cron.dagger;
 import dev.vertique.job.cron.CronJobRegistrar;
 import dev.vertique.job.cron.CronScheduler;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -17,7 +20,9 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>On {@link #start(Promise)}, runs {@link CronJobRegistrar#scan()} to validate and load all
  * job definitions, then calls {@link CronScheduler#start()} to arm timers. On
- * {@link #stop(Promise)}, calls {@link CronScheduler#stop()} to cancel timers.
+ * {@link #stop(Promise)}, calls {@link CronScheduler#stop()} to cancel timers, unless
+ * {@link CronShutdownStep} already did so during planned application shutdown. One verticle instance
+ * stops the scheduler at most once and replays that outcome to later callers.
  *
  * <p>Contributed as a {@link dev.vertique.deploy.VerticleDeployment} in
  * {@link dev.vertique.core.lifecycle.LifecyclePhase#SERVICES} (priority 100) by both
@@ -42,14 +47,30 @@ final class CronLifecycleVerticle extends AbstractVerticle {
 
     private final CronJobRegistrar registrar;
     private final CronScheduler scheduler;
+    private final CronShutdownStep shutdownStep;
+
+    /** Claimed by whichever of undeploy and {@link CronShutdownStep} stops the scheduler first. */
+    private final AtomicBoolean stopClaimed = new AtomicBoolean();
+
+    /** Outcome of this instance's one scheduler stop. */
+    private final Promise<Void> stopped = Promise.promise();
+
+    /** The deployment context the scheduler was started on; published to other threads by {@code shutdownStep}. */
+    private Context owner;
 
     CronLifecycleVerticle(CronJobRegistrar registrar, CronScheduler scheduler) {
+        this(registrar, scheduler, new CronShutdownStep());
+    }
+
+    CronLifecycleVerticle(CronJobRegistrar registrar, CronScheduler scheduler, CronShutdownStep shutdownStep) {
         this.registrar = registrar;
         this.scheduler = scheduler;
+        this.shutdownStep = shutdownStep;
     }
 
     @Override
     public void start(Promise<Void> startPromise) {
+        owner = Vertx.currentContext();
         try {
             registrar.scan();
         } catch (Exception t) {
@@ -72,7 +93,10 @@ final class CronLifecycleVerticle extends AbstractVerticle {
             return;
         }
         startFuture
-                .onSuccess(v -> startPromise.complete())
+                .onSuccess(v -> {
+                    shutdownStep.started(this);
+                    startPromise.complete();
+                })
                 .onFailure(startCause -> rollbackAndFail(startPromise, startCause));
     }
 
@@ -90,6 +114,33 @@ final class CronLifecycleVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
-        scheduler.stop().onSuccess(v -> stopPromise.complete()).onFailure(stopPromise::fail);
+        stopOnce().onSuccess(v -> stopPromise.complete()).onFailure(stopPromise::fail);
+    }
+
+    /**
+     * Stops the scheduler ahead of this verticle's undeploy, on the context it was started on. If undeploy gets
+     * there first, the returned future is that stop's outcome.
+     *
+     * @return the outcome of this instance's one scheduler stop
+     */
+    Future<Void> stopBeforeUndeploy() {
+        if (!stopClaimed.get()) {
+            owner.runOnContext(ignored -> stopOnce());
+        }
+        return stopped.future();
+    }
+
+    private Future<Void> stopOnce() {
+        if (stopClaimed.compareAndSet(false, true)) {
+            Future<Void> outcome;
+            try {
+                outcome = scheduler.stop();
+            } catch (Exception e) {
+                outcome = Future.failedFuture(e);
+            }
+            // Deregistered only once the stop has settled, so a shutdown step arriving meanwhile still waits for it.
+            outcome.onComplete(ar -> shutdownStep.stopped(this)).onComplete(stopped);
+        }
+        return stopped.future();
     }
 }

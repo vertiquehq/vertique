@@ -661,22 +661,21 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     }
 
     /**
-     * Inserts a nominal cron execution unless its tick is already taken.
+     * Checks that an execution's values can be stored, without reaching the database.
      *
-     * <p>Uses {@code ON CONFLICT (job_id, scheduled_at) WHERE ... DO NOTHING RETURNING id} to
-     * implement a PostgreSQL-native leader election: the first node to INSERT wins, subsequent
-     * nodes get an empty RETURNING result and receive {@link Optional#empty()}.
-     *
-     * @param execution the nominal cron execution to insert
-     * @return a future of the inserted execution id, or empty when the tick is already taken
+     * @param execution the execution to check
+     * @return a completed future, failed with {@link IllegalArgumentException} if a JSONB value cannot be serialized
      */
-    Future<Optional<UUID>> tryInsert(JobExecution execution) {
-        return tryInsert(execution, pool);
+    Future<Void> checkInsertable(JobExecution execution) {
+        return withInsertParams(execution, params -> Future.succeededFuture());
     }
 
     /**
-     * Runs the {@link #tryInsert(JobExecution)} election insert on the given client, so it commits or rolls back
-     * with the caller's transaction.
+     * Inserts a nominal cron execution unless its tick is already taken, on the given client, so it commits or
+     * rolls back with the caller's transaction.
+     *
+     * <p>Uses {@code ON CONFLICT (job_id, scheduled_at) WHERE ... DO NOTHING RETURNING id}: the first node to
+     * INSERT gets the id, subsequent nodes receive {@link Optional#empty()}.
      *
      * @param execution the nominal cron execution to insert
      * @param client    the pool, or the connection of the caller's transaction

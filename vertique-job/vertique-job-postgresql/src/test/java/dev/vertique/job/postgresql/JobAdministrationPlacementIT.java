@@ -20,6 +20,7 @@ import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
@@ -57,7 +58,6 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -168,8 +168,8 @@ class JobAdministrationPlacementIT {
         decoys = jdbc();
         decoys.setAutoCommit(false);
         try (Statement statement = decoys.createStatement()) {
-            statement.execute("LOCK TABLE public.job_executions, public.job_logs, public.job_schedules"
-                    + " IN ACCESS EXCLUSIVE MODE");
+            statement.execute("LOCK TABLE public.job_executions, public.job_logs, public.job_schedules,"
+                    + " public.job_cron_owners IN ACCESS EXCLUSIVE MODE");
         }
         decoysBefore = decoySnapshot();
     }
@@ -338,9 +338,13 @@ class JobAdministrationPlacementIT {
                         + " FROM ops.job_schedules WHERE job_id = '" + CRON_JOB + "'"));
 
         JobExecution nominal = cronExecution(Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.SECONDS));
-        Optional<UUID> tick = call(() -> store.admitManagedTick(nominal, TIMEOUT));
+        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(nominal, TIMEOUT)));
+        assertEquals("1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + nominal.id() + "'"));
         assertEquals(
-                "1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + tick.orElseThrow() + "'"));
+                nominal.id() + " placement-node",
+                scalar("SELECT execution_id::text || ' ' || node_id FROM ops.job_cron_owners WHERE job_id = '"
+                        + CRON_JOB + "'"));
+        call(() -> store.release(CRON_JOB, nominal.id()));
 
         JobExecution manual = cronExecution(null);
         ManualOutcome.Admitted admitted =
@@ -370,15 +374,23 @@ class JobAdministrationPlacementIT {
         assertEquals(next, updated.nextFireAt());
 
         JobExecution nominal = cronExecution(next);
-        assertEquals(Optional.of(nominal.id()), call(() -> cron.electTick(nominal)));
+        assertEquals(TickOutcome.ELECTED, call(() -> cron.electTick(nominal)));
         assertEquals("1", scalar("SELECT count(*)::text FROM ops.job_executions WHERE id = '" + nominal.id() + "'"));
+        String owner = "SELECT count(*)::text FROM ops.job_cron_owners WHERE execution_id = '" + nominal.id() + "'";
+        assertTrue(call(() -> cron.activate(CRON_JOB, nominal.id())));
+        assertEquals("1", scalar(owner + " AND reserved_until IS NULL"));
+        call(() -> cron.revoke(CRON_JOB, nominal.id()));
+        assertEquals("1", scalar(owner));
+        call(() -> cron.release(CRON_JOB, nominal.id()));
+        assertEquals("0", scalar(owner));
     }
 
     // --- Fixtures ---
 
     private void seedMapped() throws SQLException {
         String table = SCHEMA + ".job_executions";
-        execute("TRUNCATE " + table + ", " + SCHEMA + ".job_logs, " + SCHEMA + ".job_schedules CASCADE");
+        execute("TRUNCATE " + table + ", " + SCHEMA + ".job_logs, " + SCHEMA + ".job_schedules, " + SCHEMA
+                + ".job_cron_owners CASCADE");
         execute(insertExecution(table, DEAD, "DEAD_LETTER", SCOPE, "mapped"));
         execute(insertExecution(table, RUNNING, "PROCESSING", SCOPE, "mapped"));
         execute(insertExecution(table, DUE, "ENQUEUED", SCOPE, "mapped"));
@@ -389,7 +401,10 @@ class JobAdministrationPlacementIT {
 
     private void seedDecoys() throws SQLException {
         String table = "public.job_executions";
-        execute("TRUNCATE public.job_executions, public.job_logs, public.job_schedules CASCADE");
+        execute(
+                "TRUNCATE public.job_executions, public.job_logs, public.job_schedules, public.job_cron_owners CASCADE");
+        execute("INSERT INTO public.job_cron_owners (job_id, execution_id, node_id) VALUES ('" + CRON_JOB + "', '"
+                + DECOY_ONLY + "', 'decoy-node')");
         execute(insertExecution(table, DEAD, "SUCCEEDED", "decoy", "decoy"));
         execute(insertExecution(table, RUNNING, "SUCCEEDED", "decoy", "decoy"));
         execute(insertExecution(table, DUE, "ENQUEUED", "decoy", "decoy"));
@@ -441,7 +456,8 @@ class JobAdministrationPlacementIT {
                 ResultSet rows = statement.executeQuery("SELECT jsonb_build_object("
                         + "'executions', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM public.job_executions t),"
                         + " 'logs', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM public.job_logs t),"
-                        + " 'schedules', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_schedules t)"
+                        + " 'schedules', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_schedules t),"
+                        + " 'owners', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.job_id) FROM public.job_cron_owners t)"
                         + ")::text")) {
             rows.next();
             return rows.getString(1);

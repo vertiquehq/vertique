@@ -46,6 +46,7 @@ import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -55,6 +56,7 @@ import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -108,7 +110,7 @@ class NamedJobMigrationIT {
     private static final String APP_HISTORY = "flyway_schema_history_app";
 
     private static final List<String> JOB_TABLES =
-            List.of("job_executions", "job_logs", "job_schedules", "job_server_heartbeats");
+            List.of("job_cron_owners", "job_executions", "job_logs", "job_schedules", "job_server_heartbeats");
 
     private static final int MALFORMED_PLACEMENT_VALUE = 424242;
 
@@ -144,7 +146,7 @@ class NamedJobMigrationIT {
 
             // When: the runtime-only component serves every repository operation
             // Then: each one succeeds against the mapped schema, which the decoy shape would not allow
-            exerciseEveryRawRepositoryOperation(runtime);
+            exerciseEveryRawRepositoryOperation(vertx, runtime);
             assertScopedRepositoryIdentity(runtime);
             assertDecoratorUsesMappedRawRepositoryAndNotifies(runtime);
             assertApplicationBoundPlacementIsUsed(runtime);
@@ -540,7 +542,7 @@ class NamedJobMigrationIT {
 
     // --- Repository assertions ---
 
-    private static void exerciseEveryRawRepositoryOperation(RuntimeComponent runtime) throws Exception {
+    private static void exerciseEveryRawRepositoryOperation(Vertx vertx, RuntimeComponent runtime) throws Exception {
         PgJobRepository repository = runtime.pgJobRepository();
         String queue = "mapped-" + UUID.randomUUID();
         JobExecution first = delayed(queue);
@@ -647,8 +649,8 @@ class NamedJobMigrationIT {
         String cronJobId = "cron-" + UUID.randomUUID();
         Instant fireTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         JobExecution cronWinner = cron(cronJobId, fireTime);
-        assertEquals(Optional.of(cronWinner.id()), await(cronRepository.electTick(cronWinner)));
-        assertTrue(await(cronRepository.electTick(cron(cronJobId, fireTime))).isEmpty());
+        assertEquals(TickOutcome.ELECTED, await(elect(vertx, cronRepository, cronWinner)));
+        assertEquals(TickOutcome.LOST, await(elect(vertx, cronRepository, cron(cronJobId, fireTime))));
 
         // saveSchedule, findSchedule, updateScheduleFireTimes
         await(cronRepository.saveSchedule(schedule(cronJobId)));
@@ -945,6 +947,13 @@ class NamedJobMigrationIT {
             }
         }
         return values;
+    }
+
+    private static Future<TickOutcome> elect(Vertx vertx, CronRepository repository, JobExecution execution) {
+        Promise<TickOutcome> result = Promise.promise();
+        vertx.getOrCreateContext()
+                .runOnContext(ignored -> repository.electTick(execution).onComplete(result));
+        return result.future();
     }
 
     private static <T> T await(Future<T> future) throws Exception {

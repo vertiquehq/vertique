@@ -111,6 +111,37 @@ class JobAdministrationSchemaMigrationIT {
     }
 
     @Test
+    @DisplayName("the owner table is keyed by job, has no foreign key and allows an owner without an expiry")
+    void createsOwnerTable() throws SQLException {
+        migrate();
+
+        assertEquals(
+                "execution_id:uuid:NO,job_id:character varying:NO,node_id:character varying:NO,"
+                        + "reserved_until:timestamp with time zone:YES",
+                scalar(
+                        "SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY column_name)"
+                                + " FROM information_schema.columns WHERE table_name = 'job_cron_owners'"));
+        assertEquals(
+                "PRIMARY KEY (job_id)",
+                scalar("SELECT string_agg(pg_get_constraintdef(oid), ',') FROM pg_constraint"
+                        + " WHERE conrelid = 'job_cron_owners'::regclass AND contype IN ('p', 'f')"));
+    }
+
+    @Test
+    @DisplayName("a rerun of the script keeps a stored owner")
+    void rerunKeepsOwner() throws SQLException {
+        migrate();
+        execute("INSERT INTO job_cron_owners (job_id, execution_id, node_id) VALUES ('nightly', " + EXECUTION
+                + ", 'node-a')");
+
+        execute(readMigrationScript());
+
+        assertEquals(
+                "1",
+                scalar("SELECT count(*) FROM job_cron_owners WHERE node_id = 'node-a' AND reserved_until IS NULL"));
+    }
+
+    @Test
     @DisplayName("an existing schedule stays unmanaged and keeps its enabled flag")
     void existingScheduleStaysUnmanaged() throws SQLException {
         migrate();

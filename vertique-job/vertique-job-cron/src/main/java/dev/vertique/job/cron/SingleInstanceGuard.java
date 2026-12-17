@@ -1,0 +1,406 @@
+// SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
+// SPDX-License-Identifier: EUPL-1.2
+
+package dev.vertique.job.cron;
+
+import dev.vertique.core.exception.ConflictException;
+import dev.vertique.job.CronRepository;
+import dev.vertique.services.dispatch.InvocationGuard;
+import dev.vertique.services.dispatch.NonRecoverableDispatchFailure;
+import io.vertx.core.Context;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import jakarta.annotation.Nullable;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * INTERNAL framework seam — not an application contract and outside the maturity promise.
+ *
+ * <p>The local half of one {@code SINGLE_INSTANCE} execution's cluster-wide ownership. The store holds the job's owner
+ * under the execution id: reserved by the admission, running after {@link CronRepository#activate}, gone after
+ * {@link CronRepository#release} or {@link CronRepository#revoke}. This guard decides, once, whether work may start
+ * under that token and when the token may be given up.
+ *
+ * <ul>
+ *   <li>For a service target the guard activates inside {@link #invoke}, immediately before the service method.
+ *   <li>For an event bus target {@link #activateThenSend} activates before the single send. If the consumer is a
+ *       service, {@link #invoke} then admits its one method invocation without another activation.
+ * </ul>
+ *
+ * <p>Ownership is released when the underlying work has ended: the method's own future settled or the method threw,
+ * or, for a sent message whose consumer never entered through the guard, the consumer replied. A timeout, a scheduler
+ * stop and a cancellation only {@link #close()} the guard, which prevents later entry and never releases running work.
+ *
+ * <p>Thread-safe: the scheduler closes the guard from its context while a service enters it from another one. Every
+ * state decision is made under the guard's monitor, and no store call or callback runs while holding it.
+ */
+@Slf4j
+final class SingleInstanceGuard implements InvocationGuard {
+
+    /** First delay before a failed release is retried. */
+    static final long RELEASE_RETRY_INITIAL_MS = 100L;
+
+    /** Upper bound of the delay between release retries. Retrying itself is unbounded. */
+    static final long RELEASE_RETRY_MAX_MS = 5_000L;
+
+    private enum State {
+        /** No activation has been attempted, so the token can only be reserved. */
+        UNUSED,
+        /** The activation is outstanding; the token may or may not be running. */
+        ACTIVATING,
+        /** Activated for a send; no method has entered through the guard. */
+        PERMITTED,
+        /** The underlying method has entered and has not settled. */
+        ENTERED,
+        /** No further entry or send. */
+        ENDED
+    }
+
+    private final Vertx vertx;
+    private final CronRepository repository;
+    private final String jobId;
+    private final UUID executionId;
+    private final boolean activateOnInvoke;
+
+    /** The dispatching scheduler's context; {@code null} only when constructed off a Vert.x context. */
+    @Nullable
+    private final Context owner;
+
+    private final AtomicBoolean releasing = new AtomicBoolean();
+    private final Promise<Void> settled = Promise.promise();
+
+    // Guarded by this.
+    private State state = State.UNUSED;
+    private boolean closed;
+    private Throwable attemptFailure;
+
+    /**
+     * @param vertx            the Vert.x instance for release retry timers
+     * @param repository       the store holding the job's ownership
+     * @param jobId            the job id
+     * @param executionId      the admitted execution id, which is the ownership token
+     * @param activateOnInvoke {@code true} for a service target, {@code false} for an event bus target
+     */
+    SingleInstanceGuard(
+            Vertx vertx, CronRepository repository, String jobId, UUID executionId, boolean activateOnInvoke) {
+        this.vertx = vertx;
+        this.repository = repository;
+        this.jobId = jobId;
+        this.executionId = executionId;
+        this.activateOnInvoke = activateOnInvoke;
+        this.owner = Vertx.currentContext();
+    }
+
+    /**
+     * Invokes {@code work} if this is the first attempt, the guard is open and ownership is, or can be made, running.
+     * A later attempt fails with the first attempt's own failure when that is known, otherwise as refused.
+     *
+     * @param work the underlying method
+     * @return the underlying result, or a failed future when the method was not invoked
+     */
+    @Override
+    public Future<Object> invoke(Supplier<Future<Object>> work) {
+        Context context = Vertx.currentContext();
+        boolean permitted = false;
+        Throwable refusal = null;
+        synchronized (this) {
+            if (closed) {
+                refusal = refusal();
+            } else if (activateOnInvoke && state == State.UNUSED) {
+                state = State.ACTIVATING;
+            } else if (!activateOnInvoke && state == State.PERMITTED) {
+                state = State.ENTERED;
+                permitted = true;
+            } else {
+                refusal = refusal();
+            }
+        }
+        if (refusal != null) {
+            return Future.failedFuture(refusal);
+        }
+        if (permitted) {
+            return run(work, context);
+        }
+        Promise<Object> result = Promise.promise();
+        activate()
+                .onComplete(ar -> onContext(context, () -> {
+                    boolean enter;
+                    synchronized (this) {
+                        enter = ar.succeeded() && Boolean.TRUE.equals(ar.result()) && !closed;
+                        state = enter ? State.ENTERED : State.ENDED;
+                    }
+                    if (enter) {
+                        run(work, context).onComplete(result);
+                        return;
+                    }
+                    releaseIfPossiblyRunning(ar.succeeded(), ar.result(), context);
+                    result.fail(new EntryRefusedException());
+                }));
+        return result.future();
+    }
+
+    /**
+     * Activates the token and then runs {@code send} once, on the scheduler's context. Nothing is sent if the guard is
+     * closed, the activation is refused or its outcome is unknown.
+     *
+     * @param send    performs the single send; a throw means nothing was sent
+     * @param notSent called instead of, or after a throw from, {@code send}
+     */
+    void activateThenSend(Runnable send, Consumer<Exception> notSent) {
+        boolean start;
+        synchronized (this) {
+            start = !closed && state == State.UNUSED;
+            if (start) {
+                state = State.ACTIVATING;
+            }
+        }
+        if (!start) {
+            close();
+            notSent.accept(new EntryRefusedException());
+            return;
+        }
+        activate()
+                .onComplete(ar -> onContext(owner, () -> {
+                    boolean permit;
+                    synchronized (this) {
+                        permit = ar.succeeded() && Boolean.TRUE.equals(ar.result()) && !closed;
+                        state = permit ? State.PERMITTED : State.ENDED;
+                    }
+                    if (!permit) {
+                        releaseIfPossiblyRunning(ar.succeeded(), ar.result(), owner);
+                        notSent.accept(new EntryRefusedException());
+                        return;
+                    }
+                    try {
+                        send.run();
+                    } catch (RuntimeException e) {
+                        boolean unused;
+                        synchronized (this) {
+                            unused = state == State.PERMITTED;
+                            if (unused) {
+                                state = State.ENDED;
+                            }
+                        }
+                        if (unused) {
+                            startRelease(owner);
+                        }
+                        notSent.accept(e);
+                    }
+                }));
+    }
+
+    /**
+     * Records that the dispatch's reply arrived, however late. A token that never reached activation is revoked, and
+     * one activated for a send that no method entered under is released. Entered work keeps its ownership until it
+     * settles, because a service can reply from a policy timeout while its method is still running.
+     */
+    void replied() {
+        boolean revoke;
+        boolean release;
+        synchronized (this) {
+            closed = true;
+            revoke = state == State.UNUSED;
+            release = state == State.PERMITTED;
+            if (revoke || release) {
+                state = State.ENDED;
+            }
+        }
+        if (revoke) {
+            revoke(repository, jobId, executionId);
+            settled.tryComplete();
+        }
+        if (release) {
+            startRelease(owner);
+        }
+    }
+
+    /**
+     * Prevents any later entry or send, for a timeout, a scheduler stop or a failed dispatch. Revokes a token that
+     * never reached activation and leaves every other token alone.
+     */
+    @Override
+    public void close() {
+        boolean revoke;
+        synchronized (this) {
+            closed = true;
+            revoke = state == State.UNUSED;
+            if (revoke) {
+                state = State.ENDED;
+            }
+        }
+        if (revoke) {
+            revoke(repository, jobId, executionId);
+            settled.tryComplete();
+        }
+    }
+
+    /**
+     * Completes once this guard owes the store nothing more: a release was confirmed, the token never reached
+     * activation, or the store definitely refused the activation. Stays pending while an activation, a reply, the
+     * underlying work or a release is outstanding, however the guard was closed. Never fails, and may complete on any
+     * thread.
+     *
+     * @return the settlement signal
+     */
+    Future<Void> settled() {
+        return settled.future();
+    }
+
+    String jobId() {
+        return jobId;
+    }
+
+    UUID executionId() {
+        return executionId;
+    }
+
+    /**
+     * Returns whether only the consumer's reply can release this token, so the reply consumer must stay registered.
+     *
+     * @return {@code true} while activated for a send with no method entered
+     */
+    synchronized boolean awaitingReply() {
+        return state == State.PERMITTED;
+    }
+
+    /**
+     * Best-effort removal of a reservation that will not be dispatched. A missed revoke costs only the wait until the
+     * reservation expires, so failures are not retried.
+     *
+     * @param repository  the store holding the job's ownership
+     * @param jobId       the job id
+     * @param executionId the reserved execution id
+     */
+    static void revoke(CronRepository repository, String jobId, UUID executionId) {
+        call(() -> repository.revoke(jobId, executionId))
+                .onFailure(err -> log.debug(
+                        "Cron reservation was not revoked and will expire: job '{}', execution {}",
+                        CronScheduler.forLog(jobId),
+                        executionId));
+    }
+
+    // --- Helpers ---
+
+    private Future<Object> run(Supplier<Future<Object>> work, @Nullable Context context) {
+        Future<Object> raw;
+        try {
+            raw = work.get();
+        } catch (Throwable t) {
+            finish(context, t);
+            if (t instanceof VirtualMachineError vme) {
+                throw vme;
+            }
+            return Future.failedFuture(t);
+        }
+        if (raw == null) {
+            NullPointerException missing = new NullPointerException("Guarded invocation returned a null Future");
+            finish(context, missing);
+            return Future.failedFuture(missing);
+        }
+        Promise<Object> result = Promise.promise();
+        raw.onComplete(ar -> {
+            // Issued before the result is passed on, so the release is under way when the reply is sent.
+            finish(context, ar.cause());
+            if (ar.succeeded()) {
+                result.complete(ar.result());
+            } else {
+                result.fail(ar.cause());
+            }
+        });
+        return result.future();
+    }
+
+    private void finish(@Nullable Context context, @Nullable Throwable failure) {
+        synchronized (this) {
+            state = State.ENDED;
+            attemptFailure = failure;
+        }
+        startRelease(context);
+    }
+
+    /** Caller holds the monitor. */
+    private Throwable refusal() {
+        if (state == State.ENTERED) {
+            return new EntryRefusedException("Cron method already invoked, retry refused");
+        }
+        return attemptFailure != null ? attemptFailure : new EntryRefusedException();
+    }
+
+    private Future<Boolean> activate() {
+        return call(() -> repository.activate(jobId, executionId));
+    }
+
+    /**
+     * After an activation that did not lead to entry or a send. A failed call may still have committed a running token,
+     * and a confirmed one certainly did; only a definite refusal leaves nothing to release.
+     */
+    private void releaseIfPossiblyRunning(boolean answered, @Nullable Boolean activated, @Nullable Context context) {
+        if (!answered || !Boolean.FALSE.equals(activated)) {
+            startRelease(context);
+        } else {
+            settled.tryComplete();
+        }
+    }
+
+    private void startRelease(@Nullable Context context) {
+        if (!releasing.compareAndSet(false, true)) {
+            return;
+        }
+        Context target = context != null ? context : owner;
+        onContext(target, () -> attemptRelease(target, RELEASE_RETRY_INITIAL_MS));
+    }
+
+    private void attemptRelease(@Nullable Context context, long retryDelayMs) {
+        Future<Void> attempt = call(() -> repository.release(jobId, executionId));
+        attempt.onSuccess(ignored -> settled.tryComplete());
+        attempt.onFailure(err -> {
+            if (retryDelayMs == RELEASE_RETRY_INITIAL_MS) {
+                log.warn(
+                        "Cron ownership release failed and will be retried: job '{}', execution {}",
+                        CronScheduler.forLog(jobId),
+                        executionId);
+            }
+            long nextDelayMs = Math.min(retryDelayMs * 2, RELEASE_RETRY_MAX_MS);
+            // Raw timer: transient retry backoff of this one execution's idempotent release. The execution timeout
+            // and scheduler stop do not cancel it; undeploying the verticle that owns the context does.
+            onContext(context, () -> vertx.setTimer(retryDelayMs, id -> attemptRelease(context, nextDelayMs)));
+        });
+    }
+
+    /** A store call whose synchronous throw or {@code null} return becomes a failed future. */
+    private static <T> Future<T> call(Supplier<Future<T>> storeCall) {
+        try {
+            Future<T> future = storeCall.get();
+            return future != null
+                    ? future
+                    : Future.failedFuture(new NullPointerException("CronRepository must not return a null Future"));
+        } catch (RuntimeException e) {
+            return Future.failedFuture(e);
+        }
+    }
+
+    private static void onContext(@Nullable Context context, Runnable action) {
+        if (context == null || Vertx.currentContext() == context) {
+            action.run();
+        } else {
+            context.runOnContext(ignored -> action.run());
+        }
+    }
+
+    /** Entry under this token was refused: it is closed, used, expired, replaced or its activation is unconfirmed. */
+    private static final class EntryRefusedException extends ConflictException
+            implements NonRecoverableDispatchFailure {
+        private EntryRefusedException() {
+            this("Cron invocation refused because no unused single-instance permit is available");
+        }
+
+        private EntryRefusedException(String message) {
+            super(message);
+        }
+    }
+}

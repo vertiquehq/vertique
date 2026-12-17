@@ -239,9 +239,9 @@ final class ManagedCronControl implements CronAdministration {
      * @param admitting    the session the fire was gated under
      * @param startedNanos the monotonic time just before checking the session and reserving the guard
      * @param execution    the candidate execution
-     * @return the winning execution id, or empty when the tick was not admitted
+     * @return the admission outcome; only {@link CronRepository.TickOutcome#ELECTED} permits a dispatch
      */
-    Future<Optional<UUID>> admitTick(Session admitting, long startedNanos, JobExecution execution) {
+    Future<CronRepository.TickOutcome> admitTick(Session admitting, long startedNanos, JobExecution execution) {
         return bounded(
                 admitting,
                 startedNanos,
@@ -249,7 +249,11 @@ final class ManagedCronControl implements CronAdministration {
                 timeout -> repository.admitManagedTick(execution, timeout),
                 new Observer<>() {
                     @Override
-                    public void unavailable(Unavailable reason, long elapsedMs, @Nullable Optional<UUID> lateAnswer) {
+                    public void unavailable(
+                            Unavailable reason, long elapsedMs, @Nullable CronRepository.TickOutcome lateAnswer) {
+                        if (lateAnswer == CronRepository.TickOutcome.ELECTED) {
+                            revoke(execution);
+                        }
                         if (reason == Unavailable.NOT_ATTEMPTED) {
                             log.warn(
                                     TICK_NOT_DISPATCHED,
@@ -259,7 +263,7 @@ final class ManagedCronControl implements CronAdministration {
                                     execution.scheduledAt(),
                                     "timeout-before-store-call",
                                     elapsedMs);
-                        } else if (lateAnswer != null && lateAnswer.isEmpty()) {
+                        } else if (lateAnswer != null && lateAnswer != CronRepository.TickOutcome.ELECTED) {
                             log.warn(
                                     TICK_NOT_DISPATCHED,
                                     CronScheduler.forLog(execution.jobId()),
@@ -281,8 +285,9 @@ final class ManagedCronControl implements CronAdministration {
                     }
 
                     @Override
-                    public void answeredAfter(Optional<UUID> answer, long elapsedMs) {
-                        if (answer.isPresent()) {
+                    public void answeredAfter(CronRepository.TickOutcome answer, long elapsedMs) {
+                        if (answer == CronRepository.TickOutcome.ELECTED) {
+                            revoke(execution);
                             log.error(
                                     TICK_NOT_DISPATCHED,
                                     CronScheduler.forLog(execution.jobId()),
@@ -439,10 +444,33 @@ final class ManagedCronControl implements CronAdministration {
         // The bounded future settles once. A repository answer that arrives after the deadline or after stop is
         // dropped,
         // so exactly one of the branches below runs and only the confirmed admission dispatches.
-        return bounded(current, startedNanos, DEADLINE, timeout -> repository.admitManual(execution, timeout))
+        return bounded(
+                        current,
+                        startedNanos,
+                        DEADLINE,
+                        timeout -> repository.admitManual(execution, timeout),
+                        new Observer<ManualOutcome>() {
+                            @Override
+                            public void unavailable(
+                                    Unavailable reason, long elapsedMs, @Nullable ManualOutcome lateAnswer) {
+                                logUnavailable(reason, elapsedMs);
+                                if (lateAnswer instanceof ManualOutcome.Admitted) {
+                                    revoke(execution);
+                                }
+                            }
+
+                            @Override
+                            public void answeredAfter(ManualOutcome answer, long elapsedMs) {
+                                if (answer instanceof ManualOutcome.Admitted) {
+                                    revoke(execution);
+                                }
+                            }
+                        })
                 .transform(ar -> {
                     if (ar.failed()) {
                         release(current, job);
+                        // The admission may have committed without its answer. Nothing will be dispatched under it.
+                        revoke(execution);
                         log.error(
                                 "Manual cron admission was not confirmed: job '{}', candidate execution {}, node '{}'."
                                         + " Nothing was dispatched; the admission may have committed. Check the"
@@ -467,6 +495,7 @@ final class ManagedCronControl implements CronAdministration {
             boolean expired = nanoTime.getAsLong() - startedNanos >= DEADLINE.toNanos();
             if (current.closed || expired) {
                 release(current, job);
+                revoke(execution);
                 log.error(
                         "Manual cron admission of job '{}' committed as execution {} on node '{}' but {} before"
                                 + " dispatch. Nothing was dispatched and the execution stays PROCESSING.",
@@ -485,7 +514,13 @@ final class ManagedCronControl implements CronAdministration {
             return Future.succeededFuture(admitted.executionId());
         }
         release(current, job);
-        return Future.failedFuture(new CronControlConflictException(Reason.PAUSED));
+        return Future.failedFuture(
+                new CronControlConflictException(outcome instanceof ManualOutcome.Busy ? Reason.BUSY : Reason.PAUSED));
+    }
+
+    /** Gives up the reservation of an admission that will not be dispatched. */
+    private void revoke(JobExecution execution) {
+        SingleInstanceGuard.revoke(repository, execution.jobId(), execution.id());
     }
 
     private void release(Session current, CronJobDefinition job) {
@@ -599,14 +634,21 @@ final class ManagedCronControl implements CronAdministration {
 
     private <T> Future<T> bounded(
             Session current, long startedNanos, Duration budget, Function<Duration, Future<T>> call) {
-        return bounded(current, startedNanos, budget, call, (reason, elapsedMs, lateAnswer) -> {
-            // Category and duration only: a repository failure's message and cause can carry connection details.
-            switch (reason) {
-                case STORE_TIMEOUT, STORE_FAILURE, LATE_ANSWER ->
-                    log.warn("Cron control store call failed: category {}, {}ms", reason.category, elapsedMs);
-                default -> {}
-            }
-        });
+        return bounded(
+                current,
+                startedNanos,
+                budget,
+                call,
+                (reason, elapsedMs, lateAnswer) -> logUnavailable(reason, elapsedMs));
+    }
+
+    private static void logUnavailable(Unavailable reason, long elapsedMs) {
+        // Category and duration only: a repository failure's message and cause can carry connection details.
+        switch (reason) {
+            case STORE_TIMEOUT, STORE_FAILURE, LATE_ANSWER ->
+                log.warn("Cron control store call failed: category {}, {}ms", reason.category, elapsedMs);
+            default -> {}
+        }
     }
 
     /**

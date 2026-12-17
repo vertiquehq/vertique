@@ -14,8 +14,31 @@ import java.util.UUID;
  * SPI for persisting cron job schedules, electing their ticks and controlling managed cron jobs.
  *
  * <p>Implementations must store executions in the same place as the {@link JobRepository} the scheduler completes and
- * recovers them through. A successful election or admission must persist and return the supplied
+ * recovers them through. A successful election or admission persists the execution under the supplied
  * {@link JobExecution#id()}. Dispatch and completion use that same execution ID.
+ *
+ * <p>Every election and admission here is for a {@code SINGLE_INSTANCE} run, and takes the job's cluster-wide
+ * ownership in the transaction that inserts the execution. A job has at most one owner, identified by the execution
+ * id as its token and by {@link JobExecution#lockedBy()} as the worker, which must not be {@code null}. An owner is
+ * <em>reserved</em> for 60 seconds of database time, or <em>running</em> without any expiry:
+ *
+ * <ul>
+ *   <li>A reservation is granted only when the job has no owner or its owner is an expired reservation.
+ *   <li>Only a confirmed {@link #activate} moves the unexpired reservation to running, and only then may the handler
+ *       be entered or its message sent.
+ *   <li>{@link #release} removes the owner with the given token, once its work has actually ended or was never
+ *       started. {@link #revoke} removes it only while it is still a reservation.
+ *   <li>A running owner is never removed by time, by the execution's state, by deleting the execution or by a missed
+ *       heartbeat. If its worker died, removing it is an operator decision.
+ * </ul>
+ *
+ * <p>Use a fresh execution id for every attempt, including retries. Never reuse a token, even after history
+ * is purged. One local guard must exclusively arbitrate activation, entry and cleanup for that token across
+ * all deliveries and policy attempts.
+ *
+ * <p>Ownership operations, {@link #electTick} and the managed operations below must be called on a Vert.x context.
+ * {@link #electTick}, {@link #activate}, {@link #release} and {@link #revoke} are bounded by the implementation. A
+ * failed future from any of them carries no information about whether the change committed.
  *
  * <p>The managed control operations ({@link #provision}, {@link #change}, {@link #admitManagedTick} and
  * {@link #admitManual}) read or write the job's control state, which lives on its schedule row. Each write serializes
@@ -73,19 +96,56 @@ public interface CronRepository {
     Future<Optional<CronJobSchedule>> findSchedule(String jobId, Duration timeout);
 
     /**
-     * Attempts to insert a {@link JobExecution} row for one nominal tick, returning the supplied ID on success or
-     * {@link Optional#empty()} when a conflict prevents the insert (e.g., the {@code ON CONFLICT DO NOTHING} clause
-     * matched an existing row).
+     * Elects one nominal tick: inserts its {@link JobExecution} row and reserves the job for it, in one short
+     * transaction.
      *
      * <p>This is the entry point for {@code SINGLE_INSTANCE} leader election: all nodes race to insert a row for the
-     * same {@code (job_id, scheduled_at)}; only one wins and proceeds with dispatch. It does not consult control
-     * state; a managed job's ticks go through {@link #admitManagedTick}.
+     * same {@code (job_id, scheduled_at)}, and the node that inserted it must then obtain the job's ownership. It does
+     * not consult control state; a managed job's ticks go through {@link #admitManagedTick}. Only
+     * {@link TickOutcome#ELECTED} leaves anything written.
      *
      * @param execution the execution to insert
-     * @return a future of {@link Optional} containing the ID of the inserted row, or
-     *         {@link Optional#empty()} if the insert was suppressed by a conflict
+     * @return a future of {@link TickOutcome#ELECTED}, {@link TickOutcome#LOST} or {@link TickOutcome#BUSY}
      */
-    Future<Optional<UUID>> electTick(JobExecution execution);
+    Future<TickOutcome> electTick(JobExecution execution);
+
+    /**
+     * Moves the job's owner from reserved to running, in one atomic step, if it is the given execution's reservation
+     * and has not expired. Expiry is judged on the database clock after any wait for the owner row.
+     *
+     * <p>Only {@code true} authorizes entering the handler or sending to it. After a failed future the owner may
+     * already be running. Only the exclusive guard may {@link #release} it after atomically closing entry
+     * and establishing that no work started or was sent. A failed duplicate alone proves nothing.
+     *
+     * @param jobId       the job id
+     * @param executionId the reservation's token
+     * @return {@code true} when this call made the owner running; {@code false} when the reservation has expired, was
+     *         replaced or removed, or was already activated
+     */
+    Future<Boolean> activate(String jobId, UUID executionId);
+
+    /**
+     * Removes the job's owner if its token is the given execution id, whether it is reserved or running. A missing or
+     * different owner is left unchanged, so the call can be repeated and a late call cannot clear a successor.
+     *
+     * <p>Call it only when the execution's work has actually ended or is known never to have started. A timeout, a
+     * lost reply or a stopped scheduler does not establish either.
+     *
+     * @param jobId       the job id
+     * @param executionId the owner's token
+     * @return a future that completes when no owner with that token remains
+     */
+    Future<Void> release(String jobId, UUID executionId);
+
+    /**
+     * Removes the job's owner only if its token is the given execution id and it is still a reservation, expired or
+     * not. A running owner and a different owner are left unchanged.
+     *
+     * @param jobId       the job id
+     * @param executionId the reservation's token
+     * @return a future that completes when no reservation with that token remains
+     */
+    Future<Void> revoke(String jobId, UUID executionId);
 
     /**
      * Initializes the schedule row of every given registration as managed, in an idempotent upsert. A new row starts
@@ -113,19 +173,20 @@ public interface CronRepository {
     Future<ChangeOutcome> change(String jobId, long expectedRevision, boolean paused, Duration timeout);
 
     /**
-     * Elects one nominal tick under the row lock: refused while the job is paused or when the tick is at or before
-     * the resume boundary, otherwise the ordinary nominal conflict insert, in the same transaction. The revision does
-     * not change.
+     * Elects one nominal tick under the row lock: {@link TickOutcome#REFUSED} while the job is paused or when the tick
+     * is at or before the resume boundary, otherwise the same insert and reservation as {@link #electTick}, in the same
+     * transaction. The revision does not change. Only {@link TickOutcome#ELECTED} leaves anything written.
      *
      * @param execution the execution to insert; its {@code scheduledAt} is the nominal tick and is not {@code null}
      * @param timeout   time allowed for the call
-     * @return the inserted execution id, or empty when the tick was refused or another node won it
+     * @return the outcome
      */
-    Future<Optional<UUID>> admitManagedTick(JobExecution execution, Duration timeout);
+    Future<TickOutcome> admitManagedTick(JobExecution execution, Duration timeout);
 
     /**
-     * Admits one manual run under the row lock of the candidate's job: refused while the job is paused, otherwise the
-     * candidate is inserted in the same transaction. The revision does not change. Every call is a new admission.
+     * Admits one manual run under the row lock of the candidate's job: refused while the job is paused or while
+     * another execution owns it, otherwise the candidate is inserted and reserves the job in the same transaction. The
+     * revision does not change. Every call is a new admission.
      * No outcome other than {@link ManualOutcome.Admitted} leaves anything written.
      *
      * <p>A failed future carries no information about whether the admission committed. The caller must not dispatch
@@ -136,6 +197,18 @@ public interface CronRepository {
      * @return the outcome
      */
     Future<ManualOutcome> admitManual(JobExecution execution, Duration timeout);
+
+    /** Outcome of {@link CronRepository#electTick} and {@link CronRepository#admitManagedTick}. */
+    enum TickOutcome {
+        /** The execution was inserted and holds the job's reservation. */
+        ELECTED,
+        /** An execution for this nominal tick already exists. */
+        LOST,
+        /** The tick was free, but another execution owns the job. */
+        BUSY,
+        /** The managed job is paused, or the tick is at or before its resume boundary. */
+        REFUSED
+    }
 
     /** Outcome of {@link CronRepository#change}. */
     sealed interface ChangeOutcome {
@@ -165,5 +238,8 @@ public interface CronRepository {
 
         /** The job is paused. */
         record Paused() implements ManualOutcome {}
+
+        /** Another execution owns the job. */
+        record Busy() implements ManualOutcome {}
     }
 }

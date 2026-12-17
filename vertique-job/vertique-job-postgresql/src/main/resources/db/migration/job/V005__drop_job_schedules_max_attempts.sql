@@ -8,6 +8,9 @@
 --   * job_schedules.revision and resumed_at hold the control state of a managed cron job beside its enabled flag. Both
 --     are nullable and existing rows read NULL: a NULL revision marks an unmanaged schedule, and a NULL resume time a
 --     schedule that was never resumed. A revision is never negative.
+--   * job_cron_owners holds the cluster-wide owner of a single-instance cron job, at most one row per job: the owning
+--     execution id, the worker, and the end of its reservation, which is NULL once the run has started. It has no
+--     foreign key: purging an execution must not release its job.
 --   * Three indexes serve keyset reads, in either direction: executions of one scope by creation, executions of all
 --     scopes by creation, and the newest logs of one execution.
 --   * job_schedules.max_attempts is dropped. Cron never retries, so the limit was always 1 and nothing reads it: an
@@ -50,10 +53,8 @@
 -- and the planner never use it, so the script drops an invalid one first. Every statement is conditional, so the script
 -- can be rerun after a failure.
 --
--- During a rolling upgrade a node still running the earlier version reads and writes the dropped column at startup:
--- it persists its schedules, and its misfire recovery looks up the schedule of each single-instance job. After this
--- migration both fail on that node; each failure is logged and ignored, so the node skips its misfire catch-up until
--- it is upgraded, and the rows the upgraded nodes wrote stay current.
+-- Drain all schedulers and confirm existing work has finished or the owning processes have exited before
+-- upgrade or rollback. Older schedulers ignore ownership and still reference the dropped column.
 SET LOCAL lock_timeout = '30s';
 
 -- In a block, because LOCK TABLE as a statement of its own is refused outside a transaction block.
@@ -88,6 +89,13 @@ ALTER TABLE job_schedules
     ADD COLUMN IF NOT EXISTS revision BIGINT
         CONSTRAINT job_schedules_revision_check CHECK (revision >= 0),
     ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS job_cron_owners (
+    job_id         VARCHAR(255) PRIMARY KEY,
+    execution_id   UUID         NOT NULL,
+    node_id        VARCHAR(255) NOT NULL,
+    reserved_until TIMESTAMPTZ
+);
 
 CREATE INDEX IF NOT EXISTS idx_job_executions_scope_created
     ON job_executions (scope_key, created_at DESC, id DESC);

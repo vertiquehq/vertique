@@ -17,6 +17,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
@@ -24,7 +25,9 @@ import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.LogEntry;
 import dev.vertique.job.ProgressSnapshot;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -43,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -73,6 +77,7 @@ public class PgJobRepositoryIT {
     static Pool pool;
     static PgJobRepository repository;
     static PgCronRepository cronRepository;
+    static Context context;
 
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
@@ -89,6 +94,7 @@ public class PgJobRepositoryIT {
                 .build();
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
         cronRepository = new PgCronRepository(repository);
+        context = vertx.getOrCreateContext();
         ctx.completeNow();
     }
 
@@ -841,11 +847,13 @@ public class PgJobRepositoryIT {
         Instant scheduledAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         JobExecution execution = newCronExecution(jobId, scheduledAt);
 
-        cronRepository
-                .electTick(execution)
-                .onSuccess(optId -> ctx.verify(() -> {
-                    assertTrue(optId.isPresent(), "electTick should return the ID on first insert");
-                    assertEquals(execution.id(), optId.get(), "Returned ID must match execution ID");
+        elect(execution)
+                .compose(outcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, outcome));
+                    return repository.findById(execution.id());
+                })
+                .onSuccess(stored -> ctx.verify(() -> {
+                    assertTrue(stored.isPresent(), "the election must store the execution under the supplied ID");
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -859,14 +867,13 @@ public class PgJobRepositoryIT {
         JobExecution first = newCronExecution(jobId, scheduledAt);
         JobExecution second = newCronExecution(jobId, scheduledAt);
 
-        cronRepository
-                .electTick(first)
-                .compose(optFirst -> {
-                    assertTrue(optFirst.isPresent(), "First insert should succeed");
-                    return cronRepository.electTick(second);
+        elect(first)
+                .compose(firstOutcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, firstOutcome));
+                    return elect(second);
                 })
-                .onSuccess(optSecond -> ctx.verify(() -> {
-                    assertFalse(optSecond.isPresent(), "Second insert with same (job_id, scheduled_at) must be empty");
+                .onSuccess(secondOutcome -> ctx.verify(() -> {
+                    assertEquals(TickOutcome.LOST, secondOutcome);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -894,8 +901,7 @@ public class PgJobRepositoryIT {
         repository
                 .save(nullHandlerCronExecution(jobId, scheduledAt))
                 .onSuccess(id -> ctx.failNow("save must reject a null handler, but returned id " + id))
-                .onFailure(saveFailure -> cronRepository
-                        .electTick(nullHandlerCronExecution(jobId, scheduledAt.plusSeconds(1)))
+                .onFailure(saveFailure -> elect(nullHandlerCronExecution(jobId, scheduledAt.plusSeconds(1)))
                         .onSuccess(opt -> ctx.failNow("electTick must reject a null handler, but returned " + opt))
                         .onFailure(electTickFailure -> ctx.completeNow()));
     }
@@ -941,14 +947,14 @@ public class PgJobRepositoryIT {
         JobExecution exec1 = newCronExecution(jobId, time1);
         JobExecution exec2 = newCronExecution(jobId, time2);
 
-        cronRepository
-                .electTick(exec1)
-                .compose(opt1 -> {
-                    assertTrue(opt1.isPresent(), "First insert should succeed");
-                    return cronRepository.electTick(exec2);
+        elect(exec1)
+                .compose(firstOutcome -> {
+                    ctx.verify(() -> assertEquals(TickOutcome.ELECTED, firstOutcome));
+                    return onContext(() -> cronRepository.release(jobId, exec1.id()));
                 })
-                .onSuccess(opt2 -> ctx.verify(() -> {
-                    assertTrue(opt2.isPresent(), "Second insert with different scheduled_at should also succeed");
+                .compose(released -> elect(exec2))
+                .onSuccess(secondOutcome -> ctx.verify(() -> {
+                    assertEquals(TickOutcome.ELECTED, secondOutcome);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -1575,15 +1581,14 @@ public class PgJobRepositoryIT {
                 .compose(v -> repository.claimNextJob(queue, 5))
                 .compose(claimed -> {
                     claimOrder.addAll(claimed.stream().map(JobExecution::id).toList());
-                    return cronRepository.electTick(acmeFire);
+                    return elect(acmeFire);
                 })
-                .compose(first -> cronRepository.electTick(globexFire).map(second -> List.of(first, second)))
+                .compose(first -> elect(globexFire).map(second -> List.of(first, second)))
                 .onSuccess(inserts -> ctx.verify(() -> {
                     // Then: claim order is by priority then schedule regardless of scope
                     assertEquals(expectedClaimOrder, claimOrder);
                     // And: the first cron insert wins and the second, in another scope, returns empty
-                    assertTrue(inserts.get(0).isPresent(), "first cron insert must succeed");
-                    assertFalse(inserts.get(1).isPresent(), "second cron insert of the same fire must be empty");
+                    assertEquals(List.of(TickOutcome.ELECTED, TickOutcome.LOST), inserts);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -1599,7 +1604,7 @@ public class PgJobRepositoryIT {
 
         // When: one is saved through a caller-supplied transaction and the other through electTick
         pool.withTransaction(connection -> repository.save(transactional, connection))
-                .compose(id -> cronRepository.electTick(cron))
+                .compose(id -> elect(cron))
                 .compose(inserted -> storedScopeKeys(transactional.id(), cron.id()))
                 .onSuccess(stored -> ctx.verify(() -> {
                     // Then: the column holds each scope key
@@ -1607,6 +1612,17 @@ public class PgJobRepositoryIT {
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
+    }
+
+    private static Future<TickOutcome> elect(JobExecution execution) {
+        return onContext(() -> cronRepository.electTick(execution));
+    }
+
+    /** Runs a cron store call on a Vert.x context, which its bounded transactions require. */
+    private static <T> Future<T> onContext(Supplier<Future<T>> operation) {
+        Promise<T> result = Promise.promise();
+        context.runOnContext(ignored -> operation.get().onComplete(result));
+        return result.future();
     }
 
     /** Reads {@code scope_key} straight from the table, so the proof does not depend on the row mapper. */

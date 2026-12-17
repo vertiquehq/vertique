@@ -20,7 +20,7 @@ import dev.vertique.services.interceptor.ServiceInterceptor;
  * {@code @RequiresAction} deny is enforced by a Vert.x router handler ahead of the resource
  * invocation and is structurally unreachable from any application recover hook.
  *
- * <p>The marker is intentionally narrow: only the framework's action-gate deny implements it.
+ * <p>The marker is intentionally narrow: it covers action-gate denials and refused invocation entry.
  * Application code that throws an ordinary {@code ForbiddenException} from a service handler is still
  * recoverable, preserving existing {@code recoverError} semantics for business failures.
  *

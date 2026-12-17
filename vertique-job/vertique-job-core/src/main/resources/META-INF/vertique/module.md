@@ -512,6 +512,7 @@ over the same store, schema placement and node identity**. Nothing checks the pa
 | Schedule rows | `saveSchedule(schedule)`, `updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt)` |
 | Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronJobSchedule>>` |
 | Ordinary election | `electTick(execution)` |
+| Single-instance ownership | `activate(jobId, executionId)`, `release(jobId, executionId)`, `revoke(jobId, executionId)` |
 | Managed state | `provision(schedules, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
 | Managed admission | `admitManagedTick(execution, timeout)`, `admitManual(execution, timeout)` |
 
@@ -528,21 +529,56 @@ Obligations an implementation must honour:
   recovery use the timed lookup and require a managed row.
 - Registration passes null for both trailing fields. Both `saveSchedule` and `provision` ignore
   caller-supplied revision and resume time, even when the caller passes a previously read schedule.
-- All successful admissions and elections persist and return the supplied `execution.id()`. The
+- All successful admissions and elections persist the execution under the supplied `execution.id()`. The
   dispatcher and completion callback use this ID.
-- `electTick` is an insert-if-absent for `SINGLE_INSTANCE` jobs that are not managed: all nodes race on
-  the same `(jobId, scheduledAt)` and only the winner receives the supplied execution id. It reads no control
-  state.
-- `admitManagedTick` locks the job's row and, in the same transaction, refuses a tick while the job is
-  paused or at or before the resume boundary and otherwise performs the same conflict insert. A refused
-  or lost tick returns `Optional.empty()`; neither advances the revision.
+- `electTick` serves `SINGLE_INSTANCE` jobs that are not managed. It inserts the execution if no execution
+  holds `(jobId, scheduledAt)` and reserves the job for it in the same transaction. It reads no control
+  state. It returns a `TickOutcome`: `ELECTED`, `LOST` when the tick is already taken, or `BUSY` when the
+  tick is free but another execution owns the job.
+- `admitManagedTick` locks the job's row and, in the same transaction, returns `REFUSED` while the job is
+  paused or for a tick at or before the resume boundary, and otherwise performs the same insert and
+  reservation. No outcome advances the revision. Only `ELECTED` leaves anything written.
 - `change` returns `ChangeOutcome.Applied(schedule)` with the full schedule even on a no-op (only a
   change advances the revision), or `ChangeOutcome.Stale` on a revision conflict. `admitManual`
-  returns `ManualOutcome.Admitted(executionId, admittedAt)` or `ManualOutcome.Paused`; a failed
-  `admitManual` says nothing about whether the run committed.
+  returns `ManualOutcome.Admitted(executionId, admittedAt)`, `ManualOutcome.Paused` or `ManualOutcome.Busy`;
+  only `Admitted` leaves anything written, and a failed `admitManual` says nothing about whether the run
+  committed.
 - Every writing managed operation serializes on the job's row in one short `READ COMMITTED`
   transaction. A timeout covers connection acquisition and lock waits; after it the implementation
   starts no further work for the call, although a commit already sent can still take effect.
+
+#### Single-instance ownership
+
+At most one execution owns a job, across all nodes and across scheduled, catch-up and manual runs. The
+owner's token is the execution id and its worker is `execution.lockedBy()`, which must not be null.
+
+| Owner | How it is reached | How it ends |
+|---|---|---|
+| Reserved | An `ELECTED` tick or an `Admitted` manual run, in the transaction of the insert | `activate`, `release`, `revoke`, or a successor's admission after 60 s of database time |
+| Running | `activate` returned `true` | `release` with the same token, and nothing else |
+
+- **Enter the handler or send to it only after `activate` returned `true`.** `false` means the
+  reservation expired, was replaced or removed, or was already activated.
+- **Release only when the work has actually ended or is known never to have started.** A timeout, a
+  dropped reply, a missed heartbeat or a stopped scheduler establishes neither.
+- **Use a fresh execution ID per attempt**, even after purge. Share one guard across all deliveries and
+  policy attempts for that token. If activation fails ambiguously, only this guard may release after
+  permanently closing entry and establishing that nothing was invoked or sent. A failed duplicate
+  cannot establish that by itself.
+- `release` and `revoke` match the token, so repeating them is safe and a late call cannot clear a
+  successor.
+- An implementation must not remove a running owner because of time, the execution's state, deletion of
+  the execution or a heartbeat. A worker that died while running blocks its job until an operator
+  removes the owner; see the store's reference for the procedure.
+- `electTick` and these three operations take no timeout. The implementation bounds them, and they must
+  be called on a Vert.x context.
+
+This serializes the framework's own single-instance runs. It is not exactly-once delivery and does not
+cancel or fence work that a handler leaves running after it replied.
+
+**Breaking change.** `electTick` and `admitManagedTick` return `Future<CronRepository.TickOutcome>`
+instead of `Future<Optional<UUID>>`, `ManualOutcome` gains `Busy`, and an implementation adds `activate`,
+`release` and `revoke`. Replace a present id with `ELECTED` and take the id from the supplied execution.
 
 **Breaking change.** Cron persistence moved from `JobRepository` to `CronRepository`, and the former
 `dev.vertique.job.control.CronControlStore` is merged into it. There is no deprecation cycle or

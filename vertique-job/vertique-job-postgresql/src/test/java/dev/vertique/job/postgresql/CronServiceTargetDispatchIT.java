@@ -27,6 +27,7 @@ import dev.vertique.job.cron.MisfirePolicy;
 import dev.vertique.job.cron.OverlapPolicy;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceTargetResolver;
+import dev.vertique.services.dispatch.InvocationGuard;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.junit5.VertxExtension;
@@ -164,33 +165,24 @@ public class CronServiceTargetDispatchIT {
 
         vertx.eventBus().consumer(RESOLVED_ADDRESS, msg -> {
             DispatchEnvelope<?> body = (DispatchEnvelope<?>) msg.body();
-            body.replyAddress().ifPresent(replyAddress -> vertx.eventBus()
-                    .send(
-                            replyAddress,
-                            DispatchEnvelope.of("done"),
-                            new DeliveryOptions().setCodecName("dispatch.envelope")));
-
-            // The consumer firing already proves the first half of the composition: the
-            // SINGLE_INSTANCE leader-election INSERT succeeded against the real NOT NULL
-            // job_executions.handler column. The second half — that the persisted row carries the
-            // resolved address, not null — is proven by the query below, chained off arrival.
-            pool.preparedQuery("SELECT COUNT(*) FROM job_executions WHERE job_id = $1")
-                    .execute(Tuple.of(jobId))
-                    .compose(countRows -> {
-                        ctx.verify(() -> assertEquals(
-                                1L,
-                                countRows.iterator().next().getLong(0),
-                                "exactly one job_executions row must exist for job_id=" + jobId));
-                        return pool.preparedQuery("SELECT handler FROM job_executions WHERE job_id = $1")
-                                .execute(Tuple.of(jobId));
-                    })
-                    .onSuccess(handlerRows -> ctx.verify(() -> {
-                        assertEquals(
-                                RESOLVED_ADDRESS,
-                                handlerRows.iterator().next().getString("handler"),
-                                "persisted handler must equal the resolved service-target address, not null");
-                        ctx.completeNow();
+            var guard = (InvocationGuard) body.metadata().dispatchContext().get(InvocationGuard.class.getName());
+            guard.invoke(() -> pool.preparedQuery("""
+                                    SELECT e.handler FROM job_executions e
+                                    JOIN job_cron_owners o ON o.job_id = e.job_id AND o.execution_id = e.id
+                                    WHERE e.job_id = $1 AND o.reserved_until IS NULL
+                                    """).execute(Tuple.of(jobId)).map(rows -> {
+                        assertEquals(1, rows.size(), "the recovered tick must own the job at entry");
+                        assertEquals(RESOLVED_ADDRESS, rows.iterator().next().getString("handler"));
+                        return (Object) "done";
                     }))
+                    .onSuccess(result -> {
+                        vertx.eventBus()
+                                .send(
+                                        body.replyAddress().orElseThrow(),
+                                        DispatchEnvelope.of(result),
+                                        new DeliveryOptions().setCodecName("dispatch.envelope"));
+                        ctx.completeNow();
+                    })
                     .onFailure(ctx::failNow);
         });
 

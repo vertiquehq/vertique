@@ -13,13 +13,16 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.job.CronRepository.TickOutcome;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.postgresql.maintenance.JobRetentionConfig;
 import dev.vertique.job.postgresql.maintenance.JobRetentionService;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -66,8 +69,11 @@ public class PgJobRepositoryRetentionIT {
 
     private static final Duration RETENTION = Duration.ofDays(7);
 
+    static Context context;
+
     @BeforeAll
     static void setUp(Vertx vertx) {
+        context = vertx.getOrCreateContext();
         DbPoolConfig config = db.toPoolConfig();
         pool = PgBuilder.pool()
                 .with(new PoolOptions().setMaxSize(5))
@@ -331,12 +337,18 @@ public class PgJobRepositoryRetentionIT {
                 .compose(v -> seed("cron-b", "CRON", JobState.SUCCEEDED, at(keptTick), finished, finished))
                 .compose(kept -> repository
                         .purgeTerminalExecutions(RETENTION, 100)
-                        .compose(deleted ->
-                                new PgCronRepository(repository).electTick(cronExecution("cron-b", keptTick)))
-                        .map(inserted -> {
+                        .compose(deleted -> {
+                            Promise<TickOutcome> elected = Promise.promise();
+                            context.runOnContext(ignored -> new PgCronRepository(repository)
+                                    .electTick(cronExecution("cron-b", keptTick))
+                                    .onComplete(elected));
+                            return elected.future();
+                        })
+                        .map(outcome -> {
                             ctx.verify(
-                                    () -> assertTrue(
-                                            inserted.isEmpty(),
+                                    () -> assertEquals(
+                                            TickOutcome.LOST,
+                                            outcome,
                                             "a fire time after last_fired_at is a tick a recovery may fire; its row must still dedup"));
                             return null;
                         }))
@@ -477,7 +489,7 @@ public class PgJobRepositoryRetentionIT {
                 3,
                 null,
                 0,
-                null,
+                "test-node",
                 scheduledAt,
                 null,
                 null,

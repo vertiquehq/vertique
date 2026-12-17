@@ -5,9 +5,11 @@ package dev.vertique.job.cron.dagger;
 
 import dagger.Module;
 import dagger.Provides;
+import dagger.multibindings.IntoSet;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.eventbus.EventBusClient;
+import dev.vertique.core.lifecycle.ApplicationShutdownStep;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobInterceptor;
@@ -124,6 +126,19 @@ public abstract class CronPersistenceModule {
                 nodeId);
         management.ifPresent(scheduler::enableAdministration);
         return scheduler;
+    }
+
+    /**
+     * Contributes the step that stops the scheduler during planned application shutdown, while service
+     * verticles are still deployed and the database pool is still open.
+     *
+     * @param step the singleton step the cron lifecycle verticle registers with
+     * @return the shutdown step contribution
+     */
+    @Provides
+    @IntoSet
+    static ApplicationShutdownStep cronShutdownStep(CronShutdownStep step) {
+        return step;
     }
 
     /**
