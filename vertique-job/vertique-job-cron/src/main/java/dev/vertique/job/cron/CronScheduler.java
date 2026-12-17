@@ -8,6 +8,8 @@ import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.core.util.UUIDV7;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
+import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobRepository;
@@ -32,6 +34,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
@@ -119,8 +123,17 @@ public class CronScheduler {
     /** How long one missed fire waits for its job's in-flight guard on this node before the catch-up is abandoned. */
     private static final long RECOVERY_GUARD_WAIT_MS = 2_000L;
 
-    /** Delay between admission attempts of a missed fire whose job is owned by another execution in the cluster. */
+    /**
+     * First delay between admission attempts of a missed fire whose job is owned by another execution in the cluster;
+     * it doubles up to {@link #RECOVERY_BUSY_RETRY_MAX_MS}.
+     */
     private static final long RECOVERY_BUSY_RETRY_MS = 100L;
+
+    /** Upper bound of the delay between admission attempts of a missed fire against another owner. */
+    private static final long RECOVERY_BUSY_RETRY_MAX_MS = 5_000L;
+
+    /** Delay between checks of whether the work of an earlier run of a missed fire's job has ended on this node. */
+    private static final long RECOVERY_UNSETTLED_POLL_MS = 100L;
 
     private final Vertx vertx;
     private final int maxConcurrentJobs;
@@ -198,6 +211,18 @@ public class CronScheduler {
 
     /** Administration of selected jobs; {@code null} unless enabled before {@link #start()}. */
     private ManagedCronControl management;
+
+    /** Coordinator wiring for ownership recovery; {@code null} unless enabled before {@link #start()}. */
+    private OwnershipRecovery ownershipRecovery;
+
+    /** Unregisters the current start's heartbeat listener; {@code null} while none is registered. */
+    private Runnable heartbeatRegistration;
+
+    private record OwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs,
+            BooleanSupplier ready) {}
 
     /**
      * Creates a cron scheduler that stamps the given node identity as {@code locked_by} on the executions
@@ -357,6 +382,68 @@ public class CronScheduler {
     }
 
     /**
+     * INTERNAL framework seam — connects this scheduler's {@link ExecutionMode#SINGLE_INSTANCE} jobs to the node's
+     * {@link JobCoordinator}, whose dead-node recovery frees the jobs a dead node owned. {@code CronPersistenceModule}
+     * calls it; an application that constructs the scheduler itself calls it once, before {@link #start()}.
+     *
+     * <p>This is required for {@code SINGLE_INSTANCE} jobs: {@link #start()} fails without arming any timer if one is
+     * registered and recovery was not enabled or the coordinator is disabled, because nothing would free the job of a
+     * dead node. {@code EVERY_INSTANCE} jobs do not need it.
+     *
+     * <p>Once enabled:
+     * <ul>
+     *   <li>After each successful node heartbeat the scheduler checks that this node still owns the jobs of its
+     *       unfinished runs. A run that no longer does has its {@link dev.vertique.job.JobContext} marked cancelled
+     *       and can no longer enter its handler.</li>
+     *   <li>A missed fire whose job is owned by another execution is retried long enough for a dead owner to be
+     *       detected: the configured heartbeat timeout plus two scan intervals (two minutes with the default
+     *       configuration).</li>
+     * </ul>
+     *
+     * @param coordinator the node's coordinator, heartbeating under this scheduler's node identity; its own
+     *                    configuration supplies the enabled flag and the recovery timings
+     * @throws IllegalArgumentException if the coordinator heartbeats under another node identity
+     * @throws IllegalStateException if the scheduler is running or ownership recovery is already enabled
+     */
+    public void enableOwnershipRecovery(JobCoordinator coordinator) {
+        java.util.Objects.requireNonNull(coordinator, "coordinator must not be null");
+        if (!nodeId.equals(coordinator.serverId())) {
+            throw new IllegalArgumentException(
+                    "The job coordinator heartbeats as node '" + forLog(coordinator.serverId())
+                            + "' but this cron scheduler runs as node '" + forLog(nodeId)
+                            + "'; dead-node recovery needs both to use the same node identity");
+        }
+        JobCoordinatorConfig config = coordinator.config();
+        enableOwnershipRecovery(
+                coordinator::onHeartbeat, config.enabled(), clusterBusyWaitMs(config), coordinator::hasFreshHeartbeat);
+    }
+
+    /**
+     * Test seam: {@link #enableOwnershipRecovery(JobCoordinator)} with the heartbeat source and
+     * the cluster-wide wait given directly. {@code heartbeats} registers a listener and returns its unregistration.
+     */
+    void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats, boolean coordinatorEnabled, long clusterBusyWaitMs) {
+        enableOwnershipRecovery(heartbeats, coordinatorEnabled, clusterBusyWaitMs, () -> true);
+    }
+
+    private void enableOwnershipRecovery(
+            Function<Runnable, Runnable> heartbeats,
+            boolean coordinatorEnabled,
+            long clusterBusyWaitMs,
+            BooleanSupplier ready) {
+        if (running || ownershipRecovery != null) {
+            throw new IllegalStateException(
+                    "Cron ownership recovery must be enabled once, before the scheduler starts");
+        }
+        ownershipRecovery = new OwnershipRecovery(heartbeats, coordinatorEnabled, clusterBusyWaitMs, ready);
+    }
+
+    static long clusterBusyWaitMs(JobCoordinatorConfig config) {
+        return config.nodeHeartbeatTimeoutMs() + 2 * config.scanIntervalMs();
+    }
+
+    /**
      * Returns the administration API for the jobs selected on this scheduler. It answers while the scheduler is
      * running and reports unavailable otherwise.
      *
@@ -453,6 +540,19 @@ public class CronScheduler {
             log.warn("CronScheduler.start() called while already running — dropped (no-op)");
             return startup;
         }
+        if (ownershipRecovery == null || !ownershipRecovery.coordinatorEnabled()) {
+            String cause = ownershipRecovery == null
+                    ? "enableOwnershipRecovery was not called on this scheduler"
+                    : "job.coordinator.enabled is false";
+            List<String> violations = jobs.stream()
+                    .filter(job -> job.mode() == ExecutionMode.SINGLE_INSTANCE)
+                    .map(job -> "Cron job '" + forLog(job.id()) + "' uses SINGLE_INSTANCE mode, which requires the job"
+                            + " coordinator (" + cause + ")")
+                    .toList();
+            if (!violations.isEmpty()) {
+                return Future.failedFuture(new CronRegistrationException(violations));
+            }
+        }
         running = true;
         long started = generation.incrementAndGet();
         if (management == null) {
@@ -486,11 +586,44 @@ public class CronScheduler {
         return running && generation.get() == lifecycle;
     }
 
+    /** A retained database marker alone is insufficient to start new work after a pause. */
+    boolean canAdmit() {
+        return ownershipRecovery != null && ownershipRecovery.ready().getAsBoolean();
+    }
+
     private void armAndRecover() {
         long lifecycle = generation.get();
+        // Register before testing readiness so a racing first confirmation cannot be missed.
+        var catchUpStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable catchUp = () -> {
+            if (canAdmit() && catchUpStarted.compareAndSet(false, true)) {
+                recoverMissed(lifecycle);
+            }
+        };
+        if (ownershipRecovery != null && ownershipRecovery.coordinatorEnabled()) {
+            // Heartbeats arrive on the coordinator's context; scheduler state is only touched on this one.
+            Context owner = vertx.getOrCreateContext();
+            heartbeatRegistration = ownershipRecovery
+                    .heartbeats()
+                    .apply(() -> owner.runOnContext(ignored -> {
+                        if (isCurrent(lifecycle)) {
+                            dispatcher.reconcileOwnership(owner, () -> isCurrent(lifecycle));
+                            catchUp.run();
+                        }
+                    }));
+        }
         for (CronJobDefinition job : jobs) {
             scheduleNext(lifecycle, job, null);
         }
+        catchUp.run();
+        log.info(
+                "CronScheduler started on node {} with {} job(s), maxConcurrent={}",
+                forLog(nodeId),
+                jobs.size(),
+                maxConcurrentJobs);
+    }
+
+    private void recoverMissed(long lifecycle) {
         if (misfireRecovery != null) {
             try {
                 misfireRecovery.recover(
@@ -505,11 +638,6 @@ public class CronScheduler {
                 log.warn("Misfire recovery failed synchronously — skipping (jobs are still scheduled)", e);
             }
         }
-        log.info(
-                "CronScheduler started on node {} with {} job(s), maxConcurrent={}",
-                forLog(nodeId),
-                jobs.size(),
-                maxConcurrentJobs);
     }
 
     private Future<Optional<Instant>> recoverAfter(CronJobDefinition job) {
@@ -532,29 +660,36 @@ public class CronScheduler {
             return new GuardWait(lifecycle, job, scheduledAt).start();
         }
         return attempt.get()
-                .recover(err -> err instanceof ClusterBusyException
+                .recover(err -> err instanceof AdmissionDeferredException
                         ? new GuardWait(lifecycle, job, scheduledAt).startAfterClusterBusy()
                         : Future.failedFuture(err));
     }
 
-    /** Fails a fire's future when its admission found the job owned by another execution. Only recovery retries. */
-    private static final class ClusterBusyException extends RuntimeException {
-        private ClusterBusyException() {
-            super("The job is owned by another execution", null, false, false);
+    /** Cluster contention and a lapse in local membership both defer a missed fire. Live ticks skip. */
+    private static final class AdmissionDeferredException extends RuntimeException {
+        private AdmissionDeferredException() {
+            super("Cron admission is temporarily unavailable", null, false, false);
         }
     }
 
     /**
      * One missed tick waiting until it can be admitted: for its job's in-flight guard on this node, woken by the
-     * guard's release, or for the job's cluster-wide ownership, by retrying the admission. Both waits share one
-     * deadline, and every retry goes through a fresh admission. On expiry, or when the scheduler stops, the returned
+     * guard's release, for the work of an earlier run to end, by polling, or for the job's cluster-wide ownership, by
+     * retrying the admission. A wait for another owner lasts up to the cluster-wide wait, measured from the first
+     * refusal. Each wait for this node keeps the short deadline, cut to what is left of the cluster-wide wait once
+     * another owner was seen. Every retry goes through a fresh admission. On expiry, or when the scheduler stops, the returned
      * future ends the job's remaining catch-up. The deadline does not apply to an execution that was admitted.
      */
     private final class GuardWait {
         private final long lifecycle;
         private final CronJobDefinition job;
         private final Instant scheduledAt;
-        private final long startedNanos = nanoTime.getAsLong();
+        private long startedNanos = nanoTime.getAsLong();
+        private long limitMs = RECOVERY_GUARD_WAIT_MS;
+        private long retryDelayMs = RECOVERY_BUSY_RETRY_MS;
+        private boolean clusterBusy;
+        private long clusterStartedNanos;
+        private boolean waitingLocally;
         private final Context context = vertx.getOrCreateContext();
         private final Promise<Void> outcome = Promise.promise();
         private long timerId;
@@ -577,6 +712,7 @@ public class CronScheduler {
         private Future<Void> startAfterClusterBusy() {
             arm();
             if (isCurrent(lifecycle)) {
+                clusterBusy();
                 retryLater();
             } else {
                 cancel();
@@ -587,24 +723,65 @@ public class CronScheduler {
         private void arm() {
             guardWaits.add(this);
             // Raw timer: deadline bound to this one missed fire's wait, cancelled when the wait ends and on stop().
-            timerId = vertx.setTimer(RECOVERY_GUARD_WAIT_MS, id -> expire());
+            timerId = vertx.setTimer(limitMs, id -> expire());
+        }
+
+        /** Replaces the deadline with {@code ms} counted from {@code fromNanos}. */
+        private void limit(long fromNanos, long ms) {
+            startedNanos = fromNanos;
+            limitMs = ms;
+            vertx.cancelTimer(timerId);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - fromNanos);
+            timerId = vertx.setTimer(Math.max(1L, ms - elapsedMs), id -> expire());
+        }
+
+        private void clusterBusy() {
+            if (!clusterBusy) {
+                clusterBusy = true;
+                clusterStartedNanos = nanoTime.getAsLong();
+            }
+            waitingLocally = false;
+            limit(clusterStartedNanos, ownershipRecovery.clusterBusyWaitMs());
         }
 
         private void awaitRelease() {
-            // The listener runs inside the releasing call, which still has its slot to release, so hop off the stack.
-            concurrency.onRelease(job.id(), () -> context.runOnContext(ignored -> retry()));
+            if (clusterBusy && !waitingLocally) {
+                waitingLocally = true;
+                long now = nanoTime.getAsLong();
+                long remainingMs = ownershipRecovery.clusterBusyWaitMs()
+                        - TimeUnit.NANOSECONDS.toMillis(now - clusterStartedNanos);
+                limit(now, Math.min(RECOVERY_GUARD_WAIT_MS, Math.max(0L, remainingMs)));
+            }
+            if (dispatcher.unsettledWork(job.id()) != null) {
+                // Polled: the work may never end, and a completion listener on it could not be detached when this
+                // wait expires or the scheduler stops. Polling neither moves the deadline nor advances the backoff.
+                retryAfter(RECOVERY_UNSETTLED_POLL_MS);
+            } else {
+                // The listener runs inside the releasing call, which still has its slot to release, so hop off the
+                // stack.
+                concurrency.onRelease(job.id(), () -> context.runOnContext(ignored -> retry()));
+            }
         }
 
         private void retryLater() {
-            // Raw timer: retry backoff of this one missed fire's admission, cancelled when the wait ends and on stop().
-            retryTimerId = vertx.setTimer(RECOVERY_BUSY_RETRY_MS, id -> {
+            long delayMs = retryDelayMs;
+            retryDelayMs = Math.min(delayMs * 2, RECOVERY_BUSY_RETRY_MAX_MS);
+            retryAfter(delayMs);
+        }
+
+        private void retryAfter(long delayMs) {
+            if (retryTimerId != -1L) {
+                vertx.cancelTimer(retryTimerId);
+            }
+            // Raw timer: next attempt of this one missed fire's admission, cancelled when the wait ends and on stop().
+            retryTimerId = vertx.setTimer(delayMs, id -> {
                 retryTimerId = -1L;
                 retry();
             });
         }
 
         private boolean deadlinePassed() {
-            return nanoTime.getAsLong() - startedNanos >= TimeUnit.MILLISECONDS.toNanos(RECOVERY_GUARD_WAIT_MS);
+            return nanoTime.getAsLong() - startedNanos >= TimeUnit.MILLISECONDS.toNanos(limitMs);
         }
 
         private void retry() {
@@ -638,10 +815,13 @@ public class CronScheduler {
             if (ended) {
                 return;
             }
-            if (result.failed() && result.cause() instanceof ClusterBusyException) {
+            if (result.failed() && result.cause() instanceof AdmissionDeferredException) {
                 if (!isCurrent(lifecycle)) {
                     cancel();
-                } else if (deadlinePassed()) {
+                    return;
+                }
+                clusterBusy();
+                if (deadlinePassed()) {
                     expire();
                 } else {
                     retryLater();
@@ -664,10 +844,10 @@ public class CronScheduler {
             end();
             if (isCurrent(lifecycle)) {
                 log.warn(
-                        "Cron job '{}' misfire catch-up abandoned — the job was still busy on this node or in the"
-                                + " cluster after {}ms (missed fire {}); its remaining missed fires are not recovered",
+                        "Cron job '{}' misfire catch-up abandoned — the job was still busy locally or in the"
+                                + " cluster, or membership was unavailable after {}ms (missed fire {}); its remaining missed fires are not recovered",
                         forLog(job.id()),
-                        RECOVERY_GUARD_WAIT_MS,
+                        limitMs,
                         scheduledAt);
             }
             outcome.tryFail(new CronMisfireRecovery.CatchUpAbandonedException());
@@ -717,6 +897,11 @@ public class CronScheduler {
     public Future<Void> stop() {
         running = false;
         generation.incrementAndGet();
+        Runnable registration = heartbeatRegistration;
+        heartbeatRegistration = null;
+        if (registration != null) {
+            registration.run();
+        }
         // First, so no admission or late repository answer can dispatch or release a guard while the rest is torn down.
         if (management != null) {
             management.close();
@@ -855,17 +1040,24 @@ public class CronScheduler {
      */
     private Future<Void> fireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
         return tryFireSingleInstance(lifecycle, job, scheduledAt)
-                .map(attempt -> attempt.recover(err -> err instanceof ClusterBusyException
+                .map(attempt -> attempt.recover(err -> err instanceof AdmissionDeferredException
                         ? Future.<Void>succeededFuture()
                         : Future.failedFuture(err)))
                 .orElseGet(() -> {
-                    log.debug("SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node", job.id());
+                    log.debug(
+                            "SINGLE_INSTANCE cron '{}' skipped — already in-flight on this node, or an earlier run has"
+                                    + " not ended",
+                            job.id());
                     return Future.succeededFuture();
                 });
     }
 
     /** Empty means busy. Only startup recovery waits and retries, with a fresh session and admission budget. */
     private Optional<Future<Void>> tryFireSingleInstance(long lifecycle, CronJobDefinition job, Instant scheduledAt) {
+        if (!canAdmit()) {
+            log.debug("Deferring cron job '{}' without a confirmed local heartbeat", forLog(job.id()));
+            return Optional.of(Future.failedFuture(new AdmissionDeferredException()));
+        }
         ManagedCronControl.Session admission = null;
         long startedNanos = 0;
         if (management != null && management.isSelected(job.id())) {
@@ -875,7 +1067,8 @@ public class CronScheduler {
                 return Optional.of(Future.succeededFuture());
             }
         }
-        if (!concurrency.tryAcquireInFlight(job.id())) {
+        // A run that timed out or lost its ownership has given up the in-flight guard while its handler still runs.
+        if (dispatcher.unsettledWork(job.id()) != null || !concurrency.tryAcquireInFlight(job.id())) {
             return Optional.empty();
         }
         return Optional.of(fireSingleInstanceWithGuard(lifecycle, job, scheduledAt, admission, startedNanos));
@@ -962,7 +1155,7 @@ public class CronScheduler {
                                     forLog(nodeId));
                         }
                         concurrency.removeInFlight(job.id());
-                        done.tryFail(new ClusterBusyException());
+                        done.tryFail(new AdmissionDeferredException());
                     } else {
                         log.debug("SINGLE_INSTANCE cron '{}' skipped — tick lost or refused ({})", job.id(), outcome);
                         concurrency.removeInFlight(job.id());
@@ -1006,13 +1199,14 @@ public class CronScheduler {
     // --- Manual runs of managed jobs ---
 
     /**
-     * Reserves the job's in-flight guard and one immediately available concurrency slot, or neither.
+     * Reserves the job's in-flight guard and one immediately available concurrency slot, or neither. Refused while an
+     * earlier run of the job may still be running on this node.
      *
      * @param job the managed job
      * @return {@code true} if both were reserved
      */
     boolean tryReserve(CronJobDefinition job) {
-        if (!concurrency.tryAcquireInFlight(job.id())) {
+        if (dispatcher.unsettledWork(job.id()) != null || !concurrency.tryAcquireInFlight(job.id())) {
             return false;
         }
         if (!concurrency.tryAcquireSlot()) {

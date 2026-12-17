@@ -109,6 +109,7 @@ public class PgCronRepositoryIT {
     void reset() throws Exception {
         await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners CASCADE")
                 .execute());
+        await(repository.serverHeartbeat("test-node"));
         provision(JOB);
     }
 
@@ -513,6 +514,19 @@ public class PgCronRepositoryIT {
         assertTrue(resumedAgain.schedule().enabled());
         assertEquals(4L, resumedAgain.schedule().revision());
         assertFalse(resumedAgain.schedule().resumedAt().isBefore(firstBoundary));
+    }
+
+    @Test
+    @DisplayName("a late fire time update for an older fire keeps the newer fire times")
+    void lateFireTimeUpdate() throws Exception {
+        Instant older = tick().minusSeconds(120);
+        Instant newer = older.plusSeconds(60);
+        call(() -> store.updateScheduleFireTimes(JOB, newer, newer.plusSeconds(60)));
+
+        call(() -> store.updateScheduleFireTimes(JOB, older, newer));
+
+        assertEquals(newer, find().lastFiredAt());
+        assertEquals(newer.plusSeconds(60), find().nextFireAt());
     }
 
     // --- Nominal admission ---

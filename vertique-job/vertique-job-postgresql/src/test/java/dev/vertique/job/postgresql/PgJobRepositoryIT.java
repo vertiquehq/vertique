@@ -79,6 +79,9 @@ public class PgJobRepositoryIT {
     static PgCronRepository cronRepository;
     static Context context;
 
+    /** The node that owns this class's cron admissions; its heartbeat row is registered before the tests. */
+    private static final String CRON_NODE = "node-test";
+
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
         DbPoolConfig config = db.toPoolConfig();
@@ -95,7 +98,7 @@ public class PgJobRepositoryIT {
         repository = new PgJobRepository(pool, new PgDbExceptionMapper(), DbSchemas.empty(), "test-node");
         cronRepository = new PgCronRepository(repository);
         context = vertx.getOrCreateContext();
-        ctx.completeNow();
+        repository.serverHeartbeat(CRON_NODE).onSuccess(v -> ctx.completeNow()).onFailure(ctx::failNow);
     }
 
     @AfterAll
@@ -173,7 +176,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -246,7 +249,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -925,7 +928,7 @@ public class PgJobRepositoryIT {
                 3,
                 null,
                 0,
-                "node-test-" + UUID.randomUUID().toString().substring(0, 8),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,
@@ -1262,7 +1265,7 @@ public class PgJobRepositoryIT {
                         .map(rows -> rows.iterator().next().getLong(0)))
                 .compose(countBefore -> {
                     assertEquals(1L, countBefore, "Row should exist after serverHeartbeat");
-                    return repository.removeServer(serverId);
+                    return onContext(() -> repository.removeServer(serverId));
                 })
                 .compose(v -> pool.preparedQuery("SELECT COUNT(*) FROM job_server_heartbeats WHERE server_id = $1")
                         .execute(Tuple.of(serverId))

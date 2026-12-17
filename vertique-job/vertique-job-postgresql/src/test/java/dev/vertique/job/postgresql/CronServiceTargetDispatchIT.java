@@ -18,6 +18,8 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.job.CronJobSchedule;
+import dev.vertique.job.JobCoordinator;
+import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.cron.CronExpression;
 import dev.vertique.job.cron.CronJobDefinition;
 import dev.vertique.job.cron.CronScheduler;
@@ -103,6 +105,7 @@ public class CronServiceTargetDispatchIT {
     static PgCronRepository cronRepository;
 
     private CronScheduler scheduler;
+    private JobCoordinator coordinator;
 
     @BeforeAll
     static void setUp(Vertx vertx, VertxTestContext ctx) {
@@ -142,7 +145,9 @@ public class CronServiceTargetDispatchIT {
     @AfterEach
     void stopScheduler() {
         if (scheduler != null) {
-            scheduler.stop();
+            scheduler.stop().onComplete(done -> coordinator.stop());
+        } else if (coordinator != null) {
+            coordinator.stop();
         }
     }
 
@@ -216,8 +221,11 @@ public class CronServiceTargetDispatchIT {
                 null,
                 null);
 
-        cronRepository
-                .saveSchedule(schedule)
+        coordinator = new JobCoordinator(
+                vertx, repository, JobCoordinatorConfig.builder().build(), "test-node");
+        coordinator
+                .start()
+                .compose(registered -> cronRepository.saveSchedule(schedule))
                 // saveSchedule's upsert does not touch last_fired_at/next_fire_at (see
                 // PgCronRepository's save statement) — updateScheduleFireTimes is required to make
                 // a stale lastFiredAt visible to misfire recovery's findSchedule() read.
@@ -235,8 +243,9 @@ public class CronServiceTargetDispatchIT {
                             0L,
                             DispatchEnvelopeBuilder.forTesting(),
                             "test-node");
+                    scheduler.enableOwnershipRecovery(coordinator);
                     scheduler.register(job);
-                    scheduler.start();
+                    scheduler.start().onFailure(ctx::failNow);
                 })
                 .onFailure(ctx::failNow);
     }

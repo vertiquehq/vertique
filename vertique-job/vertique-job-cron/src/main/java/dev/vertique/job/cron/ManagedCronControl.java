@@ -414,6 +414,9 @@ final class ManagedCronControl implements CronAdministration {
 
     private Future<UUID> admitManual(Session current, Managed managed) {
         CronJobDefinition job = managed.job();
+        if (!scheduler.canAdmit()) {
+            return Future.failedFuture(new CronControlUnavailableException());
+        }
         if (!scheduler.tryReserve(job)) {
             return Future.failedFuture(new CronControlConflictException(Reason.BUSY));
         }

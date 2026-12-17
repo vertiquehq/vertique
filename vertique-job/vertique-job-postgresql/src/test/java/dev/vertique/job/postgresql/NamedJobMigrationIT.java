@@ -114,6 +114,9 @@ class NamedJobMigrationIT {
 
     private static final int MALFORMED_PLACEMENT_VALUE = 424242;
 
+    /** The node that owns this class's cron admissions. */
+    private static final String CRON_NODE = "cron-node";
+
     static final PostgresContainer db = new PostgresContainer().withDatabaseName("named_job");
 
     @Test
@@ -648,6 +651,7 @@ class NamedJobMigrationIT {
         CronRepository cronRepository = runtime.cronRepository();
         String cronJobId = "cron-" + UUID.randomUUID();
         Instant fireTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        await(repository.serverHeartbeat(CRON_NODE));
         JobExecution cronWinner = cron(cronJobId, fireTime);
         assertEquals(TickOutcome.ELECTED, await(elect(vertx, cronRepository, cronWinner)));
         assertEquals(TickOutcome.LOST, await(elect(vertx, cronRepository, cron(cronJobId, fireTime))));
@@ -676,7 +680,10 @@ class NamedJobMigrationIT {
         List<String> dead = await(repository.findDeadServers(Duration.ofMinutes(1)));
         assertTrue(dead.contains(deadServer));
         assertFalse(dead.contains(liveServer));
-        await(repository.removeServer(deadServer));
+        Promise<Void> removed = Promise.promise();
+        vertx.getOrCreateContext()
+                .runOnContext(ignored -> repository.removeServer(deadServer).onComplete(removed));
+        await(removed.future());
         assertEquals(
                 List.of("0"),
                 column(
@@ -889,7 +896,7 @@ class NamedJobMigrationIT {
                 3,
                 null,
                 0,
-                "node-" + UUID.randomUUID(),
+                CRON_NODE,
                 scheduledAt,
                 null,
                 null,

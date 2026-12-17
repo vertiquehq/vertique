@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -29,8 +30,9 @@ import lombok.extern.slf4j.Slf4j;
  * Listeners are isolated: a {@link RuntimeException} thrown by one listener is caught, logged as a
  * warning, and does not prevent later listeners from running or cause the future to fail.
  *
- * <p>Three methods add this post-write notification: {@link #completeExecution} (terminal / abandoned
- * outcomes) and the two atomic retry operations {@link #failAndScheduleRetry} and
+ * <p>These methods add this post-write notification: {@link #completeExecution} and its claimed variant
+ * (terminal / abandoned outcomes), {@link #recoverCronOwners} (one event per abandoned execution, after its
+ * transaction has committed), and the atomic retry operations {@link #failAndScheduleRetry} and
  * {@link #abandonAndScheduleRetry} (each fires the {@code FAILED} / {@code ABANDONED} mark snapshot,
  * not the final {@code ENQUEUED} state). All other {@link JobRepository} methods are delegated verbatim
  * to the decorated {@code raw} repository without modification.
@@ -232,6 +234,25 @@ final class NotifyingJobRepository implements JobRepository {
     @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return delegate.findDeadServers(heartbeatTimeout);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The delegate's future succeeds only after its transaction has committed. Each execution it reports as
+     * changed is then delivered to the listeners; a fresh or missing heartbeat, and an empty list, fire nothing.
+     */
+    @Override
+    public Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
+        return delegate.recoverCronOwners(serverId, heartbeatTimeout, qualified)
+                .onSuccess(recovered -> recovered.ifPresent(changed -> changed.forEach(this::notifyListeners)));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout) {
+        return delegate.removeServerIfIdle(serverId, heartbeatTimeout);
     }
 
     /** {@inheritDoc} */

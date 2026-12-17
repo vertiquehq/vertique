@@ -57,7 +57,7 @@ public Future<UUID> save(JobExecution execution, SqlClient client)
 1. Selects eligible rows: `WHERE queue = $1 AND state = 'ENQUEUED' AND scheduled_at <= NOW() ORDER BY priority DESC, scheduled_at ASC LIMIT $2 FOR UPDATE SKIP LOCKED`
 2. Updates claimed rows: `SET state = 'PROCESSING', started_at = NOW(), locked_by = <nodeId> WHERE id = ANY($2)`
 
-This guarantees no two callers process the same execution and attributes the work to this node.
+Concurrent pollers claim distinct rows. Once this repository attempts its own node heartbeat, selection also takes a key-share lock on that marker. If cleanup removed it, polling returns an empty batch until the next successful heartbeat. Standalone pollers without a coordinator still claim directly. Share one worker repository between the coordinator and poller and start heartbeating before polling.
 
 **`completeExecution()`** guards on the state *pair*, not on the source state alone: from `PROCESSING` any of `SUCCEEDED`, `FAILED`, `CANCELLED`, `ABANDONED`, `DEAD_LETTER` is accepted, and from `ABANDONED` only `SUCCEEDED`, `FAILED`, `DEAD_LETTER` — so `ABANDONED` → `ABANDONED` is rejected. Accepting `ABANDONED` as a source state, enabling late handler completions to overwrite the coordinator's ABANDONED mark. The SQL ends with `RETURNING *`; the row is mapped via `returningOptional()` to `Future<Optional<JobExecution>>`. `Optional.empty()` signals an idempotent no-op (the execution was already terminal — zero rows updated); a present value carries the persisted execution and is passed to `NotifyingJobRepository` for listener fan-out.
 
@@ -70,7 +70,7 @@ This guarantees no two callers process the same execution and attributes the wor
 **`CronRepository.electTick()`** uses `ON CONFLICT (job_id, scheduled_at) WHERE job_type = 'CRON' AND state NOT IN ('DEAD_LETTER', 'CANCELLED') DO NOTHING RETURNING id` for SINGLE_INSTANCE leader election, then reserves the job in `job_cron_owners` in the same transaction (see [Single-instance ownership](#single-instance-ownership)).
 
 **`serverHeartbeat()`** uses UPSERT to maintain one heartbeat row per server:
-`INSERT INTO job_server_heartbeats ... ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()`
+`INSERT INTO job_server_heartbeats ... ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp()`
 
 ### `JobExecutionMapper`
 
@@ -82,7 +82,7 @@ The `payload` column is returned as the JSON value it stores: a `JsonObject`, a 
 
 Package-private decorator that wraps the raw `PgJobRepository` and fires registered `JobExecutionStateTransitionListener`s after each confirmed persisted transition.
 
-All `JobRepository` methods except `completeExecution`, `failAndScheduleRetry`, `abandonAndScheduleRetry`, `completeClaimedExecution`, and `abandonClaimedAndScheduleRetry` delegate verbatim to the inner repository. Those five delegate (the two claim-fenced ones to the inner repository's fenced implementation, carrying the claim owner and attempt), then — when the returned `Optional` is present — build a curated `JobExecutionStateTransitionEvent` from the persisted `JobExecution` snapshot (the `FAILED`/`ABANDONED` mark snapshot for the retry ops) and call `onStateTransition` on each listener in sequence. Listener exceptions are isolated: a `RuntimeException` thrown by one listener is caught, logged as a warning, and does not prevent subsequent listeners from running or cause the future to fail.
+For `recoverCronOwners`, notify once per changed execution after confirmed commit. An unconfirmed commit may leave no notification. The remaining `JobRepository` methods except `completeExecution`, `failAndScheduleRetry`, `abandonAndScheduleRetry`, `completeClaimedExecution`, and `abandonClaimedAndScheduleRetry` delegate verbatim to the inner repository. Those five delegate (the two claim-fenced ones to the inner repository's fenced implementation, carrying the claim owner and attempt), then — when the returned `Optional` is present — build a curated `JobExecutionStateTransitionEvent` from the persisted `JobExecution` snapshot (the `FAILED`/`ABANDONED` mark snapshot for the retry ops) and call `onStateTransition` on each listener in sequence. Listener exceptions are isolated: a `RuntimeException` thrown by one listener is caught, logged as a warning, and does not prevent subsequent listeners from running or cause the future to fail.
 
 An operator cancellation through `JobOperations` does not pass through this decorator; it notifies the same listeners itself after its commit (see [Operator queries and commands](#operator-queries-and-commands)).
 
@@ -196,25 +196,32 @@ schedule lock is held only for the admission; exclusion of other runs comes from
 ### Single-instance ownership
 
 `job_cron_owners` holds at most one owner per job. Every `electTick`, `admitManagedTick` and `admitManual`
-inserts its execution and reserves the job in one `READ COMMITTED` transaction, on one connection. If the
+holds its existing heartbeat row with `FOR KEY SHARE`, inserts its execution and reserves the job in one `READ COMMITTED` transaction, on one connection. If the
 job is owned, the execution is rolled back with it.
 
 - **Reserved** rows have a `reserved_until` 60 seconds ahead on the database clock. An admission replaces
   one only after that time. A node that died or lost the commit confirmation before starting the run
   therefore blocks its job for at most 60 seconds.
 - **Running** rows have `reserved_until = NULL`. Activation locks the row before it reads the clock, so a
-  reservation that expired during a lock wait is refused. A running row is deleted only by `release` with
-  its token. Nothing in this module expires it: not execution completion or abandonment, not retention,
-  not heartbeat expiry or dead-node recovery. There is no foreign key to `job_executions`.
+  reservation that expired during a lock wait is refused. Normal release matches the execution token.
+  A peer can also reclaim an expired worker. There is no foreign key to `job_executions`.
 - **Bounds.** `admitManagedTick` and `admitManual` use the caller's timeout. `electTick`, `activate`,
   `release` and `revoke` allow 2 s for connection acquisition and lock waits. A shorter `lock_timeout` or
   `statement_timeout` on the connection is kept. All of them must run on a Vert.x context.
 
 #### Recovering a stranded owner
 
-A running owner outlives a worker that crashed during the run or could not release afterwards, and its
-job answers `BUSY` until an operator removes the row. **Never delete owner rows by age, by job id alone or
-from an automated sweep**: a partitioned or paused worker looks dead and can still be running the handler.
+A coordinator with a full timeout of uninterrupted heartbeats locks an expired peer’s marker
+`FOR UPDATE`, rechecks expiry using the database clock and checks its own qualification. It removes
+all owners by node and marks processing cron rows abandoned in one transaction. Terminal or purged
+history cannot hide an owner. Peer cleanup rechecks expiry and idleness under lock. A worker that
+refreshes first defeats a stale observation. A process pause can still cause false takeover and
+concurrent effects. Use idempotent handlers or enforce fencing at the resource they modify.
+
+Drain old handlers and upgrade **all** coordinators sharing the schema, including delayed-only nodes.
+Resolve any pre-existing owners without a heartbeat row before rollout. The scanner cannot find them.
+A lost reply or hung handler on a healthy node can also leave a job blocked. For manual recovery,
+never delete by age or job ID alone. Use the following procedure only with independent proof of exit.
 
 1. Read the owner in the job schema. Investigate repeated missed intervals with the same execution
    ID. Correlate the scheduler startup log with process and deployment records. An alert is a reason

@@ -18,6 +18,7 @@ import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.JobExecution;
+import dev.vertique.job.exception.JobStoreUnavailableException;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
@@ -27,14 +28,18 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * PostgreSQL {@link CronRepository} over the {@code job_schedules} table. A row with a non-null {@code revision} is
@@ -49,9 +54,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>Single-instance ownership lives in {@code job_cron_owners}, one row per owned job, where a {@code NULL}
  * {@code reserved_until} means running. The table has no foreign key, so execution state changes, retention and
- * heartbeats never touch it. An admission inserts its execution first and reserves the job second, in one transaction,
- * and rolls both back when the job is owned. Unmanaged elections and the owner operations run in the same kind of
- * bounded transaction with {@link #OWNERSHIP_TIMEOUT}.
+ * heartbeat writes never touch it. An admission locks its node's heartbeat row {@code FOR KEY SHARE}, inserts its
+ * execution and reserves the job, in one transaction, and rolls all of it back when the job is owned. A missing
+ * heartbeat row refuses the admission. Recovering or removing a node locks the same row {@code FOR UPDATE} before it
+ * touches owners or executions, so neither interleaves with an admission of that node. Unmanaged elections, the owner
+ * operations and node recovery run in the same kind of bounded transaction with {@link #OWNERSHIP_TIMEOUT}.
  */
 final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
@@ -82,6 +89,13 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
     private final String sqlActivate;
     private final String sqlRelease;
     private final String sqlRevoke;
+    private final String sqlOwnedExecutions;
+    private final String sqlHoldNode;
+    private final String sqlLockNode;
+    private final String sqlLockNodeStale;
+    private final String sqlDeleteNodeOwners;
+    private final String sqlAbandonNodeExecutions;
+    private final String sqlDeleteIdleNode;
     private static final String SQL_NOW = "SELECT clock_timestamp() AS admitted_at";
 
     /**
@@ -103,8 +117,10 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                     overlap_policy = $8, tracked = $9,
                     next_fire_at = COALESCE($10, %1$s.next_fire_at), updated_at = NOW()
                 """.formatted(table);
+        // The right-hand sides read the row as it was: a late update for an older fire keeps the newer next fire time.
         this.sqlUpdateScheduleFireTimes = "UPDATE " + table
-                + " SET last_fired_at = GREATEST(COALESCE(last_fired_at, $2), $2), next_fire_at = $3,"
+                + " SET last_fired_at = GREATEST(COALESCE(last_fired_at, $2), $2),"
+                + " next_fire_at = CASE WHEN last_fired_at > $2 THEN next_fire_at ELSE $3 END,"
                 + " updated_at = NOW() WHERE job_id = $1";
         this.sqlFindSchedule = "SELECT " + SCHEDULE_COLUMNS + " FROM " + table;
         // A new row starts active. An unmanaged row is promoted with the flag it has, and a managed row is not touched.
@@ -144,6 +160,29 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 """.formatted(owners);
         this.sqlRelease = "DELETE FROM " + owners + " WHERE job_id = $1 AND execution_id = $2";
         this.sqlRevoke = sqlRelease + " AND reserved_until IS NOT NULL";
+        this.sqlOwnedExecutions = "SELECT execution_id FROM " + owners + " WHERE node_id = $1";
+        String heartbeats =
+                PgTableNames.qualify(executions.schemas(), JobMigrationsModule.INSTANCE_NAME, "job_server_heartbeats");
+        String executionTable =
+                PgTableNames.qualify(executions.schemas(), JobMigrationsModule.INSTANCE_NAME, "job_executions");
+        // KEY SHARE conflicts with the FOR UPDATE of recovery and removal, and not with a heartbeat write.
+        this.sqlHoldNode = "SELECT 1 FROM " + heartbeats + " WHERE server_id = $1 FOR KEY SHARE";
+        this.sqlLockNode = "SELECT 1 FROM " + heartbeats + " WHERE server_id = $1 FOR UPDATE";
+        // As in activation, the row is locked before the clock is read, so expiry is judged after any lock wait.
+        this.sqlLockNodeStale = """
+                WITH held AS MATERIALIZED (
+                    SELECT last_heartbeat FROM %s WHERE server_id = $1 FOR UPDATE)
+                SELECT 1 FROM held
+                WHERE held.last_heartbeat < clock_timestamp() - ($2::bigint * interval '1 millisecond')
+                """.formatted(heartbeats);
+        this.sqlDeleteNodeOwners = "DELETE FROM " + owners + " WHERE node_id = $1";
+        this.sqlAbandonNodeExecutions = "UPDATE " + executionTable
+                + " SET state = 'ABANDONED', completed_at = NOW(), updated_at = NOW(), last_error = $2, error_type = $3"
+                + " WHERE job_type = 'CRON' AND state = 'PROCESSING' AND locked_by = $1 RETURNING *";
+        this.sqlDeleteIdleNode = "DELETE FROM " + heartbeats + " WHERE server_id = $1"
+                + " AND NOT EXISTS (SELECT 1 FROM " + owners + " WHERE node_id = $1)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + executionTable
+                + " WHERE locked_by = $1 AND state = 'PROCESSING')";
     }
 
     /**
@@ -229,6 +268,95 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .mapEmpty();
     }
 
+    @Override
+    public Future<Set<UUID>> ownedExecutions(String nodeId) {
+        return inTransaction(
+                "cron owner read", OWNERSHIP_TIMEOUT, (conn, deadline) -> conn.preparedQuery(sqlOwnedExecutions)
+                        .execute(Tuple.of(nodeId))
+                        .map(rows -> {
+                            Set<UUID> owned = new HashSet<>();
+                            rows.forEach(row -> owned.add(row.getUUID("execution_id")));
+                            return Set.copyOf(owned);
+                        }));
+    }
+
+    /**
+     * Revokes every cron owner of a node whose heartbeat has expired and marks the node's {@code PROCESSING} cron
+     * executions {@code ABANDONED}, in one transaction that holds the node's heartbeat row. Owners go by node,
+     * whatever state their execution is in and whether or not it still exists. The heartbeat row is left in place.
+     *
+     * @param serverId         the node identity
+     * @param heartbeatTimeout the age beyond which the heartbeat is expired, judged after the row is locked
+     * @return the committed {@code ABANDONED} snapshots of the executions this call changed, possibly none, or empty
+     *         when the heartbeat row is missing or has not expired, in which case nothing is changed
+     */
+    Future<Optional<List<JobExecution>>> recoverOwners(
+            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
+        return inTransaction("cron owner recovery", OWNERSHIP_TIMEOUT, (conn, deadline) -> lockNode(
+                        conn, serverId, heartbeatTimeout)
+                .compose(locked -> {
+                    if (!locked || !qualified.getAsBoolean()) {
+                        return Future.succeededFuture(Optional.<List<JobExecution>>empty());
+                    }
+                    return limitWait(conn, deadline)
+                            .compose(ignored ->
+                                    conn.preparedQuery(sqlDeleteNodeOwners).execute(Tuple.of(serverId)))
+                            .compose(ignored -> limitWait(conn, deadline))
+                            .compose(ignored -> conn.preparedQuery(sqlAbandonNodeExecutions)
+                                    .execute(Tuple.of(serverId, "Node " + serverId + " crashed", "NodeCrashException")))
+                            .map(rows -> {
+                                List<JobExecution> changed = new ArrayList<>();
+                                rows.forEach(row -> changed.add(JobExecutionMapper.fromRow(row)));
+                                return Optional.of(List.copyOf(changed));
+                            });
+                }));
+    }
+
+    /**
+     * Deletes a node's heartbeat row unless the node still owns a cron job or has a {@code PROCESSING} execution. The
+     * row is locked first, and the check runs in a later statement, so it sees every admission that held the row.
+     *
+     * @param serverId         the node identity
+     * @param heartbeatTimeout the age the heartbeat must have exceeded once locked, or {@code null} to remove it
+     *                         whatever its age
+     * @return a future completed when the row was deleted or deliberately kept
+     */
+    Future<Void> removeNode(String serverId, @Nullable Duration heartbeatTimeout) {
+        return inTransaction(
+                "job server removal", OWNERSHIP_TIMEOUT, (conn, deadline) -> lockNode(conn, serverId, heartbeatTimeout)
+                        .compose(locked -> !locked
+                                ? Future.<Void>succeededFuture()
+                                : limitWait(conn, deadline)
+                                        .compose(ignored -> conn.preparedQuery(sqlDeleteIdleNode)
+                                                .execute(Tuple.of(serverId)))
+                                        .<Void>mapEmpty()));
+    }
+
+    // False when the row is missing or, with a timeout, has not expired. Not the query builder, which rejects FOR
+    // UPDATE.
+    private Future<Boolean> lockNode(SqlConnection conn, String serverId, @Nullable Duration heartbeatTimeout) {
+        Future<? extends io.vertx.sqlclient.RowSet<Row>> locked = heartbeatTimeout == null
+                ? conn.preparedQuery(sqlLockNode).execute(Tuple.of(serverId))
+                : conn.preparedQuery(sqlLockNodeStale).execute(Tuple.of(serverId, heartbeatTimeout.toMillis()));
+        return locked.map(rows -> rows.size() == 1);
+    }
+
+    /** Protects a coordinated claim or admission against concurrent membership removal until commit. */
+    Future<Boolean> holdMembership(SqlConnection conn, String node) {
+        return conn.preparedQuery(sqlHoldNode).execute(Tuple.of(node)).map(rows -> rows.size() == 1);
+    }
+
+    // Held to the end of the admission's transaction. The row is never created here: only the node's own heartbeat
+    // does.
+    private Future<Void> holdNode(SqlConnection conn, long deadline, JobExecution execution) {
+        return limitWait(conn, deadline)
+                .compose(ignored -> holdMembership(conn, execution.lockedBy()))
+                .compose(held -> held
+                        ? limitWait(conn, deadline)
+                        : Future.failedFuture(new JobStoreUnavailableException(
+                                "Job store unavailable during cron admission [no node heartbeat]", null)));
+    }
+
     // Not the query builder: it rejects a base statement that contains FOR UPDATE, and activation locks in its CTE.
     private Future<Integer> changeOwner(String operation, String sql, String jobId, UUID executionId) {
         return inTransaction(operation, OWNERSHIP_TIMEOUT, (conn, deadline) -> conn.preparedQuery(sql)
@@ -248,8 +376,8 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
 
     // The insert comes first, so a tick that is already taken is LOST even while its winner owns the job.
     private Future<TickOutcome> elect(SqlConnection conn, long deadline, AtomicBoolean busy, JobExecution execution) {
-        return executions
-                .tryInsert(execution, conn)
+        return holdNode(conn, deadline, execution)
+                .compose(ignored -> executions.tryInsert(execution, conn))
                 .compose(inserted -> inserted.isEmpty()
                         ? Future.succeededFuture(TickOutcome.LOST)
                         : reserve(conn, deadline, busy, execution).map(ignored -> TickOutcome.ELECTED));
@@ -380,7 +508,7 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                                 return Future.<ManualOutcome>failedFuture(new IllegalArgumentException(
                                         "A single-instance execution needs lockedBy to identify its owner"));
                             }
-                            return limitWait(conn, deadline)
+                            return holdNode(conn, deadline, execution)
                                     .compose(ignored -> executions.save(execution, conn))
                                     .compose(executionId -> reserve(conn, deadline, busy, execution)
                                             .map(ignored -> executionId))
@@ -466,6 +594,10 @@ final class PgCronRepository extends PgSqlRepository implements CronRepository {
                 .deadline(timeout)
                 .execute(operation, conn -> limitWait(conn, deadline).compose(ignored -> work.run(conn, deadline)))
                 .recover(failure -> {
+                    // The transaction wraps a failure raised by the work as a data access failure.
+                    if (failure.getCause() instanceof JobStoreUnavailableException unavailable) {
+                        return Future.failedFuture(unavailable);
+                    }
                     // The scheduler classifies timeouts without a dependency on database exceptions.
                     if (failure instanceof QueryTimeoutException
                             || failure instanceof TransactionDeadlineExceededException

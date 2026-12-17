@@ -11,6 +11,7 @@ import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.lifecycle.ApplicationShutdownStep;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobNodeId;
@@ -94,6 +95,8 @@ public abstract class CronPersistenceModule {
      * @param cronRepository        the cron repository for schedules, leader election and cron control
      * @param serviceTargetResolver resolver for stable service target ids to event bus addresses
      * @param config                the coordinator configuration supplying timeout and flush interval
+     * @param coordinator           the node's coordinator, whose heartbeats drive the ownership checks of
+     *                              {@code SINGLE_INSTANCE} runs
      * @param nodeId                this node's job-scheduling identity, stamped as {@code locked_by}
      *                              on tracked executions so the coordinator can recover them
      * @param management            cron administration settings, if included
@@ -109,6 +112,7 @@ public abstract class CronPersistenceModule {
             ServiceTargetResolver serviceTargetResolver,
             EventBusClient eventBusClient,
             JobCoordinatorConfig config,
+            JobCoordinator coordinator,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
             @JobNodeId String nodeId,
             Optional<CronManagement> management) {
@@ -125,6 +129,7 @@ public abstract class CronPersistenceModule {
                 envelopeBuilder,
                 nodeId);
         management.ifPresent(scheduler::enableAdministration);
+        scheduler.enableOwnershipRecovery(coordinator);
         return scheduler;
     }
 

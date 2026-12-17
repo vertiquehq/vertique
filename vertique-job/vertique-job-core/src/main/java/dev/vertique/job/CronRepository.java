@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -28,8 +29,9 @@ import java.util.UUID;
  *       be entered or its message sent.
  *   <li>{@link #release} removes the owner with the given token, once its work has actually ended or was never
  *       started. {@link #revoke} removes it only while it is still a reservation.
- *   <li>A running owner is never removed by time, by the execution's state, by deleting the execution or by a missed
- *       heartbeat. If its worker died, removing it is an operator decision.
+ *   <li>A running owner is never removed by time alone, by the execution's state or by deleting the execution. If its
+ *       worker's heartbeat expires, {@link JobRepository#recoverCronOwners} removes it whether it is reserved or
+ *       running; a worker that is silent but alive may then still be executing the job.
  * </ul>
  *
  * <p>Use a fresh execution id for every attempt, including retries. Never reuse a token, even after history
@@ -146,6 +148,16 @@ public interface CronRepository {
      * @return a future that completes when no reservation with that token remains
      */
     Future<Void> revoke(String jobId, UUID executionId);
+
+    /**
+     * Lists the tokens of all owners currently held by the given worker, reserved or running.
+     *
+     * <p>A worker compares the result with its local work to detect ownership it has lost to dead-node recovery.
+     *
+     * @param nodeId the worker identity recorded as {@link JobExecution#lockedBy()}
+     * @return a future of the execution ids that own a job for that worker, possibly empty
+     */
+    Future<Set<UUID>> ownedExecutions(String nodeId);
 
     /**
      * Initializes the schedule row of every given registration as managed, in an idempotent upsert. A new row starts

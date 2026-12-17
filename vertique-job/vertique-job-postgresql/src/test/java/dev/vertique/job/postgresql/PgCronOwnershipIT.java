@@ -41,6 +41,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -57,7 +58,8 @@ import org.junit.jupiter.api.extension.ExtendWith;
 /**
  * Integration tests for the single-instance ownership of {@link PgCronRepository} against PostgreSQL: reservation with
  * the execution insert, activation, token-matched release and revocation, expiry on the database clock and
- * independence from execution state and retention. Expiry is produced by moving the stored deadline, and races are made
+ * independence from execution state and retention. Node recovery and the node registration an admission needs are
+ * covered by {@link PgCronNodeRecoveryIT}. Expiry is produced by moving the stored deadline, and races are made
  * deterministic by holding the owner row on a second connection.
  */
 @ExtendWith({VertxExtension.class, DatabaseExtension.class})
@@ -94,8 +96,10 @@ public class PgCronOwnershipIT {
 
     @BeforeEach
     void reset() throws Exception {
-        await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners CASCADE")
+        await(pool.query("TRUNCATE TABLE job_executions, job_schedules, job_cron_owners, job_server_heartbeats CASCADE")
                 .execute());
+        // An admission needs the heartbeat row of the node it names as owner.
+        await(repository.serverHeartbeat("node-a"));
         call(() -> store.provision(List.of(definition(JOB), definition(OTHER_JOB)), TIMEOUT));
     }
 
@@ -619,16 +623,50 @@ public class PgCronOwnershipIT {
     }
 
     @Test
-    @DisplayName("removing the worker's heartbeat row does not release its job")
-    void heartbeatRemovalKeepsOwner() throws Exception {
+    @DisplayName("a worker's heartbeat row is not removed while it owns a job, and is once the job is released")
+    void ownerKeepsHeartbeat() throws Exception {
         JobExecution execution = nominal(JOB, 0);
         assertEquals(TickOutcome.ELECTED, elect(execution));
         assertTrue(activate(execution));
-        await(repository.serverHeartbeat("node-a"));
+        // Finished, so the owner row alone is what protects the heartbeat.
+        await(repository.completeExecution(execution.id(), JobState.SUCCEEDED, null, null, ProgressSnapshot.EMPTY));
 
-        await(repository.removeServer("node-a"));
+        call(() -> repository.removeServer("node-a"));
 
         assertEquals(execution.id(), owner(JOB).getUUID("execution_id"));
+        assertEquals(1, heartbeatCount("node-a"));
+
+        call(() -> store.release(JOB, execution.id()));
+        call(() -> repository.removeServer("node-a"));
+
+        assertEquals(0, heartbeatCount("node-a"));
+    }
+
+    @Test
+    @DisplayName("owned executions are the node's reserved and running tokens, and no other node's")
+    void ownedExecutions() throws Exception {
+        assertEquals(Set.of(), call(() -> store.ownedExecutions("node-a")));
+        JobExecution running = nominal(JOB, 0);
+        JobExecution reserved = nominal(OTHER_JOB, 0);
+        JobExecution foreign = execution("foreign", TICK, "node-b");
+        await(repository.serverHeartbeat("node-b"));
+        assertEquals(TickOutcome.ELECTED, elect(running));
+        assertTrue(activate(running));
+        assertEquals(TickOutcome.ELECTED, elect(reserved));
+        assertEquals(TickOutcome.ELECTED, elect(foreign));
+
+        assertEquals(Set.of(running.id(), reserved.id()), call(() -> store.ownedExecutions("node-a")));
+        assertEquals(Set.of(foreign.id()), call(() -> store.ownedExecutions("node-b")));
+
+        call(() -> store.release(JOB, running.id()));
+
+        assertEquals(Set.of(reserved.id()), call(() -> store.ownedExecutions("node-a")));
+    }
+
+    private static long heartbeatCount(String serverId) throws Exception {
+        return await(pool.preparedQuery("SELECT COUNT(*) FROM job_server_heartbeats WHERE server_id = $1")
+                .execute(Tuple.of(serverId))
+                .map(rows -> rows.iterator().next().getLong(0)));
     }
 
     // --- Connections and bounds ---

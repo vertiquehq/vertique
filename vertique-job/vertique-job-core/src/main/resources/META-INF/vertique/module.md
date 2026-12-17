@@ -248,9 +248,30 @@ constructors the same way (see `vertique-job-postgresql` and `vertique-job-cron`
 | Method | Description |
 |---|---|
 | `start()` | Writes an immediate heartbeat, then starts the heartbeat and scan timers; a no-op when `enabled()` is `false` or when already started |
-| `stop()` | Cancels both timers and, when this node holds no `PROCESSING` claims, removes its heartbeat row; a no-op when not started; succeeds even if a repository call fails |
+| `stop()` | Cancels both timers and, when this node holds no cron owners or `PROCESSING` claims and no heartbeat is outstanding, removes its heartbeat row; a no-op when not started; succeeds even if a repository call fails |
 | `cancelExecution(UUID)` | Publishes on `job.cancel.<executionId>` and marks a `PROCESSING` execution `CANCELLED` at once; the future completes when the repository write has finished, not when the handler stops. There is no grace period and no `ABANDONED` step |
 | `serverId()` | This node's identity, `<hostname>-<8-char suffix>` |
+
+**Breaking change for repository providers.** Implement `recoverCronOwners(serverId, heartbeatTimeout, qualified)` and
+`removeServerIfIdle(serverId, heartbeatTimeout)`. The first operation locks the marker, checks the
+nonblocking qualification callback and rechecks expiry against database time before removing owners
+by node and abandoning that worker's processing cron rows atomically. Return an empty optional if the
+check fails. Otherwise return the changed executions, even if the list is empty. The second operation
+locks and checks expiry again before deleting idle membership. Local `removeServer` also keeps a marker
+with ownership or processing work. Forward these operations through decorators.
+
+Use `config()` for the coordinator's timing configuration and `hasFreshHeartbeat()` to check local
+admission readiness. The first successful write allows local admissions. A failed or expired heartbeat
+suspends them. A write is given two heartbeat intervals, a claim snapshot one interval and a scan one
+heartbeat timeout. These limits prevent a single unanswered call from disabling later ticks. They do
+not cancel database operations. Shutdown waits up to one interval for outstanding heartbeat writes.
+
+The scanner excludes itself and needs continuous confirmed heartbeats for one full timeout before it
+can recover peers. A failed heartbeat or a gap between confirmations longer than two intervals resets that period. Marker age is measured separately from the last confirmed send. After an outage this
+gives healthy workers time to refresh their markers. A worker returning later can still overlap a successor.
+The coordinator snapshots claims before the locked recheck. Cron recovery never depends on reading
+a processing execution, and no cron command is replayed. A failed snapshot keeps the marker for retry.
+`onHeartbeat(listener)` registers a callback for confirmed writes and returns a deregistration action.
 
 It heartbeats every `nodeHeartbeatIntervalMs`, scans every `scanIntervalMs` for nodes whose heartbeat
 is older than `nodeHeartbeatTimeoutMs`, and recovers each orphan it finds: a `DELAYED` execution with
@@ -263,28 +284,31 @@ flag a handler can poll to stop early. A handler reply that arrives after the ca
 `Optional.empty()` for a `CANCELLED` one: the outcome of the reply is not persisted and no listener
 is notified. An execution in any state other than `PROCESSING`, including `ENQUEUED` and
 `ABANDONED`, is left as it is by a cancel. The dead node's heartbeat row is deleted **only
-after every per-execution recovery write has committed**; if any fails, the row stays so the next
+when it is still expired and idle after recovery**. If a recovery write fails, the row stays so the next
 scan rediscovers the node, because deleting it early would strand a still-`PROCESSING` orphan
 permanently. For the same reason `stop()` keeps this node's own row while executions it claimed are
-still `PROCESSING` (handlers still running at shutdown): the row expires and a surviving node recovers
+still `PROCESSING` or it owns a cron job: the row expires and a surviving node recovers
 whatever is left. `start()` completes once its initial heartbeat write has settled.
 
-Every recovery write is **fenced by the claim**: it adds `locked_by = <dead server id>` and
+Each subsequent non-cron recovery write is **fenced by the claim**. It adds `locked_by = <dead server id>` and
 `attempt = <attempt read>` (and requires the row to still be `PROCESSING`) to its predicate. When two
 surviving nodes read the same orphan, another node claims it again between the scan's read and its write,
 or a node that stalled past the heartbeat timeout wakes and claims its own orphan again (the same
 `locked_by`, a new attempt), the later write matches no row and recovery leaves the new claim alone, so the
 execution does not run twice. A fenced write that matches nothing is
 a normal outcome: the coordinator skips that execution, logs at `DEBUG`, writes nothing more for it, and
-still removes the dead node's heartbeat row once the other recoveries have committed.
+rechecks expiry and idleness once the other recoveries have committed.
 
 Applications do not call `start()` or `stop()`: `JobCoordinatorModule` deploys a verticle that does
 (see Module Dagger Bindings). The coordinator therefore writes a heartbeat to
 `job_server_heartbeats` every `nodeHeartbeatIntervalMs` and scans every `scanIntervalMs` on every node
 that installs a scheduling module with persistence; set `job.coordinator.enabled: false` to turn both
-off.
+off only if no persistent single-instance jobs are registered.
 
 ### JobCoordinatorConfig
+
+Use positive heartbeat and scan intervals and a positive heartbeat timeout of at least three heartbeat
+intervals. Invalid values fail construction of an enabled coordinator.
 
 Parsed from `job.coordinator`. Every field has a default, so the section may be omitted entirely.
 
@@ -444,7 +468,7 @@ runs without it; delayed jobs require it, and persistence-backed cron requires i
 | Terminal + retry | `completeExecution`, `scheduleRetry`, `failAndScheduleRetry`, `abandonAndScheduleRetry` |
 | Dead-node recovery | `completeClaimedExecution`, `abandonClaimedAndScheduleRetry` |
 | Auxiliary records | `saveLogs` |
-| Node heartbeats | `serverHeartbeat`, `findDeadServers`, `removeServer`, `findByLockedBy` |
+| Node heartbeats | `serverHeartbeat`, `findDeadServers`, `recoverCronOwners`, `removeServerIfIdle`, `removeServer`, `findByLockedBy` |
 
 Obligations an implementation must honour:
 
@@ -512,7 +536,7 @@ over the same store, schema placement and node identity**. Nothing checks the pa
 | Schedule rows | `saveSchedule(schedule)`, `updateScheduleFireTimes(jobId, lastFiredAt, nextFireAt)` |
 | Schedule reads | `findSchedule(jobId)`, `findSchedule(jobId, timeout)`, both `Future<Optional<CronJobSchedule>>` |
 | Ordinary election | `electTick(execution)` |
-| Single-instance ownership | `activate(jobId, executionId)`, `release(jobId, executionId)`, `revoke(jobId, executionId)` |
+| Single-instance ownership | `activate(jobId, executionId)`, `release(jobId, executionId)`, `revoke(jobId, executionId)`, `ownedExecutions(nodeId)` |
 | Managed state | `provision(schedules, timeout)`, `change(jobId, expectedRevision, paused, timeout)` |
 | Managed admission | `admitManagedTick(execution, timeout)`, `admitManual(execution, timeout)` |
 
@@ -554,8 +578,8 @@ owner's token is the execution id and its worker is `execution.lockedBy()`, whic
 
 | Owner | How it is reached | How it ends |
 |---|---|---|
-| Reserved | An `ELECTED` tick or an `Admitted` manual run, in the transaction of the insert | `activate`, `release`, `revoke`, or a successor's admission after 60 s of database time |
-| Running | `activate` returned `true` | `release` with the same token, and nothing else |
+| Reserved | An `ELECTED` tick or an `Admitted` manual run, in the transaction of the insert | `activate`, `release`, `revoke`, or peer recovery or a successor’s admission after 60 s of database time |
+| Running | `activate` returned `true` | `release` with the same token or qualified recovery of the expired worker |
 
 - **Enter the handler or send to it only after `activate` returned `true`.** `false` means the
   reservation expired, was replaced or removed, or was already activated.
@@ -567,13 +591,14 @@ owner's token is the execution id and its worker is `execution.lockedBy()`, whic
   cannot establish that by itself.
 - `release` and `revoke` match the token, so repeating them is safe and a late call cannot clear a
   successor.
-- An implementation must not remove a running owner because of time, the execution's state, deletion of
-  the execution or a heartbeat. A worker that died while running blocks its job until an operator
-  removes the owner; see the store's reference for the procedure.
+- Hold the worker’s existing heartbeat row through admission. A missing marker refuses admission.
+  After a confirmed heartbeat, compare unfinished invocations with `ownedExecutions(nodeId)`. Only
+  reconcile tokens outstanding before lookup. A confirmed loss requests cooperative cancellation.
+  Never change the execution to CANCELLED because of a lost token.
 - `electTick` and these three operations take no timeout. The implementation bounds them, and they must
   be called on a Vert.x context.
 
-This serializes the framework's own single-instance runs. It is not exactly-once delivery and does not
+A worker displaced during a pause or partition can still run concurrently with its successor. It is not exactly-once delivery and does not
 cancel or fence work that a handler leaves running after it replied.
 
 **Breaking change.** `electTick` and `admitManagedTick` return `Future<CronRepository.TickOutcome>`

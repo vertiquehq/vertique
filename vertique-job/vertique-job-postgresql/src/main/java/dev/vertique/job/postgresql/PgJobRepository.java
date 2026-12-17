@@ -29,8 +29,10 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 
@@ -81,7 +83,6 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     private final String sqlFindUnfinishedByKey;
     private final String sqlServerHeartbeat;
     private final String sqlFindDeadServers;
-    private final String sqlRemoveServer;
     private final String sqlFindByLockedBy;
     private final String sqlPurgeTerminal;
 
@@ -93,8 +94,15 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
      */
     private final String nodeId;
 
+    // A standalone queue may run without a coordinator. Once this worker starts heartbeating,
+    // a missing marker must suspend its claims until the next successful heartbeat.
+    private volatile boolean coordinated;
+
     /** The schema placement, shared with the {@link PgCronRepository} derived from this repository. */
     private final DbSchemas schemas;
+
+    /** Runs the node recovery and removal transactions, which span heartbeats, cron owners and executions. */
+    private final PgCronRepository cron;
 
     // --- Constructor ---
 
@@ -232,12 +240,10 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
 
         this.sqlServerHeartbeat = "INSERT INTO " + heartbeats + " (server_id, last_heartbeat, started_at) "
                 + "VALUES ($1, NOW(), NOW()) "
-                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = NOW()";
+                + "ON CONFLICT (server_id) DO UPDATE SET last_heartbeat = clock_timestamp()";
 
-        this.sqlFindDeadServers =
-                "SELECT server_id FROM " + heartbeats + " WHERE last_heartbeat < NOW() - ($1 * interval '1 second')";
-
-        this.sqlRemoveServer = "DELETE FROM " + heartbeats + " WHERE server_id = $1";
+        this.sqlFindDeadServers = "SELECT server_id FROM " + heartbeats
+                + " WHERE last_heartbeat < clock_timestamp() - ($1::bigint * interval '1 millisecond')";
 
         this.sqlFindByLockedBy = sqlSelectAllCols + "WHERE locked_by = $1 AND state = 'PROCESSING'";
 
@@ -263,6 +269,14 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                 + " LIMIT $2"
                 + " FOR UPDATE OF e SKIP LOCKED)"
                 + " DELETE FROM " + executions + " USING batch WHERE " + executions + ".id = batch.id";
+
+        // Last: it reads the pool, exception mapper and schema placement of this repository.
+        this.cron = new PgCronRepository(this);
+    }
+
+    /** The same cron store handles worker recovery and the scheduler's ownership operations. */
+    PgCronRepository cronRepository() {
+        return cron;
     }
 
     /**
@@ -389,6 +403,14 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
                     .mapping(JobExecutionMapper::fromRow)
                     .queryClause(PgLockMode.FOR_UPDATE_SKIP_LOCKED)
                     .list()
+                    .compose(claimed -> {
+                        // Lock membership only for a nonempty batch. A concurrent cleanup that won
+                        // the lock leaves the jobs enqueued until this worker heartbeats again.
+                        return coordinated && !claimed.isEmpty()
+                                ? cron.holdMembership(conn, nodeId)
+                                        .map(held -> held ? claimed : List.<JobExecution>of())
+                                : Future.succeededFuture(claimed);
+                    })
                     .compose(claimed -> {
                         if (claimed.isEmpty()) {
                             return Future.succeededFuture(claimed);
@@ -694,6 +716,9 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     /** {@inheritDoc} */
     @Override
     public Future<Void> serverHeartbeat(String serverId) {
+        if (nodeId.equals(serverId)) {
+            coordinated = true;
+        }
         return this.<Void>query(sqlServerHeartbeat)
                 .params(Tuple.of(serverId))
                 .execute()
@@ -704,18 +729,43 @@ public class PgJobRepository extends PgSqlRepository implements JobRepository {
     @Override
     public Future<List<String>> findDeadServers(Duration heartbeatTimeout) {
         return this.<String>query(sqlFindDeadServers)
-                .params(Tuple.of(heartbeatTimeout.toSeconds()))
+                .params(Tuple.of(heartbeatTimeout.toMillis()))
                 .mapping(row -> row.getString("server_id"))
                 .list();
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The heartbeat row is locked {@code FOR UPDATE}, its expiry is rechecked after the lock, and the cron owners
+     * and {@code PROCESSING} cron executions of the node change in the same short transaction.
+     */
+    @Override
+    public Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified) {
+        return cron.recoverOwners(serverId, heartbeatTimeout, qualified);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Under the row's lock, rechecks that the heartbeat has expired and that no cron owner and no
+     * {@code PROCESSING} execution names the server; otherwise the row is kept.
+     */
+    @Override
+    public Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout) {
+        return cron.removeNode(serverId, Objects.requireNonNull(heartbeatTimeout, "heartbeatTimeout must not be null"));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Under the row's lock, the row is deleted only if no cron owner and no {@code PROCESSING} execution names the
+     * server, whatever the heartbeat's age. A kept row expires and is handled by dead-node recovery.
+     */
     @Override
     public Future<Void> removeServer(String serverId) {
-        return this.<Void>query(sqlRemoveServer)
-                .params(Tuple.of(serverId))
-                .execute()
-                .mapEmpty();
+        return cron.removeNode(serverId, null);
     }
 
     /** {@inheritDoc} */

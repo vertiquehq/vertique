@@ -73,10 +73,12 @@ final class SingleInstanceGuard implements InvocationGuard {
 
     private final AtomicBoolean releasing = new AtomicBoolean();
     private final Promise<Void> settled = Promise.promise();
+    private final Promise<Void> workEnded = Promise.promise();
 
     // Guarded by this.
     private State state = State.UNUSED;
     private boolean closed;
+    private boolean lost;
     private Throwable attemptFailure;
 
     /**
@@ -139,6 +141,7 @@ final class SingleInstanceGuard implements InvocationGuard {
                         return;
                     }
                     releaseIfPossiblyRunning(ar.succeeded(), ar.result(), context);
+                    workEnded.tryComplete();
                     result.fail(new EntryRefusedException());
                 }));
         return result.future();
@@ -173,6 +176,7 @@ final class SingleInstanceGuard implements InvocationGuard {
                     }
                     if (!permit) {
                         releaseIfPossiblyRunning(ar.succeeded(), ar.result(), owner);
+                        workEnded.tryComplete();
                         notSent.accept(new EntryRefusedException());
                         return;
                     }
@@ -188,6 +192,7 @@ final class SingleInstanceGuard implements InvocationGuard {
                         }
                         if (unused) {
                             startRelease(owner);
+                            workEnded.tryComplete();
                         }
                         notSent.accept(e);
                     }
@@ -217,6 +222,9 @@ final class SingleInstanceGuard implements InvocationGuard {
         if (release) {
             startRelease(owner);
         }
+        if (revoke || release) {
+            workEnded.tryComplete();
+        }
     }
 
     /**
@@ -236,7 +244,50 @@ final class SingleInstanceGuard implements InvocationGuard {
         if (revoke) {
             revoke(repository, jobId, executionId);
             settled.tryComplete();
+            workEnded.tryComplete();
         }
+    }
+
+    /**
+     * Records that the store no longer holds this token. Closes entry, and ends a token that never reached activation.
+     * Work that may already run is left to end on its own, and its eventual release matches no successor's token.
+     * Nothing is written to the store here.
+     *
+     * <p>The caller must have observed the token missing in a read that started while this guard existed. A guard
+     * that has ended is not lost: its own release or revoke explains the missing token.
+     *
+     * @return {@code true} exactly once, when this call recorded the loss
+     */
+    boolean ownershipLost() {
+        boolean unused;
+        synchronized (this) {
+            if (state == State.ENDED || lost) {
+                return false;
+            }
+            lost = true;
+            closed = true;
+            unused = state == State.UNUSED;
+            if (unused) {
+                state = State.ENDED;
+            }
+        }
+        if (unused) {
+            settled.tryComplete();
+            workEnded.tryComplete();
+        }
+        return true;
+    }
+
+    /**
+     * Completes once no work can run under this token any more: it was never entered or sent and no longer can be, the
+     * entered method settled, or the sent message's consumer replied. Unlike {@link #settled()} it does not wait for
+     * the release, and unlike {@link #close()} it is not reached by a timeout or a stop while work may still run.
+     * Never fails, and may complete on any thread.
+     *
+     * @return the end-of-work signal
+     */
+    Future<Void> workEnded() {
+        return workEnded.future();
     }
 
     /**
@@ -321,6 +372,7 @@ final class SingleInstanceGuard implements InvocationGuard {
             attemptFailure = failure;
         }
         startRelease(context);
+        workEnded.tryComplete();
     }
 
     /** Caller holds the monitor. */

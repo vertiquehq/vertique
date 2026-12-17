@@ -126,7 +126,7 @@ class CronSchedulerTest {
             CronRepository cronRepo,
             ServiceTargetResolver resolver,
             EventBusClient client) {
-        return new CronScheduler(
+        return wiredScheduler(
                 vertx,
                 interceptors,
                 repo,
@@ -139,6 +139,64 @@ class CronSchedulerTest {
                 DispatchEnvelopeBuilder.forTesting(),
                 FAST_TICKS,
                 "test-node");
+    }
+
+    /** A scheduler with ownership recovery wired, which {@link ExecutionMode#SINGLE_INSTANCE} jobs need to start. */
+    private static CronScheduler wiredScheduler(
+            Vertx vertx,
+            Set<JobInterceptor> interceptors,
+            JobRepository repo,
+            CronRepository cronRepo,
+            ServiceTargetResolver resolver,
+            EventBusClient client,
+            int maxConcurrentJobs,
+            long executionTimeoutMs,
+            long progressFlushIntervalMs,
+            DispatchEnvelopeBuilder envelopeBuilder,
+            String nodeId) {
+        return wiredScheduler(
+                vertx,
+                interceptors,
+                repo,
+                cronRepo,
+                resolver,
+                client,
+                maxConcurrentJobs,
+                executionTimeoutMs,
+                progressFlushIntervalMs,
+                envelopeBuilder,
+                new SystemCronTickPlanner(),
+                nodeId);
+    }
+
+    private static CronScheduler wiredScheduler(
+            Vertx vertx,
+            Set<JobInterceptor> interceptors,
+            JobRepository repo,
+            CronRepository cronRepo,
+            ServiceTargetResolver resolver,
+            EventBusClient client,
+            int maxConcurrentJobs,
+            long executionTimeoutMs,
+            long progressFlushIntervalMs,
+            DispatchEnvelopeBuilder envelopeBuilder,
+            CronTickPlanner planner,
+            String nodeId) {
+        CronScheduler wired = new CronScheduler(
+                vertx,
+                interceptors,
+                repo,
+                cronRepo,
+                resolver,
+                client,
+                maxConcurrentJobs,
+                executionTimeoutMs,
+                progressFlushIntervalMs,
+                envelopeBuilder,
+                planner,
+                nodeId);
+        wired.enableOwnershipRecovery(listener -> () -> {}, true, 120_000L);
+        return wired;
     }
 
     /**
@@ -233,7 +291,7 @@ class CronSchedulerTest {
         } catch (IllegalStateException e) {
             // Already registered — safe to ignore
         }
-        scheduler = new CronScheduler(
+        scheduler = wiredScheduler(
                 vertx,
                 Set.of(),
                 null,
@@ -399,7 +457,7 @@ class CronSchedulerTest {
         JobRepository repository = mock(JobRepository.class);
         CronRepository cronRepository = mockCronRepository();
         when(cronRepository.findSchedule(anyString())).thenThrow(new RuntimeException("repo boom"));
-        CronScheduler dbScheduler = new CronScheduler(
+        CronScheduler dbScheduler = wiredScheduler(
                 vertx,
                 Set.of(),
                 repository,
@@ -460,7 +518,7 @@ class CronSchedulerTest {
         CronTickPlanner throwingPlanner = (job, previousScheduledAt, now) -> {
             throw new IllegalStateException("planner boom");
         };
-        CronScheduler localScheduler = new CronScheduler(
+        CronScheduler localScheduler = wiredScheduler(
                 spyVertx,
                 Set.of(),
                 null,
@@ -1049,7 +1107,7 @@ class CronSchedulerTest {
             CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepository(cronRepo, twoDaysAgo);
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1109,7 +1167,7 @@ class CronSchedulerTest {
             CronRepository cronRepo = mockCronRepository();
             JobRepository repo = stubRepository(cronRepo, twoDaysAgo);
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1186,7 +1244,7 @@ class CronSchedulerTest {
             when(repo.completeExecution(any(UUID.class), any(), any(), any(), any()))
                     .thenReturn(Future.succeededFuture(Optional.empty()));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1279,7 +1337,7 @@ class CronSchedulerTest {
                     null);
             when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.of(schedule)));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1326,7 +1384,7 @@ class CronSchedulerTest {
             JobRepository repo = mock(JobRepository.class);
             when(cronRepo.findSchedule(anyString())).thenReturn(Future.succeededFuture(Optional.empty()));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1374,7 +1432,7 @@ class CronSchedulerTest {
             JobRepository repo = mock(JobRepository.class);
             // findSchedule should never be called for EVERY_INSTANCE jobs
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1421,7 +1479,7 @@ class CronSchedulerTest {
             when(cronRepo.findSchedule(anyString()))
                     .thenReturn(Future.failedFuture(new RuntimeException("DB unavailable")));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1576,7 +1634,7 @@ class CronSchedulerTest {
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1609,7 +1667,7 @@ class CronSchedulerTest {
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1640,7 +1698,7 @@ class CronSchedulerTest {
             when(cronRepo.electTick(any(JobExecution.class)))
                     .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1736,7 +1794,7 @@ class CronSchedulerTest {
             JobRepository repo = mock(JobRepository.class);
             when(repo.save(any(JobExecution.class))).thenAnswer(inv -> Future.succeededFuture(UUID.randomUUID()));
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -1787,7 +1845,7 @@ class CronSchedulerTest {
             when(cronRepo.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
                     .thenAnswer(inv -> Future.succeededFuture());
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -2068,7 +2126,7 @@ class CronSchedulerTest {
                 return new ResolvedServiceTarget(STABLE_TARGET_ID, null, "ns", "svc", "op", null, RESOLVED_ADDRESS);
             });
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -2521,7 +2579,7 @@ class CronSchedulerTest {
 
             // executionTimeoutMs=300 arms the timeout timer that this test targets;
             // progressFlushIntervalMs=0 keeps the log-flush timer out of the picture.
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -2620,7 +2678,7 @@ class CronSchedulerTest {
                     .when(partiallyThrowingClient)
                     .send(eq(failAddress), any());
 
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     null,
@@ -2699,7 +2757,7 @@ class CronSchedulerTest {
 
             // Scheduler with 300 ms timeout — handler will never reply
             // Use SINGLE_INSTANCE so electTick() is the persistence path
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -2749,7 +2807,7 @@ class CronSchedulerTest {
             // 300 ms timeout — the handler replies immediately on receipt, so no wall-clock margin
             // has to survive a starved runner. Shrinking the injected timeout shrinks the quiet
             // window this negative proof has to hold open (see below).
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -2948,7 +3006,7 @@ class CronSchedulerTest {
 
             // executionTimeoutMs = 0 disables the timeout path and the handler never replies, so
             // the 100 ms progress tick is the only thing that can reach saveLogs.
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -3012,7 +3070,7 @@ class CronSchedulerTest {
 
             // progressFlushIntervalMs = 0 disables the periodic tick, so only the 300 ms
             // execution-timeout path can reach saveLogs.
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,
@@ -3163,7 +3221,7 @@ class CronSchedulerTest {
 
             // executionTimeoutMs = 0 disables the timeout path, so the completion consumer is the
             // only ending site in play; the 100 ms progress tick supplies the in-flight write.
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(releaseOnComplete),
                     repo,
@@ -3230,7 +3288,7 @@ class CronSchedulerTest {
             // disables the periodic tick; the handler never replies, so the completion consumer
             // never runs either. CronJobDispatcher.shutdown() is the only site left that can
             // reach saveLogs.
-            scheduler = new CronScheduler(
+            scheduler = wiredScheduler(
                     vertx,
                     Set.of(),
                     repo,

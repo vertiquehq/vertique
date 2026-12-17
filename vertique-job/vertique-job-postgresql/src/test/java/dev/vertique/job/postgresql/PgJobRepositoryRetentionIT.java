@@ -92,6 +92,8 @@ public class PgJobRepositoryRetentionIT {
     void truncate(VertxTestContext ctx) {
         pool.query("TRUNCATE TABLE job_executions, job_schedules CASCADE")
                 .execute()
+                // The cron election below is admitted only for a registered node.
+                .compose(v -> repository.serverHeartbeat("test-node"))
                 .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }

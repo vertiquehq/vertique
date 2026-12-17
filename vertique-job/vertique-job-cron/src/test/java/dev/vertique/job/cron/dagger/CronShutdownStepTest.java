@@ -29,6 +29,7 @@ import dev.vertique.core.lifecycle.ApplicationShutdownStep;
 import dev.vertique.core.lifecycle.LifecycleOrdered;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
@@ -222,6 +223,12 @@ class CronShutdownStepTest {
         when(cronRepository.release(anyString(), any(UUID.class))).thenReturn(Future.succeededFuture());
         when(cronRepository.revoke(anyString(), any(UUID.class))).thenReturn(Future.succeededFuture());
 
+        JobCoordinator coordinator = mock(JobCoordinator.class);
+        when(coordinator.serverId()).thenReturn("test-node");
+        when(coordinator.config()).thenReturn(JobCoordinatorConfig.builder().build());
+        when(coordinator.hasFreshHeartbeat()).thenReturn(true);
+        when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+
         CronScheduler scheduler = spy(CronPersistenceModule.cronScheduler(
                 vertx,
                 Set.of(),
@@ -230,6 +237,7 @@ class CronShutdownStepTest {
                 mock(ServiceTargetResolver.class),
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 JobCoordinatorConfig.builder().build(),
+                coordinator,
                 DispatchEnvelopeBuilder.forTesting(),
                 "test-node",
                 Optional.empty()));

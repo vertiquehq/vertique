@@ -402,6 +402,84 @@ class SingleInstanceGuardTest {
     }
 
     @Nested
+    @DisplayName("lost ownership")
+    class LostOwnership {
+
+        @Test
+        @DisplayName("ends a token that was never activated without writing to the store")
+        void beforeActivation() {
+            SingleInstanceGuard guard = guard(true);
+
+            assertTrue(guard.ownershipLost());
+
+            assertTrue(guard.workEnded().isComplete());
+            assertTrue(guard.settled().isComplete());
+            assertTrue(guard.invoke(method).failed());
+            assertEquals(0, entries.get());
+            assertNotReleased();
+        }
+
+        @Test
+        @DisplayName("prevents entry under a pending activation, whatever it then answers")
+        void whileActivating() {
+            SingleInstanceGuard guard = guard(true);
+            Future<Object> result = guard.invoke(method);
+
+            assertTrue(guard.ownershipLost());
+            assertFalse(guard.workEnded().isComplete());
+
+            activation.complete(true);
+            assertTrue(result.failed());
+            assertEquals(0, entries.get());
+            assertTrue(guard.workEnded().isComplete());
+        }
+
+        @Test
+        @DisplayName("leaves entered work unfinished until the method settles, then releases only its own token")
+        void whileEntered() {
+            SingleInstanceGuard guard = guard(true);
+            guard.invoke(method);
+            activation.complete(true);
+
+            assertTrue(guard.ownershipLost());
+            assertFalse(guard.ownershipLost());
+            assertFalse(guard.workEnded().isComplete());
+            assertNotReleased();
+
+            work.complete("done");
+            assertTrue(guard.workEnded().isComplete());
+            verify(repository, times(1)).release(JOB, id);
+        }
+
+        @Test
+        @DisplayName("keeps a sent message outstanding until its reply and refuses a late entry")
+        void whileSent() {
+            SingleInstanceGuard guard = guard(false);
+            guard.activateThenSend(() -> {}, failure -> {});
+            activation.complete(true);
+
+            assertTrue(guard.ownershipLost());
+            assertTrue(guard.awaitingReply());
+            assertTrue(guard.invoke(method).failed());
+            assertFalse(guard.workEnded().isComplete());
+
+            guard.replied();
+            assertTrue(guard.workEnded().isComplete());
+        }
+
+        @Test
+        @DisplayName("is not recorded for work that has already ended")
+        void afterEnd() {
+            SingleInstanceGuard guard = guard(true);
+            guard.invoke(method);
+            activation.complete(true);
+            work.complete("done");
+
+            assertFalse(guard.ownershipLost());
+        }
+    }
+
+    @Nested
     @DisplayName("settlement")
     class Settlement {
 

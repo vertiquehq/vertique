@@ -126,6 +126,6 @@ public abstract class JobPostgresqlModule {
     @Provides
     @Singleton
     static CronRepository cronRepository(PgJobRepository executions) {
-        return new PgCronRepository(executions);
+        return executions.cronRepository();
     }
 }

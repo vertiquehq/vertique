@@ -16,6 +16,9 @@ import lombok.extern.jackson.Jacksonized;
  * intervals are in milliseconds and accept {@code @Builder.Default} values so that the
  * coordinator can be constructed without any external config in unit tests.
  *
+ * <p>When {@link #enabled()} is {@code true}, {@link JobCoordinator} requires positive heartbeat and scan
+ * durations and a heartbeat timeout of at least three heartbeat intervals.
+ *
  * <p>Example YAML:
  * <pre>{@code
  * job:
@@ -51,7 +54,9 @@ public class JobCoordinatorConfig {
 
     /**
      * Duration in milliseconds after which a server's heartbeat is considered expired and the
-     * server is treated as dead. Default: 60 000 ms (60 s, i.e. 6× the heartbeat interval).
+     * server is treated as dead. It is also how long this node must heartbeat without interruption before
+     * it recovers other servers. At least three heartbeat intervals. Default: 60 000 ms (60 s, i.e. 6× the
+     * heartbeat interval).
      */
     @Builder.Default
     private final long nodeHeartbeatTimeoutMs = 60_000;

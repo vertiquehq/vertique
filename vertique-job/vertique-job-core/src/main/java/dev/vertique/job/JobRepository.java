@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /**
  * SPI for persisting job execution state.
@@ -285,15 +286,53 @@ public interface JobRepository {
     Future<List<String>> findDeadServers(Duration heartbeatTimeout);
 
     /**
-     * Removes a dead server's heartbeat row after all of its orphaned executions have been
-     * recovered.
+     * Reclaims the cron job ownership held by a server whose heartbeat has expired.
      *
-     * <p>Deleting the row prevents the server from appearing in repeated dead-node scans. The
-     * {@link dev.vertique.job.JobCoordinator} calls this after recovering every execution that
-     * was locked by {@code serverId}.
+     * <p>The {@link dev.vertique.job.JobCoordinator} calls this after taking a snapshot of the server's claims
+     * or after that snapshot failed. An implementation must do all of the following in one transaction: lock the server's heartbeat
+     * row, recheck that the scanner remains qualified and that the heartbeat is older than
+     * {@code heartbeatTimeout} by the database clock,
+     * remove every owner held by the server whether or not its execution history still exists, and mark
+     * each matching {@link JobType#CRON} execution that is still {@link JobState#PROCESSING} as
+     * {@link JobState#ABANDONED}. The heartbeat row is left in place.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the identity of the server presumed dead
+     * @param heartbeatTimeout the age a heartbeat must exceed for the server to be recovered
+     * @param qualified check this nonblocking predicate after locking the marker and before deciding to reclaim
+     * @return {@link Optional#empty()} when no longer qualified or the marker is missing or fresh, in which case nothing
+     *         was changed; otherwise the executions this call marked {@code ABANDONED}, which may be none
+     */
+    Future<Optional<List<JobExecution>>> recoverCronOwners(
+            String serverId, Duration heartbeatTimeout, BooleanSupplier qualified);
+
+    /**
+     * Removes a dead server's heartbeat row if the server is still expired and idle.
+     *
+     * <p>The {@link dev.vertique.job.JobCoordinator} calls this after every recovery step for the server
+     * has succeeded. An implementation must atomically recheck that the heartbeat is older than
+     * {@code heartbeatTimeout} and that the server holds no cron job ownership and no
+     * {@link JobState#PROCESSING} execution. When any of these does not hold, the row is kept.
+     *
+     * <p>There is no default: a decorator must forward this call to its delegate.
+     *
+     * @param serverId         the identifier of the server whose heartbeat row should be removed
+     * @param heartbeatTimeout the age the heartbeat must exceed for the row to be removed
+     * @return a succeeded future when the row has been deleted, did not exist, or was kept
+     */
+    Future<Void> removeServerIfIdle(String serverId, Duration heartbeatTimeout);
+
+    /**
+     * Removes a server's heartbeat row on that server's own clean shutdown, regardless of the
+     * heartbeat's age.
+     *
+     * <p>The row is kept while the server still holds cron job ownership or a
+     * {@link JobState#PROCESSING} execution, because dead-node recovery finds the server through it.
+     * Recovery of another server uses {@link #removeServerIfIdle} instead.
      *
      * @param serverId the identifier of the server whose heartbeat row should be removed
-     * @return a succeeded future when the row has been deleted (or did not exist)
+     * @return a succeeded future when the row has been deleted, did not exist, or was kept
      */
     Future<Void> removeServer(String serverId);
 

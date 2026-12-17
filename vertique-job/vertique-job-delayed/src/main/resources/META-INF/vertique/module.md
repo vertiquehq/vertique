@@ -484,6 +484,11 @@ and stops it after they undeploy, so node heartbeats run and a surviving node re
 when attempts are exhausted) an execution whose node died while it was `PROCESSING`. Set
 `job.coordinator.enabled: false` to turn that off.
 
+With PostgreSQL, once the coordinator attempts its first heartbeat, a poll that finds work
+also locks this worker’s heartbeat row until the claim commits. If the marker is missing,
+the poll returns an empty batch. Polling can claim work again after a successful heartbeat.
+Disabling the coordinator keeps standalone polling available without automatic crash recovery.
+
 ```java
 @Component(modules = {VertxModule.class, DispatchModule.class, DbPostgresqlModule.class,
                       DbFlywayModule.class, DelayedJobModule.class, AppModule.class})

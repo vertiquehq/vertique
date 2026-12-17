@@ -302,6 +302,7 @@ class JobAdministrationPlacementIT {
     void cronControl() throws Exception {
         var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
         var store = new PgCronRepository(repository);
+        call(() -> repository.serverHeartbeat("placement-node"));
         var definition = new CronJobSchedule(
                 CRON_JOB,
                 "0 0 2 * * *",
@@ -359,7 +360,9 @@ class JobAdministrationPlacementIT {
     @Test
     @DisplayName("schedule reads, fire time updates and unmanaged tick election stay in the mapped schema")
     void schedulePersistence() throws Exception {
-        var cron = new PgCronRepository(new PgJobRepository(pool, mapper, PLACEMENT, "placement-node"));
+        var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
+        var cron = new PgCronRepository(repository);
+        call(() -> repository.serverHeartbeat("placement-node"));
 
         var unmanaged = call(() -> cron.findSchedule(CRON_JOB)).orElseThrow();
         assertEquals("0 0 1 * * *", unmanaged.cronExpression());
@@ -383,6 +386,49 @@ class JobAdministrationPlacementIT {
         assertEquals("1", scalar(owner));
         call(() -> cron.release(CRON_JOB, nominal.id()));
         assertEquals("0", scalar(owner));
+    }
+
+    @Test
+    @DisplayName("cron owner recovery and idle removal of a node stay in the mapped schema")
+    void nodeRecovery() throws Exception {
+        var repository = new PgJobRepository(pool, mapper, PLACEMENT, "placement-node");
+        var cron = new PgCronRepository(repository);
+        String node = "placement-dead-node";
+        Duration timeout = Duration.ofSeconds(30);
+        execute("DELETE FROM ops.job_server_heartbeats WHERE server_id = '" + node + "'");
+        execute("DELETE FROM public.job_server_heartbeats WHERE server_id = '" + node + "'");
+        UUID owned = UUIDV7.randomUUID();
+        execute("INSERT INTO ops.job_executions (id, job_id, job_type, handler, state, locked_by) VALUES ('" + owned
+                + "', 'placed-recovery', 'CRON', 'h', 'PROCESSING', '" + node + "')");
+        execute("INSERT INTO ops.job_cron_owners (job_id, execution_id, node_id) VALUES ('placed-recovery', '" + owned
+                + "', '" + node + "')");
+
+        // A heartbeat row in the default schema is not this node's registration.
+        execute("INSERT INTO public.job_server_heartbeats (server_id, last_heartbeat)" + " VALUES ('" + node
+                + "', NOW() - interval '1 hour')");
+        // The fixture already holds exclusive locks on the decoy owners and executions.
+        // Its snapshot checks both tables through the connection that owns those locks.
+        try {
+            assertTrue(call(() -> repository.recoverCronOwners(node, timeout, () -> true))
+                    .isEmpty());
+            assertEquals(Set.of(owned), call(() -> cron.ownedExecutions(node)));
+
+            execute("INSERT INTO ops.job_server_heartbeats (server_id, last_heartbeat)" + " VALUES ('" + node
+                    + "', NOW() - interval '1 hour')");
+            List<JobExecution> changed = call(() -> repository.recoverCronOwners(node, timeout, () -> true))
+                    .orElseThrow();
+
+            assertEquals(List.of(owned), changed.stream().map(JobExecution::id).toList());
+            assertEquals(Set.of(), call(() -> cron.ownedExecutions(node)));
+            assertEquals("ABANDONED", scalar("SELECT state FROM ops.job_executions WHERE id = '" + owned + "'"));
+            call(() -> repository.removeServerIfIdle(node, timeout));
+
+            String heartbeat = ".job_server_heartbeats WHERE server_id = '" + node + "'";
+            assertEquals("0", scalar("SELECT count(*)::text FROM ops" + heartbeat));
+            assertEquals("1", scalar("SELECT count(*)::text FROM public" + heartbeat));
+        } finally {
+            execute("DELETE FROM public.job_server_heartbeats WHERE server_id = '" + node + "'");
+        }
     }
 
     // --- Fixtures ---

@@ -15,6 +15,7 @@ import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.EventBusExceptionMapper;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
@@ -63,6 +64,12 @@ class CronPersistenceModuleNodeIdentityTest {
             return new ResolvedServiceTarget(targetId, null, "", targetId, targetId, null, targetId);
         });
 
+        JobCoordinator coordinator = mock(JobCoordinator.class);
+        when(coordinator.serverId()).thenReturn("node-a-1234abcd");
+        when(coordinator.config()).thenReturn(JobCoordinatorConfig.builder().build());
+        when(coordinator.hasFreshHeartbeat()).thenReturn(true);
+        when(coordinator.onHeartbeat(any())).thenReturn(() -> {});
+
         CronScheduler scheduler = CronPersistenceModule.cronScheduler(
                 vertx,
                 Set.of(),
@@ -71,6 +78,7 @@ class CronPersistenceModuleNodeIdentityTest {
                 resolver,
                 new EventBusClient(vertx, new EventBusExceptionMapper()),
                 JobCoordinatorConfig.builder().build(),
+                coordinator,
                 DispatchEnvelopeBuilder.forTesting(),
                 "node-a-1234abcd",
                 Optional.empty());

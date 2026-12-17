@@ -31,6 +31,7 @@ import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.eventbus.ReplyFailure;
+import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -43,6 +44,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -185,6 +187,15 @@ final class CronJobDispatcher {
     private final Map<UUID, SingleInstanceGuard> ownedGuards = new ConcurrentHashMap<>();
 
     /**
+     * Single-instance work that may still run on this node, by execution id, with the context its handler observes.
+     * An entry leaves only when its guard reports the work ended: a timeout, an early reply, a lost ownership and
+     * {@link #shutdown()} keep it, and so does a later start of the scheduler.
+     */
+    private final Map<UUID, OwnedWork> unsettledWork = new ConcurrentHashMap<>();
+
+    private record OwnedWork(SingleInstanceGuard guard, DefaultJobContext context) {}
+
+    /**
      * Creates a new dispatcher with the given configuration.
      *
      * <p>Requires the {@link dev.vertique.context.DispatchEnvelopeBuilder} used to construct
@@ -310,6 +321,10 @@ final class CronJobDispatcher {
             }
             Instant startedAt = Instant.now();
             DefaultJobContext jobContext = new DefaultJobContext(job.id(), executionId, 0, JobType.CRON);
+            if (guard != null) {
+                unsettledWork.put(executionId, new OwnedWork(guard, jobContext));
+                guard.workEnded().onComplete(ignored -> unsettledWork.remove(executionId));
+            }
             JobDispatchContext dispatchCtx = new JobDispatchContext(
                     job.id(),
                     executionId,
@@ -680,6 +695,71 @@ final class CronJobDispatcher {
             containDispatchFailure(
                     job, execution, executionId, completionLatch, rollback, createdLogFlusher, completionCallback, e);
         }
+    }
+
+    /**
+     * Returns a signal for work of the given job that may still run on this node, however its execution was tracked.
+     *
+     * @param jobId the job id
+     * @return a future that completes when that work has ended, or {@code null} when there is none
+     */
+    @Nullable
+    Future<Void> unsettledWork(String jobId) {
+        for (OwnedWork work : unsettledWork.values()) {
+            if (work.guard().jobId().equals(jobId)) {
+                Future<Void> ended = work.guard().workEnded();
+                if (!ended.isComplete()) {
+                    return ended;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Compares the work that may still run on this node with the ownership the store holds for this node. An execution
+     * whose token is missing has lost its job: its guard is closed and its handler's cancellation flag is set.
+     *
+     * <p>Only tokens that were outstanding before the read started are judged, so an admission that commits during the
+     * read is never taken for a loss, and a guard that ended during the read is not one either. A read that fails
+     * decides nothing; the next call reads again.
+     *
+     * @param owner   the scheduler's context, on which the answer is applied
+     * @param current whether the scheduler lifecycle that asked is still running when the answer is applied
+     */
+    void reconcileOwnership(Context owner, BooleanSupplier current) {
+        List<OwnedWork> outstanding = List.copyOf(unsettledWork.values());
+        if (outstanding.isEmpty() || cronRepository == null) {
+            return;
+        }
+        Future<Set<UUID>> read;
+        try {
+            read = java.util.Objects.requireNonNull(
+                    cronRepository.ownedExecutions(nodeId), "CronRepository must not return a null Future");
+        } catch (RuntimeException e) {
+            read = Future.failedFuture(e);
+        }
+        read.onComplete(ar -> owner.runOnContext(ignored -> {
+            if (!current.getAsBoolean()) {
+                return;
+            }
+            if (ar.failed() || ar.result() == null) {
+                log.debug("Cron ownership check failed on node {}, retrying later", CronScheduler.forLog(nodeId));
+                return;
+            }
+            for (OwnedWork work : outstanding) {
+                SingleInstanceGuard guard = work.guard();
+                if (!ar.result().contains(guard.executionId()) && guard.ownershipLost()) {
+                    work.context().setCancelled(true);
+                    log.warn(
+                            "Cron job '{}' execution {} no longer owns its job on node {}. Cancellation was signalled,"
+                                    + " but its handler may still be running while another node runs the job",
+                            CronScheduler.forLog(guard.jobId()),
+                            guard.executionId(),
+                            CronScheduler.forLog(nodeId));
+                }
+            }
+        }));
     }
 
     /**
