@@ -142,18 +142,18 @@ class ProblemDetailTest {
     }
 
     @Test
-    @DisplayName("The protected constructor preserves standard fields and inline extensions without a typed code")
-    void shouldPreserveLegacySubclassProblem() throws JsonProcessingException {
+    @DisplayName("Typed fields supplied by a subclass take precedence over conflicting extensions")
+    void shouldPreferTypedFieldsFromSubclassConstructor() throws JsonProcessingException {
         ProblemDetail pd = new QuotaProblem();
 
         JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
 
-        assertEquals("/problems/quota", pd.type());
-        assertEquals("Quota exceeded", pd.title());
-        assertEquals(429, pd.status());
-        assertEquals("Too many items", pd.detail());
-        assertEquals("/items/42", pd.instance());
-        assertNull(pd.code());
+        assertEquals("QUOTA_EXCEEDED", pd.code());
+        assertEquals("/problems/quota", json.path("type").asText());
+        assertEquals("Quota exceeded", json.path("title").asText());
+        assertEquals(429, json.path("status").asInt());
+        assertEquals("Too many items", json.path("detail").asText());
+        assertEquals("/items/42", json.path("instance").asText());
         assertEquals("QUOTA_EXCEEDED", json.path("code").asText());
         assertEquals(100, json.path("limit").asInt());
         assertFalse(json.has("extensions"));
@@ -167,8 +167,33 @@ class ProblemDetailTest {
                     429,
                     "Too many items",
                     "/items/42",
-                    Map.of("code", "QUOTA_EXCEEDED", "limit", 100));
+                    "QUOTA_EXCEEDED",
+                    Map.of(
+                            "type", "about:blank",
+                            "title", "Conflict",
+                            "status", 409,
+                            "detail", "Conflict detected",
+                            "instance", "/other",
+                            "code", "LEGACY",
+                            "limit", 100));
         }
+    }
+
+    @Test
+    @DisplayName("Only a validation problem overrides the errors extension with typed errors")
+    void shouldPreferTypedErrorsWhenPresent() throws JsonProcessingException {
+        ValidationProblemDetail validation = ValidationProblemDetail.builder()
+                .error(ValidationErrorDetail.ofPointer("/name", "required"))
+                .extension("errors", "legacy")
+                .build();
+        ProblemDetail ordinary =
+                ProblemDetail.builder().extension("errors", "legacy").build();
+
+        JsonNode validationJson = mapper.readTree(mapper.writeValueAsString(validation));
+        JsonNode ordinaryJson = mapper.readTree(mapper.writeValueAsString(ordinary));
+
+        assertEquals("/name", validationJson.at("/errors/0/pointer").asText());
+        assertEquals("legacy", ordinaryJson.path("errors").asText());
     }
 
     @Test

@@ -37,7 +37,7 @@ import lombok.experimental.SuperBuilder;
 @SuperBuilder(toBuilder = true)
 @Accessors(fluent = true)
 @EqualsAndHashCode
-@AllArgsConstructor(access = AccessLevel.PRIVATE)
+@AllArgsConstructor(access = AccessLevel.PROTECTED)
 @FieldDefaults(level = AccessLevel.PRIVATE, makeFinal = true)
 @JsonInclude(JsonInclude.Include.NON_NULL)
 @JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY, getterVisibility = JsonAutoDetect.Visibility.NONE)
@@ -56,20 +56,27 @@ public class ProblemDetail {
     @JsonIgnore
     Map<String, Object> extensions;
 
-    /** Constructs a problem without a typed code. */
-    protected ProblemDetail(
-            String type, String title, Integer status, String detail, String instance, Map<String, Object> extensions) {
-        this(type, title, status, detail, instance, null, extensions);
+    /** Subclasses with additional JSON members can also protect their populated fields. */
+    protected boolean hasTypedMember(String name) {
+        return switch (name) {
+            case "type" -> type != null;
+            case "title" -> title != null;
+            case "status" -> status != null;
+            case "detail" -> detail != null;
+            case "instance" -> instance != null;
+            case "code" -> code != null;
+            default -> false;
+        };
     }
 
-    /** Serialize a typed code exactly once even if a generic extension also supplied it. */
+    /** Keep the caller's map intact and write each populated member only once. */
     @JsonAnyGetter
     private Map<String, Object> inlineExtensions() {
-        if (code == null || !extensions.containsKey("code")) {
+        if (extensions == null || extensions.isEmpty()) {
             return extensions;
         }
         var members = new LinkedHashMap<>(extensions);
-        members.remove("code");
+        members.keySet().removeIf(this::hasTypedMember);
         return members;
     }
 

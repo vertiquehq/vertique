@@ -49,6 +49,11 @@ public class ValidationProblemDetail extends ProblemDetail {
     @Singular
     List<ValidationErrorDetail> errors;
 
+    @Override
+    protected boolean hasTypedMember(String name) {
+        return "errors".equals(name) && errors != null || super.hasTypedMember(name);
+    }
+
     /**
      * Creates a {@link ValidationProblemDetail} for a 400 Bad Request response with
      * the given detail message and field errors.
