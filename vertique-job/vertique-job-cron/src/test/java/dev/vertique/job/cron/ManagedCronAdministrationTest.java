@@ -107,6 +107,12 @@ import org.slf4j.LoggerFactory;
 class ManagedCronAdministrationTest {
 
     private static final String JOB = "managed-job";
+
+    private static JobAttribution scheduledAttribution() {
+        return new JobAttribution(
+                JobAttribution.Kind.SCHEDULED, new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob"), null);
+    }
+
     private static final String ADDRESS = "test.managed";
 
     private Vertx vertx;
@@ -1360,7 +1366,7 @@ class ManagedCronAdministrationTest {
             JobExecution candidate = store.tickExecutions.get(0);
             assertEquals(JOB, candidate.jobId());
             assertEquals(ONE_TICK_NOMINAL, candidate.scheduledAt());
-            assertEquals(new JobAttribution(JobAttribution.Kind.SCHEDULED, null, null), candidate.initiatedBy());
+            assertEquals(scheduledAttribution(), candidate.initiatedBy());
             return candidate;
         }
 
@@ -1509,6 +1515,9 @@ class ManagedCronAdministrationTest {
                             lastFiredAt.plus(2, ChronoUnit.HOURS),
                             lastFiredAt.plus(3, ChronoUnit.HOURS)),
                     admitted.subList(0, 3));
+            for (JobExecution tick : List.copyOf(store.tickExecutions).subList(0, 3)) {
+                assertEquals(scheduledAttribution(), tick.initiatedBy());
+            }
             // One more is possible only if the wall clock crossed an hour during the test.
             assertTrue(admitted.size() <= 4, admitted.toString());
             assertEquals(admitted.stream().sorted().distinct().toList(), admitted);

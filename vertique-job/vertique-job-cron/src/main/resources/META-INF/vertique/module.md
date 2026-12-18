@@ -16,7 +16,7 @@ Timer-based cron scheduler for recurring jobs. Parses 6-field cron expressions, 
 
 ## Execution attribution
 
-Scheduled ticks record SCHEDULED without a caller. Manual triggers record MANUAL and capture the actor and any delegated subject from the optional ContextHolder before scheduler handoff. Without a caller the kind remains available. Cron handlers still receive no caller credentials.
+Scheduled and catch-up ticks record SCHEDULED with the SYSTEM actor `system:scheduledJob`. A custom handler identity leaves this initiator unchanged. Manual triggers record MANUAL and capture the actor and any delegated subject from the optional ContextHolder before scheduler handoff. Without a caller the kind remains available. Cron handlers still receive no caller credentials.
 
 ## Key Classes
 

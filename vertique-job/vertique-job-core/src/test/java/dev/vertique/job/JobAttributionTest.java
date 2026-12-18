@@ -50,19 +50,28 @@ class JobAttributionTest {
     void scheduledTicksDoNotInheritAnAmbientUser() {
         var user = SecurityIdentity.user(new PrincipalRef(PrincipalType.USER, "viewer", Map.of()));
 
-        assertEquals(
-                new JobAttribution(JobAttribution.Kind.SCHEDULED, null, null),
-                JobAttribution.capture(JobAttribution.Kind.SCHEDULED, holder(user)));
+        var expected = new JobAttribution(
+                JobAttribution.Kind.SCHEDULED, new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob"), null);
+        assertEquals(expected, JobAttribution.capture(JobAttribution.Kind.SCHEDULED, null));
+        assertEquals(expected, JobAttribution.capture(JobAttribution.Kind.SCHEDULED, holder(user)));
     }
 
     @Test
-    void rejectsASubjectWithoutAnActorOrAnActorOnAScheduledTick() {
+    void rejectsOrphanedSubjectsAndInvalidScheduledIdentities() {
         var principal = new PrincipalKey(PrincipalType.USER, "viewer");
         assertThrows(
                 IllegalArgumentException.class, () -> new JobAttribution(JobAttribution.Kind.CANCEL, null, principal));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new JobAttribution(JobAttribution.Kind.SCHEDULED, principal, null));
+        var unrelated = new PrincipalKey(PrincipalType.SYSTEM, "system:other");
+        var scheduler = new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new JobAttribution(JobAttribution.Kind.SCHEDULED, unrelated, null));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new JobAttribution(JobAttribution.Kind.SCHEDULED, scheduler, principal));
     }
 
     private static ContextHolder holder(SecurityIdentity identity) {

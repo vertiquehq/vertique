@@ -1763,7 +1763,7 @@ public class CronScheduler {
      */
     private JobExecution buildExecution(CronJobDefinition job, Instant scheduledAt, String effectiveAddress) {
         return buildExecution(UUID.randomUUID(), job, scheduledAt, effectiveAddress)
-                .withInitiatedBy(new JobAttribution(JobAttribution.Kind.SCHEDULED, null, null));
+                .withInitiatedBy(JobAttribution.capture(JobAttribution.Kind.SCHEDULED, null));
     }
 
     private JobExecution buildExecution(

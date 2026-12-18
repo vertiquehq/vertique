@@ -726,9 +726,17 @@ public class PgCronRepositoryIT {
     void tickElection() throws Exception {
         Instant tick = tick();
 
-        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
+        JobExecution execution =
+                nominal(JOB, tick).withInitiatedBy(JobAttribution.capture(JobAttribution.Kind.SCHEDULED, null));
+        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(execution, TIMEOUT)));
         assertEquals(TickOutcome.LOST, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
 
+        assertEquals(
+                new JobAttribution(
+                        JobAttribution.Kind.SCHEDULED,
+                        new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob"),
+                        null),
+                await(repository.findById(execution.id())).orElseThrow().initiatedBy());
         assertEquals(1, executionCount());
         assertEquals(0L, find().revision());
     }

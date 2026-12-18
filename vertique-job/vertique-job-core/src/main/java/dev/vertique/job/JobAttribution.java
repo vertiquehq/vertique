@@ -7,6 +7,7 @@ import dev.vertique.core.context.ContextHolder;
 import dev.vertique.security.PrincipalRef;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
+import dev.vertique.security.SystemIdentities;
 import dev.vertique.security.authz.PrincipalKey;
 import jakarta.annotation.Nullable;
 import java.util.Objects;
@@ -15,11 +16,15 @@ import java.util.Objects;
  * A committed job action and the identity that requested it. Never used for dispatch or authorization.
  *
  * @param kind how the execution was initiated or changed
- * @param actor the authenticated caller at request time, absent for scheduled ticks or unavailable identity
+ * @param actor the scheduler for automatic ticks or the authenticated caller when available
  * @param subject the represented principal on a delegated call, otherwise absent
  */
 public record JobAttribution(
         Kind kind, @Nullable PrincipalKey actor, @Nullable PrincipalKey subject) {
+    // Only the stable key is stored. The dispatch identity and its reason are resolved independently.
+    private static final PrincipalKey SCHEDULER =
+            key(SystemIdentities.scheduledJob("cron").actor());
+
     /** Initiation and administration actions recorded on an execution. */
     public enum Kind {
         /** A scheduled or catch-up cron tick. */
@@ -34,10 +39,11 @@ public record JobAttribution(
         CANCEL
     }
 
-    /** Rejects an orphaned subject or a caller on an automatic tick. */
+    /** Rejects an orphaned subject or a scheduled tick attributed to anyone except the scheduler. */
     public JobAttribution {
         Objects.requireNonNull(kind, "kind");
-        if ((actor == null && subject != null) || (kind == Kind.SCHEDULED && actor != null)) {
+        if ((actor == null && subject != null)
+                || (kind == Kind.SCHEDULED && (!SCHEDULER.equals(actor) || subject != null))) {
             throw new IllegalArgumentException("Invalid job attribution");
         }
     }
@@ -50,7 +56,8 @@ public record JobAttribution(
      * @return the action and available identity
      */
     public static JobAttribution capture(Kind kind, @Nullable ContextHolder holder) {
-        if (holder == null || kind == Kind.SCHEDULED) return new JobAttribution(kind, null, null);
+        if (kind == Kind.SCHEDULED) return new JobAttribution(kind, SCHEDULER, null);
+        if (holder == null) return new JobAttribution(kind, null, null);
         return holder.current(SecurityContext.class)
                 .map(SecurityContext::identity)
                 .filter(identity -> identity.actor().type() != PrincipalType.ANONYMOUS)

@@ -27,7 +27,7 @@ retries, heartbeats and dead-lettering durable.
 
 ## Execution attribution
 
-JobExecution.initiatedBy records how an execution started. JobExecutionDetail also reports who retried or cancelled it. Each JobAttribution contains the action kind and, when available, the actor and delegated subject as type and ID from vertique-security-core. A missing value means the origin is unknown. These fields confer no authority and do not change handler context.
+JobExecution.initiatedBy records how an execution started. JobExecutionDetail also reports who retried or cancelled it. Each JobAttribution contains the action kind and, when available, the actor and delegated subject as type and ID from vertique-security-core. Scheduled runs record the SYSTEM key `system:scheduledJob` without a delegated subject. A missing value means the origin is unknown. These fields confer no authority and do not change handler context.
 
 ## When To Use It
 
