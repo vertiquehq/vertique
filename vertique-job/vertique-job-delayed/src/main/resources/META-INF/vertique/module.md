@@ -25,6 +25,10 @@ this module when the work fires once, at a known time, and must survive a restar
 
 ---
 
+## Execution attribution
+
+Enqueue records ENQUEUE and captures the actor and optional represented subject from the live ContextHolder when available. This works independently of metadata propagation. Reusing an idempotency key leaves the original attribution intact.
+
 ## When To Use It
 
 Install it when work must run **later**, and losing it on a restart is unacceptable — send a

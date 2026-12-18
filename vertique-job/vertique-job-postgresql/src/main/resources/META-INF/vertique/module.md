@@ -122,7 +122,7 @@ Metadata-only Dagger module that contributes one `MigrationDefinition` (from `de
 
 The contracts, their failures and what a host must authorize are documented in
 `dev.vertique:vertique-job-core`. This section covers wiring and what the PostgreSQL implementations
-add. All of them use the `job` schema placement and need the job migrations through `V005`.
+add. All of them use the `job` schema placement and need the job migrations through `V006`.
 
 ### Operator queries and commands
 
@@ -154,6 +154,15 @@ public interface AppComponent { ... }
   sorts and filter combinations can scan and sort.
 - **Commands** are one `READ COMMITTED` transaction each, serialized with workers, coordinators and
   retention by a row lock on the execution. A cancel that wins makes a later handler reply a no-op.
+- **Attribution.** Execution detail includes the initiation and committed operator actions. Lists
+  omit these identifiers. Commands capture the actor and optional delegated subject from the bound
+  `ContextHolder` before starting the transaction. Without a holder or an authenticated caller,
+  only the action kind is recorded. Each principal contributes only its type and opaque ID.
+  Keep access to these identifiers restricted. They expire with the execution row.
+- **Replays.** A retry records the same operator on the source as `retriedBy` and on its successor
+  as `initiatedBy`. The source keeps its original initiation. A cancellation records `cancelledBy`
+  only on the winning state change. Repeated commands and duplicate admissions preserve the first
+  writer. These fields are separate from the durable context and confer no handler authority.
 - **Retry admission fails closed.** Beyond the opted-in target, the stored durable context must be
   absent or contain nothing but the `correlation`, `localization` and `scope` namespaces, with `scope`
   naming the row's own scope, in at most 262,144 bytes. A context with any other namespace, such as a
@@ -170,7 +179,7 @@ schedule persistence and tick election, and, with `CronAdministrationModule`, to
 cron jobs; job selection and operation are documented in `dev.vertique:vertique-job-cron`. The scheduler
 does not check that its two repositories belong together, so take both `JobRepository` and
 `CronRepository` from this module, or pair your own over the same store, schema placement and node
-identity. It needs the job migrations through `V005`, including for cron jobs that are not administered.
+identity. It needs the job migrations through `V006`, including for cron jobs that are not administered.
 
 **Breaking change.** `CronControlPostgresqlModule` is removed without a deprecation cycle, and
 `PgJobRepository` no longer has the cron schedule and election methods. Replace the module with
@@ -329,6 +338,10 @@ Flyway migration:
 
   The 30 s `lock_timeout` bounds incidental lock waits. It does not extend the initial `NOWAIT` checks or cap index build time. The script replaces invalid indexes left by a cancelled concurrent build and can be rerun after a failure. Drain all old schedulers and handlers first. Older versions reference the dropped column and ignore ownership.
 
+- `V006__add_job_attribution.sql` adds three nullable JSONB columns without a backfill.
+  Apply it before deploying new readers or writers. The table lock wait is limited to 30 seconds.
+  Existing executions keep unknown attribution for actions predating the upgrade.
+
 **The `V1` schema is frozen.** `vertique-job-postgresql` is Stable, so every later schema change ships
 as a new `V2+` migration file; `V1` is not edited for a schema change. A database that applied an earlier `V1`
 would fail Flyway checksum validation, which is why the fold-back practice ends here. The one exception is a
@@ -360,6 +373,9 @@ comment-only edit that changed the checksum (see [Upgrade notes](#upgrade-notes)
 | `idempotency_key` | `VARCHAR(255)` | Optional key chosen at enqueue (`NULL` when none); unique per handler and scope while the execution is unfinished (see the index below) |
 | `retry_of_execution_id` | `UUID` | The execution an operator retry created this one from; `NULL` otherwise. Not a foreign key |
 | `retry_execution_id` | `UUID` | The execution an operator retry created from this one; `NULL` otherwise. Not a foreign key |
+| `initiated_by` | `JSONB` | Scheduled tick, manual trigger, delayed enqueue or operator retry that created the execution |
+| `retried_by` | `JSONB` | Operator retry that created the linked successor |
+| `cancelled_by` | `JSONB` | Operator cancellation that changed the execution to `CANCELLED` |
 | `metadata` | `JSONB` | Durable context `DurableMetadata` document persisted as a `{"context": {namespace: {...}}}` carrier; written at enqueue time by `DelayedJobService`; read at dispatch time by `DelayedJobPoller` |
 | `created_at` | `TIMESTAMPTZ` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ` | Last update time (also serves as heartbeat timestamp) |

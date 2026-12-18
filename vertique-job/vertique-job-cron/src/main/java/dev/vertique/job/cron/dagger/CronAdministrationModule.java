@@ -6,11 +6,13 @@ package dev.vertique.job.cron.dagger;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.Multibinds;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.job.cron.admin.ManagedCronJob;
 import jakarta.inject.Singleton;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -43,13 +45,14 @@ public abstract class CronAdministrationModule {
     /**
      * Provides the settings the scheduler providers enable administration with.
      *
+     * @param holder the live caller context when installed
      * @param selections the selected jobs
      * @return the administration settings
      */
     @Provides
     @Singleton
-    static CronManagement cronManagement(Set<ManagedCronJob> selections) {
-        return new CronManagement(selections);
+    static CronManagement cronManagement(Set<ManagedCronJob> selections, Optional<ContextHolder> holder) {
+        return new CronManagement(selections, holder.orElse(null));
     }
 
     /**

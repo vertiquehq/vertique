@@ -11,6 +11,7 @@ import dagger.multibindings.IntoSet;
 import dagger.multibindings.Multibinds;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.deploy.VerticleDeployment;
@@ -135,6 +136,7 @@ public abstract class DelayedJobModule {
      * job metadata at enqueue time
      * @param exceptionMapper the stage-2 exception mapper that translates data-access failures into
      *                        delayed-job-domain exceptions at the enqueue boundary
+     * @param holder the caller context, if installed
      * @return the singleton delayed job service
      */
     @Provides
@@ -144,8 +146,9 @@ public abstract class DelayedJobModule {
             PgJobRepository pgRepository,
             DelayedJobHandlerRegistrar registrar,
             dev.vertique.context.DurableContextPropagator propagator,
-            DelayedJobExceptionMapper exceptionMapper) {
-        return new DelayedJobService(repository, pgRepository, registrar, propagator, exceptionMapper);
+            DelayedJobExceptionMapper exceptionMapper,
+            java.util.Optional<ContextHolder> holder) {
+        return new DelayedJobService(repository, pgRepository, registrar, propagator, exceptionMapper, holder);
     }
 
     /**

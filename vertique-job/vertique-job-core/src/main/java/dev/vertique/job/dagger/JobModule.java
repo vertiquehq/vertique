@@ -3,9 +3,11 @@
 
 package dev.vertique.job.dagger;
 
+import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.Multibinds;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.job.JobExecutionStateTransitionListener;
 import dev.vertique.job.JobInterceptor;
 import dev.vertique.job.JobNodeId;
@@ -33,6 +35,9 @@ import java.util.UUID;
  */
 @Module
 public abstract class JobModule {
+    /** Allows job-only applications to operate without request context. */
+    @BindsOptionalOf
+    abstract ContextHolder jobContextHolder();
 
     /** Declares the empty set binding for {@link JobInterceptor} contributions. */
     @Multibinds

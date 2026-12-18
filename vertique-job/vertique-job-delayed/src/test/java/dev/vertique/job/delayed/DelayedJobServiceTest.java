@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -30,12 +31,18 @@ import dev.vertique.core.exception.DurableEncodeRejectedException;
 import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.exception.DataAccessException;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.delayed.exception.DelayedJobPersistenceException;
 import dev.vertique.job.postgresql.PgJobRepository;
+import dev.vertique.security.PrincipalRef;
+import dev.vertique.security.PrincipalType;
+import dev.vertique.security.SecurityContext;
+import dev.vertique.security.SecurityIdentity;
+import dev.vertique.security.authz.PrincipalKey;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
@@ -48,6 +55,7 @@ import jakarta.inject.Singleton;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -110,6 +118,32 @@ class DelayedJobServiceTest {
                         "send-email", "test/svc/sendEmail"));
         service = new DelayedJobService(
                 repository, pgRepository, registrar, noOpPropagator(), new DelayedJobExceptionMapper());
+    }
+
+    @Test
+    void scopedEnqueueCapturesTheCallingUser() {
+        var holder = mock(ContextHolder.class);
+        var caller = mock(SecurityContext.class);
+        when(caller.identity())
+                .thenReturn(SecurityIdentity.user(new PrincipalRef(PrincipalType.USER, "operator", Map.of())));
+        when(holder.current(SecurityContext.class)).thenReturn(Optional.of(caller));
+        when(repository.save(any())).thenReturn(Future.succeededFuture(UUID.randomUUID()));
+        service = new DelayedJobService(
+                repository,
+                pgRepository,
+                registrar,
+                noOpPropagator(),
+                new DelayedJobExceptionMapper(),
+                Optional.of(holder));
+
+        service.scopedTo("acme")
+                .enqueue(DelayedJob.builder().handler("my-handler").build());
+
+        var captor = ArgumentCaptor.forClass(JobExecution.class);
+        verify(repository).save(captor.capture());
+        assertEquals(
+                new JobAttribution(JobAttribution.Kind.ENQUEUE, new PrincipalKey(PrincipalType.USER, "operator"), null),
+                captor.getValue().initiatedBy());
     }
 
     // --- Scope selection ---
@@ -289,6 +323,9 @@ class DelayedJobServiceTest {
             ArgumentCaptor<JobExecution> captor = ArgumentCaptor.forClass(JobExecution.class);
             verify(repository).save(captor.capture());
             assertEquals(JobState.ENQUEUED, captor.getValue().state());
+            assertEquals(
+                    new JobAttribution(JobAttribution.Kind.ENQUEUE, null, null),
+                    captor.getValue().initiatedBy());
         }
 
         @Test

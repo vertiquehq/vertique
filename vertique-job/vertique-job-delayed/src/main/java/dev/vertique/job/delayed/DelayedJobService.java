@@ -4,12 +4,14 @@
 package dev.vertique.job.delayed;
 
 import dev.vertique.context.DurableContextPropagator;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.context.DispatchBoundary;
 import dev.vertique.core.context.DurableCarrierDescriptor;
 import dev.vertique.core.context.DurableMetadata;
 import dev.vertique.core.context.DurableTarget;
 import dev.vertique.core.exception.DurableEncodeRejectedException;
 import dev.vertique.core.scope.ScopeKey;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobRepository;
 import dev.vertique.job.JobState;
@@ -18,6 +20,7 @@ import dev.vertique.job.ProgressSnapshot;
 import dev.vertique.job.postgresql.PgJobRepository;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
+import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Instant;
@@ -112,6 +115,8 @@ public class DelayedJobService {
      */
     private final String boundScopeKey;
 
+    private final @Nullable ContextHolder holder;
+
     /**
      * Creates a new delayed job service.
      *
@@ -124,13 +129,25 @@ public class DelayedJobService {
      * @param exceptionMapper the stage-2 exception mapper that translates data-access failures into
      *                        delayed-job-domain exceptions at the enqueue boundary
      */
-    @Inject
     public DelayedJobService(
             JobRepository repository,
             PgJobRepository pgRepository,
             DelayedJobHandlerRegistrar registrar,
             DurableContextPropagator propagator,
             DelayedJobExceptionMapper exceptionMapper) {
+        this(repository, pgRepository, registrar, propagator, exceptionMapper, Optional.empty());
+    }
+
+    /** Creates the service with optional request attribution for all enqueue variants. */
+    @Inject
+    public DelayedJobService(
+            JobRepository repository,
+            PgJobRepository pgRepository,
+            DelayedJobHandlerRegistrar registrar,
+            DurableContextPropagator propagator,
+            DelayedJobExceptionMapper exceptionMapper,
+            Optional<ContextHolder> holder) {
+        this.holder = holder.orElse(null);
         this.repository = repository;
         this.pgRepository = pgRepository;
         this.handlerAddresses = registrar.handlerAddresses();
@@ -141,6 +158,7 @@ public class DelayedJobService {
 
     /** Creates the scoped view of {@code base}: the same dependencies and handler addresses, one bound scope. */
     private DelayedJobService(DelayedJobService base, String boundScopeKey) {
+        this.holder = base.holder;
         this.repository = base.repository;
         this.pgRepository = base.pgRepository;
         this.handlerAddresses = base.handlerAddresses;
@@ -516,6 +534,7 @@ public class DelayedJobService {
                 Map.of(), // attributes
                 metadata,
                 boundScopeKey != null ? boundScopeKey : job.scopeKey(),
-                job.idempotencyKey());
+                job.idempotencyKey(),
+                JobAttribution.capture(JobAttribution.Kind.ENQUEUE, holder));
     }
 }

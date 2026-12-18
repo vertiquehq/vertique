@@ -8,7 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Status:** Stable
 > **Package:** `dev.vertique.job`
 > **Artifact:** `vertique-job-core`
-> **Depends on:** core, resilience, deploy
+> **Depends on:** core, resilience, deploy, security-core
 
 `vertique-job-core` defines the vocabulary every Vertique scheduling module shares: the job execution
 record and its state machine, the `JobContext` handler-side API for progress, structured logging,
@@ -24,6 +24,10 @@ durable one-shot work, plus `dev.vertique:vertique-job-postgresql` for the persi
 retries, heartbeats and dead-lettering durable.
 
 ---
+
+## Execution attribution
+
+JobExecution.initiatedBy records how an execution started. JobExecutionDetail also reports who retried or cancelled it. Each JobAttribution contains the action kind and, when available, the actor and delegated subject as type and ID from vertique-security-core. A missing value means the origin is unknown. These fields confer no authority and do not change handler context.
 
 ## When To Use It
 
@@ -415,7 +419,7 @@ Package `dev.vertique.job.query`. Read-only. Every failure, validation included,
 |---|---|---|
 | `list(filter, sort, page)` | `Page<JobExecutionSummary>` | Forward keyset paging, 1–100 rows per page; no input, error message or propagation metadata |
 | `getScopeKey(id)` | `String` | Reads only the stored scope; the authorization lookup |
-| `getById(id)` | `JobExecutionDetail` | Progress counters, replay links and `cancelEligible` / `retryEligible`, which describe the row as read and promise nothing about a later command |
+| `getById(id)` | `JobExecutionDetail` | Progress counters, initiation and operator attribution, replay links and `cancelEligible` / `retryEligible`, which describe the row as read and promise nothing about a later command |
 | `diagnostics(id)` | `JobDiagnostics` | Error message and progress status, each cut at 4,096 code points with a truncation flag |
 | `payload(id)` | `JobInput` | Payload and parameters as JSON text. Over 1,048,576 UTF-8 bytes combined it fails with `JobPayloadTooLargeException`; nothing partial is returned |
 | `logs(id, levels, page)` | `Page<JobLogItem>` | Newest first, each message cut at 8,192 code points |
@@ -530,13 +534,14 @@ The records `JobExecution` (both repositories) and `CronJobSchedule` (`CronRepos
 
 - `JobExecution(id, jobId, jobType, handler, queue, state, attemptNumber, maxAttempts, payload,
   priority, lockedBy, scheduledAt, enqueuedAt, startedAt, completedAt, errorMessage, errorType,
-  progress, parameters, attributes, metadata, scopeKey, idempotencyKey)` — 23 components; public
+  progress, parameters, attributes, metadata, scopeKey, idempotencyKey, initiatedBy)` has 24 components.
+  The 23-argument constructor omits attribution, as do the older
   22-argument (without `idempotencyKey`, reads no key) and 21-argument (also without `scopeKey`,
-  reads `default`) constructors remain. The compact constructor copies
+  reads `default`) constructors. The compact constructor copies
   `parameters`/`attributes`, defaults `progress` to `ProgressSnapshot.EMPTY` and `metadata` to
   `DurableMetadata.empty()`, and maps a `null` `scopeKey` to `default`. A repository must persist
-  `scopeKey` and `idempotencyKey` with the execution and return them unchanged on every read.
-  Copy-on-write helpers (each carries both): `withState`, `withProgress`, `withPayload`,
+  `scopeKey`, `idempotencyKey` and `initiatedBy` with the execution and return them unchanged on every read.
+  Use `withInitiatedBy` to set the origin. These helpers preserve all three values — `withState`, `withProgress`, `withPayload`,
   `withLockedBy`, `withError`, `withStarted(Instant, String)`, `withCompleted(Instant)`.
 - `CronJobSchedule(jobId, cronExpression, handler, target, executionMode, timezone, enabled,
   overlapPolicy, tracked, lastFiredAt, nextFireAt, revision, resumedAt)` — 13 components.

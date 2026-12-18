@@ -8,6 +8,7 @@ import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.core.util.UUIDV7;
 import dev.vertique.job.CronRepository;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
 import dev.vertique.job.JobExecution;
@@ -1761,7 +1762,8 @@ public class CronScheduler {
      * @return the constructed execution record
      */
     private JobExecution buildExecution(CronJobDefinition job, Instant scheduledAt, String effectiveAddress) {
-        return buildExecution(UUID.randomUUID(), job, scheduledAt, effectiveAddress);
+        return buildExecution(UUID.randomUUID(), job, scheduledAt, effectiveAddress)
+                .withInitiatedBy(new JobAttribution(JobAttribution.Kind.SCHEDULED, null, null));
     }
 
     private JobExecution buildExecution(
