@@ -1458,6 +1458,7 @@ carries neither `parameter` nor `pointer` and no `location`, only `detail` and `
   "title": "Bad Request",
   "status": 400,
   "detail": "Validation failed",
+  "code": "VALIDATION_FAILED",
   "errors": [
     { "parameter": "email", "detail": "must be a well-formed email address", "location": "query", "type": "email" },
     { "parameter": "limit", "detail": "must be less than or equal to 100", "location": "query", "type": "max", "args": { "value": 100 } }
