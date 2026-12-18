@@ -5,7 +5,9 @@ package dev.vertique.rest.core;
 
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
@@ -47,9 +49,36 @@ public class ProblemDetail {
     String detail;
     String instance;
 
+    /** Optional machine-readable problem classification, independent of the localized detail. */
+    String code;
+
     @Singular("extension")
-    @JsonAnyGetter
+    @JsonIgnore
     Map<String, Object> extensions;
+
+    /** Subclasses with additional JSON members can also protect their populated fields. */
+    protected boolean hasTypedMember(String name) {
+        return switch (name) {
+            case "type" -> type != null;
+            case "title" -> title != null;
+            case "status" -> status != null;
+            case "detail" -> detail != null;
+            case "instance" -> instance != null;
+            case "code" -> code != null;
+            default -> false;
+        };
+    }
+
+    /** Keep the caller's map intact and write each populated member only once. */
+    @JsonAnyGetter
+    private Map<String, Object> inlineExtensions() {
+        if (extensions == null || extensions.isEmpty()) {
+            return extensions;
+        }
+        var members = new LinkedHashMap<>(extensions);
+        members.keySet().removeIf(this::hasTypedMember);
+        return members;
+    }
 
     /**
      * Creates a ProblemDetail from a status code and message.

@@ -256,6 +256,7 @@ ProblemDetail withInstance = ProblemDetail.of(404, "Item 123 not found", "/items
 ProblemDetail detailed = ProblemDetail.builder()
         .type("https://api.example.com/problems/quota-exceeded")
         .title("Quota Exceeded")
+        .code("QUOTA_EXCEEDED")
         .status(429)
         .detail("Daily quota of 100 requests exhausted")
         .extension("limit", 100)
@@ -263,10 +264,25 @@ ProblemDetail detailed = ProblemDetail.builder()
         .build();
 ```
 
+Use `.code(String)` for a stable, machine-readable classification that adds meaning to the HTTP
+status. Read it with `code()`. It is an optional RFC 9457 extension, separate from the problem
+type URI. Keep human-facing text in `detail`. A generic `.extension("code", value)` still works
+when no typed code is set.
+
+**Duplicate names.** A populated typed member wins over a generic extension of the same
+name, regardless of builder order. This applies to `type`, `title`, `status`, `detail`, `instance`
+and `code`. The validation subclass also protects its `errors` array. The original map stays
+available through `extensions()`. Use distinct extension names. If a subclass accepts
+arbitrary extensions, override `hasTypedMember` to cover its own JSON members as shown below.
+
+**Constructor change.** Subclasses calling `super` directly must recompile and pass
+`super(type, title, status, detail, instance, code, extensions)`. Pass `null` for an absent code.
+Subclasses using the generated builder need no constructor change.
+
 `ProblemDetail.of(int, String)` derives `type` `"about:blank"` and a title from the status code
 (`ProblemDetail.titleForStatus(int)` exposes the same mapping).
 
-A typed subclass uses `@SuperBuilder` and must repeat the Jackson annotations, because
+Use `@SuperBuilder(toBuilder = true)` to retain subclass fields when copying. Repeat the Jackson annotations because
 `ProblemDetail` is `@Accessors(fluent = true)` and getter-based serialization must stay suppressed:
 
 ```java
@@ -285,7 +301,7 @@ import lombok.experimental.FieldDefaults;
 import lombok.experimental.SuperBuilder;
 
 @Getter
-@SuperBuilder
+@SuperBuilder(toBuilder = true)
 @Accessors(fluent = true)
 @FieldDefaults(level = AccessLevel.PRIVATE, makeFinal = true)
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -293,6 +309,11 @@ import lombok.experimental.SuperBuilder;
 public class QuotaProblemDetail extends ProblemDetail {
 
     int limit;
+
+    @Override
+    protected boolean hasTypedMember(String name) {
+        return "limit".equals(name) || super.hasTypedMember(name);
+    }
 
     public static QuotaProblemDetail of(int limit) {
         return QuotaProblemDetail.builder()
@@ -310,7 +331,7 @@ public class QuotaProblemDetail extends ProblemDetail {
 
 `ValidationProblemDetail` extends `ProblemDetail` with an `errors` list.
 `ValidationProblemDetail.of(String detail, List<ValidationErrorDetail> errors)` produces a 400
-`about:blank` / `"Bad Request"` body.
+`about:blank` / `"Bad Request"` body with `code: "VALIDATION_FAILED"`. Individual failures retain their own `type`.
 
 ```java
 public record ValidationErrorDetail(

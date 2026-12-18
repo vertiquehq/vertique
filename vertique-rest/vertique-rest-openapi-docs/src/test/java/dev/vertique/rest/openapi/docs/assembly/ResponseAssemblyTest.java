@@ -30,7 +30,9 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.vertique.json.schema.JsonSchemaGenerationException;
+import dev.vertique.rest.core.ProblemDetail;
 import dev.vertique.rest.core.RestConfigurationException;
+import dev.vertique.rest.core.ValidationProblemDetail;
 import dev.vertique.rest.openapi.docs.DisclosureDocuments.Rendering;
 import dev.vertique.rest.openapi.docs.MetadataDocuments;
 import dev.vertique.rest.openapi.docs.MetadataDocuments.WarningCapture;
@@ -158,6 +160,19 @@ class ResponseAssemblyTest {
     @AfterEach
     void detachWarningCapture() {
         capture.detach();
+    }
+
+    @Test
+    @DisplayName("Problem response schemas expose code as an optional string")
+    void problemSchemasExposeOptionalCode() {
+        for (Class<?> type : List.of(ProblemDetail.class, ValidationProblemDetail.class)) {
+            JsonNode schema = generatedOutputSchema(registry(), DEFAULT_PROFILE, type);
+
+            assertEquals("string", schema.at("/properties/code/type").asText(), type.getSimpleName());
+            for (JsonNode required : schema.path("required")) {
+                assertFalse("code".equals(required.asText()), type.getSimpleName());
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

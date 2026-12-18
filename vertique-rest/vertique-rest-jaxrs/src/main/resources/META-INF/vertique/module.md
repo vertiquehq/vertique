@@ -682,8 +682,8 @@ The framework's `ExceptionMapper<Throwable>`, pre-configured by `RestModule`:
 | Exception | Status | Body |
 |-----------|--------|------|
 | `jakarta.ws.rs.WebApplicationException` | from `getResponse()` | the JAX-RS `Response` as-is — entity passthrough when present, else a problem detail that keeps the carried response's headers (`Location`, `WWW-Authenticate`, `Retry-After`, `Allow` and the rest), except those that describe the carried body (`Content-Length`, `Content-Encoding`, `ETag` and the like) and its media type (`Content-Type`, `Content-Language`); `ETag` on a carried `304` and `Content-Range` on a carried `416` are kept, because they describe the resource, not the body |
-| `RestValidationException` (rest-core) | 400 | `ValidationProblemDetail` with an `errors` array |
-| any `ValidationException` implementing `ViolationCarrier` (core.validation), including `BeanValidationException` | 400 | `ValidationProblemDetail`; violations become `ValidationErrorDetail` with `location` `null` |
+| `RestValidationException` (rest-core) | 400 | `ValidationProblemDetail` with `code: "VALIDATION_FAILED"` and an `errors` array |
+| any `ValidationException` implementing `ViolationCarrier` (core.validation), including `BeanValidationException` | 400 | `ValidationProblemDetail` with `code: "VALIDATION_FAILED"`. Violations become `ValidationErrorDetail` with `location` `null` |
 | `ValidationException` (core.exception) that is not a carrier | 400 | `ProblemDetail` |
 | `ParamConversionException` (rest-core `convert`) | 400 | `ProblemDetail` — an inbound value failed conversion to its declared type |
 | `ParamConverterNotFoundException` (rest-core `convert`) | 500 | `ProblemDetail` with the fixed detail `"Internal Server Error"` — no converter satisfies a declared type at request time; the exception's diagnostic message (parameter name and target type) is logged server-side and never echoed |
@@ -822,8 +822,8 @@ above.
 
 **What the override does to the body.** When the Vert.x status *replaces* the mapped one, the
 `ProblemDetail` is rebuilt from the new status: `title` is recomputed, `type` is reset to
-`about:blank`, `detail` is dropped, and so are typed subclass fields such as
-`ValidationProblemDetail.errors[]` and any RFC 9457 extension members — only `instance` carries over. Everything the superseded body held was written for a status that no
+`about:blank`, `detail` and `code` are dropped, as are typed subclass fields such as
+`ValidationProblemDetail.errors[]` and any other RFC 9457 extension members — only `instance` carries over. Everything the superseded body held was written for a status that no
 longer applies, and on the `ctx.fail(4xx, cause)` path the detail is an arbitrary application
 exception's message that must not reach the client. A mapped response carrying a **non-`ProblemDetail`
 entity** is fail-closed the same way: replaced with a fresh `ProblemDetail` for the winning status and
@@ -1032,7 +1032,7 @@ public class CreditLimitExceededMapper implements ExceptionMapper<CreditLimitExc
                         .title("Business rule violated")
                         .status(422)
                         .detail(ex.getMessage())
-                        .extension("code", ex.code())
+                        .code(ex.code())
                         .build())
                 .type("application/problem+json")
                 .build();
@@ -1458,6 +1458,7 @@ carries neither `parameter` nor `pointer` and no `location`, only `detail` and `
   "title": "Bad Request",
   "status": 400,
   "detail": "Validation failed",
+  "code": "VALIDATION_FAILED",
   "errors": [
     { "parameter": "email", "detail": "must be a well-formed email address", "location": "query", "type": "email" },
     { "parameter": "limit", "detail": "must be less than or equal to 100", "location": "query", "type": "max", "args": { "value": 100 } }
