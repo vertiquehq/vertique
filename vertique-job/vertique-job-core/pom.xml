@@ -22,6 +22,10 @@ SPDX-License-Identifier: EUPL-1.2
 
     <dependencies>
         <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-security-core</artifactId>
+        </dependency>
+        <dependency>
             <!-- Lombok @Jacksonized generates databind's @JsonDeserialize. -->
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>

@@ -14,12 +14,14 @@ import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
@@ -34,6 +36,12 @@ import dev.vertique.job.operations.JobCancellation;
 import dev.vertique.job.operations.JobConflictReason;
 import dev.vertique.job.operations.JobRetry;
 import dev.vertique.job.operations.JobRetryTarget;
+import dev.vertique.job.query.JobExecutionDetail;
+import dev.vertique.security.PrincipalRef;
+import dev.vertique.security.PrincipalType;
+import dev.vertique.security.SecurityContext;
+import dev.vertique.security.SecurityIdentity;
+import dev.vertique.security.authz.PrincipalKey;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.MessageConsumer;
@@ -52,6 +60,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -134,6 +144,107 @@ public class PgJobOperationsIT {
             await(consumer.unregister());
         }
         consumers.clear();
+    }
+
+    @Test
+    void keyedReplayKeepsTheOriginalInitiatorOnDetailAndClaim() throws Exception {
+        String key = UUID.randomUUID().toString();
+        var original = attribution(JobAttribution.Kind.ENQUEUE, "first");
+        UUID id = await(repository.save(execution(JobType.DELAYED, key).withInitiatedBy(original)));
+
+        UUID replay = await(repository.save(
+                execution(JobType.DELAYED, key).withInitiatedBy(attribution(JobAttribution.Kind.ENQUEUE, "second"))));
+
+        assertEquals(id, replay);
+        assertEquals(original, detail(id).initiatedBy());
+        var claimed = await(repository.claimNextJob(queue, 1));
+        assertEquals(List.of(id), claimed.stream().map(JobExecution::id).toList());
+        assertEquals(original, claimed.getFirst().initiatedBy());
+
+        var failed = await(repository.failAndScheduleRetry(
+                id,
+                "boom",
+                "java.lang.RuntimeException",
+                ProgressSnapshot.EMPTY,
+                Instant.now().plusSeconds(30),
+                1));
+        assertEquals(original, failed.orElseThrow().initiatedBy());
+        var automaticRetry = detail(id);
+        assertEquals(original, automaticRetry.initiatedBy());
+        assertNull(automaticRetry.retriedBy());
+        assertNull(automaticRetry.cancelledBy());
+    }
+
+    @Test
+    void onlyTheWinningCancellationStampsALegacyExecution(Vertx vertx) throws Exception {
+        UUID id = processing(null);
+        JobExecutionDetail legacy = detail(id);
+        assertNull(legacy.initiatedBy());
+        assertNull(legacy.retriedBy());
+        assertNull(legacy.cancelledBy());
+
+        assertTrue(await(asOperator(vertx, "first").cancel(id, 0)).changed());
+        assertFalse(await(asOperator(vertx, "second").cancel(id, 0)).changed());
+
+        var cancelled = detail(id);
+        assertEquals(attribution(JobAttribution.Kind.CANCEL, "first"), cancelled.cancelledBy());
+        assertNull(cancelled.initiatedBy());
+        assertNull(cancelled.retriedBy());
+    }
+
+    @Test
+    void retryChainRetainsEachWinningOperatorAndStartsNewActionHistory(Vertx vertx) throws Exception {
+        var original = attribution(JobAttribution.Kind.ENQUEUE, "origin");
+        UUID a = await(repository.save(execution(JobType.DELAYED, null).withInitiatedBy(original)));
+        execute("UPDATE job_executions SET state = 'DEAD_LETTER' WHERE id = $1", Tuple.of(a));
+        Object initialMetadata = row(a).getValue("metadata");
+        var first = asOperator(vertx, "first");
+        var second = asOperator(vertx, "second");
+
+        UUID b = await(first.retry(a, 0)).retryExecutionId();
+        assertEquals(b, await(second.retry(a, 0)).retryExecutionId());
+        assertNull(detail(b).retriedBy());
+        execute("UPDATE job_executions SET state = 'DEAD_LETTER' WHERE id = $1", Tuple.of(b));
+        UUID c = await(second.retry(b, 0)).retryExecutionId();
+
+        var source = detail(a);
+        var middle = detail(b);
+        var successor = detail(c);
+        assertEquals(initialMetadata, row(b).getValue("metadata"));
+        assertEquals(initialMetadata, row(c).getValue("metadata"));
+        assertEquals(original, source.initiatedBy());
+        assertEquals(attribution(JobAttribution.Kind.RETRY, "first"), source.retriedBy());
+        assertEquals(source.retriedBy(), middle.initiatedBy());
+        assertEquals(attribution(JobAttribution.Kind.RETRY, "second"), middle.retriedBy());
+        assertEquals(middle.retriedBy(), successor.initiatedBy());
+        assertNull(middle.cancelledBy());
+        assertNull(successor.cancelledBy());
+        assertNull(successor.retriedBy());
+    }
+
+    private static JobAttribution attribution(JobAttribution.Kind kind, String operator) {
+        return new JobAttribution(
+                kind,
+                new PrincipalKey(PrincipalType.SERVICE, "gateway-" + operator),
+                new PrincipalKey(PrincipalType.USER, operator));
+    }
+
+    private PgJobOperations asOperator(Vertx vertx, String operator) {
+        var holder = mock(ContextHolder.class);
+        var caller = mock(SecurityContext.class);
+        var actor = new PrincipalRef(PrincipalType.SERVICE, "gateway-" + operator, Map.of());
+        var subject = new PrincipalRef(PrincipalType.USER, operator, Map.of());
+        when(caller.identity())
+                .thenReturn(new SecurityIdentity(actor, Optional.of(subject), Optional.empty(), Optional.empty()));
+        when(holder.current(SecurityContext.class)).thenReturn(Optional.of(caller));
+        return new PgJobOperations(
+                pool, mapper, DbSchemas.empty(), Set.of(new JobRetryTarget(HANDLER, queue)), Set.of(), vertx, holder);
+    }
+
+    private JobExecutionDetail detail(UUID id) throws Exception {
+        var query = new PgJobExecutionQueryService(
+                pool, mapper, DbSchemas.empty(), Set.of(new JobRetryTarget(HANDLER, queue)));
+        return await(query.getById(id));
     }
 
     // --- Cancellation ---
@@ -473,18 +584,21 @@ public class PgJobOperationsIT {
         }
 
         @Test
-        @DisplayName("changes nothing on the source except its successor link")
+        @DisplayName("changes only the successor link and retry attribution on the source")
         void sourceKeepsItsHistoryAndAge() throws Exception {
             UUID source = deadLetter(null);
             execute(
                     "UPDATE job_executions SET completed_at = NOW() - interval '9 days',"
                             + " updated_at = NOW() - interval '8 days' WHERE id = $1",
                     Tuple.of(source));
-            String before = snapshotWithoutLink(source);
+            String before = snapshotWithoutRetryFields(source);
 
             JobRetry result = await(operations.retry(source, 0));
 
-            assertEquals(before, snapshotWithoutLink(source));
+            assertEquals(before, snapshotWithoutRetryFields(source));
+            assertEquals(
+                    new JobAttribution(JobAttribution.Kind.RETRY, null, null),
+                    detail(source).retriedBy());
             assertEquals(result.retryExecutionId(), row(source).getUUID("retry_execution_id"));
         }
 
@@ -737,13 +851,13 @@ public class PgJobOperationsIT {
 
         @Test
         @DisplayName("two commands on one source create a single successor and both return it")
-        void concurrentRetries() throws Exception {
+        void concurrentRetries(Vertx vertx) throws Exception {
             UUID source = deadLetter(null);
             Future<JobRetry> first;
             Future<JobRetry> second;
             try (Held held = hold("SELECT 1 FROM job_executions WHERE id = $1 FOR UPDATE", Tuple.of(source))) {
-                first = operations.retry(source, 0);
-                second = operations.retry(source, 0);
+                first = asOperator(vertx, "first").retry(source, 0);
+                second = asOperator(vertx, "second").retry(source, 0);
                 awaitLockWaiters(2);
                 held.rollback();
             }
@@ -752,6 +866,9 @@ public class PgJobOperationsIT {
             JobRetry b = await(second);
             assertEquals(a.retryExecutionId(), b.retryExecutionId());
             assertTrue(a.created() ^ b.created());
+            var winner = attribution(JobAttribution.Kind.RETRY, a.created() ? "first" : "second");
+            assertEquals(winner, detail(source).retriedBy());
+            assertEquals(winner, detail(a.retryExecutionId()).initiatedBy());
             assertEquals(2L, countInQueue());
         }
 
@@ -998,9 +1115,9 @@ public class PgJobOperationsIT {
         return scalar("SELECT to_jsonb(e)::text FROM job_executions e WHERE id = $1", Tuple.of(id), String.class);
     }
 
-    private static String snapshotWithoutLink(UUID id) throws Exception {
+    private static String snapshotWithoutRetryFields(UUID id) throws Exception {
         return scalar(
-                "SELECT (to_jsonb(e) - 'retry_execution_id')::text FROM job_executions e WHERE id = $1",
+                "SELECT (to_jsonb(e) - 'retry_execution_id' - 'retried_by')::text FROM job_executions e WHERE id = $1",
                 Tuple.of(id),
                 String.class);
     }

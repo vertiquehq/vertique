@@ -26,7 +26,7 @@ class CronAdministrationModuleTest {
     void settings() {
         Set<ManagedCronJob> selections = Set.of(new ManagedCronJob("job", true));
 
-        CronManagement settings = CronAdministrationModule.cronManagement(selections);
+        CronManagement settings = CronAdministrationModule.cronManagement(selections, java.util.Optional.empty());
 
         assertEquals(selections, settings.selections());
     }

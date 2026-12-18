@@ -58,6 +58,7 @@ import java.util.UUID;
  *                      repository stores no second execution of the same handler and scope with the same
  *                      key. The text is stored exactly as supplied and is not validated here; the enqueue
  *                      path validates it.
+ * @param initiatedBy the original initiation fact, if recorded
  */
 public record JobExecution(
         UUID id,
@@ -82,7 +83,59 @@ public record JobExecution(
         Map<String, Object> attributes,
         DurableMetadata metadata,
         @Nullable String scopeKey,
-        @Nullable String idempotencyKey) {
+        @Nullable String idempotencyKey,
+        @Nullable JobAttribution initiatedBy) {
+    /** Creates a record without attribution, as returned by older producers. */
+    public JobExecution(
+            UUID id,
+            String jobId,
+            JobType jobType,
+            String handler,
+            String queue,
+            JobState state,
+            int attemptNumber,
+            int maxAttempts,
+            Object payload,
+            int priority,
+            String lockedBy,
+            Instant scheduledAt,
+            Instant enqueuedAt,
+            Instant startedAt,
+            Instant completedAt,
+            String errorMessage,
+            String errorType,
+            ProgressSnapshot progress,
+            Map<String, Object> parameters,
+            Map<String, Object> attributes,
+            DurableMetadata metadata,
+            @Nullable String scopeKey,
+            @Nullable String idempotencyKey) {
+        this(
+                id,
+                jobId,
+                jobType,
+                handler,
+                queue,
+                state,
+                attemptNumber,
+                maxAttempts,
+                payload,
+                priority,
+                lockedBy,
+                scheduledAt,
+                enqueuedAt,
+                startedAt,
+                completedAt,
+                errorMessage,
+                errorType,
+                progress,
+                parameters,
+                attributes,
+                metadata,
+                scopeKey,
+                idempotencyKey,
+                null);
+    }
 
     /**
      * Creates an execution in the default scope.
@@ -287,7 +340,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -320,7 +374,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -353,7 +408,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -387,7 +443,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -421,7 +478,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -457,7 +515,8 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
     }
 
     /**
@@ -492,6 +551,40 @@ public record JobExecution(
                 attributes,
                 metadata,
                 scopeKey,
-                idempotencyKey);
+                idempotencyKey,
+                initiatedBy);
+    }
+
+    /**
+     * Returns a copy with the given initiation fact.
+     * @param attribution origin of the execution
+     * @return the attributed execution
+     */
+    public JobExecution withInitiatedBy(JobAttribution attribution) {
+        return new JobExecution(
+                id,
+                jobId,
+                jobType,
+                handler,
+                queue,
+                state,
+                attemptNumber,
+                maxAttempts,
+                payload,
+                priority,
+                lockedBy,
+                scheduledAt,
+                enqueuedAt,
+                startedAt,
+                completedAt,
+                errorMessage,
+                errorType,
+                progress,
+                parameters,
+                attributes,
+                metadata,
+                scopeKey,
+                idempotencyKey,
+                attribution);
     }
 }

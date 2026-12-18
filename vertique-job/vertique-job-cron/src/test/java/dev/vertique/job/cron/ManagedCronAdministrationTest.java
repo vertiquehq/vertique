@@ -26,6 +26,7 @@ import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.AppenderBase;
 import ch.qos.logback.core.read.ListAppender;
 import dev.vertique.context.DispatchEnvelopeBuilder;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.EventBusExceptionMapper;
@@ -34,6 +35,7 @@ import dev.vertique.core.exception.ValidationException;
 import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.CronRepository.TickOutcome;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobContext;
 import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobCoordinatorConfig;
@@ -50,6 +52,11 @@ import dev.vertique.job.cron.exception.CronControlConflictException;
 import dev.vertique.job.cron.exception.CronControlConflictException.Reason;
 import dev.vertique.job.cron.exception.CronControlNotFoundException;
 import dev.vertique.job.cron.exception.CronControlUnavailableException;
+import dev.vertique.security.PrincipalRef;
+import dev.vertique.security.PrincipalType;
+import dev.vertique.security.SecurityContext;
+import dev.vertique.security.SecurityIdentity;
+import dev.vertique.security.authz.PrincipalKey;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceTargetResolver;
 import dev.vertique.services.dispatch.InvocationGuard;
@@ -100,6 +107,12 @@ import org.slf4j.LoggerFactory;
 class ManagedCronAdministrationTest {
 
     private static final String JOB = "managed-job";
+
+    private static JobAttribution scheduledAttribution() {
+        return new JobAttribution(
+                JobAttribution.Kind.SCHEDULED, new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob"), null);
+    }
+
     private static final String ADDRESS = "test.managed";
 
     private Vertx vertx;
@@ -497,6 +510,31 @@ class ManagedCronAdministrationTest {
     class Trigger {
 
         @Test
+        void manualAdmissionCapturesTheCallerBeforeSchedulerHandoff() throws Exception {
+            Thread requestThread = Thread.currentThread();
+            var holder = mock(ContextHolder.class);
+            var caller = mock(SecurityContext.class);
+            when(caller.identity())
+                    .thenReturn(SecurityIdentity.user(new PrincipalRef(PrincipalType.USER, "operator", Map.of())));
+            when(holder.current(SecurityContext.class))
+                    .thenAnswer(ignored ->
+                            Thread.currentThread() == requestThread ? Optional.of(caller) : Optional.empty());
+            scheduler = build(10);
+            scheduler.enableAdministration(new CronManagement(Set.of(new ManagedCronJob(JOB, true)), holder));
+            scheduler.register(definition(JOB));
+            await(scheduler.start());
+
+            UUID id = await(scheduler.administration().trigger(JOB));
+
+            var admitted = store.manual.getFirst();
+            assertEquals(id, admitted.id());
+            assertEquals(
+                    new JobAttribution(
+                            JobAttribution.Kind.MANUAL, new PrincipalKey(PrincipalType.USER, "operator"), null),
+                    admitted.initiatedBy());
+        }
+
+        @Test
         @DisplayName("admits one tracked execution without a tick and dispatches it once")
         void admitsAndDispatches() throws Exception {
             CronAdministration admin = start(true, 10);
@@ -507,6 +545,7 @@ class ManagedCronAdministrationTest {
             assertEquals(admitted.id(), executionId);
             assertEquals(7, admitted.id().version());
             assertNull(admitted.scheduledAt());
+            assertEquals(new JobAttribution(JobAttribution.Kind.MANUAL, null, null), admitted.initiatedBy());
             assertEquals(JobType.CRON, admitted.jobType());
             assertEquals(JobState.PROCESSING, admitted.state());
             assertEquals("cron", admitted.queue());
@@ -1327,6 +1366,7 @@ class ManagedCronAdministrationTest {
             JobExecution candidate = store.tickExecutions.get(0);
             assertEquals(JOB, candidate.jobId());
             assertEquals(ONE_TICK_NOMINAL, candidate.scheduledAt());
+            assertEquals(scheduledAttribution(), candidate.initiatedBy());
             return candidate;
         }
 
@@ -1475,6 +1515,9 @@ class ManagedCronAdministrationTest {
                             lastFiredAt.plus(2, ChronoUnit.HOURS),
                             lastFiredAt.plus(3, ChronoUnit.HOURS)),
                     admitted.subList(0, 3));
+            for (JobExecution tick : List.copyOf(store.tickExecutions).subList(0, 3)) {
+                assertEquals(scheduledAttribution(), tick.initiatedBy());
+            }
             // One more is possible only if the wall clock crossed an hour during the test.
             assertTrue(admitted.size() <= 4, admitted.toString());
             assertEquals(admitted.stream().sorted().distinct().toList(), admitted);

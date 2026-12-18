@@ -8,6 +8,7 @@ import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.cron.admin.CronAdministration;
 import dev.vertique.job.cron.admin.CronControl;
@@ -384,11 +385,13 @@ final class ManagedCronControl implements CronAdministration {
         if (!ManagedCronJob.isValidJobId(jobId)) {
             return invalid("jobId is not a valid job id");
         }
+        // The scheduler owner runs on another context. Capture the caller before handing off.
+        var initiator = JobAttribution.capture(JobAttribution.Kind.MANUAL, settings.holder());
         return onOwner(jobId, (current, managed) -> {
             if (!managed.allowTrigger()) {
                 return Future.failedFuture(new CronControlConflictException(Reason.DISABLED));
             }
-            return admitManual(current, managed);
+            return admitManual(current, managed, initiator);
         });
     }
 
@@ -417,7 +420,7 @@ final class ManagedCronControl implements CronAdministration {
         });
     }
 
-    private Future<UUID> admitManual(Session current, Managed managed) {
+    private Future<UUID> admitManual(Session current, Managed managed, JobAttribution initiator) {
         CronJobDefinition job = managed.job();
         if (!scheduler.canAdmit()) {
             return Future.failedFuture(new CronControlUnavailableException());
@@ -435,7 +438,7 @@ final class ManagedCronControl implements CronAdministration {
         }
         JobExecution execution;
         try {
-            execution = scheduler.buildManualExecution(job, address);
+            execution = scheduler.buildManualExecution(job, address).withInitiatedBy(initiator);
         } catch (RuntimeException e) {
             release(current, job);
             return Future.failedFuture(new CronControlUnavailableException());

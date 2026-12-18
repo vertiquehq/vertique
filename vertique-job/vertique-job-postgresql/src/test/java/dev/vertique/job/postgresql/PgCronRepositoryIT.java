@@ -21,10 +21,13 @@ import dev.vertique.job.CronJobSchedule;
 import dev.vertique.job.CronRepository.ChangeOutcome;
 import dev.vertique.job.CronRepository.ManualOutcome;
 import dev.vertique.job.CronRepository.TickOutcome;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecution;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.job.ProgressSnapshot;
+import dev.vertique.security.PrincipalType;
+import dev.vertique.security.authz.PrincipalKey;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -723,9 +726,17 @@ public class PgCronRepositoryIT {
     void tickElection() throws Exception {
         Instant tick = tick();
 
-        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
+        JobExecution execution =
+                nominal(JOB, tick).withInitiatedBy(JobAttribution.capture(JobAttribution.Kind.SCHEDULED, null));
+        assertEquals(TickOutcome.ELECTED, call(() -> store.admitManagedTick(execution, TIMEOUT)));
         assertEquals(TickOutcome.LOST, call(() -> store.admitManagedTick(nominal(JOB, tick), TIMEOUT)));
 
+        assertEquals(
+                new JobAttribution(
+                        JobAttribution.Kind.SCHEDULED,
+                        new PrincipalKey(PrincipalType.SYSTEM, "system:scheduledJob"),
+                        null),
+                await(repository.findById(execution.id())).orElseThrow().initiatedBy());
         assertEquals(1, executionCount());
         assertEquals(0L, find().revision());
     }
@@ -780,11 +791,16 @@ public class PgCronRepositoryIT {
     void manualAdmission() throws Exception {
         Instant before = databaseTime();
         Row schedule = scheduleRow(JOB);
-        JobExecution execution = manual();
+        var initiator =
+                new JobAttribution(JobAttribution.Kind.MANUAL, new PrincipalKey(PrincipalType.USER, "operator"), null);
+        JobExecution execution = manual().withInitiatedBy(initiator);
 
         ManualOutcome.Admitted admitted = assertInstanceOf(ManualOutcome.Admitted.class, admit(execution));
 
         assertEquals(execution.id(), admitted.executionId());
+        assertEquals(
+                initiator,
+                await(repository.findById(execution.id())).orElseThrow().initiatedBy());
         assertFalse(admitted.admittedAt().isBefore(before));
         assertFalse(admitted.admittedAt().isAfter(databaseTime()));
         Row stored = await(pool.query("SELECT * FROM job_executions").execute())

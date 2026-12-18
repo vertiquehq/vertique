@@ -3,7 +3,9 @@
 
 package dev.vertique.job.cron;
 
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.job.cron.admin.ManagedCronJob;
+import jakarta.annotation.Nullable;
 import java.util.Set;
 
 /**
@@ -14,9 +16,15 @@ import java.util.Set;
  * {@link dev.vertique.job.CronRepository}. Applications include
  * {@code dev.vertique.job.cron.dagger.CronAdministrationModule} instead of constructing this.
  *
+ * @param holder live caller context, absent for standalone schedulers
  * @param selections the selected jobs; may be empty
  */
-public record CronManagement(Set<ManagedCronJob> selections) {
+public record CronManagement(
+        Set<ManagedCronJob> selections, @Nullable ContextHolder holder) {
+    /** Selects managed jobs without an ambient security context. */
+    public CronManagement(Set<ManagedCronJob> selections) {
+        this(selections, null);
+    }
 
     /** Copies the selections. */
     public CronManagement {

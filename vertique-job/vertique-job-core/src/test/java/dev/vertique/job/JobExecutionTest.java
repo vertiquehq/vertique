@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import dev.vertique.core.context.DurableMetadata;
+import dev.vertique.security.PrincipalType;
+import dev.vertique.security.authz.PrincipalKey;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -128,8 +130,44 @@ class JobExecutionTest {
         assertEquals("order-42", keyed.idempotencyKey());
         assertNull(scopedOnly.idempotencyKey());
         assertNull(oldest.idempotencyKey());
+        assertNull(keyed.initiatedBy());
+        assertNull(scopedOnly.initiatedBy());
+        assertNull(oldest.initiatedBy());
+        var attribution =
+                new JobAttribution(JobAttribution.Kind.ENQUEUE, new PrincipalKey(PrincipalType.USER, "operator"), null);
+        JobExecution attributed = keyed.withInitiatedBy(attribution);
+        assertEquals(
+                new JobExecution(
+                        keyed.id(),
+                        keyed.jobId(),
+                        keyed.jobType(),
+                        keyed.handler(),
+                        keyed.queue(),
+                        keyed.state(),
+                        keyed.attemptNumber(),
+                        keyed.maxAttempts(),
+                        keyed.payload(),
+                        keyed.priority(),
+                        keyed.lockedBy(),
+                        keyed.scheduledAt(),
+                        keyed.enqueuedAt(),
+                        keyed.startedAt(),
+                        keyed.completedAt(),
+                        keyed.errorMessage(),
+                        keyed.errorType(),
+                        keyed.progress(),
+                        keyed.parameters(),
+                        keyed.attributes(),
+                        keyed.metadata(),
+                        keyed.scopeKey(),
+                        keyed.idempotencyKey(),
+                        attribution),
+                attributed);
+        assertEquals(attribution, attributed.initiatedBy());
+        assertEquals("order-42", attributed.idempotencyKey());
         copies.forEach((method, copy) -> {
             assertEquals("order-42", copy.apply(keyed).idempotencyKey(), method + " must carry the key");
+            assertEquals(attribution, copy.apply(attributed).initiatedBy(), method + " must carry attribution");
             assertNull(copy.apply(scopedOnly).idempotencyKey(), method + " must keep no key");
         });
     }

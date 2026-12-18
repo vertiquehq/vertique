@@ -3,6 +3,7 @@
 
 package dev.vertique.job.postgresql;
 
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.context.DurableMetadata;
 import dev.vertique.core.exception.ValidationException;
 import dev.vertique.core.util.UUIDV7;
@@ -14,6 +15,7 @@ import dev.vertique.db.postgresql.PgLockMode;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.db.query.Condition;
+import dev.vertique.job.JobAttribution;
 import dev.vertique.job.JobExecutionStateTransitionEvent;
 import dev.vertique.job.JobExecutionStateTransitionListener;
 import dev.vertique.job.JobState;
@@ -32,6 +34,7 @@ import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
+import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -67,12 +70,23 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
     private final Set<JobRetryTarget> targets;
     private final List<JobExecutionStateTransitionListener> listeners;
     private final Vertx vertx;
+    private final @Nullable ContextHolder holder;
 
     private final String sqlLockForCancel;
     private final String sqlCancel;
     private final String sqlLockForRetry;
     private final String sqlInsertSuccessor;
     private final String sqlLinkSuccessor;
+
+    PgJobOperations(
+            Pool pool,
+            PgDbExceptionMapper exceptionMapper,
+            DbSchemas schemas,
+            Set<JobRetryTarget> targets,
+            Set<JobExecutionStateTransitionListener> listeners,
+            Vertx vertx) {
+        this(pool, exceptionMapper, schemas, targets, listeners, vertx, null);
+    }
 
     /**
      * Creates the command service.
@@ -83,6 +97,7 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
      * @param targets         the handler and queue pairs that may be replayed; snapshotted
      * @param listeners       the listeners notified after a committed cancellation; snapshotted
      * @param vertx           the Vert.x instance whose event bus carries the cancel signal
+     * @param holder          the optional source of the command caller
      */
     PgJobOperations(
             Pool pool,
@@ -90,12 +105,14 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
             DbSchemas schemas,
             Set<JobRetryTarget> targets,
             Set<JobExecutionStateTransitionListener> listeners,
-            Vertx vertx) {
+            Vertx vertx,
+            @Nullable ContextHolder holder) {
         super(pool, exceptionMapper);
         this.failureMapper = exceptionMapper;
         this.targets = Set.copyOf(targets);
         this.listeners = List.copyOf(listeners);
         this.vertx = vertx;
+        this.holder = holder;
 
         String executions = PgTableNames.qualify(schemas, JobMigrationsModule.INSTANCE_NAME, "job_executions");
 
@@ -104,7 +121,8 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
         this.sqlLockForCancel = "SELECT e.job_type, e.state, e.attempt, e.scope_key FROM " + executions + " e";
 
         this.sqlCancel = "UPDATE " + executions + " SET state = 'CANCELLED', completed_at = statement_timestamp(),"
-                + " updated_at = statement_timestamp(), last_error = 'Cancelled via operator', error_type = NULL"
+                + " updated_at = statement_timestamp(), last_error = 'Cancelled via operator', error_type = NULL,"
+                + " cancelled_by = $4::jsonb"
                 + " WHERE id = $1 AND scope_key = $2 AND attempt = $3"
                 + " AND job_type = 'DELAYED' AND state = 'PROCESSING'"
                 + " RETURNING id, job_id, job_type, queue, state, attempt, max_attempts, error_type,"
@@ -128,13 +146,13 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
                 INSERT INTO %1$s (
                     id, retry_of_execution_id, retry_execution_id,
                     job_id, job_type, handler, queue, priority, max_attempts,
-                    scope_key, idempotency_key, payload, parameters, metadata,
+                    scope_key, idempotency_key, payload, parameters, metadata, initiated_by,
                     state, attempt, scheduled_at, created_at, updated_at,
                     started_at, completed_at, locked_by, last_error, error_type, progress
                 )
                 SELECT $2::uuid, e.id, NULL,
                     e.job_id, e.job_type, e.handler, e.queue, e.priority, e.max_attempts,
-                    e.scope_key, e.idempotency_key, e.payload, e.parameters, e.metadata,
+                    e.scope_key, e.idempotency_key, e.payload, e.parameters, e.metadata, $5::jsonb,
                     'ENQUEUED', 0, statement_timestamp(), statement_timestamp(), statement_timestamp(),
                     NULL, NULL, NULL, NULL, NULL, NULL
                 FROM %1$s e
@@ -146,7 +164,7 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
                 RETURNING id
                 """.formatted(executions);
 
-        this.sqlLinkSuccessor = "UPDATE " + executions + " SET retry_execution_id = $2"
+        this.sqlLinkSuccessor = "UPDATE " + executions + " SET retry_execution_id = $2, retried_by = $5::jsonb"
                 + " WHERE id = $1 AND scope_key = $3 AND attempt = $4"
                 + " AND job_type = 'DELAYED' AND state = 'DEAD_LETTER' AND retry_execution_id IS NULL";
     }
@@ -160,7 +178,8 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
         if (invalid != null) {
             return Future.failedFuture(invalid);
         }
-        return inTransaction(CANCEL, conn -> cancelLocked(conn, executionId, expectedAttemptNumber))
+        JobAttribution caller = JobAttribution.capture(JobAttribution.Kind.CANCEL, holder);
+        return inTransaction(CANCEL, conn -> cancelLocked(conn, executionId, expectedAttemptNumber, caller))
                 .compose(outcome -> switch (outcome) {
                     case Missing<CancelResult> missing -> Future.failedFuture(new JobExecutionNotFoundException());
                     case Refused<CancelResult> refused ->
@@ -182,7 +201,8 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
         if (invalid != null) {
             return Future.failedFuture(invalid);
         }
-        return inTransaction(RETRY, conn -> retryLocked(conn, executionId, expectedAttemptNumber))
+        JobAttribution caller = JobAttribution.capture(JobAttribution.Kind.RETRY, holder);
+        return inTransaction(RETRY, conn -> retryLocked(conn, executionId, expectedAttemptNumber, caller))
                 .compose(outcome -> switch (outcome) {
                     case Missing<JobRetry> missing -> Future.failedFuture(new JobExecutionNotFoundException());
                     case Refused<JobRetry> refused ->
@@ -193,7 +213,8 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
 
     // --- Transactions ---
 
-    private Future<Outcome<CancelResult>> cancelLocked(SqlConnection conn, UUID id, int expectedAttempt) {
+    private Future<Outcome<CancelResult>> cancelLocked(
+            SqlConnection conn, UUID id, int expectedAttempt, JobAttribution caller) {
         return lock(conn, sqlLockForCancel, id, LockedExecution::fromRow).compose(locked -> {
             if (locked.isEmpty()) {
                 return done(new Missing<>());
@@ -209,7 +230,7 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
                 case PROCESSING ->
                     this.<Row>query(sqlCancel)
                             .on(conn)
-                            .params(Tuple.of(id, row.scopeKey(), expectedAttempt))
+                            .params(Tuple.of(id, row.scopeKey(), expectedAttempt, JobAttributionJson.encode(caller)))
                             .mapping(returned -> returned)
                             .returningOptional()
                             .compose(written -> written.isPresent()
@@ -222,7 +243,8 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
         });
     }
 
-    private Future<Outcome<JobRetry>> retryLocked(SqlConnection conn, UUID id, int expectedAttempt) {
+    private Future<Outcome<JobRetry>> retryLocked(
+            SqlConnection conn, UUID id, int expectedAttempt, JobAttribution caller) {
         return lock(conn, sqlLockForRetry, id, RetrySource::fromRow).compose(locked -> {
             if (locked.isEmpty()) {
                 return done(new Missing<>());
@@ -246,9 +268,10 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
                 return done(new Refused<JobRetry>(JobConflictReason.RETRY_UNAVAILABLE));
             }
             UUID successorId = UUIDV7.randomUUID();
+            JsonObject attribution = JobAttributionJson.encode(caller);
             return this.<UUID>query(sqlInsertSuccessor)
                     .on(conn)
-                    .params(Tuple.of(id, successorId, row.scopeKey(), expectedAttempt))
+                    .params(Tuple.of(id, successorId, row.scopeKey(), expectedAttempt, attribution))
                     .mapping(inserted -> inserted.getUUID("id"))
                     .returningOptional()
                     .compose(inserted -> {
@@ -261,7 +284,7 @@ final class PgJobOperations extends PgSqlRepository implements JobOperations {
                         }
                         return this.<Void>query(sqlLinkSuccessor)
                                 .on(conn)
-                                .params(Tuple.of(id, successorId, row.scopeKey(), expectedAttempt))
+                                .params(Tuple.of(id, successorId, row.scopeKey(), expectedAttempt, attribution))
                                 .execute()
                                 .compose(count -> count == 1
                                         ? done(new Settled<JobRetry>(new JobRetry(id, successorId, true)))

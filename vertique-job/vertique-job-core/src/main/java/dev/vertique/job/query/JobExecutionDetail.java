@@ -3,6 +3,7 @@
 
 package dev.vertique.job.query;
 
+import dev.vertique.job.JobAttribution;
 import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.util.Objects;
@@ -23,6 +24,9 @@ import java.util.UUID;
  * @param cancelEligible   whether the execution is a delayed execution that is processing
  * @param retryEligible    whether the execution is a delayed dead letter without a successor whose handler, queue
  *                         and stored propagation metadata permit a retry
+ * @param initiatedBy the initiation of this execution, if recorded
+ * @param retriedBy the operator retry that created the successor, if recorded
+ * @param cancelledBy the committed operator cancellation, if recorded
  */
 public record JobExecutionDetail(
         JobExecutionSummary summary,
@@ -31,7 +35,31 @@ public record JobExecutionDetail(
         @Nullable UUID retryOfExecutionId,
         @Nullable UUID retryExecutionId,
         boolean cancelEligible,
-        boolean retryEligible) {
+        boolean retryEligible,
+        @Nullable JobAttribution initiatedBy,
+        @Nullable JobAttribution retriedBy,
+        @Nullable JobAttribution cancelledBy) {
+    /** Creates a record without attribution, as returned by older producers. */
+    public JobExecutionDetail(
+            JobExecutionSummary summary,
+            Instant updatedAt,
+            JobProgressCounts progress,
+            @Nullable UUID retryOfExecutionId,
+            @Nullable UUID retryExecutionId,
+            boolean cancelEligible,
+            boolean retryEligible) {
+        this(
+                summary,
+                updatedAt,
+                progress,
+                retryOfExecutionId,
+                retryExecutionId,
+                cancelEligible,
+                retryEligible,
+                null,
+                null,
+                null);
+    }
 
     /** Requires the components that are always present. */
     public JobExecutionDetail {

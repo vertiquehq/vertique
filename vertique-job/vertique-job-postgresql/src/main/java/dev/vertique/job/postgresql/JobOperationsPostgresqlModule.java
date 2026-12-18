@@ -6,6 +6,7 @@ package dev.vertique.job.postgresql;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.Multibinds;
+import dev.vertique.core.context.ContextHolder;
 import dev.vertique.db.DbSchemas;
 import dev.vertique.db.DbSchemasModule;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
@@ -76,6 +77,7 @@ public abstract class JobOperationsPostgresqlModule {
      * @param targets   the replay-safe targets, used for retry admission
      * @param listeners the state-transition observers notified after a committed cancellation
      * @param vertx     the Vert.x instance whose event bus carries the cancel signal
+     * @param holder    the optional source of the command caller
      * @return the command service
      */
     @Provides
@@ -86,7 +88,9 @@ public abstract class JobOperationsPostgresqlModule {
             Optional<DbSchemas> schemas,
             Set<JobRetryTarget> targets,
             Set<JobExecutionStateTransitionListener> listeners,
-            Vertx vertx) {
-        return new PgJobOperations(pool, mapper, schemas.orElseGet(DbSchemas::empty), targets, listeners, vertx);
+            Vertx vertx,
+            Optional<ContextHolder> holder) {
+        return new PgJobOperations(
+                pool, mapper, schemas.orElseGet(DbSchemas::empty), targets, listeners, vertx, holder.orElse(null));
     }
 }

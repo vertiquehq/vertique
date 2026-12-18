@@ -121,6 +121,7 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                 + " COALESCE((e.progress->>'succeeded')::bigint, 0) AS progress_succeeded,"
                 + " COALESCE((e.progress->>'failed')::bigint, 0) AS progress_failed,"
                 + " e.retry_of_execution_id, e.retry_execution_id,"
+                + " e.initiated_by, e.retried_by, e.cancelled_by,"
                 + " CASE WHEN " + candidate + " THEN COALESCE(octet_length(convert_to(e.metadata::text, 'UTF8')) > "
                 + JobReplayPolicy.MAX_CARRIER_BYTES
                 + ", false) ELSE false END AS carrier_oversized,"
@@ -442,7 +443,10 @@ final class PgJobExecutionQueryService extends PgSqlRepository implements JobExe
                 row.getUUID("retry_of_execution_id"),
                 retryExecutionId,
                 delayed && summary.state() == JobState.PROCESSING,
-                retryEligible);
+                retryEligible,
+                JobAttributionJson.decode(row.getJsonObject("initiated_by")),
+                JobAttributionJson.decode(row.getJsonObject("retried_by")),
+                JobAttributionJson.decode(row.getJsonObject("cancelled_by")));
     }
 
     private static JobDiagnostics toDiagnostics(Row row) {

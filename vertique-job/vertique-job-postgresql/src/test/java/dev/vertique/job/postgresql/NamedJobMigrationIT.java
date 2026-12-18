@@ -141,9 +141,9 @@ class NamedJobMigrationIT {
             MigrationReport first = await(migration.runner().run(vertx));
 
             // Then: both instances migrated once into their own schema and histories, the decoy is untouched
-            assertEveryInstanceMigrated(first, 5, 1);
+            assertEveryInstanceMigrated(first, 6, 1);
             assertObjectsLiveOnlyInTheirMappedSchemas();
-            assertEquals(List.of("1", "002", "003", "004", "005"), versionedHistory(JOB_SCHEMA, JOB_HISTORY));
+            assertEquals(List.of("1", "002", "003", "004", "005", "006"), versionedHistory(JOB_SCHEMA, JOB_HISTORY));
             assertEquals(List.of("1"), versionedHistory(APP_SCHEMA, APP_HISTORY));
             assertEquals(List.of("1"), column("SELECT count(*) FROM " + APP_SCHEMA + ".app_items"));
 
@@ -161,7 +161,7 @@ class NamedJobMigrationIT {
 
             // Then: no script is applied again
             assertEveryInstanceMigrated(second, 0, 0);
-            assertEquals(List.of("1", "002", "003", "004", "005"), versionedHistory(JOB_SCHEMA, JOB_HISTORY));
+            assertEquals(List.of("1", "002", "003", "004", "005", "006"), versionedHistory(JOB_SCHEMA, JOB_HISTORY));
             assertEquals(List.of("1"), versionedHistory(APP_SCHEMA, APP_HISTORY));
             assertDecoyDefaultSchemaUntouched();
         } finally {
@@ -504,7 +504,7 @@ class NamedJobMigrationIT {
                     "job".equals(name) ? jobApplied : appApplied,
                     result.migrationsApplied(),
                     name + " applied scripts");
-            assertEquals("job".equals(name) ? "005" : "1", result.currentVersion(), name + " current version");
+            assertEquals("job".equals(name) ? "006" : "1", result.currentVersion(), name + " current version");
         }
     }
 
@@ -518,6 +518,14 @@ class NamedJobMigrationIT {
             assertTrue(tables.contains(JOB_SCHEMA + "." + table), "job table in the job schema: " + table);
             assertFalse(tables.contains(APP_SCHEMA + "." + table), "job table must not appear in app schema: " + table);
         }
+        assertEquals(
+                List.of("cancelled_by", "initiated_by", "retried_by"),
+                column(
+                        "SELECT column_name FROM information_schema.columns WHERE table_schema = ?"
+                                + " AND table_name = 'job_executions' AND data_type = 'jsonb'"
+                                + " AND is_nullable = 'YES' AND column_default IS NULL"
+                                + " AND column_name IN ('initiated_by', 'retried_by', 'cancelled_by') ORDER BY column_name",
+                        JOB_SCHEMA));
         assertTrue(indexes.contains(JOB_SCHEMA + ".idx_job_executions_claim"));
         assertTrue(indexes.contains(JOB_SCHEMA + ".idx_job_executions_retention"));
         assertTrue(tables.contains(JOB_SCHEMA + "." + JOB_HISTORY));

@@ -18,7 +18,7 @@ import java.time.OffsetDateTime;
  *
  * <p>This mapper handles all column extraction and null-safety for the {@code job_executions}
  * table. JSONB columns are surfaced as {@link JsonObject}, except {@code payload}, which holds any
- * JSON value.
+ * JSON value. The initiation document maps to a typed attribution.
  */
 final class JobExecutionMapper {
 
@@ -48,6 +48,7 @@ final class JobExecutionMapper {
     static final String COL_UPDATED_AT = "updated_at";
     static final String COL_METADATA = "metadata";
     static final String COL_SCOPE_KEY = "scope_key";
+    static final String COL_INITIATED_BY = "initiated_by";
     static final String COL_IDEMPOTENCY_KEY = "idempotency_key";
 
     // --- Row mappers ---
@@ -93,7 +94,8 @@ final class JobExecutionMapper {
                 null,
                 metadata,
                 row.getString(COL_SCOPE_KEY),
-                row.getString(COL_IDEMPOTENCY_KEY));
+                row.getString(COL_IDEMPOTENCY_KEY),
+                JobAttributionJson.decode(row.getJsonObject(COL_INITIATED_BY)));
     }
 
     // --- Internal helpers ---
