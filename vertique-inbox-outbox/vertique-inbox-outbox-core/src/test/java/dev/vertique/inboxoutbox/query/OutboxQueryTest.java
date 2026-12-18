@@ -75,6 +75,164 @@ class OutboxQueryTest {
     }
 
     @Nested
+    @DisplayName("scope selection")
+    class ScopeSelection {
+
+        private final OutboxQuery base = valid().destination("orders")
+                .aggregateId("o-1")
+                .createdFrom(T1)
+                .createdBefore(T2)
+                .sort(OutboxSort.CREATED_AT_ASC)
+                .build();
+
+        @Test
+        @DisplayName("one key restricts a copy to that exact key and leaves the original unrestricted")
+        void oneKey() {
+            OutboxQuery selected = base.withScopeKey("acme");
+
+            assertEquals(ScopeGrants.of(Set.of("acme")), selected.visibleTo());
+            assertEquals(Set.of("acme"), selected.scopeKeys());
+            assertNull(base.visibleTo());
+        }
+
+        @Test
+        @DisplayName("several keys restrict the copy to exactly those keys, case preserved")
+        void severalKeys() {
+            OutboxQuery selected = base.withScopeKeys(Set.of("acme", "ACME", "globex"));
+
+            assertEquals(ScopeGrants.of(Set.of("acme", "ACME", "globex")), selected.visibleTo());
+            assertEquals(Set.of("acme", "ACME", "globex"), selected.scopeKeys());
+        }
+
+        @Test
+        @DisplayName("the scope restriction is the only criterion that changes")
+        void everythingElseIsKept() {
+            assertEquals(
+                    base.toBuilder().visibleTo(ScopeGrants.of(Set.of("acme"))).build(), base.withScopeKey("acme"));
+            assertEquals(
+                    base.toBuilder()
+                            .visibleTo(ScopeGrants.of(Set.of("acme", "globex")))
+                            .build(),
+                    base.withScopeKeys(Set.of("acme", "globex")));
+        }
+
+        @Test
+        @DisplayName("null removes the restriction, grants included, and an empty set matches nothing")
+        void nullAndEmpty() {
+            OutboxQuery granted =
+                    base.toBuilder().visibleTo(ScopeGrants.of(Set.of("acme"))).build();
+
+            assertEquals(base, granted.withScopeKey(null));
+            assertEquals(base, granted.withScopeKeys(null));
+            assertNull(granted.withScopeKey(null).scopeKeys());
+            assertNull(granted.withScopeKeys(null).scopeKeys());
+            assertEquals(ScopeGrants.none(), base.withScopeKeys(Set.of()).visibleTo());
+            assertEquals(Set.of(), base.withScopeKeys(Set.of()).scopeKeys());
+        }
+
+        @Test
+        @DisplayName("an invalid key is a validation failure with a fixed message, alone or in a set")
+        void invalidKeys() {
+            List<String> invalid =
+                    List.of(" acme", "acme ", "", " ", "\t", "x".repeat(256), "ac\u0000me", "ac\u200Bme", "ac\uD800me");
+            for (String key : invalid) {
+                assertRefused(() -> base.withScopeKey(key));
+                assertRefused(() -> base.withScopeKeys(Set.of(key)));
+            }
+            Set<String> withNull = new HashSet<>();
+            withNull.add("acme");
+            withNull.add(null);
+            assertRefused(() -> base.withScopeKeys(withNull));
+            assertRefused(() -> base.withScopeKeys(Set.of("acme", " globex")));
+        }
+
+        private void assertRefused(Runnable selection) {
+            assertEquals(
+                    "scope key is not valid",
+                    assertThrows(ValidationException.class, selection::run).getMessage());
+        }
+
+        @Test
+        @DisplayName("a key of 255 code points is accepted")
+        void longestKey() {
+            String key = "x".repeat(255);
+
+            assertEquals(Set.of(key), base.withScopeKey(key).scopeKeys());
+        }
+
+        @Test
+        @DisplayName("the selection is a snapshot and is read back as an unmodifiable set")
+        void snapshot() {
+            Set<String> given = new HashSet<>(Set.of("acme"));
+            OutboxQuery selected = base.withScopeKeys(given);
+
+            given.add("globex");
+
+            assertEquals(Set.of("acme"), selected.scopeKeys());
+            assertThrows(UnsupportedOperationException.class, () -> selected.scopeKeys()
+                    .add("globex"));
+        }
+
+        @Test
+        @DisplayName("grants read back as keys, and absent and all-scope restrictions read back as null")
+        void grantsReadBack() {
+            assertNull(base.scopeKeys());
+            assertNull(base.toBuilder().visibleTo(ScopeGrants.all()).build().scopeKeys());
+            assertEquals(
+                    Set.of(),
+                    base.toBuilder().visibleTo(ScopeGrants.none()).build().scopeKeys());
+            assertEquals(
+                    Set.of("acme"),
+                    base.toBuilder()
+                            .visibleTo(ScopeGrants.of(Set.of("acme")))
+                            .build()
+                            .scopeKeys());
+        }
+
+        @Test
+        @DisplayName("a selection replaces earlier grants, and later grants replace a selection")
+        void replacement() {
+            OutboxQuery granted =
+                    base.toBuilder().visibleTo(ScopeGrants.of(Set.of("acme"))).build();
+
+            OutboxQuery selected = granted.withScopeKey("globex");
+
+            assertEquals(Set.of("globex"), selected.scopeKeys());
+            assertEquals(
+                    Set.of("initech"), selected.withScopeKeys(Set.of("initech")).scopeKeys());
+            assertEquals(
+                    Set.of(),
+                    selected.toBuilder().visibleTo(ScopeGrants.none()).build().scopeKeys());
+        }
+
+        @Test
+        @DisplayName("a twelve-component record pattern still matches, with the restriction last")
+        void recordShape() {
+            Object query = base.withScopeKey("acme");
+
+            if (query
+                    instanceof
+                    OutboxQuery(
+                            var states,
+                            var destinationType,
+                            var destination,
+                            var eventType,
+                            var aggregateType,
+                            var aggregateId,
+                            var createdFrom,
+                            var createdBefore,
+                            var updatedFrom,
+                            var updatedBefore,
+                            var sort,
+                            var visibleTo)) {
+                assertEquals(ScopeGrants.of(Set.of("acme")), visibleTo);
+            } else {
+                throw new AssertionError("the record pattern did not match");
+            }
+        }
+    }
+
+    @Nested
     @DisplayName("states")
     class States {
 
