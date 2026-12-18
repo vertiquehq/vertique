@@ -9,13 +9,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+/** Verifies problem detail factories, builders and JSON extension members. */
 class ProblemDetailTest {
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
     @Test
     @DisplayName("of(status, detail, instance) creates full ProblemDetail")
@@ -77,6 +80,8 @@ class ProblemDetailTest {
         assertTrue(json.contains("\"status\""));
         assertTrue(json.contains("\"detail\""));
         assertFalse(json.contains("\"instance\"")); // null, should be omitted
+        assertNull(pd.code());
+        assertFalse(json.contains("\"code\""));
     }
 
     @Test
@@ -123,6 +128,54 @@ class ProblemDetailTest {
         String json = mapper.writeValueAsString(pd);
         assertTrue(json.contains("\"limit\":100"));
         assertTrue(json.contains("\"retryAfter\":60"));
+    }
+
+    @Test
+    @DisplayName("An existing code extension still serializes inline without a typed code")
+    void shouldPreserveLegacyCodeExtension() throws JsonProcessingException {
+        ProblemDetail pd = ProblemDetail.builder().extension("code", "LEGACY").build();
+
+        JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
+
+        assertEquals("LEGACY", json.path("code").asText());
+    }
+
+    @Test
+    @DisplayName("A typed code wins over an extension in either order and is emitted only once")
+    void shouldPreferTypedCodeInEitherOrder() throws JsonProcessingException {
+        ProblemDetail typedFirst = ProblemDetail.builder()
+                .code("ITEM_MISSING")
+                .extension("limit", 5)
+                .extension("code", "LEGACY")
+                .build();
+        ProblemDetail extensionFirst = ProblemDetail.builder()
+                .extension("code", "LEGACY")
+                .code("ITEM_MISSING")
+                .extension("limit", 5)
+                .build();
+
+        for (ProblemDetail pd : new ProblemDetail[] {typedFirst, extensionFirst}) {
+            JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
+            assertEquals("ITEM_MISSING", pd.code());
+            assertEquals(5, json.path("limit").asInt());
+            assertEquals("ITEM_MISSING", json.path("code").asText());
+        }
+    }
+
+    @Test
+    @DisplayName("toBuilder() retains the typed code and unrelated inline extensions")
+    void shouldCopyCodeAndExtensions() throws JsonProcessingException {
+        ProblemDetail original = ProblemDetail.builder()
+                .code("QUOTA_EXCEEDED")
+                .extension("limit", 100)
+                .build();
+
+        ProblemDetail copy = original.toBuilder().instance("/items").build();
+
+        assertEquals("QUOTA_EXCEEDED", copy.code());
+        JsonNode json = mapper.readTree(mapper.writeValueAsString(copy));
+        assertEquals("QUOTA_EXCEEDED", json.path("code").asText());
+        assertEquals(100, json.path("limit").asInt());
     }
 
     @Test

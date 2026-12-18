@@ -26,6 +26,7 @@ import lombok.experimental.SuperBuilder;
  *   "type": "about:blank",
  *   "title": "Bad Request",
  *   "status": 400,
+ *   "code": "VALIDATION_FAILED",
  *   "detail": "Request validation failed",
  *   "instance": "urn:uuid:5f1c3e0a-7b6d-4c1e-9d3a-2b8e4a7c9f10",
  *   "errors": [
@@ -61,6 +62,7 @@ public class ValidationProblemDetail extends ProblemDetail {
                 .type("about:blank")
                 .title("Bad Request")
                 .status(400)
+                .code("VALIDATION_FAILED")
                 .detail(detail)
                 .errors(errors)
                 .build();

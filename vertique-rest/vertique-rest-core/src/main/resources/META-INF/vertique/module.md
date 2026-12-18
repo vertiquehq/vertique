@@ -256,12 +256,19 @@ ProblemDetail withInstance = ProblemDetail.of(404, "Item 123 not found", "/items
 ProblemDetail detailed = ProblemDetail.builder()
         .type("https://api.example.com/problems/quota-exceeded")
         .title("Quota Exceeded")
+        .code("QUOTA_EXCEEDED")
         .status(429)
         .detail("Daily quota of 100 requests exhausted")
         .extension("limit", 100)
         .extension("resetsAt", "2026-01-01T00:00:00Z")
         .build();
 ```
+
+Use `.code(String)` for a stable, machine-readable classification that adds meaning to the HTTP
+status. Read it with `code()`. It is an optional RFC 9457 extension, separate from the problem
+type URI. Keep human-facing text in `detail`. A generic `.extension("code", value)` still works
+through `extensions()`. When both are set, the typed non-null code wins on the wire regardless
+of builder order. Other extensions are unchanged.
 
 `ProblemDetail.of(int, String)` derives `type` `"about:blank"` and a title from the status code
 (`ProblemDetail.titleForStatus(int)` exposes the same mapping).
@@ -310,7 +317,7 @@ public class QuotaProblemDetail extends ProblemDetail {
 
 `ValidationProblemDetail` extends `ProblemDetail` with an `errors` list.
 `ValidationProblemDetail.of(String detail, List<ValidationErrorDetail> errors)` produces a 400
-`about:blank` / `"Bad Request"` body.
+`about:blank` / `"Bad Request"` body with `code: "VALIDATION_FAILED"`. Individual failures retain their own `type`.
 
 ```java
 public record ValidationErrorDetail(

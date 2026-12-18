@@ -36,6 +36,7 @@ class ValidationProblemDetailTest {
 
         assertEquals("about:blank", pd.type());
         assertEquals("Bad Request", pd.title());
+        assertEquals("VALIDATION_FAILED", pd.code());
         assertEquals(400, pd.status());
         assertEquals("Request validation failed", pd.detail());
         assertEquals(2, pd.errors().size());
@@ -65,6 +66,7 @@ class ValidationProblemDetailTest {
         String json = mapper.writeValueAsString(pd);
 
         assertTrue(json.contains("\"errors\""));
+        assertEquals("VALIDATION_FAILED", mapper.readTree(json).path("code").asText());
         assertTrue(json.contains("\"pointer\":\"/email\""));
         assertTrue(json.contains("\"detail\":\"invalid format\""));
         assertTrue(json.contains("\"location\":\"body\""));
@@ -99,6 +101,7 @@ class ValidationProblemDetailTest {
         assertNull(original.instance());
         assertEquals("/api/users", enriched.instance());
         assertEquals(original.errors(), enriched.errors());
+        assertEquals("VALIDATION_FAILED", enriched.code());
         assertEquals(original.status(), enriched.status());
     }
 

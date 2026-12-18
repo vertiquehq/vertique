@@ -5,7 +5,9 @@ package dev.vertique.rest.core;
 
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
@@ -35,7 +37,7 @@ import lombok.experimental.SuperBuilder;
 @SuperBuilder(toBuilder = true)
 @Accessors(fluent = true)
 @EqualsAndHashCode
-@AllArgsConstructor(access = AccessLevel.PROTECTED)
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
 @FieldDefaults(level = AccessLevel.PRIVATE, makeFinal = true)
 @JsonInclude(JsonInclude.Include.NON_NULL)
 @JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY, getterVisibility = JsonAutoDetect.Visibility.NONE)
@@ -47,9 +49,29 @@ public class ProblemDetail {
     String detail;
     String instance;
 
+    /** Optional machine-readable problem classification, independent of the localized detail. */
+    String code;
+
     @Singular("extension")
-    @JsonAnyGetter
+    @JsonIgnore
     Map<String, Object> extensions;
+
+    /** Constructs a problem without a typed code. */
+    protected ProblemDetail(
+            String type, String title, Integer status, String detail, String instance, Map<String, Object> extensions) {
+        this(type, title, status, detail, instance, null, extensions);
+    }
+
+    /** Serialize a typed code exactly once even if a generic extension also supplied it. */
+    @JsonAnyGetter
+    private Map<String, Object> inlineExtensions() {
+        if (code == null || !extensions.containsKey("code")) {
+            return extensions;
+        }
+        var members = new LinkedHashMap<>(extensions);
+        members.remove("code");
+        return members;
+    }
 
     /**
      * Creates a ProblemDetail from a status code and message.

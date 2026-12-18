@@ -1822,7 +1822,7 @@ public class ProfiledSchemaSynthesisIT {
      * a coincidental length violation on the member the binder's case-insensitive lookup would otherwise
      * route it to. Distinctive enough that its absence from the response is still provable.
      */
-    private static final String KELVIN_VALUE_MARKER = "VAL";
+    private static final String KELVIN_VALUE_MARKER = "ZQX";
 
     /** A body spelling the constrained {@code key} member's name with the confusable Kelvin sign. */
     private static final String KELVIN_KEY_BODY = "{\"" + KELVIN_SIGN + "ey\":\"" + KELVIN_VALUE_MARKER + "\"}";
