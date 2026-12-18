@@ -5,6 +5,7 @@ package dev.vertique.rest.jaxrs;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,6 +29,7 @@ import dev.vertique.json.Jackson2JsonProfiles;
 import dev.vertique.json.JacksonFieldNameResolver;
 import dev.vertique.rest.core.RestValidationException;
 import dev.vertique.rest.core.ValidationErrorDetail;
+import dev.vertique.rest.core.ValidationProblemDetail;
 import dev.vertique.rest.core.request.RequestValue;
 import dev.vertique.rest.core.security.SecurityPolicy;
 import dev.vertique.rest.jaxrs.request.BoundRequest;
@@ -165,6 +167,39 @@ class ConstraintViolationMapperTest {
         assertNull(err.parameter(), "parameter");
         assertNeverRendered("address", err);
         assertEquals("body", err.location());
+    }
+
+    @Test
+    @DisplayName("Only a direct parameter with an unambiguous size limit reveals a length or item bound")
+    void mapsDirectSizeLimits() {
+        ResourceMethodMeta meta = metaWithParams(
+                new ResourceMethodMeta.ParamMeta("name", ResourceMethodMeta.ParamSource.QUERY, String.class),
+                new ResourceMethodMeta.ParamMeta("ids", ResourceMethodMeta.ParamSource.QUERY, List.class));
+        ViolationDetail shortName =
+                new ViolationDetail("", "short", "size", Map.of("min", 2, "max", Integer.MAX_VALUE));
+        ViolationDetail manyIds = new ViolationDetail("", "many", "size", Map.of("min", 0, "max", 5));
+        RestValidationException exception = map(
+                meta,
+                List.of(
+                        new ParameterViolation(0, shortName, PropertyPath.root()),
+                        new ParameterViolation(1, manyIds, PropertyPath.root()),
+                        new ParameterViolation(1, manyIds)));
+
+        assertEquals(
+                List.of(
+                        new ValidationErrorDetail(null, "name", "short", "query", "size", shortName.args()),
+                        new ValidationErrorDetail(null, "ids", "many", "query", "size", manyIds.args()),
+                        new ValidationErrorDetail(null, "ids", "many", "query", "size", manyIds.args())),
+                exception.errors());
+
+        Object body = RestModule.defaultExceptionMapper().toResponse(exception).getEntity();
+
+        assertEquals(
+                List.of(
+                        new ValidationErrorDetail(null, "name", "short", "query", "minLength", Map.of("value", 2)),
+                        new ValidationErrorDetail(null, "ids", "many", "query", "maxItems", Map.of("value", 5)),
+                        new ValidationErrorDetail(null, "ids", "many", "query", "size", manyIds.args())),
+                assertInstanceOf(ValidationProblemDetail.class, body).errors());
     }
 
     @Test

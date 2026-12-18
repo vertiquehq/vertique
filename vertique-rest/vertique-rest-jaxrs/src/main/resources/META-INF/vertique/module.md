@@ -709,7 +709,27 @@ location. Neither method logs. `ErrorPipeline` logs a carrier's violations at DE
 100 events: for a detail with a Java path the non-empty path (a string path stops at its first bracket and has
 control and format characters removed) with its type, for a pointer detail only its type, and nothing for a
 detail with no path; never a pointer, a message, a key or an index.
-Entries of a `RestValidationException` are rendered as built.
+
+The default mapper translates known validation metadata when building the HTTP body. This applies
+both to carrier entries after location mapping and to `RestValidationException`. Application mappers
+still receive the producer's own metadata. The order and locations of entries are preserved.
+
+| Constraint | HTTP `errors[].type` | HTTP `args` when available |
+| --- | --- | --- |
+| Bean `min` or `max`, schema numeric bound | `minimum` or `maximum` | `{"value": 18, "inclusive": true}`. Exclusive bounds carry `false`. Decimal strings stay strings |
+| Text or item limit | `minLength`, `maxLength`, `minItems` or `maxItems` | `{"value": 3}` |
+| Bean email | `format` | `{"format": "email"}` |
+| Pattern | `pattern` | Expression keys are omitted from the arguments and the field message is replaced. Unrelated custom arguments survive |
+
+**Wire change.** Consumers of `args.minimum`, `args.maxLength` and similar keyword members should
+read `args.value` for the bounds above. For a direct bean parameter with a single active size
+bound, the declared string, collection or array type determines the unit. A range or an unknown
+unit retains the original `size` and arguments. Other classifications, including application
+types, remain available. Treat missing constraint values as unknown. In particular a keyword
+alone can identify a strict OpenAPI failure without saying what limit applied. Never parse the
+human message to recover it. An unresolved schema marker such as `{"minimum": true}`
+produces a generic field message and no limit. An exclusive keyword still carries
+`"inclusive": false`.
 
 The mapper dispatches by class and checks for `ViolationCarrier` inside the `ValidationException`
 handler. Overriding the `ValidationException` mapping changes how every carrier that is not itself
@@ -1460,8 +1480,8 @@ carries neither `parameter` nor `pointer` and no `location`, only `detail` and `
   "detail": "Validation failed",
   "code": "VALIDATION_FAILED",
   "errors": [
-    { "parameter": "email", "detail": "must be a well-formed email address", "location": "query", "type": "email" },
-    { "parameter": "limit", "detail": "must be less than or equal to 100", "location": "query", "type": "max", "args": { "value": 100 } }
+    { "parameter": "email", "detail": "must be a well-formed email address", "location": "query", "type": "format", "args": { "format": "email" } },
+    { "parameter": "limit", "detail": "must be less than or equal to 100", "location": "query", "type": "maximum", "args": { "value": 100, "inclusive": true } }
   ]
 }
 ```

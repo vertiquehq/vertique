@@ -150,10 +150,47 @@ final class ConstraintViolationMapper {
         ranked.sort(ORDER);
         BodyReport body = new BodyReport(ctx, bodyNames, projectionMapper);
         List<ValidationErrorDetail> errors = new ArrayList<>(ranked.size());
+        List<ValidationErrorDetail> projected = null;
         for (Ranked entry : ranked) {
-            errors.add(toErrorDetail(meta, entry, body));
+            ValidationErrorDetail raw = toErrorDetail(meta, entry, body);
+            ValidationErrorDetail rendered = directSize(meta, entry, raw);
+            if (raw != rendered && projected == null) {
+                projected = new ArrayList<>(errors);
+            }
+            errors.add(raw);
+            if (projected != null) {
+                projected.add(rendered);
+            }
         }
-        return new RestValidationException("Validation failed", errors);
+        return projected == null
+                ? new RestValidationException("Validation failed", errors)
+                : new ParameterErrors(errors, projected);
+    }
+
+    private static ValidationErrorDetail directSize(ResourceMethodMeta meta, Ranked entry, ValidationErrorDetail raw) {
+        int index = entry.parameterIndex();
+        PropertyPath path = entry.violation().propertyPath();
+        if (index < 0
+                || index >= meta.params().size()
+                || path == null
+                || !path.segments().isEmpty()) {
+            return raw;
+        }
+        return ValidationConstraints.size(raw, meta.params().get(index).type());
+    }
+
+    /** Keep producer entries intact for application mappers without retaining the request or resource. */
+    private static final class ParameterErrors extends RestValidationException {
+        private final List<ValidationErrorDetail> projected;
+
+        private ParameterErrors(List<ValidationErrorDetail> errors, List<ValidationErrorDetail> projected) {
+            super("Validation failed", errors);
+            this.projected = List.copyOf(projected);
+        }
+    }
+
+    static List<ValidationErrorDetail> responseErrors(RestValidationException failure) {
+        return failure instanceof ParameterErrors parameters ? parameters.projected : failure.errors();
     }
 
     private static Ranked rank(int position, ParameterViolation pv) {

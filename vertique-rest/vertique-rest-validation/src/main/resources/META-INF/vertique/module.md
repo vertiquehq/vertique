@@ -313,7 +313,10 @@ client's. An entry never carries both.
 
 **A schema failure is always a rejection.** A validation call — the body, and each declared
 parameter independently — whose result the validator does not report valid is rejected with 400,
-whatever keywords the reported errors carry. Each reported error normally becomes one error detail
+whatever keywords the reported errors carry. The following describes the gate's internal exception entries. The default JAX-RS mapper
+converts numeric, length and item bounds to `args.value`, adds `args.inclusive` to numeric
+bounds, and removes regular expressions from pattern errors before sending a response.
+Each reported error normally becomes one error detail
 naming the violated keyword as `type` and its expected value as `args` — the declared number or
 pattern, also when the keyword sits inside an `allOf`, `anyOf`, or `oneOf` branch, a `prefixItems`
 position, behind a local `$ref`, or under an escaped property name, so a `maxLength` there reads
