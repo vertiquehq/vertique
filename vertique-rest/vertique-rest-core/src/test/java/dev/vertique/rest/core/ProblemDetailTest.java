@@ -12,6 +12,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -138,6 +139,36 @@ class ProblemDetailTest {
         JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
 
         assertEquals("LEGACY", json.path("code").asText());
+    }
+
+    @Test
+    @DisplayName("The protected constructor preserves standard fields and inline extensions without a typed code")
+    void shouldPreserveLegacySubclassProblem() throws JsonProcessingException {
+        ProblemDetail pd = new QuotaProblem();
+
+        JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
+
+        assertEquals("/problems/quota", pd.type());
+        assertEquals("Quota exceeded", pd.title());
+        assertEquals(429, pd.status());
+        assertEquals("Too many items", pd.detail());
+        assertEquals("/items/42", pd.instance());
+        assertNull(pd.code());
+        assertEquals("QUOTA_EXCEEDED", json.path("code").asText());
+        assertEquals(100, json.path("limit").asInt());
+        assertFalse(json.has("extensions"));
+    }
+
+    private static final class QuotaProblem extends ProblemDetail {
+        QuotaProblem() {
+            super(
+                    "/problems/quota",
+                    "Quota exceeded",
+                    429,
+                    "Too many items",
+                    "/items/42",
+                    Map.of("code", "QUOTA_EXCEEDED", "limit", 100));
+        }
     }
 
     @Test
