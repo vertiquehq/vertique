@@ -851,13 +851,13 @@ public class PgJobOperationsIT {
 
         @Test
         @DisplayName("two commands on one source create a single successor and both return it")
-        void concurrentRetries() throws Exception {
+        void concurrentRetries(Vertx vertx) throws Exception {
             UUID source = deadLetter(null);
             Future<JobRetry> first;
             Future<JobRetry> second;
             try (Held held = hold("SELECT 1 FROM job_executions WHERE id = $1 FOR UPDATE", Tuple.of(source))) {
-                first = operations.retry(source, 0);
-                second = operations.retry(source, 0);
+                first = asOperator(vertx, "first").retry(source, 0);
+                second = asOperator(vertx, "second").retry(source, 0);
                 awaitLockWaiters(2);
                 held.rollback();
             }
@@ -866,6 +866,9 @@ public class PgJobOperationsIT {
             JobRetry b = await(second);
             assertEquals(a.retryExecutionId(), b.retryExecutionId());
             assertTrue(a.created() ^ b.created());
+            var winner = attribution(JobAttribution.Kind.RETRY, a.created() ? "first" : "second");
+            assertEquals(winner, detail(source).retriedBy());
+            assertEquals(winner, detail(a.retryExecutionId()).initiatedBy());
             assertEquals(2L, countInQueue());
         }
 
