@@ -142,9 +142,32 @@ class ProblemDetailTest {
     }
 
     @Test
+    @DisplayName("Extensions supply standard JSON members when the typed fields are absent")
+    void shouldPreserveExtensionsForAbsentFields() throws JsonProcessingException {
+        Map<String, Object> extensions = Map.of(
+                "type", "/problems/quota",
+                "title", "Quota exceeded",
+                "status", 429,
+                "detail", "Too many items",
+                "instance", "/items/42");
+        ProblemDetail pd = ProblemDetail.builder().extensions(extensions).build();
+
+        JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
+
+        assertEquals(mapper.valueToTree(extensions), json);
+    }
+
+    @Test
     @DisplayName("Typed fields supplied by a subclass take precedence over conflicting extensions")
     void shouldPreferTypedFieldsFromSubclassConstructor() throws JsonProcessingException {
-        ProblemDetail pd = new QuotaProblem();
+        ProblemDetail pd = new QuotaProblem(Map.of(
+                "type", "about:blank",
+                "title", "Conflict",
+                "status", 409,
+                "detail", "Conflict detected",
+                "instance", "/other",
+                "code", "LEGACY",
+                "limit", 100));
 
         JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
 
@@ -159,8 +182,20 @@ class ProblemDetailTest {
         assertFalse(json.has("extensions"));
     }
 
+    @Test
+    @DisplayName("A subclass can serialize typed fields with a null extension map")
+    void shouldSerializeSubclassWithoutExtensions() throws JsonProcessingException {
+        ProblemDetail pd = new QuotaProblem(null);
+
+        JsonNode json = mapper.readTree(mapper.writeValueAsString(pd));
+
+        assertEquals(429, json.path("status").asInt());
+        assertEquals("QUOTA_EXCEEDED", json.path("code").asText());
+        assertFalse(json.has("extensions"));
+    }
+
     private static final class QuotaProblem extends ProblemDetail {
-        QuotaProblem() {
+        QuotaProblem(Map<String, Object> extensions) {
             super(
                     "/problems/quota",
                     "Quota exceeded",
@@ -168,14 +203,7 @@ class ProblemDetailTest {
                     "Too many items",
                     "/items/42",
                     "QUOTA_EXCEEDED",
-                    Map.of(
-                            "type", "about:blank",
-                            "title", "Conflict",
-                            "status", 409,
-                            "detail", "Conflict detected",
-                            "instance", "/other",
-                            "code", "LEGACY",
-                            "limit", 100));
+                    extensions);
         }
     }
 
@@ -183,8 +211,11 @@ class ProblemDetailTest {
     @DisplayName("Only a validation problem overrides the errors extension with typed errors")
     void shouldPreferTypedErrorsWhenPresent() throws JsonProcessingException {
         ValidationProblemDetail validation = ValidationProblemDetail.builder()
+                .status(400)
                 .error(ValidationErrorDetail.ofPointer("/name", "required"))
                 .extension("errors", "legacy")
+                .extension("status", 409)
+                .extension("requestId", "abc")
                 .build();
         ProblemDetail ordinary =
                 ProblemDetail.builder().extension("errors", "legacy").build();
@@ -193,6 +224,8 @@ class ProblemDetailTest {
         JsonNode ordinaryJson = mapper.readTree(mapper.writeValueAsString(ordinary));
 
         assertEquals("/name", validationJson.at("/errors/0/pointer").asText());
+        assertEquals(400, validationJson.path("status").asInt());
+        assertEquals("abc", validationJson.path("requestId").asText());
         assertEquals("legacy", ordinaryJson.path("errors").asText());
     }
 
