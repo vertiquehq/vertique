@@ -221,7 +221,7 @@ public class MultipartFilePartValidationIT {
                         ValidationErrorDetail.ofParameter("caption", "must have a minimum length of 3")
                                 .withLocation("form")
                                 .withType("minLength")
-                                .withArgs(Map.of("minLength", 3)),
+                                .withArgs(Map.of("value", 3)),
                         actual);
                 assertFalse(INVOKED.get(), "the resource must not run after text-form validation fails");
             });

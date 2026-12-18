@@ -407,16 +407,18 @@ public abstract class RestModule {
                             true);
                 })
                 .on(RestValidationException.class, ex -> Response.status(400)
-                        .entity(ValidationProblemDetail.of(ex.getMessage(), ex.errors()))
+                        .entity(ValidationConstraints.problem(
+                                ex.getMessage(), ConstraintViolationMapper.responseErrors(ex)))
                         .type("application/problem+json")
                         .build())
                 .on(BeanValidationException.class, ex -> Response.status(400)
-                        .entity(ValidationProblemDetail.of(ex.getMessage(), ValidationErrorDetail.ofViolations(ex)))
+                        .entity(ValidationConstraints.problem(ex.getMessage(), ValidationErrorDetail.ofViolations(ex)))
                         .type("application/problem+json")
                         .build())
                 .on(ValidationException.class, ex -> {
                     Object body = ex instanceof ViolationCarrier carrier
-                            ? ValidationProblemDetail.of(ex.getMessage(), ValidationErrorDetail.ofViolations(carrier))
+                            ? ValidationConstraints.problem(
+                                    ex.getMessage(), ValidationErrorDetail.ofViolations(carrier))
                             : ProblemDetail.of(400, ex.getMessage());
                     return Response.status(400)
                             .entity(body)

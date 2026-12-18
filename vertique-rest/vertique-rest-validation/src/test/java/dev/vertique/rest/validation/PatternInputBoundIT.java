@@ -95,22 +95,6 @@ public class PatternInputBoundIT {
     static final String LOWERCASE = "^[a-z]*$";
 
     /**
-     * The 4,096-character worst-case half: the {@code errors}
-     * the gate answers {@code {"text": worst(4096)}} with, a single {@code pattern} detail,
-     * so the pattern ran. The location is the one the gate reports in {@code pointer}.
-     */
-    private static final JsonArray EXPECTED_WORST_CASE_ERRORS = new JsonArray()
-            .add(new JsonObject()
-                    .put("pointer", "/text")
-                    .put("detail", "must match pattern: " + QUADRATIC)
-                    .put("location", "body")
-                    .put("type", "pattern")
-                    .put("args", new JsonObject().put("pattern", QUADRATIC)));
-
-    /** The 4,096-character worst-case half: the status of that answer. */
-    private static final int EXPECTED_WORST_CASE_STATUS = 400;
-
-    /**
      * The pattern-free bulk body's first half: the status of the answer.
      */
     private static final int EXPECTED_BULK_STATUS = 200;
@@ -199,10 +183,15 @@ public class PatternInputBoundIT {
 
         Reply inBound = post(port, "/quadratic/text", textBody(worst(4096)), REPLY_SECONDS);
 
-        assertAll(
-                "a 4,096-character worst case is judged exactly as before the bound existed",
-                () -> assertEquals(EXPECTED_WORST_CASE_STATUS, inBound.status(), "body: " + inBound.body()),
-                () -> assertEquals(EXPECTED_WORST_CASE_ERRORS, inBound.errors(), "body: " + inBound.body()));
+        assertEquals(400, inBound.status(), "body: " + inBound.body());
+        assertEquals(1, inBound.errors().size());
+        JsonObject error = inBound.errors().getJsonObject(0);
+        assertEquals(Set.of("pointer", "location", "type", "detail"), error.fieldNames());
+        assertEquals("/text", error.getString("pointer"));
+        assertEquals("body", error.getString("location"));
+        assertEquals("pattern", error.getString("type"));
+        assertFalse(error.getString("detail").isBlank());
+        assertFalse(error.getString("detail").contains(QUADRATIC));
 
         Reply overLong = post(port, "/catastrophic/text", textBody("a".repeat(4096) + "!"), CATASTROPHIC_REPLY_SECONDS);
 

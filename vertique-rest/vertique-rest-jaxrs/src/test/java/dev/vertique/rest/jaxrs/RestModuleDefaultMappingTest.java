@@ -324,7 +324,7 @@ class RestModuleDefaultMappingTest {
         assertEquals("must have a maximum length of 3", error.detail());
         assertNull(error.location());
         assertEquals("maxLength", error.type());
-        assertEquals(Map.of("maxLength", 3), error.args());
+        assertEquals(Map.of("value", 3), error.args());
     }
 
     @Test
