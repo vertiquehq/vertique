@@ -135,7 +135,7 @@ public class DelayedJobService {
             DelayedJobHandlerRegistrar registrar,
             DurableContextPropagator propagator,
             DelayedJobExceptionMapper exceptionMapper) {
-        this(repository, pgRepository, registrar, propagator, exceptionMapper, Optional.empty());
+        this(repository, pgRepository, registrar, propagator, exceptionMapper, null);
     }
 
     /** Creates the service with optional request attribution for all enqueue variants. */
@@ -146,8 +146,8 @@ public class DelayedJobService {
             DelayedJobHandlerRegistrar registrar,
             DurableContextPropagator propagator,
             DelayedJobExceptionMapper exceptionMapper,
-            Optional<ContextHolder> holder) {
-        this.holder = holder.orElse(null);
+            @Nullable ContextHolder holder) {
+        this.holder = holder;
         this.repository = repository;
         this.pgRepository = pgRepository;
         this.handlerAddresses = registrar.handlerAddresses();

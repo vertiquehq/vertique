@@ -148,7 +148,8 @@ public abstract class DelayedJobModule {
             dev.vertique.context.DurableContextPropagator propagator,
             DelayedJobExceptionMapper exceptionMapper,
             java.util.Optional<ContextHolder> holder) {
-        return new DelayedJobService(repository, pgRepository, registrar, propagator, exceptionMapper, holder);
+        return new DelayedJobService(
+                repository, pgRepository, registrar, propagator, exceptionMapper, holder.orElse(null));
     }
 
     /**

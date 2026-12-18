@@ -129,12 +129,7 @@ class DelayedJobServiceTest {
         when(holder.current(SecurityContext.class)).thenReturn(Optional.of(caller));
         when(repository.save(any())).thenReturn(Future.succeededFuture(UUID.randomUUID()));
         service = new DelayedJobService(
-                repository,
-                pgRepository,
-                registrar,
-                noOpPropagator(),
-                new DelayedJobExceptionMapper(),
-                Optional.of(holder));
+                repository, pgRepository, registrar, noOpPropagator(), new DelayedJobExceptionMapper(), holder);
 
         service.scopedTo("acme")
                 .enqueue(DelayedJob.builder().handler("my-handler").build());
