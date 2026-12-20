@@ -271,8 +271,10 @@ public final class WorkflowBuilder<S> {
             recorder.emit(this);
             expansion.finish(recorder);
             return this;
-        } catch (Exception ignored) {
-            // Contributions can throw arbitrary exceptions, including ones carrying user data.
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable ignored) {
+            // A contributor's exceptions and assertion failures may carry user data.
             throw expansion.failed(recorder.diagnostic());
         }
     }

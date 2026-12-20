@@ -184,7 +184,9 @@ final class StepRecorder<S> implements WorkflowStepContext<S> {
                 require(local, "route", target);
                 if (snapshot.putIfAbsent(label, target) != null) throw invalid("duplicate label at " + local);
             }
-        } catch (RuntimeException ignored) {
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable ignored) {
             if (failure == null) throw invalid("route copy failed at " + local);
             throw new WorkflowDefinitionException(failure);
         }

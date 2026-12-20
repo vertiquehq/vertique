@@ -46,6 +46,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -423,10 +424,8 @@ class WorkflowStepTest {
         });
         invalid("cycle|cyclic|entry", c -> c.decide("entry", s -> "ok", Map.of("ok", "@done", "back", "entry")));
         for (boolean caught : List.of(true, false)) {
-            invalid("entry|delay|timer", c -> nonpositive(caught, () -> c.timer("entry", Duration.ZERO, "@done")));
-            invalid(
-                    "entry|timeout|call",
-                    c -> nonpositive(caught, () -> call(c, Duration.ofSeconds(-1), "@done", "@done")));
+            nonpositive("entry|delay|timer", caught, c -> c.timer("entry", Duration.ZERO, "@done"));
+            nonpositive("entry|timeout|call", caught, c -> call(c, Duration.ofSeconds(-1), "@done", "@done"));
         }
     }
 
@@ -467,10 +466,8 @@ class WorkflowStepTest {
                 throw new IllegalStateException("secret-42");
             }
         };
-        failedRegistration(c -> {
-            timer("finish").contribute(c);
-            assertThrows(RuntimeException.class, () -> c.decide("late", s -> "ok", broken));
-        });
+        var caught = caughtDuringAssembly((wf, c) -> c.decide("late", s -> "ok", broken));
+        sanitized(assertInstanceOf(WorkflowDefinitionException.class, caught));
     }
 
     @Test
@@ -483,9 +480,17 @@ class WorkflowStepTest {
         invalid("duplicate|label", c -> c.decide("entry", s -> "ok", routes));
     }
 
-    private static void nonpositive(boolean caught, Runnable declaration) {
-        var error = assertThrows(IllegalArgumentException.class, declaration::run);
-        if (!caught) throw error;
+    private static void nonpositive(String role, boolean caught, WorkflowStep<Lot> declaration) {
+        var error = new AtomicReference<RuntimeException>();
+        invalid(role, c -> {
+            try {
+                declaration.contribute(c);
+            } catch (RuntimeException failure) {
+                error.set(failure);
+                if (!caught) throw failure;
+            }
+        });
+        assertInstanceOf(IllegalArgumentException.class, error.get());
     }
 
     private static void invalid(String role, WorkflowStep<Lot> declaration) {
@@ -738,26 +743,69 @@ class WorkflowStepTest {
     }
 
     @Test
+    @DisplayName("An assertion failure in a contributor is sanitized and prevents publication")
+    void sanitizeContributorAssertion() {
+        failedRegistration(c -> {
+            timer("finish").contribute(c);
+            throw new AssertionError("secret-42");
+        });
+    }
+
+    @Test
+    @DisplayName("Catching an assertion during the route snapshot still prevents publication")
+    void rejectCaughtRouteCopyAssertion() {
+        var broken = new AbstractMap<String, String>() {
+            @Override
+            public Set<Entry<String, String>> entrySet() {
+                throw new AssertionError("secret-42");
+            }
+        };
+        var caught = caughtDuringAssembly((wf, c) -> c.decide("late", s -> "ok", broken));
+        sanitized(assertInstanceOf(WorkflowDefinitionException.class, caught));
+    }
+
+    private static final class FatalFailure extends VirtualMachineError {}
+
+    @Test
+    @DisplayName("A fatal VM error escapes the contributor unchanged")
+    void propagateFatalContributorError() {
+        var fatal = new FatalFailure();
+        var error = assertThrows(FatalFailure.class, () -> builder().step("cool", c -> {
+            throw fatal;
+        }));
+        assertSame(fatal, error);
+    }
+
+    @Test
     @DisplayName("A caught contribution or reentrancy failure prevents registration")
     void preventPartialPublication() {
         failedRegistration(wf -> {
             timer("finish").contribute(wf);
             throw new IllegalArgumentException("secret-42");
         });
-        failedRegistration(c -> {
-            timer("finish").contribute(c);
-            assertThrows(IllegalArgumentException.class, () -> c.timer("late", Duration.ZERO, "@done"));
-        });
+        assertInstanceOf(
+                IllegalArgumentException.class,
+                caughtDuringAssembly((wf, c) -> c.timer("late", Duration.ZERO, "@done")));
         for (boolean named : List.of(true, false)) {
-            failedAssembly(wf -> c -> {
-                timer("finish").contribute(c);
-                assertThrows(WorkflowDefinitionException.class, () -> build(wf, named));
-            });
+            assertInstanceOf(WorkflowDefinitionException.class, caughtDuringAssembly((wf, c) -> build(wf, named)));
         }
+        assertInstanceOf(
+                WorkflowDefinitionException.class, caughtDuringAssembly((wf, c) -> wf.step("nested", timer("finish"))));
+    }
+
+    /** Assert the captured result only after the contributor can no longer sanitize assertion failures. */
+    private static Throwable caughtDuringAssembly(
+            BiConsumer<WorkflowBuilder<Lot>, WorkflowStepContext<Lot>> operation) {
+        var caught = new AtomicReference<Throwable>();
         failedAssembly(wf -> c -> {
             timer("finish").contribute(c);
-            assertThrows(WorkflowDefinitionException.class, () -> wf.step("nested", timer("finish")));
+            try {
+                operation.accept(wf, c);
+            } catch (RuntimeException | AssertionError failure) {
+                caught.set(failure);
+            }
         });
+        return caught.get();
     }
 
     private static void failedRegistration(WorkflowStep<Lot> step) {
