@@ -190,9 +190,10 @@ CREATE TABLE IF NOT EXISTS workflow_command_queues (
     open_signals INT    NOT NULL DEFAULT 0
 );
 
--- One open row per wait entry of a computed signal correlation key. The engine generates wait_id (a version 7 UUID),
--- so the column has no default. fork_step_id and branch_id hold '' outside a branch, so the unique key binds the
--- main path too.
+-- One open row per wait entry: a keyed signal wait or a service reply wait. The engine generates wait_id, so the
+-- column has no default: a version 7 UUID for a keyed signal wait, whose correlation_key is the computed key, and a
+-- version 4 UUID for a service reply wait, whose correlation_key is the wait_id text. fork_step_id and branch_id hold
+-- '' outside a branch, so the unique key binds the main path too.
 CREATE TABLE IF NOT EXISTS workflow_signal_waits (
     wait_id         UUID         NOT NULL PRIMARY KEY,
     instance_id     UUID         NOT NULL REFERENCES workflow_instances(id) ON DELETE CASCADE,
@@ -211,6 +212,9 @@ CREATE TABLE IF NOT EXISTS workflow_signal_waits (
 -- Delivery of a signal by contract, signal name and key.
 CREATE INDEX IF NOT EXISTS idx_workflow_signal_waits_contract_signal_key
     ON workflow_signal_waits (contract_name, signal_name, correlation_key);
+
+-- The absolute cutoff of a bounded service reply wait; NULL for a keyed signal wait and for an unbounded reply wait.
+ALTER TABLE workflow_signal_waits ADD COLUMN IF NOT EXISTS reply_expires_at TIMESTAMPTZ NULL;
 
 -- Wakes executors when a command becomes runnable. The payload is the command's availability in epoch
 -- milliseconds; it names no instance. PostgreSQL delivers the notification when the transaction commits.

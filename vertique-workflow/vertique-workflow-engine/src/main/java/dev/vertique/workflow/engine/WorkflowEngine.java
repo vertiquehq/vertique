@@ -15,6 +15,7 @@ import dev.vertique.workflow.dedup.WorkflowDedupScopes;
 import dev.vertique.workflow.engine.executor.ClaimLostException;
 import dev.vertique.workflow.engine.executor.CommandErrors;
 import dev.vertique.workflow.engine.executor.EndedInstanceOutcomes;
+import dev.vertique.workflow.engine.executor.Savepoints;
 import dev.vertique.workflow.engine.executor.StartPayloadValidation;
 import dev.vertique.workflow.engine.executor.WorkflowSegments;
 import dev.vertique.workflow.engine.history.DecisionLog;
@@ -363,6 +364,32 @@ final class WorkflowEngine implements WorkflowEngineHandle {
             return signalWaits.findById(waitId, tx).map(found -> found.filter(
                             wait -> wait.instanceId().equals(id))
                     .isPresent());
+        }
+
+        @Override
+        public Future<Boolean> lockUnanswered(
+                WorkflowInstanceId id, java.util.UUID waitId, Instant expiresAt, SqlClient tx) {
+            if (id == null || waitId == null || expiresAt == null)
+                return Future.failedFuture(new NullPointerException("id, waitId and expiresAt are required"));
+            Future<Boolean> invalid = WorkflowTransactionClientGuard.reject("lockUnanswered", tx);
+            if (invalid != null) return invalid;
+            return commands.lockInstance(id, tx)
+                    .compose(locked -> signalWaits.findById(waitId, tx))
+                    .compose(found -> {
+                        if (found.isEmpty() || !found.get().instanceId().equals(id))
+                            return Future.succeededFuture(false);
+                        SignalWaitRecord wait = found.get();
+                        if (!waitId.equals(wait.waitId())
+                                || !waitId.toString().equals(wait.correlationKey())
+                                || !expiresAt.equals(wait.replyExpiresAt()))
+                            return Future.<Boolean>failedFuture(
+                                    new IllegalStateException("The reply wait does not carry the requested cutoff"));
+                        return dedup.findCorrelated(
+                                        WorkflowDedupScopes.REPLY_NAMESPACE,
+                                        WorkflowDedupScopes.correlatedKey(waitId.toString()),
+                                        tx)
+                                .map(answered -> answered.isEmpty());
+                    });
         }
 
         @Override
@@ -2564,6 +2591,19 @@ final class WorkflowEngine implements WorkflowEngineHandle {
         });
     }
 
+    /**
+     * Records a reply fenced to one wait entry. The unlocked reads answer a duplicate, a missing entry and a refused
+     * payload before the execution lock is taken. Under the lock the duplicate lookup and the entry are read again, in
+     * that order, and the entry read under the lock, not the first read, decides the signal name, the address and
+     * whether the wait is bounded.
+     *
+     * <p>A reply to an unbounded wait records as a keyed delivery does. A reply to a bounded wait, one whose entry
+     * stores a cutoff, runs the whole recording under a savepoint and inserts its command through
+     * {@code recordSignalBefore}: a command that is too late is a miss that answers no match and rolls back the
+     * open-signal count, the queue position and the dedup claim the attempt made, even when the caller catches the
+     * refusal and commits. Any other contained failure is raised again as it was, so the stale and the refused-value
+     * classification of the caller does not change.
+     */
     private Future<CorrelatedSignalReceipt> recordReply(
             WorkflowInstanceId id,
             java.util.UUID waitId,
@@ -2580,7 +2620,6 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                         : Future.failedFuture(replyNoMatch());
             return signalWaits.findById(waitId, tx).compose(found -> {
                 if (found.isEmpty() || !found.get().instanceId().equals(id)) return Future.failedFuture(replyNoMatch());
-                SignalWaitRecord wait = found.get();
                 String payloadJson;
                 try {
                     payloadJson = dev.vertique.workflow.ops.ReplyPayloadBounds.encode(payload, replyMaxPayloadBytes);
@@ -2590,17 +2629,6 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                     return Future.failedFuture(
                             new WorkflowInvalidPayloadException("Reply payload is refused", List.of()));
                 }
-                CorrelatedSignal signal = new CorrelatedSignal(
-                        Object.class,
-                        failure
-                                ? dev.vertique.workflow.plan.ReplySignals.failureNameFor(wait.signalName())
-                                : wait.signalName(),
-                        waitId.toString(),
-                        payload,
-                        waitId.toString(),
-                        null,
-                        null,
-                        provenance);
                 return commands.lockInstance(id, tx)
                         .compose(locked -> dedup.findCorrelated(namespace, key, tx))
                         .compose(again -> {
@@ -2612,22 +2640,47 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                                 if (current.isEmpty()
                                         || !current.get().instanceId().equals(id))
                                     return Future.failedFuture(replyNoMatch());
-                                return recordCorrelated(
-                                                signal,
-                                                wait.contractName(),
-                                                id,
-                                                wait.definitionId(),
-                                                wait.forkStepId().isEmpty() ? null : wait.forkStepId(),
-                                                wait.branchId().isEmpty() ? null : wait.branchId(),
-                                                waitId.toString(),
-                                                payloadJson,
-                                                namespace,
-                                                key,
-                                                Integer.MAX_VALUE,
-                                                tx)
-                                        .recover(error -> error instanceof WorkflowSignalNoMatchException
-                                                ? Future.failedFuture(replyNoMatch())
-                                                : Future.failedFuture(error));
+                                SignalWaitRecord wait = current.get();
+                                CorrelatedSignal signal = new CorrelatedSignal(
+                                        Object.class,
+                                        failure
+                                                ? dev.vertique.workflow.plan.ReplySignals.failureNameFor(
+                                                        wait.signalName())
+                                                : wait.signalName(),
+                                        waitId.toString(),
+                                        payload,
+                                        waitId.toString(),
+                                        null,
+                                        null,
+                                        provenance);
+                                Supplier<Future<CorrelatedSignalReceipt>> recording = () -> recordCorrelated(
+                                        signal,
+                                        wait.contractName(),
+                                        id,
+                                        wait.definitionId(),
+                                        wait.forkStepId().isEmpty() ? null : wait.forkStepId(),
+                                        wait.branchId().isEmpty() ? null : wait.branchId(),
+                                        waitId.toString(),
+                                        payloadJson,
+                                        namespace,
+                                        key,
+                                        Integer.MAX_VALUE,
+                                        wait.replyExpiresAt(),
+                                        tx);
+                                Future<CorrelatedSignalReceipt> recorded = wait.replyExpiresAt() == null
+                                        ? recording.get()
+                                        : Savepoints.attemptAnyFailure(tx, recording)
+                                                .compose(attempt -> switch (attempt) {
+                                                    case Savepoints.Attempt.Applied<CorrelatedSignalReceipt> applied ->
+                                                        Future.<CorrelatedSignalReceipt>succeededFuture(
+                                                                applied.value());
+                                                    case Savepoints.Attempt.Contained<CorrelatedSignalReceipt>
+                                                            contained ->
+                                                        Future.<CorrelatedSignalReceipt>failedFuture(contained.cause());
+                                                });
+                                return recorded.recover(error -> error instanceof WorkflowSignalNoMatchException
+                                        ? Future.failedFuture(replyNoMatch())
+                                        : Future.failedFuture(error));
                             });
                         });
             });
@@ -2670,6 +2723,42 @@ final class WorkflowEngine implements WorkflowEngineHandle {
             String dedupKey,
             int limit,
             SqlClient tx) {
+        return recordCorrelated(
+                signal,
+                contractName,
+                id,
+                definitionId,
+                forkStepId,
+                branchId,
+                waitId,
+                payloadJson,
+                namespace,
+                dedupKey,
+                limit,
+                null,
+                tx);
+    }
+
+    /**
+     * Records the signal as above; with an {@code expiresAt} the command is inserted only if the database clock is
+     * still before it, and a command that is too late is a {@link WorkflowSignalNoMatchException}. The caller runs the
+     * whole recording under a savepoint, because the open-signal count and the dedup claim of the attempt are
+     * written before the insert is refused.
+     */
+    private Future<CorrelatedSignalReceipt> recordCorrelated(
+            CorrelatedSignal signal,
+            String contractName,
+            WorkflowInstanceId id,
+            String definitionId,
+            @Nullable String forkStepId,
+            @Nullable String branchId,
+            @Nullable String waitId,
+            String payloadJson,
+            String namespace,
+            String dedupKey,
+            int limit,
+            @Nullable Instant expiresAt,
+            SqlClient tx) {
         String signalName = signal.signalName();
         return admitSignal(id, contractName, signalName, forkStepId, branchId, contractName, tx)
                 .compose(admitted -> capturedForDelivery(signal, contractName)
@@ -2686,7 +2775,7 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                                                     return commands.lowerOpenSignals(id, tx)
                                                             .map(lowered -> duplicateReceipt());
                                                 }
-                                                return commands.recordSignal(
+                                                return insertSignal(
                                                                 id,
                                                                 signalName,
                                                                 forkStepId,
@@ -2694,9 +2783,9 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                                                                 waitId,
                                                                 dedupKey,
                                                                 payloadJson,
-                                                                null,
                                                                 provenanceJson(signal.provenance()),
                                                                 actor,
+                                                                expiresAt,
                                                                 tx)
                                                         .onSuccess(recorded -> actors.reportAbsence(actor, "SIGNAL"))
                                                         .map(recorded -> new CorrelatedSignalReceipt(
@@ -2704,6 +2793,55 @@ final class WorkflowEngine implements WorkflowEngineHandle {
                                                                 definitionId));
                                             });
                                 })));
+    }
+
+    /**
+     * Inserts the {@code SIGNAL} command of a correlated delivery: through {@code recordSignal}, or, for a delivery
+     * bounded by {@code expiresAt}, through {@code recordSignalBefore}, whose miss (the command was too late) fails
+     * with the no-match refusal of a reply so that the savepoint the caller holds rolls the attempt back.
+     */
+    private Future<Long> insertSignal(
+            WorkflowInstanceId id,
+            String signalName,
+            @Nullable String forkStepId,
+            @Nullable String branchId,
+            @Nullable String waitId,
+            String dedupKey,
+            String payloadJson,
+            @Nullable String provenanceJson,
+            @Nullable WorkflowActor actor,
+            @Nullable Instant expiresAt,
+            SqlClient tx) {
+        if (expiresAt == null) {
+            return commands.recordSignal(
+                    id,
+                    signalName,
+                    forkStepId,
+                    branchId,
+                    waitId,
+                    dedupKey,
+                    payloadJson,
+                    null,
+                    provenanceJson,
+                    actor,
+                    tx);
+        }
+        return commands.recordSignalBefore(
+                        id,
+                        signalName,
+                        forkStepId,
+                        branchId,
+                        waitId,
+                        dedupKey,
+                        payloadJson,
+                        null,
+                        provenanceJson,
+                        actor,
+                        expiresAt,
+                        tx)
+                .compose(row -> row.isPresent()
+                        ? Future.succeededFuture(row.get())
+                        : Future.<Long>failedFuture(replyNoMatch()));
     }
 
     /**

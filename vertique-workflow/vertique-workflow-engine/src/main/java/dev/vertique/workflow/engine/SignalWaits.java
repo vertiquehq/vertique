@@ -24,7 +24,9 @@ import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -124,6 +126,44 @@ final class SignalWaits {
                         node.signalName(),
                         waitId.toString(),
                         clock.instant()),
+                tx);
+    }
+
+    /**
+     * Writes the open record of an instance that enters a bounded service reply wait on the main path: the record of
+     * {@link #openReply(WorkflowInstance, WaitSignalNode, RuntimeWorkflow, UUID, SqlClient)} that also stores the
+     * absolute cutoff of the wait, the instant a first reply must precede.
+     *
+     * @param instance the instance entering the wait
+     * @param node the wait
+     * @param plan the plan the instance is pinned to
+     * @param waitId the id of the entry
+     * @param expiresAt the cutoff of the wait
+     * @param tx the segment's transaction
+     * @return a {@link Future} that completes when the record is written
+     */
+    Future<Void> openReply(
+            WorkflowInstance instance,
+            WaitSignalNode node,
+            RuntimeWorkflow plan,
+            UUID waitId,
+            Instant expiresAt,
+            SqlClient tx) {
+        Objects.requireNonNull(expiresAt, "expiresAt");
+        return waits.write(
+                new SignalWaitRecord(
+                        waitId,
+                        instance.id(),
+                        node.stepId(),
+                        MAIN_PATH,
+                        MAIN_PATH,
+                        instance.scopeKey(),
+                        plan.contractName(),
+                        instance.definitionId(),
+                        node.signalName(),
+                        waitId.toString(),
+                        clock.instant(),
+                        expiresAt),
                 tx);
     }
 

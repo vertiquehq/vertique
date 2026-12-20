@@ -6,6 +6,7 @@ package dev.vertique.workflow.ops;
 import dev.vertique.core.context.DurableMetadata;
 import io.vertx.core.Future;
 import jakarta.annotation.Nullable;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -111,6 +112,29 @@ public interface RelayedSignals<TX> {
     default Future<Boolean> waitOpen(WorkflowInstanceId id, UUID waitId, TX tx) {
         return Future.failedFuture(new UnsupportedOperationException("Reply wait lookup is not supported"));
     }
+
+    /**
+     * Locks the instance, then reads the wait entry again and reports whether it is still open and unanswered.
+     *
+     * <p>The check takes the instance's execution lock, re-reads the exact entry under it, verifies that the entry is
+     * the reply entry of {@code id} and carries exactly {@code expiresAt} as its stored cutoff, and looks up the reply
+     * dedup claim of the entry. It answers {@code false} when the entry is closed or already answered, and fails
+     * closed, without repeating any stored value, when the control it reads is inconsistent: an entry that is not a
+     * bounded reply entry, or a stored cutoff that differs from {@code expiresAt}.
+     *
+     * <p>The check does not compare any clock with the cutoff. A caller that needs the cutoff enforced makes the
+     * check first, under the lock it took, and samples the clock last, in the claim that acts on the entry.
+     *
+     * @param id instance id
+     * @param waitId wait entry id
+     * @param expiresAt the cutoff the entry stores; the check fails when the stored cutoff differs
+     * @param tx active transaction
+     * @return whether the entry is open and unanswered; it fails when the stored control is inconsistent
+     */
+    default Future<Boolean> lockUnanswered(WorkflowInstanceId id, UUID waitId, Instant expiresAt, TX tx) {
+        return Future.failedFuture(new UnsupportedOperationException("Reply cutoff lock is not supported"));
+    }
+
     /** Returns the recorded reply outcome name, if this wait already has one. */
     default Future<Optional<String>> recordedOutcomeName(WorkflowInstanceId id, UUID waitId, TX tx) {
         return Future.failedFuture(new UnsupportedOperationException("Reply outcome lookup is not supported"));
