@@ -51,6 +51,9 @@ class OutboxListingMigrationIT {
     private static final String VERSION_BEFORE = "002";
     private static final Set<String> NEW_INDEXES =
             Set.of("idx_outbox_listing_updated", "idx_outbox_listing_created", "idx_outbox_discarded");
+    /** The columns the migration adds for the reserved deadline type; a legacy row leaves every one of them NULL. */
+    private static final List<String> DEADLINE_COLUMNS =
+            List.of("admitted_at", "deadline_at", "expires_at", "claim_generation", "skip_reason");
 
     static final PostgresContainer db = new PostgresContainer().withDatabaseName("outbox_listing_migration");
 
@@ -83,7 +86,7 @@ class OutboxListingMigrationIT {
 
         // Then: every row is exactly as it was, the table file is unchanged and the indexes exist
         assertEquals(OutboxEntryState.values().length, rowsBefore.size());
-        assertEquals(rowsBefore, outboxRows());
+        assertEquals(rowsBeforeWithDeadlineColumns(), outboxRows());
         assertEquals(relfilenodeBefore, relfilenode());
         assertEquals(NEW_INDEXES, existingNewIndexes());
         assertEquals(
@@ -115,7 +118,7 @@ class OutboxListingMigrationIT {
 
         // Then: nothing was added or changed, and the rows are untouched
         assertEquals(objectsBefore, objectInventory());
-        assertEquals(rowsBefore, outboxRows());
+        assertEquals(rowsBeforeWithDeadlineColumns(), outboxRows());
         assertIndexesMatchContract();
     }
 
@@ -204,6 +207,23 @@ class OutboxListingMigrationIT {
         }
     }
 
+    /**
+     * The rows read before the migration, each with the five deadline columns the migration adds, all NULL. Every
+     * legacy value must still be equal, and the five new fields must be exactly the ones listed.
+     */
+    private List<Map<String, Object>> rowsBeforeWithDeadlineColumns() {
+        List<Map<String, Object>> expected = new ArrayList<>();
+        for (Map<String, Object> row : rowsBefore) {
+            Map<String, Object> widened = new LinkedHashMap<>(row);
+            for (String column : DEADLINE_COLUMNS) {
+                assertFalse(widened.containsKey(column), "version 002 has no column " + column);
+                widened.put(column, null);
+            }
+            expected.add(widened);
+        }
+        return expected;
+    }
+
     private static String listing(String states, String column) {
         return "SELECT id FROM outbox WHERE state IN (" + states + ") ORDER BY " + column
                 + "_at DESC, id DESC LIMIT 51";
@@ -237,6 +257,23 @@ class OutboxListingMigrationIT {
                 string("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
                         + " WHERE c.relname IN ('idx_outbox_listing_updated', 'idx_outbox_listing_created',"
                         + " 'idx_outbox_discarded') AND i.indpred IS NOT NULL AND i.indisvalid"));
+
+        // the expiry sweep of the reserved deadline type: pending entries of that type only, in expiry order
+        String deadline = string("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_outbox_deadline_pending'");
+        assertTrue(deadline.contains("USING btree (expires_at, id)"), deadline);
+        assertTrue(deadline.contains(" WHERE "), deadline);
+        assertTrue(deadline.contains("'PENDING'"), deadline);
+        assertTrue(deadline.contains("'WF_DEADLINE_V1'"), deadline);
+        for (OutboxEntryState state : OutboxEntryState.values()) {
+            if (state != OutboxEntryState.PENDING) {
+                assertFalse(deadline.contains("'" + state.name() + "'"), deadline);
+            }
+        }
+        assertEquals(
+                "1",
+                string("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+                        + " WHERE c.relname = 'idx_outbox_deadline_pending' AND i.indpred IS NOT NULL"
+                        + " AND i.indisvalid"));
     }
 
     private static String plan(Statement statement, String sql) throws SQLException {

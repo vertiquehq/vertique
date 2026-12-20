@@ -142,7 +142,10 @@ public class PgInboxOutboxSchemaIT {
             "idx_outbox_listing_updated",
             "idx_outbox_listing_created",
             "idx_outbox_discarded",
+            "idx_outbox_deadline_pending",
             "idx_inbox_processed_at");
+    private static final List<String> DEADLINE_COLUMNS =
+            List.of("admitted_at", "deadline_at", "expires_at", "claim_generation", "skip_reason");
     private static final String OUTBOX_SEQUENCE = "outbox_id_seq";
     private static final String SCOPE_COLUMN = "scope_key";
     private static final String NOTIFY_FUNCTION = "notify_transactional_outbox";
@@ -472,6 +475,22 @@ public class PgInboxOutboxSchemaIT {
         assertTrue(
                 indexesIn(MAPPED_SCHEMA).containsAll(MIGRATED_INDEXES),
                 "migrated indexes in the mapped schema: " + indexesIn(MAPPED_SCHEMA));
+        // the expiry index is partial: pending entries of the reserved deadline type only, in expiry order
+        List<String> deadlineIndex = column(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = ? AND tablename = 'outbox'"
+                        + " AND indexname = 'idx_outbox_deadline_pending'",
+                MAPPED_SCHEMA);
+        assertEquals(1, deadlineIndex.size(), "expiry index in the mapped schema");
+        String deadlineDefinition = deadlineIndex.get(0);
+        assertTrue(deadlineDefinition.contains("USING btree (expires_at, id)"), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains(" WHERE "), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains("'PENDING'"), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains("'WF_DEADLINE_V1'"), deadlineDefinition);
+        for (OutboxEntryState state : OutboxEntryState.values()) {
+            if (state != OutboxEntryState.PENDING) {
+                assertFalse(deadlineDefinition.contains("'" + state.name() + "'"), deadlineDefinition);
+            }
+        }
         assertEquals(Set.of(NOTIFY_FUNCTION), functionsIn(MAPPED_SCHEMA));
         assertEquals(
                 Set.of(NOTIFY_TRIGGER + " on " + MAPPED_SCHEMA + ".outbox calls " + MAPPED_SCHEMA + "."
@@ -499,6 +518,15 @@ public class PgInboxOutboxSchemaIT {
                         "SELECT table_schema FROM information_schema.columns"
                                 + " WHERE table_name = 'outbox' AND column_name = ?",
                         SCOPE_COLUMN)));
+        for (String deadlineColumn : DEADLINE_COLUMNS) {
+            assertEquals(
+                    Set.of(MAPPED_SCHEMA),
+                    Set.copyOf(column(
+                            "SELECT table_schema FROM information_schema.columns"
+                                    + " WHERE table_name = 'outbox' AND column_name = ?",
+                            deadlineColumn)),
+                    "deadline column " + deadlineColumn);
+        }
     }
 
     private static List<String> versionedHistory() throws SQLException {

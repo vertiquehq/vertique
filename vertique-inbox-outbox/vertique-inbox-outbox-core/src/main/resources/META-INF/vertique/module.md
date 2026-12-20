@@ -138,6 +138,31 @@ public interface OutboxService {
 
 The insert participates in the caller's transaction. If the transaction rolls back, the outbox row rolls back with it. The relay engine only sees committed rows.
 
+`publish` fails the returned future with an `IllegalArgumentException`, before anything is written, for an entry whose destination type is `WF_DEADLINE_V1`. That id is reserved for the framework's deadline-guarded write (see [Deadline-guarded write](#deadline-guarded-write)); a row of that type cannot be created through `publish`. The PostgreSQL store's table constraints also refuse a row of that type whose timing or reply control is missing or inconsistent, but they check the shape of the row and not how it was admitted.
+
+#### Deadline-guarded write
+
+Applications use `OutboxService`. The internal `DeadlineOutbox` capability extends that service with
+`Future<Optional<DeadlineWrite>> publishBefore(SqlClient tx, OutboxEntry entry, Instant deadline, Duration budget)`.
+It is outside the module's compatibility promise. Read the stored row id, admission time and expiry
+through the accessors on `DeadlineWrite`. Later releases may add record components.
+
+- **Inputs.** Use `DeadlineOutbox.DESTINATION_TYPE` (`WF_DEADLINE_V1`) with an immediate reply
+  and a nonblank handle. Omit `scheduledAt`, `availableAt` and delayed-job control. The cutoff must
+  be representable in whole microseconds in UTC years 0001–9999. The budget must be positive
+  and fit a signed `long` in whole milliseconds. Invalid arguments fail the future before database
+  work. Headers, scope, attempt limit, carrier allocation and context capture follow `publish`.
+- **Admission.** Use the caller's transaction. The database checks the cutoff before inserting
+  and again after any insert waits. If either reading reaches the cutoff, the result is empty.
+  The caller's other work survives, with no new row or notification. A failed future requires
+  rollback. Only an empty result means elapsed.
+- **Expiry.** The reply budget starts at the final database reading. Expiry is the earlier of
+  that reading plus the budget and the absolute cutoff. Use the stored expiry for the reply wait.
+  A commit can finish later. Delivery still requires a separate check.
+- **Storage.** The default `OutboxRepository.insertBefore` fails. Existing stores keep working
+  for ordinary publication. A supporting store must enforce both checks, preserve microseconds
+  even for a budget of `Long.MAX_VALUE` milliseconds and return the exact persisted values.
+
 ### `OutboxEntry`
 
 Lombok `@Builder` value object describing a single outbound side-effect.
@@ -309,6 +334,7 @@ The three built-in constants keep the same string ids as their former enum names
 - There is no `name()`, `valueOf()`, `values()`, or `ordinal()` — those were enum APIs. Use `id()` and `of(...)`.
 - `of()` does not intern arbitrary ids. The three built-in constants are canonical; any other valid id returns a fresh instance each call. Use `equals()`, never `==`, when comparing `DestinationType` values that may have come from `of()`.
 - The error message on a malformed id does not echo more than 32 characters of the input — the factory is called from the JSON/DB read path where the input is untrusted.
+- `WF_DEADLINE_V1` is reserved for the framework's deadline-guarded write. `OutboxService.publish` refuses it. The PostgreSQL store's table constraints refuse a row of that type without consistent timing and a valid reply control; they do not stop SQL that supplies consistent values.
 
 ### `ClaimScope`
 
@@ -465,7 +491,7 @@ A service may implement `OutboxPermanentFailure` on an exception to stop retries
 
 `OutboxBackoff`, `RelayStrategy`, `OutboxDeliveryMetadata`,
 `DelayedJobControl`, `OutboxRelayControl`, `OutboxReplyControl`, `OutboxOutcome`,
-`OutboxOutcomeConsumer`, and `TransactionalMessagingModule` are public for the
+`OutboxOutcomeConsumer`, `DeadlineOutbox`, `DeadlineWrite`, and `TransactionalMessagingModule` are public for the
 inbox-outbox adapters and sibling framework modules; their Javadoc marks them INTERNAL and they are
 outside this module's compatibility promise. Applications install the store adapter module
 (`TransactionalMessagingPostgresqlModule`, which includes the core wiring, or `InboxPostgresqlModule`

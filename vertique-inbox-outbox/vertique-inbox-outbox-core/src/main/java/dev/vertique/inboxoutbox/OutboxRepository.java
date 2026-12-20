@@ -8,6 +8,7 @@ import io.vertx.sqlclient.SqlClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -47,6 +48,38 @@ public interface OutboxRepository {
      * @return a {@link Future} that completes with the surrogate primary key assigned to the entry
      */
     Future<Long> insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx);
+
+    /**
+     * INTERNAL framework seam: inserts an entry of the reserved {@link DeadlineOutbox#DESTINATION_TYPE} only if the
+     * database clock, read again after every wait the insert can incur, is before {@code deadline}.
+     *
+     * <p>The write runs inside a nested savepoint of the caller's transaction. On admission the savepoint is
+     * released and the row, with its notification, belongs to the caller's transaction, and the returned times are
+     * the stored ones. When the deadline has passed at any reading, or the write fails, the savepoint is rolled back
+     * and released, so no row and no notification remain and the caller's other work is untouched. A failure is
+     * reported as a failed future and never as an elapsed deadline; that includes a row that is missing or changed
+     * when the write settles and a reading that is missing or earlier than the one before it.
+     *
+     * <p>The default implementation fails the returned future: a store that does not provide the guarded write
+     * cannot admit a deadline entry, and an existing implementation of this interface stays valid unchanged.
+     *
+     * @param entry        the entry to insert, already validated by the caller
+     * @param metadata     the structured metadata document to persist alongside the entry
+     * @param carrierId    the framework-generated per-row durable carrier identity
+     * @param deadline     the cutoff, a whole number of microseconds within the years 0001 to 9999 UTC
+     * @param budgetMillis the delivery budget after admission, in milliseconds, at least 1
+     * @param tx           open database transaction to use for the insert
+     * @return the admitted row's identifier and times, or empty when the deadline had passed and nothing was written
+     */
+    default Future<Optional<DeadlineWrite>> insertBefore(
+            OutboxEntry entry,
+            OutboxMetadata metadata,
+            UUID carrierId,
+            Instant deadline,
+            long budgetMillis,
+            SqlClient tx) {
+        return Future.failedFuture(new UnsupportedOperationException("Deadline admission is not supported"));
+    }
 
     /**
      * Atomically claims up to {@code batchSize} eligible pending entries for relay processing.

@@ -49,6 +49,7 @@ The statements that write and read `inbox.result_id` are package-private and use
 `Future<Boolean>`: `false` means this node no longer owns the row, so a node whose lease was reclaimed
 cannot complete a row another node now owns.
 - `insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx)` — inserts the outbox row in the caller's transaction; returns the assigned id. The row's `scope_key` is `entry.scopeKey()`, stored as given
+- `insertBefore(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, Instant deadline, long budgetMillis, SqlClient tx)` — the guarded write of the reserved `WF_DEADLINE_V1` type, in the caller's transaction (see [`DefaultOutboxService`](#defaultoutboxservice)); returns the written row's id and times, or empty when the deadline had passed
 - `claimBatch(int batchSize, String claimedBy, RelayCapabilities capabilities)` — short transaction: selects eligible `PENDING` rows with `FOR UPDATE SKIP LOCKED` and marks them `PROCESSING`
 - `markPublished(long entryId, String claimedBy)` — transitions an owned row to `PUBLISHED`
 - `markRetry(long entryId, String claimedBy, int newAttempt, Instant availableAt, String lastError, String errorType)` — transitions an owned row back to `PENDING` with the incremented attempt and backoff
@@ -128,6 +129,36 @@ outboxService.publish(tx, OutboxEntry.builder()
 The scope is a label, not authorization. Nothing checks the caller's right to a scope at publish, by id, or under a service principal. Row scope and `ScopeContext` are independent, so a handler that partitions data chooses one source, compares the other when both are present, fails on a mismatch, and authorizes access itself. Inbox deduplication is not scoped: `inbox` rows key on `(message_id, source)` only.
 
 A custom `OutboxRepository` must persist `scopeKey` with the row and return it on every read; a store that drops it returns rows that read `default`.
+
+**Reserved type.** `publish` refuses an entry of destination type `WF_DEADLINE_V1` with an `IllegalArgumentException` and inserts nothing. A plain `INSERT` of that type that carries no timing or reply control, through `PgInboxOutboxRepository.insert` or SQL, is refused by the table (see [Database Schema](#database-schema)) and fails the statement, which aborts the caller's transaction. The constraints check the shape and timing consistency of the row only. Raw SQL that supplies consistent values is not refused, because the table cannot tell how a row was admitted; admission is guaranteed only for rows written by `publishBefore`.
+
+**Guarded write (`publishBefore`).** The existing Dagger binding for `OutboxService` supplies
+the package-private `DefaultOutboxService`, which also implements the internal `DeadlineOutbox`
+capability. There is no separate `DeadlineOutbox` binding. The service validates the entry,
+deadline and budget before database access and prepares the carrier and context as for `publish`.
+
+The repository uses the caller's connection throughout admission.
+
+1. Open a savepoint and acquire `ROW EXCLUSIVE` on the outbox table. Ordinary inserts use
+   the same lock mode, so unrelated writers can proceed.
+2. Run a conditional `INSERT ... SELECT` using one materialized `clock_timestamp()` reading.
+   Insert only before the deadline. The row stays private while the insert waits on an index or trigger.
+3. After the insert returns, check the row id, carrier, reserved type, pending state and cutoff.
+   Use one fresh materialized reading in a conditional `UPDATE`. Only a reading strictly before
+   the cutoff can set `admitted_at` and `available_at` to that reading and recompute `expires_at`.
+   The insert trigger queues one notification. The update queues none.
+4. If either check reaches the deadline, roll back to the savepoint and release it. This cancels
+   the row and notification together. Otherwise release the savepoint and return the stored times.
+   The surrounding transaction still controls commit.
+
+The repository compares the remaining microseconds with the budget before adding any interval.
+It uses hours, minutes and seconds to avoid time-zone-dependent day arithmetic. Java checks
+the stored expiry against the exact earlier of admission plus budget and the cutoff.
+
+A missing or backwards clock reading, missing or mismatched row, unexpected write count,
+incorrect stored times or database failure fails the future. Roll back the enclosing work.
+The admission guarantee assumes no application triggers on the finalizing update.
+Commit can finish after the cutoff, so delivery requires its own permission check.
 
 ### `OutboxRelay`
 
@@ -273,6 +304,7 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 - `V1__create_inbox_outbox_tables.sql` — the `outbox` and `inbox` tables, their indexes and the `LISTEN/NOTIFY` trigger.
 - `V002__add_outbox_scope.sql` — adds `outbox.scope_key VARCHAR(255) NOT NULL DEFAULT 'default'`, so every existing row reads `default`. The default is a constant, so PostgreSQL 11 and later add the column without rewriting the table. The script sets `lock_timeout` to 30 s, which bounds only the wait for the table lock, and is safe to rerun. No index and no check constraint are added; `inbox` is unchanged.
 - `V003__add_outbox_listing_indexes.sql` — adds the nullable column `inbox.result_id VARCHAR(255)` (no default, no index, no row rewrite; its short exclusive lock on `inbox` is taken last in the script) and three partial indexes: `idx_outbox_listing_updated` on `(updated_at DESC, id DESC)` and `idx_outbox_listing_created` on `(created_at DESC, id DESC)`, both for the states `DEAD_LETTER` and `DISCARDED` only, and `idx_outbox_discarded` on `updated_at` for `DISCARDED`. Rows enter those two states rarely, so the indexes add no cost to the relay's insert, claim and publish path. `PENDING` and `PROCESSING` listings use the relay's existing indexes and a sort, and `PUBLISHED` rows are deliberately not indexed, and cannot be listed. `state` has no check constraint, so the new `DISCARDED` value needs no change to existing columns. The index builds hold a lock that blocks inserts for the duration of the scan and `lock_timeout` bounds only the wait for it; a very large installation can create the indexes concurrently, under the same names, before it applies the script. The script sets `lock_timeout` to 30 s and is safe to rerun.
+- The same `V003` script adds the timing of the reserved deadline destination type to `outbox`: five nullable columns with no default (`admitted_at`, `deadline_at`, `expires_at`, `claim_generation`, `skip_reason`; a catalog-only change, no row is rewritten), the partial index `idx_outbox_deadline_pending` on `(expires_at ASC, id ASC)` for pending rows of that type, and two check constraints, `outbox_deadline_timing_ck` and `outbox_skip_reason_ck`. A row of type `WF_DEADLINE_V1` must have `admitted_at`, `expires_at` and `deadline_at` set and finite with `admitted_at < expires_at <= deadline_at`, and a `metadata.delivery.reply` control whose `handle` is a non-blank string and whose `completesLater` is absent or `false`. Any other row must have all five columns `NULL`. `skip_reason` is `NULL` or one of `CLOSED`, `EXPIRED` and `INVALID_CONTROL`. Each condition is tested `IS TRUE`, so a missing or mistyped JSON value refuses the row instead of passing. The constraints protect the shape and timing consistency of a row only: SQL that supplies consistent values is accepted, because the table cannot tell whether a row was admitted by the guarded write. Adding the constraint validates every existing row under a lock that blocks every read and write of `outbox`, and the script fails if a row of the reserved type already exists. Once the first `ALTER TABLE` on `outbox` has run, the transaction keeps that lock through the index builds and the validation scan; `lock_timeout` bounds only the wait for it. A very large installation can add the constraints with `NOT VALID` and validate them first, under the same names; the script then finds them. The script is safe to rerun, in a fresh, a mapped and an upgraded schema.
 
 **`outbox` table** — relay rows:
 
@@ -299,10 +331,15 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 | `last_error` | `TEXT` | Last error message |
 | `error_type` | `VARCHAR(500)` | Last error type |
 | `scope_key` | `VARCHAR(255) NOT NULL DEFAULT 'default'` | Scope label chosen at publish; not read by claim, ordering, lease recovery or cleanup. Added by `V002` |
+| `admitted_at` | `TIMESTAMPTZ` | Database time at which a guarded write admitted the row; `NULL` for every other row. Added by `V003` |
+| `deadline_at` | `TIMESTAMPTZ` | The cutoff the row was admitted against; `NULL` for every other row. Added by `V003` |
+| `expires_at` | `TIMESTAMPTZ` | The time after which the row is no longer delivered; `NULL` for every other row. Added by `V003` |
+| `claim_generation` | `UUID` | Token of the current claim of a reserved row; `NULL` for every other row. Added by `V003` |
+| `skip_reason` | `VARCHAR(24)` | Fixed reason a reserved row was settled or quarantined without a delivery; `NULL` otherwise. Added by `V003` |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Row last-modified time |
 
-Indexes: `idx_outbox_pending` (partial, `state = 'PENDING'`, on `available_at ASC, id ASC`), `idx_outbox_processing` (partial, `state = 'PROCESSING'`, on `claimed_at ASC`), `idx_outbox_aggregate` (partial, pending/processing non-null aggregates), `idx_outbox_published`, `idx_outbox_dead_letter`; `V003` adds `idx_outbox_listing_updated`, `idx_outbox_listing_created` and `idx_outbox_discarded`.
+Indexes: `idx_outbox_pending` (partial, `state = 'PENDING'`, on `available_at ASC, id ASC`), `idx_outbox_processing` (partial, `state = 'PROCESSING'`, on `claimed_at ASC`), `idx_outbox_aggregate` (partial, pending/processing non-null aggregates), `idx_outbox_published`, `idx_outbox_dead_letter`; `V003` adds `idx_outbox_listing_updated`, `idx_outbox_listing_created`, `idx_outbox_discarded` and `idx_outbox_deadline_pending` (partial, pending `WF_DEADLINE_V1` rows, on `expires_at ASC, id ASC`).
 
 **`inbox` table** — dedup log:
 
