@@ -19,6 +19,7 @@ import dev.vertique.inboxoutbox.OutboxQueueSample;
 import dev.vertique.inboxoutbox.OutboxRecord;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.PayloadCodec;
+import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
@@ -26,6 +27,7 @@ import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -184,10 +186,47 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     private static final String SQL_DEADLINE_ROLLBACK = "ROLLBACK TO SAVEPOINT vertique_deadline_write";
     private static final String SQL_DEADLINE_RELEASE = "RELEASE SAVEPOINT vertique_deadline_write";
 
+    /** The reserved destination type as a SQL literal, so that the partial indexes of the type apply. */
+    private static final String RESERVED_TYPE_SQL = "'" + DeadlineOutbox.DESTINATION_TYPE.id() + "'";
+
+    /** Excludes the reserved type from a statement that fences by owner alone. */
+    private static final String EXCLUDE_RESERVED = " AND destination_type <> " + RESERVED_TYPE_SQL;
+
+    /** Ends the claim of a reserved row: the owner, the lease time and the generation. */
+    private static final String SQL_RELEASE_CLAIM = "claimed_at = NULL, claimed_by = NULL, claim_generation = NULL";
+
+    /** The skip reason of a quarantined row. */
+    private static final String SKIP_INVALID_CONTROL = "INVALID_CONTROL";
+
     private final String sqlMarkPublished;
     private final String sqlMarkRetry;
     private final String sqlMarkDeadLetter;
     private final String sqlMarkUnresolvable;
+
+    // The settlements of a reserved deadline entry. Each is guarded by the id, the processing state, the owner and the
+    // generation of the claim, and each releases the claim, so a write of an obsolete claim of the same owner changes
+    // nothing and a settled entry holds no claim.
+    private final String sqlSettlePublished;
+    private final String sqlSettleSkipped;
+    private final String sqlSettleRetry;
+    private final String sqlSettleDeadLetter;
+    private final String sqlSettleUnresolvable;
+
+    /** Quarantines a row claimed with invalid control, in the claim's own transaction. */
+    private final String sqlQuarantineClaimed;
+
+    /** Selects and locks the expired pending reserved rows of one sweep pass. */
+    private final String sqlExpiredCandidates;
+
+    /** Retires locked expired rows without a delivery attempt. */
+    private final String sqlRetireExpired;
+
+    /** Quarantines locked expired rows whose control is invalid. */
+    private final String sqlQuarantineExpired;
+
+    /** The checks a reserved claim runs, bound to this repository's table and failure mapping. */
+    private final DeadlineClaimChecks deadlineChecks;
+
     private final String sqlReclaimStale;
     private final String sqlCleanupPublished;
     private final String sqlCleanupDeadLetter;
@@ -311,29 +350,77 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " FOR UPDATE SKIP LOCKED"
                 + ")"
                 + " UPDATE " + outbox
-                + " SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = $2, updated_at = NOW()"
+                + " SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = $2, updated_at = NOW(),"
+                // A reserved deadline row gets a fresh generation for every claim; every other row stays without one.
+                + " claim_generation = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
+                + " THEN gen_random_uuid() END"
                 + " FROM eligible WHERE outbox.id = eligible.id"
                 + " RETURNING outbox.*";
 
         this.sqlMarkPublished = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2";
+                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
 
         this.sqlMarkRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = $3, available_at = $4,"
                 + " last_error = $5, error_type = $6, claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2";
+                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
 
         this.sqlMarkDeadLetter = "UPDATE " + outbox
                 + " SET state = 'DEAD_LETTER', last_error = $3, error_type = $4, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2";
+                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
 
         this.sqlMarkUnresolvable = "UPDATE " + outbox + " SET state = 'PENDING',"
                 + " available_at = NOW() + ($3 * interval '1 millisecond'),"
                 + " claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2";
+                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
+
+        String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_generation = $3"
+                + " AND destination_type = " + RESERVED_TYPE_SQL;
+        this.sqlSettlePublished = "UPDATE " + outbox
+                + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
+        // A skip is no attempt and no failure: it keeps the attempt count and leaves no diagnostic of an earlier try.
+        this.sqlSettleSkipped = "UPDATE " + outbox
+                + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
+                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
+        this.sqlSettleRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = $4, available_at = $5,"
+                + " last_error = $6, error_type = $7, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
+        this.sqlSettleDeadLetter = "UPDATE " + outbox
+                + " SET state = 'DEAD_LETTER', last_error = $4, error_type = $5, updated_at = NOW(), "
+                + SQL_RELEASE_CLAIM + fenced;
+        this.sqlSettleUnresolvable = "UPDATE " + outbox + " SET state = 'PENDING',"
+                + " available_at = NOW() + ($4 * interval '1 millisecond'), updated_at = NOW(), "
+                + SQL_RELEASE_CLAIM + fenced;
+
+        // A quarantine charges no attempt, takes no part in the order of the aggregate (a dead letter is not pending)
+        // and records a constant diagnostic: no value of the row it quarantines reaches a column, log or exception.
+        String quarantine = " SET state = 'DEAD_LETTER', skip_reason = '" + SKIP_INVALID_CONTROL + "',"
+                + " last_error = '" + DeadlineControl.INVALID_CONTROL_MESSAGE
+                + "', error_type = NULL, updated_at = NOW(), "
+                + SQL_RELEASE_CLAIM;
+        this.sqlQuarantineClaimed = "UPDATE " + outbox + quarantine + fenced;
+        this.sqlQuarantineExpired = "UPDATE " + outbox + quarantine
+                + " WHERE id = ANY($1) AND state = 'PENDING' AND destination_type = " + RESERVED_TYPE_SQL
+                + " AND expires_at <= statement_timestamp()";
+
+        // The sweep reads the time once per statement, at its start, so a row is retired only when its expiry is behind
+        // a time already seen, and its predicates are those of the partial index on reserved pending rows. SKIP LOCKED
+        // leaves rows another transaction holds, and the update restates every predicate under the lock.
+        this.sqlExpiredCandidates =
+                "SELECT id, " + DeadlineControl.COLUMNS + " FROM " + outbox + " WHERE state = 'PENDING'"
+                        + " AND destination_type = " + RESERVED_TYPE_SQL + " AND expires_at <= statement_timestamp()"
+                        + " ORDER BY expires_at ASC, id ASC LIMIT $1 FOR UPDATE SKIP LOCKED";
+        this.sqlRetireExpired = "UPDATE " + outbox
+                + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = 'EXPIRED', last_error = NULL,"
+                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM
+                + " WHERE id = ANY($1) AND state = 'PENDING' AND destination_type = " + RESERVED_TYPE_SQL
+                + " AND expires_at <= statement_timestamp()";
+
+        this.deadlineChecks =
+                new DeadlineClaimChecks(outbox, t -> exceptionMapper.translate(t, "outbox deadline check"));
 
         this.sqlReclaimStale = "UPDATE " + outbox
-                + " SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
+                + " SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, claim_generation = NULL,"
+                + " updated_at = NOW()"
                 + " WHERE state = 'PROCESSING' AND claimed_at < NOW() - ($1 * interval '1 millisecond')";
 
         this.sqlCleanupPublished = "WITH batch AS (SELECT id FROM " + outbox + " WHERE state = 'PUBLISHED'"
@@ -726,14 +813,44 @@ public class PgInboxOutboxRepository extends PgSqlRepository
         String sql = sqlOutboxClaimPrefix + disjunction + sqlOutboxClaimSuffix;
 
         return pool.withTransaction(
-                        conn -> conn.preparedQuery(sql).execute(params).map(rs -> {
-                            List<OutboxRecord> records = new ArrayList<>(rs.size());
-                            for (Row row : rs) {
-                                records.add(OutboxRecordMapper.fromRow(row));
-                            }
-                            return records;
-                        }))
+                        conn -> conn.preparedQuery(sql).execute(params).compose(rs -> admitClaimed(conn, rs)))
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox claimBatch")));
+    }
+
+    /**
+     * Maps the rows a claim returned. A reserved row is mapped only after its control was decoded and found valid; a
+     * reserved row with invalid control is quarantined in the claim's own transaction and left out of the result, so
+     * it never reaches a handler and never interrupts the rest of the batch.
+     *
+     * @param conn the connection of the claim's transaction
+     * @param rs   the claimed rows
+     * @return the records of the rows that may be delivered, in claim order
+     */
+    private Future<List<OutboxRecord>> admitClaimed(SqlConnection conn, RowSet<Row> rs) {
+        List<OutboxRecord> records = new ArrayList<>(rs.size());
+        List<Row> invalid = new ArrayList<>();
+        for (Row row : rs) {
+            if (!DeadlineControl.reserved(row)) {
+                records.add(OutboxRecordMapper.fromRow(row));
+            } else if (DeadlineControl.valid(row)) {
+                records.add(OutboxRecordMapper.fromRow(row, deadlineChecks));
+            } else {
+                invalid.add(row);
+            }
+        }
+        Future<Void> quarantined = Future.succeededFuture();
+        for (Row row : invalid) {
+            Tuple entry = Tuple.of(
+                    row.getLong(OutboxRecordMapper.COL_ID),
+                    row.getString(OutboxRecordMapper.COL_CLAIMED_BY),
+                    row.getUUID(OutboxRecordMapper.COL_CLAIM_GENERATION));
+            quarantined = quarantined.compose(ignored ->
+                    conn.preparedQuery(sqlQuarantineClaimed).execute(entry).mapEmpty());
+        }
+        if (!invalid.isEmpty()) {
+            log.warn("Quarantined {} claimed outbox entries with invalid delivery control", invalid.size());
+        }
+        return quarantined.map(records);
     }
 
     /**
@@ -938,6 +1055,104 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
+     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * releases the claim.
+     */
+    @Override
+    public Future<Boolean> markPublished(long entryId, String claimedBy, UUID generation) {
+        return settle(sqlSettlePublished, Tuple.of(entryId, claimedBy, generation), "outbox markPublished");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim. It
+     * publishes the entry with the skip reason, keeps the attempt count and releases the claim. A reason other than
+     * {@link Permit#CLOSED} or {@link Permit#EXPIRED} fails without a write.
+     */
+    @Override
+    public Future<Boolean> markSkipped(long entryId, String claimedBy, UUID generation, Permit reason) {
+        if (reason != Permit.CLOSED && reason != Permit.EXPIRED) {
+            return Future.failedFuture(new IllegalArgumentException("A skip is closed or expired"));
+        }
+        return settle(sqlSettleSkipped, Tuple.of(entryId, claimedBy, generation, reason.name()), "outbox markSkipped");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * releases the claim.
+     */
+    @Override
+    public Future<Boolean> markRetry(
+            long entryId,
+            String claimedBy,
+            UUID generation,
+            int newAttempt,
+            Instant availableAt,
+            String lastError,
+            String errorType) {
+        return settle(
+                sqlSettleRetry,
+                Tuple.of(
+                        entryId,
+                        claimedBy,
+                        generation,
+                        newAttempt,
+                        toOffsetDateTime(availableAt),
+                        lastError,
+                        errorType),
+                "outbox markRetry");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * releases the claim.
+     */
+    @Override
+    public Future<Boolean> markDeadLetter(
+            long entryId, String claimedBy, UUID generation, String lastError, String errorType) {
+        return settle(
+                sqlSettleDeadLetter,
+                Tuple.of(entryId, claimedBy, generation, lastError, errorType),
+                "outbox markDeadLetter");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * releases the claim; with a zero delay it is the release of a stopping relay.
+     */
+    @Override
+    public Future<Boolean> markUnresolvable(long entryId, String claimedBy, UUID generation, Duration delay) {
+        return settle(
+                sqlSettleUnresolvable,
+                Tuple.of(entryId, claimedBy, generation, delay.toMillis()),
+                "outbox markUnresolvable");
+    }
+
+    /**
+     * Runs one guarded settlement of a reserved entry.
+     *
+     * @param sql        the guarded statement
+     * @param parameters its bindings
+     * @param context    the operation named in a translated failure
+     * @return {@code true} if the claim was current and the entry settled
+     */
+    private Future<Boolean> settle(String sql, Tuple parameters, String context) {
+        return pool.preparedQuery(sql)
+                .execute(parameters)
+                .map(rs -> rs.rowCount() > 0)
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, context)));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
      * <p>The lease timeout is passed in milliseconds so that the SQL expression
      * {@code claimed_at < NOW() - ($1 * interval '1 millisecond')} identifies entries that have
      * been in {@code PROCESSING} state for longer than the configured timeout.
@@ -953,6 +1168,56 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                     return (Void) null;
                 })
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox reclaimStale")));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>One short transaction selects up to {@code batchSize} expired pending reserved rows in expiry order, whatever
+     * their availability or their place in an aggregate, and locks them with {@code SKIP LOCKED}. A row whose control
+     * is valid is published with the skip reason {@code EXPIRED}; a row whose control is invalid is quarantined as a
+     * dead letter. Both statements restate their predicates under the lock, charge no attempt and never touch a row
+     * that is processing. Only the count of expired rows is returned.
+     */
+    @Override
+    public Future<Integer> sweepExpired(int batchSize) {
+        if (batchSize < 1) {
+            return Future.failedFuture(new IllegalArgumentException("The sweep batch size must be positive"));
+        }
+        return pool.withTransaction(conn -> conn.query(SQL_MAINTENANCE_TIMEOUTS)
+                        .execute()
+                        .compose(ignored ->
+                                conn.preparedQuery(sqlExpiredCandidates).execute(Tuple.of(batchSize)))
+                        .compose(rows -> retireExpired(conn, rows)))
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox sweepExpired")));
+    }
+
+    /**
+     * Settles the locked candidates of one sweep pass.
+     *
+     * @param conn the connection of the sweep's transaction
+     * @param rows the locked expired pending reserved rows
+     * @return the number of rows retired as expired
+     */
+    private Future<Integer> retireExpired(SqlConnection conn, RowSet<Row> rows) {
+        List<Long> expired = new ArrayList<>(rows.size());
+        List<Long> invalid = new ArrayList<>();
+        for (Row row : rows) {
+            (DeadlineControl.valid(row) ? expired : invalid).add(row.getLong(OutboxRecordMapper.COL_ID));
+        }
+        Future<Void> quarantined = invalid.isEmpty()
+                ? Future.succeededFuture()
+                : conn.preparedQuery(sqlQuarantineExpired)
+                        .execute(Tuple.tuple().addArrayOfLong(invalid.toArray(new Long[0])))
+                        .mapEmpty();
+        if (!invalid.isEmpty()) {
+            log.warn("Quarantined {} expired outbox entries with invalid delivery control", invalid.size());
+        }
+        return quarantined.compose(ignored -> expired.isEmpty()
+                ? Future.succeededFuture(0)
+                : conn.preparedQuery(sqlRetireExpired)
+                        .execute(Tuple.tuple().addArrayOfLong(expired.toArray(new Long[0])))
+                        .map(RowSet::rowCount));
     }
 
     /**

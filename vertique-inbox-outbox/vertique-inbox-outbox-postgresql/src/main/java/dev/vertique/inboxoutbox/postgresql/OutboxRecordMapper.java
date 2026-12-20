@@ -3,6 +3,9 @@
 
 package dev.vertique.inboxoutbox.postgresql;
 
+import dev.vertique.core.scope.ScopeKey;
+import dev.vertique.inboxoutbox.DeadlineClaim;
+import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxEntryState;
 import dev.vertique.inboxoutbox.OutboxMetadata;
@@ -13,6 +16,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -60,6 +64,10 @@ final class OutboxRecordMapper {
     static final String COL_CREATED_AT = "created_at";
     static final String COL_UPDATED_AT = "updated_at";
     static final String COL_SCOPE_KEY = "scope_key";
+    static final String COL_ADMITTED_AT = "admitted_at";
+    static final String COL_DEADLINE_AT = "deadline_at";
+    static final String COL_EXPIRES_AT = "expires_at";
+    static final String COL_CLAIM_GENERATION = "claim_generation";
 
     /**
      * Maps a single {@link Row} from the {@code outbox} table to an {@link OutboxRecord}.
@@ -68,15 +76,29 @@ final class OutboxRecordMapper {
      * @return the mapped {@link OutboxRecord} domain object
      */
     static OutboxRecord fromRow(Row row) {
+        return fromRow(row, null);
+    }
+
+    /**
+     * Maps a single claimed {@link Row} from the {@code outbox} table to an {@link OutboxRecord}, projecting the claim
+     * of a reserved deadline entry when {@code checks} is given.
+     *
+     * @param row    the claimed row
+     * @param checks the checks a reserved claim runs, or {@code null} to map without a claim
+     * @return the mapped record
+     */
+    static OutboxRecord fromRow(Row row, DeadlineClaimChecks checks) {
         Long id = row.getLong(COL_ID);
+        UUID carrierId = row.getUUID(COL_CARRIER_ID);
+        DestinationType destinationType = DestinationType.of(row.getString(COL_DESTINATION_TYPE));
         return new OutboxRecord(
                 id,
-                row.getUUID(COL_CARRIER_ID),
+                carrierId,
                 row.getString(COL_AGGREGATE_TYPE),
                 row.getString(COL_AGGREGATE_ID),
                 row.getString(COL_EVENT_TYPE),
                 row.getString(COL_DESTINATION),
-                DestinationType.of(row.getString(COL_DESTINATION_TYPE)),
+                destinationType,
                 row.getJsonObject(COL_PAYLOAD),
                 toHeadersMap(id, row.getJsonObject(COL_HEADERS)),
                 OutboxMetadata.fromJson(row.getJsonObject(COL_METADATA)),
@@ -92,7 +114,46 @@ final class OutboxRecordMapper {
                 row.getString(COL_ERROR_TYPE),
                 toInstant(row.getOffsetDateTime(COL_CREATED_AT)),
                 toInstant(row.getOffsetDateTime(COL_UPDATED_AT)),
-                row.getString(COL_SCOPE_KEY));
+                row.getString(COL_SCOPE_KEY),
+                checks == null ? null : deadlineClaim(row, id, carrierId, destinationType, checks));
+    }
+
+    /**
+     * Projects the claim of a reserved deadline entry from the columns of a claimed row.
+     *
+     * <p>A claim exists only for the reserved destination type and only while the row carries a claim
+     * generation; every other row maps to {@code null}. The claim keeps a snapshot of the control it was made
+     * with, which its check compares with the row again.
+     *
+     * @param row             the claimed row
+     * @param id              the entry id
+     * @param carrierId       the durable row-carrier identity
+     * @param destinationType the destination type of the row
+     * @param checks          the checks the claim runs
+     * @return the ephemeral claim, or {@code null}
+     */
+    private static DeadlineClaim deadlineClaim(
+            Row row, Long id, UUID carrierId, DestinationType destinationType, DeadlineClaimChecks checks) {
+        if (!DeadlineOutbox.DESTINATION_TYPE.equals(destinationType)) {
+            return null;
+        }
+        UUID generation = row.getUUID(COL_CLAIM_GENERATION);
+        if (generation == null) {
+            return null;
+        }
+        return new PgDeadlineClaim(
+                id,
+                carrierId,
+                generation,
+                ScopeKey.orDefault(row.getString(COL_SCOPE_KEY)),
+                row.getString(COL_DESTINATION),
+                toInstant(row.getOffsetDateTime(COL_DEADLINE_AT)),
+                toInstant(row.getOffsetDateTime(COL_EXPIRES_AT)),
+                row.getString(COL_CLAIMED_BY),
+                row.getString(COL_EVENT_TYPE),
+                toInstant(row.getOffsetDateTime(COL_ADMITTED_AT)),
+                row.getJsonObject(COL_METADATA).copy(),
+                checks);
     }
 
     /**
@@ -134,7 +195,7 @@ final class OutboxRecordMapper {
      * @param odt the offset date-time to convert, or {@code null}
      * @return the corresponding {@link Instant}, or {@code null} if the input is {@code null}
      */
-    private static Instant toInstant(OffsetDateTime odt) {
+    static Instant toInstant(OffsetDateTime odt) {
         return odt != null ? odt.toInstant() : null;
     }
 }

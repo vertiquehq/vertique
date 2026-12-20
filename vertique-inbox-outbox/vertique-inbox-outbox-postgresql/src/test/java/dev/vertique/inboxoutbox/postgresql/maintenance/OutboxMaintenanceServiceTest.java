@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -36,7 +38,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
  * Unit tests for {@link OutboxMaintenanceService}:
  * <ul>
  *   <li>{@link OutboxMaintenanceService#recoverStaleLeases()} delegates to
- *       {@link OutboxRepository#reclaimStale(Duration)} with the configured lease timeout.</li>
+ *       {@link OutboxRepository#reclaimStale(Duration)} with the configured lease timeout, then always retires one
+ *       relay batch through {@link OutboxRepository#sweepExpired(int)}, whatever the reclaim returned.</li>
  *   <li>{@link OutboxMaintenanceService#cleanup()} invokes all four cleanup paths
  *       (published, dead-letter, discarded, inbox) and returns a composite outcome: success iff all four
  *       succeed; otherwise failure carrying every underlying cause as suppressed exceptions.</li>
@@ -71,11 +74,13 @@ class OutboxMaintenanceServiceTest {
         @DisplayName("delegates to reclaimStale(leaseTimeout) and propagates success")
         void delegatesAndSucceeds() {
             when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize())).thenReturn(Future.succeededFuture(0));
 
             Future<Void> result = service.recoverStaleLeases();
 
             assertTrue(result.succeeded());
             verify(outboxRepository, times(1)).reclaimStale(eq(Duration.ofMillis(RELAY_CONFIG.leaseTimeoutMs())));
+            verify(outboxRepository, times(1)).sweepExpired(RELAY_CONFIG.batchSize());
         }
 
         @Test
@@ -83,11 +88,86 @@ class OutboxMaintenanceServiceTest {
         void propagatesFailure() {
             RuntimeException boom = new RuntimeException("db down");
             when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.failedFuture(boom));
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize())).thenReturn(Future.succeededFuture(0));
 
             Future<Void> result = service.recoverStaleLeases();
 
             assertTrue(result.failed());
             assertSame(boom, result.cause());
+            verify(outboxRepository, times(1)).sweepExpired(RELAY_CONFIG.batchSize());
+        }
+
+        @Test
+        @DisplayName("retires one relay batch of expired entries after a successful reclaim, in that order")
+        void sweepsOneBatchAfterReclaim() {
+            OutboxRelayConfig relay = OutboxRelayConfig.builder().batchSize(7).build();
+            OutboxMaintenanceService custom =
+                    new OutboxMaintenanceService(outboxRepository, inboxRepository, relay, CLEANUP_CONFIG);
+            when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+            when(outboxRepository.sweepExpired(7)).thenReturn(Future.succeededFuture(3));
+
+            Future<Void> result = custom.recoverStaleLeases();
+
+            assertTrue(result.succeeded());
+            InOrder order = inOrder(outboxRepository);
+            order.verify(outboxRepository).reclaimStale(Duration.ofMillis(relay.leaseTimeoutMs()));
+            order.verify(outboxRepository).sweepExpired(7);
+            verifyNoMoreInteractions(outboxRepository, inboxRepository);
+        }
+
+        @Test
+        @DisplayName("a retirement that reports no count still succeeds")
+        void sweepWithoutCountSucceeds() {
+            when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize())).thenReturn(Future.succeededFuture());
+
+            assertTrue(service.recoverStaleLeases().succeeded());
+        }
+
+        @Test
+        @DisplayName("the retirement runs and fails the pass when the reclaim succeeded")
+        void sweepFailureFailsThePass() {
+            RuntimeException sweepBoom = new RuntimeException("sweep down");
+            when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize())).thenReturn(Future.failedFuture(sweepBoom));
+
+            Future<Void> result = service.recoverStaleLeases();
+
+            assertTrue(result.failed());
+            assertSame(sweepBoom, result.cause());
+            verify(outboxRepository, times(1)).sweepExpired(RELAY_CONFIG.batchSize());
+        }
+
+        @Test
+        @DisplayName("when both fail the reclaim failure is the cause, and the retirement still ran")
+        void reclaimFailureTakesPrecedence() {
+            RuntimeException reclaimBoom = new RuntimeException("reclaim down");
+            RuntimeException sweepBoom = new RuntimeException("sweep down");
+            when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.failedFuture(reclaimBoom));
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize())).thenReturn(Future.failedFuture(sweepBoom));
+
+            Future<Void> result = service.recoverStaleLeases();
+
+            assertTrue(result.failed());
+            assertSame(reclaimBoom, result.cause());
+            verify(outboxRepository, times(1)).sweepExpired(RELAY_CONFIG.batchSize());
+        }
+
+        @Test
+        @DisplayName("a retirement that throws or returns no future is a failed retirement, not a lost pass")
+        void brokenSweepIsAFailure() {
+            when(outboxRepository.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+            IllegalArgumentException thrown = new IllegalArgumentException("bad batch");
+            when(outboxRepository.sweepExpired(RELAY_CONFIG.batchSize()))
+                    .thenThrow(thrown)
+                    .thenReturn(null);
+
+            Future<Void> synchronous = service.recoverStaleLeases();
+            Future<Void> missing = service.recoverStaleLeases();
+
+            assertSame(thrown, synchronous.cause());
+            assertInstanceOf(IllegalStateException.class, missing.cause());
+            verify(outboxRepository, times(2)).sweepExpired(RELAY_CONFIG.batchSize());
         }
     }
 

@@ -6,6 +6,10 @@ package dev.vertique.inboxoutbox.postgresql;
 import dev.vertique.core.extension.ObserverFailureReporter;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.inboxoutbox.ClaimScope;
+import dev.vertique.inboxoutbox.DeadlineClaim;
+import dev.vertique.inboxoutbox.DeadlineHandler;
+import dev.vertique.inboxoutbox.DeadlineOutbox;
+import dev.vertique.inboxoutbox.DeadlineResult;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxBackoff;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
@@ -21,6 +25,7 @@ import dev.vertique.inboxoutbox.OutboxRecord;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
 import dev.vertique.inboxoutbox.OutboxRelayControl;
 import dev.vertique.inboxoutbox.OutboxRepository;
+import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.RelayStrategy;
 import io.vertx.core.AbstractVerticle;
@@ -39,7 +44,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -86,6 +93,13 @@ import lombok.extern.slf4j.Slf4j;
  * settles on another context or thread, the relay hops back before it notifies. An observer that
  * throws changes neither the state transition nor the relay loop. Each claim that completed is also reported
  * to every observer, on this verticle's context, with the time it took and the number of entries it returned.
+ *
+ * <p><b>Reserved deadline entries:</b> an entry of the reserved {@link DeadlineOutbox#DESTINATION_TYPE} is
+ * delivered only through a {@link DeadlineHandler}, which receives the ephemeral {@link DeadlineClaim} of the claim
+ * and nothing else does; registration refuses any other handler for the type. Every write for such an entry,
+ * including the release after a stop, carries the claim's generation. A skip settles the entry without an attempt, a
+ * lost claim writes nothing, and a handler that throws, fails or answers nothing defers the entry without an attempt.
+ * Each of these returns the entry's slot once and reaches the observers as an ordinary completed attempt.
  *
  * <p><b>Stale lease recovery and cleanup</b> are no longer owned by this verticle — they run as
  * cluster-singleton cron jobs in
@@ -220,6 +234,7 @@ public class OutboxRelay extends AbstractVerticle {
         List<OutboxPublishObserver> sorted = new ArrayList<>(observers);
         sorted.sort(OrderedExtension.comparator());
         this.observers = Collections.unmodifiableList(sorted);
+        handlerMap.forEach(OutboxRelay::requireCompatible);
         this.config = config;
         this.outboxRepository = outboxRepository;
         this.handlerMap = handlerMap;
@@ -437,8 +452,7 @@ public class OutboxRelay extends AbstractVerticle {
         for (OutboxRecord record : records) {
             try {
                 // markUnresolvable resets an owned entry to PENDING without counting an attempt.
-                outboxRepository
-                        .markUnresolvable(record.id(), nodeId, Duration.ZERO)
+                releaseAfterStop(record)
                         .onFailure(e -> log.warn(
                                 "OutboxRelay nodeId={}: could not release entryId={} after stop; stale lease recovery will: {}",
                                 nodeId,
@@ -558,6 +572,16 @@ public class OutboxRelay extends AbstractVerticle {
      *                       the slot
      */
     private void processRecord(OutboxRecord record, boolean[] slotHandedOver) {
+        DeadlineClaim claim = record.deadlineClaim();
+        if (claim == null && DeadlineOutbox.DESTINATION_TYPE.equals(record.destinationType())) {
+            // A reserved entry is delivered only with its claim, never through the ordinary publish. Without the
+            // claim there is nothing to settle it under, so the entry stays claimed until stale-lease recovery.
+            log.error(
+                    "OutboxRelay: reserved entryId={} was claimed without its claim; it stays claimed until"
+                            + " stale-lease recovery",
+                    record.id());
+            return;
+        }
         final OutboxEnvelope envelope;
         try {
             envelope = buildEnvelope(record);
@@ -585,6 +609,18 @@ public class OutboxRelay extends AbstractVerticle {
                     envelope,
                     OutboxPublishResult.unresolvable("No handler for: " + record.destinationType()),
                     Duration.ZERO);
+            return;
+        }
+
+        if (claim != null) {
+            slotHandedOver[0] = true;
+            if (handler instanceof DeadlineHandler deadlineHandler) {
+                publishClaimed(record, envelope, claim, deadlineHandler);
+            } else {
+                // Registration refuses this pairing; a reserved entry never reaches an ordinary publish.
+                log.warn("OutboxRelay: the handler of entryId={} cannot take a deadline claim", record.id());
+                settle(record, envelope, () -> classify(record, deferral()), Duration.ZERO);
+            }
             return;
         }
 
@@ -694,11 +730,25 @@ public class OutboxRelay extends AbstractVerticle {
      */
     private void handleResult(
             OutboxRecord record, OutboxEnvelope envelope, @Nullable OutboxPublishResult result, Duration elapsed) {
+        settle(record, envelope, () -> classify(record, result != null ? result : nullResult(record)), elapsed);
+    }
+
+    /**
+     * Records the decided state change of one attempt, releases the in-flight slot once and notifies the observers
+     * when the repository call has settled. See
+     * {@link #handleResult(OutboxRecord, OutboxEnvelope, OutboxPublishResult, Duration)}.
+     *
+     * @param record   the outbox record that was processed
+     * @param envelope the envelope built for the record
+     * @param decide   decides what happens to the entry; a throw is handled as a failed repository call
+     * @param elapsed  the time the publish call took, or zero when none was made
+     */
+    private void settle(OutboxRecord record, OutboxEnvelope envelope, Supplier<Transition> decide, Duration elapsed) {
         Transition decided = null;
         Instant computedNextAttemptAt = null;
         Future<Boolean> recorded;
         try {
-            decided = classify(record, result != null ? result : nullResult(record));
+            decided = decide.get();
             computedNextAttemptAt = nextAttemptAt(record, decided.disposition());
             recorded = Objects.requireNonNull(
                     recordTransition(record, decided, computedNextAttemptAt),
@@ -712,7 +762,12 @@ public class OutboxRelay extends AbstractVerticle {
         Transition transition = decided;
         Instant nextAttemptAt = computedNextAttemptAt;
         recorded.onComplete(ar -> {
-            if (ar.failed()) {
+            if (ar.failed() && record.deadlineClaim() != null) {
+                log.warn(
+                        "OutboxRelay: failed to settle reserved entryId={}: {}",
+                        record.id(),
+                        ar.cause().getClass().getName());
+            } else if (ar.failed()) {
                 log.warn(
                         "OutboxRelay: failed to record the outcome of entryId={}{}: {}",
                         record.id(),
@@ -752,12 +807,25 @@ public class OutboxRelay extends AbstractVerticle {
      * @param disposition the state change to ask the repository for
      * @param lastError   the failure message to store with the entry, or {@code null}
      * @param errorType   the class name of the failure's cause, or {@code null}
+     * @param skip        why a claimed reserved entry is settled without an attempt, or {@code null}
+     * @param lost        {@code true} when the claim of a reserved entry is gone and nothing is written
      */
     private record Transition(
             OutboxPublishOutcome outcome,
             OutboxEntryDisposition disposition,
             @Nullable String lastError,
-            @Nullable String errorType) {}
+            @Nullable String errorType,
+            @Nullable Permit skip,
+            boolean lost) {
+
+        Transition(
+                OutboxPublishOutcome outcome,
+                OutboxEntryDisposition disposition,
+                @Nullable String lastError,
+                @Nullable String errorType) {
+            this(outcome, disposition, lastError, errorType, null, false);
+        }
+    }
 
     /**
      * Builds the retryable failure that stands in for a handler future that succeeded with
@@ -789,37 +857,43 @@ public class OutboxRelay extends AbstractVerticle {
                 yield new Transition(OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, null, null);
             }
             case OutboxPublishResult.RetryableFailure failure -> {
+                String message =
+                        record.deadlineClaim() == null ? failure.message() : "Deadline delivery retryable failure";
                 boolean exhausted = OutboxRelayControl.lastAttempt(record.attempt(), record.maxAttempts());
                 if (exhausted) {
                     log.warn(
                             "OutboxRelay: entryId={} exhausted {} attempts, dead-lettering. Error: {}",
                             record.id(),
                             record.maxAttempts(),
-                            failure.message());
+                            message);
                 }
                 yield new Transition(
                         OutboxPublishOutcome.RETRYABLE_FAILURE,
                         exhausted ? OutboxEntryDisposition.DEAD_LETTERED : OutboxEntryDisposition.RETRY_SCHEDULED,
-                        failure.message(),
+                        message,
                         typeName(failure.cause()));
             }
             case OutboxPublishResult.PermanentFailure failure -> {
+                String message =
+                        record.deadlineClaim() == null ? failure.message() : "Deadline delivery permanent failure";
                 log.warn(
                         "OutboxRelay: permanent failure for entryId={}, dead-lettering. Error: {}",
                         record.id(),
-                        failure.message());
+                        message);
                 yield new Transition(
                         OutboxPublishOutcome.PERMANENT_FAILURE,
                         OutboxEntryDisposition.DEAD_LETTERED,
-                        failure.message(),
+                        message,
                         typeName(failure.cause()));
             }
             case OutboxPublishResult.Unresolvable unresolvable -> {
+                String message =
+                        record.deadlineClaim() == null ? unresolvable.message() : "Deadline delivery unresolvable";
                 log.warn(
                         "OutboxRelay: entryId={} is unresolvable, backing off {}s. Reason: {}",
                         record.id(),
                         UNRESOLVABLE_BACKOFF.toSeconds(),
-                        unresolvable.message());
+                        message);
                 yield new Transition(OutboxPublishOutcome.UNRESOLVABLE, OutboxEntryDisposition.DEFERRED, null, null);
             }
         };
@@ -855,8 +929,20 @@ public class OutboxRelay extends AbstractVerticle {
      */
     private Future<Boolean> recordTransition(
             OutboxRecord record, Transition transition, @Nullable Instant nextAttemptAt) {
+        UUID generation = generationOf(record);
+        if (transition.lost()) {
+            // The claim is no longer the relay's: nothing is written and the settlement is reported as not recorded.
+            return Future.succeededFuture(false);
+        }
+        if (transition.skip() != null) {
+            return outboxRepository.markSkipped(
+                    record.id(), nodeId, Objects.requireNonNull(generation, "generation"), transition.skip());
+        }
         return switch (transition.disposition()) {
-            case PUBLISHED -> outboxRepository.markPublished(record.id(), nodeId);
+            case PUBLISHED ->
+                generation == null
+                        ? outboxRepository.markPublished(record.id(), nodeId)
+                        : outboxRepository.markPublished(record.id(), nodeId, generation);
             case RETRY_SCHEDULED -> {
                 int newAttempt = record.attempt() + 1;
                 log.debug(
@@ -865,13 +951,140 @@ public class OutboxRelay extends AbstractVerticle {
                         newAttempt,
                         record.maxAttempts(),
                         nextAttemptAt);
-                yield outboxRepository.markRetry(
-                        record.id(), nodeId, newAttempt, nextAttemptAt, transition.lastError(), transition.errorType());
+                yield generation == null
+                        ? outboxRepository.markRetry(
+                                record.id(),
+                                nodeId,
+                                newAttempt,
+                                nextAttemptAt,
+                                transition.lastError(),
+                                transition.errorType())
+                        : outboxRepository.markRetry(
+                                record.id(),
+                                nodeId,
+                                generation,
+                                newAttempt,
+                                nextAttemptAt,
+                                transition.lastError(),
+                                transition.errorType());
             }
             case DEAD_LETTERED ->
-                outboxRepository.markDeadLetter(record.id(), nodeId, transition.lastError(), transition.errorType());
-            case DEFERRED -> outboxRepository.markUnresolvable(record.id(), nodeId, UNRESOLVABLE_BACKOFF);
+                generation == null
+                        ? outboxRepository.markDeadLetter(
+                                record.id(), nodeId, transition.lastError(), transition.errorType())
+                        : outboxRepository.markDeadLetter(
+                                record.id(), nodeId, generation, transition.lastError(), transition.errorType());
+            case DEFERRED ->
+                generation == null
+                        ? outboxRepository.markUnresolvable(record.id(), nodeId, UNRESOLVABLE_BACKOFF)
+                        : outboxRepository.markUnresolvable(record.id(), nodeId, generation, UNRESOLVABLE_BACKOFF);
         };
+    }
+
+    /**
+     * Releases a claimed entry that was never dispatched, without counting an attempt.
+     *
+     * @param record the claimed entry
+     * @return the future of the release write
+     */
+    private Future<Boolean> releaseAfterStop(OutboxRecord record) {
+        UUID generation = generationOf(record);
+        return generation == null
+                ? outboxRepository.markUnresolvable(record.id(), nodeId, Duration.ZERO)
+                : outboxRepository.markUnresolvable(record.id(), nodeId, generation, Duration.ZERO);
+    }
+
+    /**
+     * Returns the generation of the claim the relay holds on a record, or {@code null} for an entry without one.
+     *
+     * @param record the claimed entry
+     * @return the claim generation, or {@code null}
+     */
+    @Nullable
+    private static UUID generationOf(OutboxRecord record) {
+        DeadlineClaim claim = record.deadlineClaim();
+        return claim == null ? null : claim.generation();
+    }
+
+    /**
+     * Starts one delivery attempt of a claimed reserved entry and settles it under the claim's generation. The
+     * handler's {@link DeadlineResult} decides the settlement: an attempt is classified as any publish result is, a
+     * skip settles the entry without an attempt, and a loss writes nothing. A handler that throws, returns no future,
+     * fails or yields no result costs no attempt: the entry is deferred and nothing is inferred about delivery. The
+     * claim reaches no one but the handler, and the slot belongs to the settlement from here on.
+     *
+     * @param record   the claimed reserved entry
+     * @param envelope the envelope of the entry
+     * @param claim    the ephemeral claim of the entry
+     * @param handler  the handler registered for the reserved destination type
+     */
+    private void publishClaimed(
+            OutboxRecord record, OutboxEnvelope envelope, DeadlineClaim claim, DeadlineHandler handler) {
+        long publishStartedNanos = System.nanoTime();
+        Future<DeadlineResult> answer;
+        try {
+            answer = Objects.requireNonNull(
+                    handler.publishClaimed(envelope, claim),
+                    "DeadlineHandler.publishClaimed() returned null instead of a future");
+        } catch (Exception | LinkageError | AssertionError | StackOverflowError e) {
+            log.warn(
+                    "OutboxRelay: synchronous failure from the deadline handler for entryId={}: {}",
+                    record.id(),
+                    e.getClass().getName());
+            answer = Future.failedFuture(e);
+        }
+        answer.onComplete(ar -> {
+            DeadlineResult result = ar.succeeded() ? ar.result() : null;
+            if (ar.failed()) {
+                log.warn(
+                        "OutboxRelay: the deadline handler future of entryId={} failed: {}",
+                        record.id(),
+                        ar.cause().getClass().getName());
+            }
+            settle(
+                    record,
+                    envelope,
+                    () -> decide(record, result),
+                    Duration.ofNanos(System.nanoTime() - publishStartedNanos));
+        });
+    }
+
+    /**
+     * Decides what happens to a claimed reserved entry after its handler answered.
+     *
+     * @param record the claimed reserved entry
+     * @param result what the handler reported, or {@code null} when it reported nothing usable
+     * @return the transition to record
+     */
+    private static Transition decide(OutboxRecord record, @Nullable DeadlineResult result) {
+        return switch (result) {
+            case null -> classify(record, deferral());
+            case DeadlineResult.Attempt attempt -> classify(record, attempt.result());
+            case DeadlineResult.Skip skip -> {
+                log.debug("OutboxRelay: skipping entryId={} as {}", record.id(), skip.reason());
+                yield new Transition(
+                        OutboxPublishOutcome.SUCCESS,
+                        OutboxEntryDisposition.PUBLISHED,
+                        null,
+                        null,
+                        skip.reason(),
+                        false);
+            }
+            case DeadlineResult.Lost ignored -> {
+                log.debug("OutboxRelay: the claim of entryId={} is lost; nothing is written", record.id());
+                yield new Transition(
+                        OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, null, null, null, true);
+            }
+        };
+    }
+
+    /**
+     * The result that stands in for a reserved handler that did not answer: deferred without an attempt.
+     *
+     * @return an unresolvable result with a fixed message
+     */
+    private static OutboxPublishResult deferral() {
+        return OutboxPublishResult.unresolvable("The deadline handler gave no usable result");
     }
 
     // --- Publish observers ---
@@ -1033,6 +1246,7 @@ public class OutboxRelay extends AbstractVerticle {
             java.util.Set<OutboxDestinationHandler> handlers) {
         Map<DestinationType, OutboxDestinationHandler> map = new HashMap<>();
         for (OutboxDestinationHandler handler : handlers) {
+            requireCompatible(handler.destinationType(), handler);
             OutboxDestinationHandler previous = map.put(handler.destinationType(), handler);
             if (previous != null) {
                 throw new IllegalStateException(
@@ -1040,6 +1254,27 @@ public class OutboxRelay extends AbstractVerticle {
             }
         }
         return Map.copyOf(map);
+    }
+
+    /**
+     * Refuses a handler that cannot serve its destination type: the reserved deadline type is served only by a
+     * {@link DeadlineHandler}, because a reserved entry is never delivered without its claim, and a
+     * {@link DeadlineHandler} serves nothing else.
+     *
+     * @param type    the destination type the handler is registered for
+     * @param handler the handler
+     * @throws IllegalStateException if the handler and the type do not match
+     */
+    private static void requireCompatible(DestinationType type, OutboxDestinationHandler handler) {
+        boolean reserved = DeadlineOutbox.DESTINATION_TYPE.equals(type);
+        if (reserved && !(handler instanceof DeadlineHandler)) {
+            throw new IllegalStateException("The handler for destination type " + type.id()
+                    + " must be a DeadlineHandler, because its entries are delivered only with a claim");
+        }
+        if (!reserved && handler instanceof DeadlineHandler) {
+            throw new IllegalStateException("A DeadlineHandler serves only destination type "
+                    + DeadlineOutbox.DESTINATION_TYPE.id() + ", not " + type.id());
+        }
     }
 
     /**

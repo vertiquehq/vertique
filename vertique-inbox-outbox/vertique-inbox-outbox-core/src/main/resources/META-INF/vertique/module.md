@@ -163,6 +163,25 @@ through the accessors on `DeadlineWrite`. Later releases may add record componen
   for ordinary publication. A supporting store must enforce both checks, preserve microseconds
   even for a budget of `Long.MAX_VALUE` milliseconds and return the exact persisted values.
 
+#### Deadline delivery
+
+Only a framework `DeadlineHandler` can handle `WF_DEADLINE_V1`. Its ordinary `publish`
+method fails. The relay passes a fresh `DeadlineClaim` separately to `publishClaimed` for
+each claim. Keep the claim out of persisted metadata, envelopes, logs and observer events.
+The ordinary `SERVICE` capability cannot claim these rows.
+
+- **Attempt** uses the existing publish result and retry rules. A broken handler that throws,
+  fails its future or returns a null future or result causes an uncharged deferral.
+- **Skip** settles a closed or expired entry without an attempt, service call or reply.
+  Observers see success with a proposed disposition of `PUBLISHED`. Check `recorded` to
+  tell whether the write succeeded.
+- **Lost** leaves storage alone and reports the same proposed disposition with
+  `recorded=false`. A later claim must obtain its own permission.
+
+A committed permission only authorizes the immediate handoff. A pause or a slow network
+can delay the request beyond expiry. Targets with an irreversible effect must enforce the
+cutoff themselves and deduplicate retries.
+
 ### `OutboxEntry`
 
 Lombok `@Builder` value object describing a single outbound side-effect.
@@ -248,8 +267,11 @@ Domain record representing a persisted outbox row. Carries all relay state field
 | `createdAt` | `Instant` | When the row was inserted |
 | `updatedAt` | `Instant` | When the row last changed state |
 | `scopeKey` | `String` | Scope label chosen when the entry was published; never `null` — a `null` component reads `default`. See [Scope](#scope) |
+| `deadlineClaim` | `DeadlineClaim` | Internal permission check for a claimed `WF_DEADLINE_V1` row, otherwise null |
 
-The record is the canonical 23-component form with `scopeKey` last; a public 22-argument constructor without it remains and reads `default`.
+The canonical record now has 24 components. The 22- and 23-argument constructors still work
+and supply no claim. The shorter one also supplies the default scope. Update record patterns
+to include the trailing component or use accessors.
 
 ### `OutboxEntryState`
 
@@ -259,8 +281,8 @@ Relay state machine for outbox rows.
 |-------|-------------|
 | `PENDING` | Waiting for relay to claim |
 | `PROCESSING` | Claimed by relay; publication in progress |
-| `PUBLISHED` | The handler settled successfully. A correlated service row whose wait closed settles without delivery. |
-| `DEAD_LETTER` | Exhausted attempts or permanent failure |
+| `PUBLISHED` | The handler settled successfully. A closed wait or expired deadline can settle without delivery. |
+| `DEAD_LETTER` | Exhausted attempts, permanent failure or invalid deadline control |
 | `DISCARDED` | Dropped by an operator through `OutboxOperations.discard`; never claimed by the relay and removed after the discarded retention period |
 
 `DISCARDED` is new: a `switch` over `OutboxEntryState` that has no default branch stops compiling until it handles it, and code that parses a stored state must accept it.
@@ -427,6 +449,7 @@ public interface OutboxOperations {
 | `discard` | `PENDING`, `DEAD_LETTER`, `DISCARDED` | Entry becomes `DISCARDED`: attempt count and last error kept, lease cleared. An already `DISCARDED` entry succeeds with `changed = false`, whatever state the caller expected. |
 
 - **Failures.** An id that is not positive or an expected state a command cannot act on fails with `ValidationException`; an unknown id with `OutboxEntryNotFoundException`; an entry that is not in the expected state with `OutboxEntryStateException`, whose `current()` says where it is. `PROCESSING` and `PUBLISHED` entries are never touched.
+- **Deadline entries.** After checking the expected state, retry rejects malformed delivery control with `ValidationException("Invalid outbox delivery control")`, including after discard. The refusal changes nothing and sends no notification. A valid retry preserves the carrier and expiry. Elapsed entries settle without delivery.
 - **A second retry** finds the entry `PENDING` and fails with `OutboxEntryStateException`; a caller can read that as "already requeued".
 - **Discarding `PENDING` drops a promise.** The row was recorded by a committed business transaction and nothing tells the code that recorded it, so for example a workflow still waits for the result of a discarded side effect. Discarding the oldest `PENDING` entry of an aggregate also releases the later entries of that aggregate to the relay.
 - **Retry can reorder an aggregate.** A retried entry is delivered after later entries of the same aggregate that were delivered while it was parked.

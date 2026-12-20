@@ -56,6 +56,7 @@ cannot complete a row another node now owns.
 - `markDeadLetter(long entryId, String claimedBy, String lastError, String errorType)` — transitions an owned row to `DEAD_LETTER`
 - `markUnresolvable(long entryId, String claimedBy, Duration delay)` — returns an owned row to `PENDING` after the delay without incrementing attempt (the `unresolvable` outcome)
 - `reclaimStale(Duration leaseTimeout)` — returns stale `PROCESSING` rows to `PENDING` without incrementing attempt; deliberately unguarded, because its job is to take rows from nodes that are gone
+- `sweepExpired(int batchSize)` settles a batch of expired pending deadline rows. The returned count excludes malformed rows moved to dead letter.
 - `cleanupPublished(int retentionDays, int batchSize)` — batch-deletes `PUBLISHED` rows past retention
 - `cleanupDeadLetter(int retentionDays, int batchSize)` — batch-deletes `DEAD_LETTER` rows past retention; candidates are locked with `FOR UPDATE SKIP LOCKED` and the delete re-checks state and age, so a row an operator is retrying is skipped or kept
 - `cleanupDiscarded(int retentionDays, int batchSize)` — the same for `DISCARDED` rows, aged from the moment they were discarded
@@ -75,13 +76,13 @@ cannot complete a row another node now owns.
 | `ClaimScope.Destinations` (empty snapshot) | _(no predicate — claims nothing for that type)_ |
 | No registered scopes, or all Destinations scopes yielded empty sets | `FALSE` — zero rows claimed |
 
-All destination-type ids and target values are bound as prepared-statement parameters (`$n` / `ANY($m)`) — never concatenated into the SQL string. The fixed prefix binds `$1` (batchSize) and `$2` (claimedBy); dynamic parameters start at `$3`. The `Destinations` supplier is evaluated once per claim cycle; validation rules are enforced by `buildClaimEligibility` (see `ClaimScopeException` section below).
+All capability filter type ids and target values are bound as prepared-statement parameters (`$n` / `ANY($m)`) — never concatenated into the SQL string. The fixed prefix binds `$1` (batchSize) and `$2` (claimedBy); dynamic parameters start at `$3`. The `Destinations` supplier is evaluated once per claim cycle; validation rules are enforced by `buildClaimEligibility` (see `ClaimScopeException` section below).
 
 The read path uses `DestinationType.of(...)` (lenient factory) when mapping rows from the database — an unrecognised but well-formed `destination_type` value maps cleanly rather than throwing.
 
 **Aggregate ordering:** A row waits for every earlier `PENDING` or `PROCESSING` row of the same aggregate, except that two rows carrying reply control in delivery metadata do not block each other. Thus reply rows run together, but wait behind earlier rows without a reply handle, and later rows without a reply handle wait for all earlier reply rows. Different aggregates and null aggregates may proceed concurrently. Availability and destination eligibility do not remove a blocker.
 
-**Sharp edge — unregistered destination types:** A destination type with no registered handler/scope stays `PENDING` indefinitely. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
+**Sharp edge — unregistered destination types:** An ordinary destination type with no registered handler or scope stays `PENDING` indefinitely. Maintenance can settle expired `WF_DEADLINE_V1` rows independently. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
 
 **Scope:** `insert` writes `OutboxEntry.scopeKey()` to `outbox.scope_key`, and every read maps it to `OutboxRecord.scopeKey()`, including the rows `claimBatch` returns after a retry or a stale-lease reclaim. The claim predicate, the claim ordering, the lease recovery and the retention cleanup do not read it, so a relay claims rows of every scope. The head-of-line ordering above keys on `aggregate_id` alone and is therefore global across scopes: two scopes that reuse an `aggregateId` order against each other. Keep aggregate ids unique across scopes, for example `<scope>:<id>`.
 
@@ -160,6 +161,35 @@ incorrect stored times or database failure fails the future. Roll back the enclo
 The admission guarantee assumes no application triggers on the finalizing update.
 Commit can finish after the cutoff, so delivery requires its own permission check.
 
+### Deadline claims and recovery
+
+The reserved destination `WF_DEADLINE_V1` uses normal notification, polling, capacity
+and aggregate ordering. Each claim gets a new UUID in `claim_generation`. Every worker
+write, including release on shutdown, requires the current processing row, owner and
+generation. A previous callback from the same node cannot settle a new claim.
+The owner-only methods apply to ordinary rows.
+
+For a new attempt, lock the workflow instance first and check the exact unanswered wait.
+Then call `DeadlineClaim.check` in the same transaction. It locks the outbox row, checks
+the current identity and control, and uses fresh database time after the lock wait.
+Only a committed `SEND` permits immediate service I/O outside the transaction.
+A lost claim makes no write. A skip records `CLOSED` or `EXPIRED` in `skip_reason` and
+sets `PUBLISHED` without incrementing the attempt. A failed settlement leaves recovery
+to the lease mechanism.
+
+Each stale-lease recovery pass also examines up to one relay batch of expired pending
+rows in expiry and id order. It skips locked rows and rechecks expiry under lock.
+This runs even without a matching handler or a free relay slot, including for rows with
+future availability. A live processing row stays with its owner.
+
+The decoder requires a canonical reply handle with a version-4 wait id.
+Invalid delivery control isolates the row in `DEAD_LETTER` with `INVALID_CONTROL`.
+Retry validates the locked row again, including after discard. Invalid control raises
+`ValidationException("Invalid outbox delivery control")` without a write or notification.
+Restore only the original authoritative values. If those are unavailable, discard the row.
+Retry never renews the carrier or the deadline. A repaired but expired row can only be skipped.
+The relay stores fixed failure text for deadline rows to keep handler error details private.
+
 ### `OutboxRelay`
 
 Vert.x `AbstractVerticle` that polls the repository and dispatches claimed rows to registered `OutboxDestinationHandler` instances. Deployed in `SERVICES` phase at priority 100.
@@ -175,7 +205,10 @@ Vert.x `AbstractVerticle` that polls the repository and dispatches claimed rows 
 
 When `LISTEN_NOTIFY` is configured but the notification channel is unavailable or disconnected, the relay falls back transparently to polling-only mode. No manual intervention required.
 
-**Relay cycle (per batch item):**
+**Ordinary relay cycle.** The reserved handler follows the [deadline claim rules](#deadline-claims-and-recovery)
+and receives the claim separately through `publishClaimed`. A thrown exception, failed future or
+missing result there defers without an attempt charge. The following steps apply to ordinary handlers.
+
 1. `claimBatch()` — short transaction selects and marks `PROCESSING` rows.
 2. For each claimed row, build `OutboxEnvelope` before the handler lookup, so a row whose destination type has no handler has an envelope too — application `headers` (app-only), durable context in `metadata.context`, and relay control projected into `metadata.delivery.outbox` from the row columns (no framework keys merged into `headers`).
 3. Call `OutboxDestinationHandler.publish(envelope)` — outside the claim transaction.
@@ -227,8 +260,8 @@ The store implementations of the core `OutboxQueryService` and `OutboxOperations
 | Schema placement | At construction the services qualify `outbox` using the same `inbox-outbox` schema mapping as `PgInboxOutboxRepository`. Each list call adds its filters to the qualified summary SELECT before paging. |
 | Listing | One keyset-paged select through the shared `pagedQuery` of `vertique-db`, ordered by `updated_at` or `created_at` and then `id`. The state filter is written as a literal from the `OutboxEntryState` constants (never from caller text) so the partial indexes match; every other filter is a bound parameter. It selects no payload, headers or metadata, and returns `scope_key` as a label. A `PENDING` or `PROCESSING` listing has no index for its sort and reads every entry in the state (see the core reference for a measurement). Finite grants in `visibleTo` add `scope_key = ANY($n)` with one bound text array before paging. Empty grants add `FALSE`. All or omitted grants add no scope predicate or binding. No dedicated index serves this filter. |
 | Detail and payload | `getById` selects no payload, headers, metadata or `last_error`. `getPayload` measures the combined UTF-8 size of payload and headers and returns the text, together with `last_error` cut in the database at 4096 characters, in the same statement only when it fits; the cut error text is left out of the measured size. |
-| Commands | One transaction: READ COMMITTED set explicitly, `SET LOCAL lock_timeout` of 30 seconds, `SELECT state ... FOR UPDATE`, a state check against the caller's expectation, then an update that names the state again. A lock timeout is a retryable `InboxOutboxPersistenceException`. |
-| Retry | Sets `PENDING`, `attempt = 0`, clears `claimed_at`, `claimed_by`, `last_error` and `error_type`, sets `available_at` to the later of now and `scheduled_at`, and sends `pg_notify('transactional_outbox_channel', id)` inside the transaction, so the wake-up is delivered only when the retry commits. |
+| Commands | One transaction: READ COMMITTED set explicitly, `SET LOCAL lock_timeout` of 30 seconds, `SELECT state ... FOR UPDATE`, a state check against the caller's expectation, validation of delivery control for reserved retries, then an update that names the state again. A lock timeout is a retryable `InboxOutboxPersistenceException`. |
+| Retry | Sets `PENDING`, `attempt = 0`, clears `claimed_at`, `claimed_by`, `claim_generation`, `skip_reason`, `last_error` and `error_type`, sets `available_at` to the later of now and `scheduled_at`, and sends `pg_notify('transactional_outbox_channel', id)` inside the transaction, so the wake-up is delivered only when the retry commits. |
 | Discard | Sets `DISCARDED` and clears the lease; `attempt`, `last_error` and `error_type` stay as the record of why the entry was dropped. |
 | Listener reports | `PgOutboxOperations` reports each command to the contributed `Set<OutboxOperationListener>` (contract in `dev.vertique:vertique-inbox-outbox-core`). The call id, the instant and the `SecurityContextSnapshot` of the `SecurityContext` bound in the `ContextHolder` are captured at the start of `retry` or `discard`, before any asynchronous hop; with no listener nothing is captured. The committed report is sent when `pool.withTransaction` has confirmed the commit, never before; every other ending, including a refusal before the transaction starts, a rollback and a commit that fails, is reported as failed. Each listener call is isolated and its failure is reported through `ObserverFailureReporter` by class name; the caller's result is the same with or without listeners. |
 | Races | The relay's claim uses `FOR UPDATE SKIP LOCKED`, so a locked row is skipped; a row a command has moved no longer matches the claim. A command that finds the row claimed waits for the claim to commit and then reports `OutboxEntryStateException` with the new state. |
@@ -330,7 +363,7 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 | `published_at` | `TIMESTAMPTZ` | Publish timestamp |
 | `last_error` | `TEXT` | Last error message |
 | `error_type` | `VARCHAR(500)` | Last error type |
-| `scope_key` | `VARCHAR(255) NOT NULL DEFAULT 'default'` | Scope label chosen at publish; not read by claim, ordering, lease recovery or cleanup. Added by `V002` |
+| `scope_key` | `VARCHAR(255) NOT NULL DEFAULT 'default'` | Scope label chosen at publish. Deadline checks validate the label. It does not select eligible rows or affect their order. Added by `V002` |
 | `admitted_at` | `TIMESTAMPTZ` | Database time at which a guarded write admitted the row; `NULL` for every other row. Added by `V003` |
 | `deadline_at` | `TIMESTAMPTZ` | The cutoff the row was admitted against; `NULL` for every other row. Added by `V003` |
 | `expires_at` | `TIMESTAMPTZ` | The time after which the row is no longer delivered; `NULL` for every other row. Added by `V003` |

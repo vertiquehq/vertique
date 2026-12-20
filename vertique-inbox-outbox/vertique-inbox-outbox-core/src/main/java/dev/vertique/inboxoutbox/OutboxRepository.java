@@ -123,6 +123,38 @@ public interface OutboxRepository {
     Future<Boolean> markPublished(long entryId, String claimedBy);
 
     /**
+     * INTERNAL framework seam: marks the entry as published for the claim of one generation.
+     *
+     * <p>The default implementation fails closed: a backend that does not fence claims by generation settles nothing
+     * here, and it never falls back to the form without a generation, which a reserved entry excludes. An existing
+     * implementation of this interface stays valid unchanged.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that published the entry
+     * @param generation token of the claim the caller holds
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markPublished(long entryId, String claimedBy, UUID generation) {
+        return unsupportedGeneration();
+    }
+
+    /**
+     * INTERNAL framework seam: settles a claimed deadline entry without a delivery attempt, for a reason that is
+     * {@link Permit#CLOSED} or {@link Permit#EXPIRED}.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that holds the claim
+     * @param generation token of the claim the caller holds
+     * @param reason     why the entry is not delivered
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markSkipped(long entryId, String claimedBy, UUID generation, Permit reason) {
+        return unsupportedGeneration();
+    }
+
+    /**
      * Marks the given entry for retry after a transient failure.
      *
      * <p>Resets the entry to {@link OutboxEntryState#PENDING}, increments the attempt counter
@@ -142,6 +174,31 @@ public interface OutboxRepository {
             long entryId, String claimedBy, int newAttempt, Instant availableAt, String lastError, String errorType);
 
     /**
+     * INTERNAL framework seam: marks the entry for retry for the claim of one generation.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does.
+     *
+     * @param entryId      surrogate primary key of the outbox entry
+     * @param claimedBy    identity of the relay worker that attempted delivery
+     * @param generation   token of the claim the caller holds
+     * @param newAttempt   the updated attempt counter after this failure
+     * @param availableAt  earliest time at which this entry may be re-claimed
+     * @param lastError    human-readable error message from this failure
+     * @param errorType    exception class name from this failure
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markRetry(
+            long entryId,
+            String claimedBy,
+            UUID generation,
+            int newAttempt,
+            Instant availableAt,
+            String lastError,
+            String errorType) {
+        return unsupportedGeneration();
+    }
+
+    /**
      * Marks the given entry as dead-lettered after exhausting all retry attempts or encountering
      * a permanent failure.
      *
@@ -156,6 +213,23 @@ public interface OutboxRepository {
      *         or {@code false} if the entry was not found or not owned by this worker
      */
     Future<Boolean> markDeadLetter(long entryId, String claimedBy, String lastError, String errorType);
+
+    /**
+     * INTERNAL framework seam: marks the entry as dead-lettered for the claim of one generation.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that made the final attempt
+     * @param generation token of the claim the caller holds
+     * @param lastError  human-readable error message from the final failure
+     * @param errorType  exception class name from the final failure
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markDeadLetter(
+            long entryId, String claimedBy, UUID generation, String lastError, String errorType) {
+        return unsupportedGeneration();
+    }
 
     /**
      * Marks the given entry as unresolvable and schedules it for a delayed retry.
@@ -173,6 +247,21 @@ public interface OutboxRepository {
     Future<Boolean> markUnresolvable(long entryId, String claimedBy, Duration delay);
 
     /**
+     * INTERNAL framework seam: marks the entry as unresolvable for the claim of one generation.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that found the entry unresolvable
+     * @param generation token of the claim the caller holds
+     * @param delay      duration to wait before the entry becomes eligible for re-claiming
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markUnresolvable(long entryId, String claimedBy, UUID generation, Duration delay) {
+        return unsupportedGeneration();
+    }
+
+    /**
      * Resets stale {@link OutboxEntryState#PROCESSING} entries back to
      * {@link OutboxEntryState#PENDING} so they can be re-claimed by another relay worker.
      *
@@ -184,6 +273,21 @@ public interface OutboxRepository {
      * @return a {@link Future} that completes when the reclaim operation finishes
      */
     Future<Void> reclaimStale(Duration leaseTimeout);
+
+    /**
+     * INTERNAL framework seam: settles pending deadline entries whose expiry has passed, without a delivery attempt.
+     *
+     * <p>At most {@code batchSize} entries are retired per call, earliest expiry first, whatever their availability or
+     * their place in an aggregate's order. An entry another transaction holds is left for a later call, and a claimed
+     * entry is never taken. The default implementation retires nothing, as a backend without deadline entries has
+     * none to retire.
+     *
+     * @param batchSize maximum number of pending entries to examine in one call
+     * @return a {@link Future} that completes with the number of entries retired as expired
+     */
+    default Future<Integer> sweepExpired(int batchSize) {
+        return Future.succeededFuture(0);
+    }
 
     /**
      * Deletes published outbox entries older than the given retention period.
@@ -219,4 +323,14 @@ public interface OutboxRepository {
      * @return a {@link Future} that completes with the number of records deleted
      */
     Future<Integer> cleanupDiscarded(int retentionDays, int batchSize);
+
+    /**
+     * The failure of a settlement by generation on a backend that does not fence claims by generation.
+     *
+     * @param <T> the result type of the settlement
+     * @return a failed future with a constant message
+     */
+    private static <T> Future<T> unsupportedGeneration() {
+        return Future.failedFuture(new UnsupportedOperationException("Claim generations are not supported"));
+    }
 }
