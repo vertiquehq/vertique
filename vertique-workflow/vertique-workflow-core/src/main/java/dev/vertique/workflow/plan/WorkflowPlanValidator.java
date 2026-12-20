@@ -42,7 +42,8 @@ import java.util.Set;
  * </ul>
  *
  * <p>Static reachability follows {@link ServiceDispatchNode#nextStepId()},
- * {@link WaitSignalNode#nextStepId()} (and timeout branch), {@link TimerNode#nextStepId()}, and
+ * {@link WaitSignalNode#nextStepId()} (and timeout branch), {@link TimerNode#nextStepId()}, the elapsed step of a
+ * bounded call, and
  * {@link HumanTaskNode} decision/due-date branches. Dynamic dispatches via {@link DecisionNode}
  * are not traversed; race-safety claims that pass through a decision node are accepted but not
  * statically enforced past the decision point — runtime resolution may still uncover unsafe
@@ -263,8 +264,7 @@ public final class WorkflowPlanValidator {
      * @param nodeById map of all plan nodes by step id
      * @return the set of step ids visited (excluding {@code currentForkStepId})
      */
-    private static Set<String> reachableFrom(
-            String startStepId, String currentForkStepId, Map<String, WorkflowNode> nodeById) {
+    static Set<String> reachableFrom(String startStepId, String currentForkStepId, Map<String, WorkflowNode> nodeById) {
         Set<String> visited = new LinkedHashSet<>();
         Deque<String> queue = new ArrayDeque<>();
         queue.add(startStepId);
@@ -288,6 +288,9 @@ public final class WorkflowPlanValidator {
             // Forward next-step references per node type.
             if (n instanceof ServiceDispatchNode sdn) {
                 queue.add(sdn.nextStepId());
+                if (sdn.deadline() != null) {
+                    queue.add(sdn.deadline().elapsedStepId());
+                }
             } else if (n instanceof WaitSignalNode wsn) {
                 queue.add(wsn.nextStepId());
                 if (wsn.reply() != null) queue.add(wsn.reply().failureNextStepId());

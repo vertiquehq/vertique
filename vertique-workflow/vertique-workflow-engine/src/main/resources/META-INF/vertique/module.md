@@ -1515,6 +1515,16 @@ static WorkflowSideEffectRecorder<SqlClient> serviceRecorder(WorkflowServiceReco
 applications without a workflow-events module run without it — unless a plan declares reminders, in
 which case `WorkflowReminderComposeValidator` refuses the plan (aborting startup for a code plan).
 
+### Calls with a deadline
+
+This engine refuses calls declared with `before` because its ordinary service recorder
+cannot enforce a deadline. Entering either the dispatch or its generated reply wait
+fails with `WorkflowDefinitionException`. This includes a `decide` callback that
+returns the wait's name and a branch that reaches the call.
+
+The engine checks before evaluating the call's payload or deadline, recording an
+intent, opening a reply wait or scheduling a timer. Ordinary calls keep their existing behavior.
+
 ---
 
 ## Dependencies

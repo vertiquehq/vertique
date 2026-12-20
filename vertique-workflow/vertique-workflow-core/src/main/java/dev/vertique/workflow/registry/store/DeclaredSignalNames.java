@@ -93,6 +93,7 @@ public final class DeclaredSignalNames {
                     || node instanceof CompensationNode) continue;
             if (node instanceof ServiceDispatchNode dispatch) {
                 queue.add(dispatch.nextStepId());
+                if (dispatch.deadline() != null) queue.add(dispatch.deadline().elapsedStepId());
             } else if (node instanceof WaitSignalNode wait) {
                 queue.add(wait.nextStepId());
                 if (wait.reply() != null) queue.add(wait.reply().failureNextStepId());

@@ -112,6 +112,54 @@ OrderReceipt receipt = operations.result(id, OrderReceipt.class).await();
 
 `call(stepId, targetId, payloadFactory)` describes a dispatch followed by a reply wait. Chain `onReply(replyType, reducer).toStepOnReply(next)` and `onFailure(reducer).toStepOnFailure(next)`; `onFailure()` leaves the state unchanged. `compensateWith(stepId)` is optional. The returned wait stage accepts the same timeout methods as `waitForSignal`; `completesLater()` requires a timeout, and `build()` does not check that: registration refuses a later completion without a timeout, and a generated reply signal name that is over 255 characters, with a `WorkflowDefinitionException` that names the step and the definition. The generated wait step is named `<stepId>.reply`, so that id must not be declared separately. The call and its failure route must be completed before building the plan. The engine opens the reply wait when it dispatches; the workflow services module records the relay outcome.
 
+### Bounded service calls
+
+**This engine currently refuses bounded calls before recording an intent or opening a wait.**
+You can compile and register the declaration. Execution requires deadline support in the engine
+and the service stack.
+
+Call `before` once between `call` and `onReply`. The two time-related exits have different meanings.
+
+```java
+wf.call("probe", "parcel.track", s -> s.request())
+        .before(Parcel::cutoff, "closed")
+        .onReply(Tracking.class, Parcel::tracked).toStepOnReply("received")
+        .onFailure(Parcel::failed).toStepOnFailure("unavailable")
+        .timeoutAfter(Duration.ofSeconds(30)).onTimeout(Parcel::timedOut).toStepOnTimeout("noReply");
+```
+
+- **`closed`** runs with unchanged state when database time at admission is at or after
+  `Parcel.cutoff`. This visit creates no request, reply wait or timer.
+- **`noReply`** handles an admitted request without a timely outcome. Its reply window
+  ends at the earlier of the cutoff and 30 seconds after admission. Each delivery attempt
+  also needs permission before that limit. An attempt already permitted can remain in flight.
+  The target must check the cutoff at its own operation and deduplicate retries.
+
+Use a pure, deterministic resolver that reads the same persisted instant on replay.
+A missing result, a thrown exception, precision finer than microseconds or a UTC year
+outside 0001–9999 is a definition failure. The engine never rounds a cutoff.
+
+Use a positive `timeoutAfter` budget in whole milliseconds that fits a signed `long`.
+An invalid budget throws `IllegalArgumentException`. Other declaration errors throw
+`WorkflowDefinitionException`. A caught recording error still prevents a successful build.
+Use each stage once. Absolute or state-derived timeouts, later completion, compensation
+and calls inside fork branches are unsupported.
+
+Both arguments to `before` are required. The elapsed step must be a nonblank main-path
+step id with valid Unicode. It cannot target a reply wait, join, compensation or branch
+interior, or loop back to the call without suspending. Only the call may enter its
+generated reply wait. Both builder overloads and registration check the graph. The engine
+also guards dynamic entry through decisions.
+
+`ServiceDispatchNode` has a trailing nullable `Deadline(CallbackId resolver, String elapsedStepId)`.
+The five-argument constructor supplies `null`. Update record patterns to include the new component.
+Registration checks the call's payload and reply callbacks and its timer resolver
+`<call>.deadlineResolver`. For bounded dispatch only, the plan hash includes
+`workflow-call-before-v1`, the resolver id and the elapsed step id after the next step id.
+Each uses UTF-8 bytes with a four-byte big-endian length. Ordinary hashes stay unchanged.
+Publish a new definition version when the resolver's behavior changes. Neither its body
+nor the evaluated instant enters the hash.
+
 ### Signal Wait Key
 
 `waitForSignal(stepId, signalName, Payload.class)` returns a `SignalWaitBuilder`. Its optional `correlateBy(Function<S, String>)` declares the value that identifies the wait, computed from the workflow state:
@@ -1342,6 +1390,7 @@ Behaviors that are load-bearing for correct use and not obvious from method sign
 - **A declared key moves the plan hash; an undeclared one does not.** The hash writes `correlationKeyCallbackId` after the timeout branch, and only when it is non-null. A plan whose waits declare no key hashes as it did before the key existed, and adding `.correlateBy(...)` to a wait changes the hash of the version that declares it.
 - **`WorkflowBuilder.init(payloadType, initialState)` is mandatory and may be called only once.** It must come before `initialStep` and any step method; `subject(...)` may come before it. Missing or duplicate `init`, and a step method before it, is rejected at registration with `WorkflowDefinitionException`.
 - **Logical names move the hash.** The plan hash digests logical type names. A class without `@WorkflowType` keeps its binary name and its hash; adding `@WorkflowType` with a value that differs from the binary name changes the hash of every version first published afterwards. With a durable registry store, versions published earlier keep the names recorded with their hash (see Name bindings).
+- **A bounded call moves the hash; an ordinary one does not.** Only a dispatch with a deadline writes the tagged trailer, so adding `.before(...)`, or changing its elapsed step or the call's routes and budget, changes the hash of the version that declares it. See Bounded service calls.
 - **Plan hash pinning.** Each `WorkflowInstance` records the `definitionId`, `definitionVersion`, and `planHash` it started under. Resumes execute against that pinned plan, not the currently registered "latest" version. Use `WorkflowOperations.migrate(...)` plus a `WorkflowMigrationHandler` to move an in-flight instance to a newer version.
 - **Missing recorders fail the transition.** When a step emits a side-effect intent and no `WorkflowSideEffectRecorder<TX>` is registered for that `IntentKind`, the transaction fails. There is no silent no-op. Optional intent kinds may be declared with the `@OptionalIntentKinds` set that `vertique-workflow-engine` declares, and are no-ops only when explicitly opted in.
 - **Recorders must be durable, never live.** A `WorkflowSideEffectRecorder<TX>` may persist an outbox row, or write to another transactional store, but must not call a downstream service before commit.

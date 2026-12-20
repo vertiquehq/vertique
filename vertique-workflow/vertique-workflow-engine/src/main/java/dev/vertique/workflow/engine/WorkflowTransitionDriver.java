@@ -329,6 +329,11 @@ final class WorkflowTransitionDriver {
                     "Step '" + inst.currentStepId() + "' not found in plan '" + inst.definitionId() + "'"));
         }
 
+        WorkflowDefinitionException refused = boundedCallRefusal(node, rw);
+        if (refused != null) {
+            return Future.failedFuture(refused);
+        }
+
         return switch (node) {
             case ServiceDispatchNode sdn -> handleServiceDispatch(inst, sdn, rw, tx);
             case WaitSignalNode wsn -> handleWaitSignal(inst, wsn, rw, tx);
@@ -346,6 +351,30 @@ final class WorkflowTransitionDriver {
                 Future.failedFuture(new WorkflowDefinitionException("JoinNode '" + jn.stepId()
                         + "' reached via forward flow; joins advance via branch-token completion only"));
         };
+    }
+
+    /**
+     * Rejects both entry points before recording anything. An opaque decision can name the
+     * generated wait directly, so checking only the dispatch would still allow an orphan timer.
+     *
+     * @param node the node about to execute
+     * @param rw the resolved runtime workflow
+     * @return the definition failure to fail the step with, or {@code null} for any other node
+     */
+    static @Nullable WorkflowDefinitionException boundedCallRefusal(WorkflowNode node, RuntimeWorkflow rw) {
+        ServiceDispatchNode call = null;
+        if (node instanceof ServiceDispatchNode dispatch) {
+            call = dispatch;
+        } else if (node instanceof WaitSignalNode wait
+                && wait.reply() != null
+                && rw.nodeById().get(wait.reply().callStepId()) instanceof ServiceDispatchNode dispatch) {
+            call = dispatch;
+        }
+        if (call == null || call.deadline() == null) {
+            return null;
+        }
+        return new WorkflowDefinitionException("Step '" + node.stepId() + "' belongs to the call '" + call.stepId()
+                + "', which requires deadline support");
     }
 
     /**
