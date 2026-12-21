@@ -12,6 +12,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClientAgent;
 import io.vertx.core.http.PoolOptions;
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.tracing.TracingPolicy;
 import io.vertx.ext.web.client.WebClientOptions;
 import jakarta.annotation.Nullable;
 import java.net.URI;
@@ -66,6 +67,7 @@ public final class HttpClientBuilder {
     private CredentialSource credentials;
     private boolean allowCredentialsOverPlainHttp;
     private boolean captureBodies;
+    private boolean propagateTrace = true;
     private final List<HttpClientInterceptor> interceptors = new ArrayList<>();
     private HttpClientConfig config;
 
@@ -190,6 +192,23 @@ public final class HttpClientBuilder {
      */
     public HttpClientBuilder maxEventBytes(int bytes) {
         this.maxEventBytes = bytes;
+        return this;
+    }
+
+    /**
+     * Sets whether the client writes trace and baggage propagation headers. The default is {@code true},
+     * which leaves any installed tracer and the headers of each request as they are. With {@code false}
+     * the client sets the tracing policy of its HTTP agent to ignore, so no tracer injects headers or opens
+     * a span for its requests, and removes the W3C ({@code traceparent}, {@code tracestate},
+     * {@code baggage}), B3, Jaeger, AWS, Google Cloud, Sentry and Datadog propagation headers from every
+     * request just before it is written, whoever set them. An application that wants a local span for such
+     * a request opens it in the {@link HttpDispatchPolicy#openScope() scope of the call's dispatch policy}.
+     *
+     * @param enabled whether trace and baggage propagation headers may be sent
+     * @return this builder
+     */
+    public HttpClientBuilder propagateTrace(boolean enabled) {
+        this.propagateTrace = enabled;
         return this;
     }
 
@@ -378,6 +397,7 @@ public final class HttpClientBuilder {
         copy.credentials = credentials;
         copy.allowCredentialsOverPlainHttp = allowCredentialsOverPlainHttp;
         copy.captureBodies = captureBodies;
+        copy.propagateTrace = propagateTrace;
         copy.interceptors.addAll(interceptors);
         copy.onBuilt = onBuilt;
         copy.apply(external);
@@ -504,6 +524,9 @@ public final class HttpClientBuilder {
         if (base != null) {
             effective.setDefaultHost(base.host()).setDefaultPort(base.port()).setSsl(base.secure());
         }
+        if (!propagateTrace) {
+            effective.setTracingPolicy(TracingPolicy.IGNORE);
+        }
         if (WebClientOptionsHardening.isInsecure(effective)) {
             LOG.warn("The HTTP client options trust all certificates, skip host verification or enable TLS"
                     + " below 1.2");
@@ -520,7 +543,8 @@ public final class HttpClientBuilder {
                 egress,
                 credentials,
                 allowCredentialsOverPlainHttp,
-                captureBodies);
+                captureBodies,
+                propagateTrace);
 
         io.vertx.core.http.HttpClientBuilder agentBuilder =
                 vertx.httpClientBuilder().with(effective).withRedirectHandler(new RedirectRules());

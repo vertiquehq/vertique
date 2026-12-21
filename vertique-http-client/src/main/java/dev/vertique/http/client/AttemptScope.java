@@ -62,6 +62,9 @@ final class AttemptScope {
     private int attachedExchanges;
     private boolean ended;
     private volatile @Nullable StreamAttempt streamAttempt;
+    private final @Nullable DispatchBinding dispatch;
+    private volatile long deadlineNanos;
+    private volatile boolean hasDeadline;
 
     /**
      * Creates a scope.
@@ -70,15 +73,54 @@ final class AttemptScope {
      * @param callId the id shared by the exchanges of one call, or {@code null} for a scope whose every
      *     exchange is a call of its own
      * @param attemptOrdinal the 1-based ordinal of the attempt within its call, reported to interceptors
+     * @param dispatch the call's pinned binding, or null for an unbound call
      */
-    AttemptScope(HttpClientInterceptors interceptors, @Nullable String callId, int attemptOrdinal) {
+    AttemptScope(
+            HttpClientInterceptors interceptors,
+            @Nullable String callId,
+            int attemptOrdinal,
+            @Nullable DispatchBinding dispatch) {
         this.interceptors = interceptors;
         this.callId = callId;
         this.attemptOrdinal = attemptOrdinal;
+        this.dispatch = dispatch;
     }
 
     HttpClientInterceptors interceptors() {
         return interceptors;
+    }
+
+    /** The dispatch binding of the call this scope belongs to, or {@code null} for a call without one. */
+    @Nullable
+    DispatchBinding dispatch() {
+        return dispatch;
+    }
+
+    /** Records the instant, in {@link System#nanoTime()} units, at which the attempt times out. */
+    void deadline(long nanos) {
+        this.deadlineNanos = nanos;
+        this.hasDeadline = true;
+    }
+
+    /**
+     * The failure that forbids the write of an exchange, or {@code null} while it may go on: the call was
+     * cancelled, the exchange or the attempt timed out, or the scope ended.
+     */
+    @Nullable
+    Throwable interruption(@Nullable Exchange exchange) {
+        DispatchBinding binding = dispatch;
+        Throwable cancelled = binding == null ? null : binding.cancellation();
+        if (cancelled != null) {
+            return cancelled;
+        }
+        if (hasEnded()) {
+            Throwable timeout = timeoutCause();
+            return timeout != null ? timeout : endedFailure();
+        }
+        if (exchange != null && exchange.isExpired() || hasDeadline && System.nanoTime() - deadlineNanos >= 0) {
+            return new TimeoutException(CallExecution.TIMED_OUT);
+        }
+        return null;
     }
 
     /** Marks the scope as the attempt of a stream call, which takes over the exchange at its accepted head. */

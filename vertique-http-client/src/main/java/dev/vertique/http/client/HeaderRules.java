@@ -19,7 +19,35 @@ final class HeaderRules {
     private static final Set<String> TRANSPORT_OWNED =
             Set.of("host", "content-length", "transfer-encoding", "connection", "upgrade", "te");
 
+    /** Header names that carry a trace context, trace identity or baggage to another party. */
+    private static final Set<String> TRACE_PROPAGATION = Set.of(
+            "traceparent",
+            "tracestate",
+            "baggage",
+            "b3",
+            "x-b3-traceid",
+            "x-b3-spanid",
+            "x-b3-parentspanid",
+            "x-b3-sampled",
+            "x-b3-flags",
+            "uber-trace-id",
+            "x-amzn-trace-id",
+            "x-cloud-trace-context",
+            "sentry-trace");
+
     private HeaderRules() {}
+
+    /**
+     * Whether {@code name} carries a trace context, trace identity or baggage to the receiver: the W3C,
+     * B3, Jaeger, AWS, Google Cloud, Sentry and Datadog propagation headers.
+     *
+     * @param name the header name
+     * @return true when the header propagates trace state
+     */
+    static boolean isTracePropagation(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return TRACE_PROPAGATION.contains(lower) || lower.startsWith("uberctx-") || lower.startsWith("x-datadog-");
+    }
 
     /**
      * Parses a declared {@code Content-Length}.

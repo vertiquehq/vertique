@@ -113,14 +113,8 @@ final class CredentialInterceptor implements Handler<HttpContext<?>> {
      * @return {@code scheme://host:port}
      */
     static String origin(boolean secure, String host, int port) {
-        String lower = host.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".")) {
-            lower = lower.substring(0, lower.length() - 1);
-        }
-        if (lower.indexOf(':') >= 0 && !lower.startsWith("[")) {
-            lower = "[" + lower + "]";
-        }
-        return (secure ? "https" : "http") + "://" + lower + ":" + port;
+        String canonical = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+        return DispatchBinding.origin(secure, canonical, port);
     }
 
     @Override

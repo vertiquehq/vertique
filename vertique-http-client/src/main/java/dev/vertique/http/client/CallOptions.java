@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class CallOptions {
 
-    private static final CallOptions DEFAULTS = new CallOptions(null, null, null, null);
+    private static final CallOptions DEFAULTS = new CallOptions(null, null, null, null, null);
 
     /** Attempt timeout in milliseconds, {@code 0} for none, {@code null} to use the client's. */
     private final @Nullable Long readTimeoutMs;
@@ -30,15 +30,19 @@ public final class CallOptions {
 
     private final @Nullable Expectation<HttpResponseHead> expectation;
 
+    private final @Nullable HttpDispatchPolicy dispatchPolicy;
+
     private CallOptions(
             @Nullable Long readTimeoutMs,
             @Nullable CancellationSignal cancellation,
             @Nullable ResiliencePipeline pipeline,
-            @Nullable Expectation<HttpResponseHead> expectation) {
+            @Nullable Expectation<HttpResponseHead> expectation,
+            @Nullable HttpDispatchPolicy dispatchPolicy) {
         this.readTimeoutMs = readTimeoutMs;
         this.cancellation = cancellation;
         this.pipeline = pipeline;
         this.expectation = expectation;
+        this.dispatchPolicy = dispatchPolicy;
     }
 
     /**
@@ -64,7 +68,8 @@ public final class CallOptions {
         if (timeout <= 0) {
             throw new IllegalArgumentException("The read timeout must be above zero");
         }
-        return new CallOptions(Math.max(1L, unit.toMillis(timeout)), cancellation, pipeline, expectation);
+        return new CallOptions(
+                Math.max(1L, unit.toMillis(timeout)), cancellation, pipeline, expectation, dispatchPolicy);
     }
 
     /**
@@ -74,7 +79,7 @@ public final class CallOptions {
      * @return the new options
      */
     public CallOptions noReadTimeout() {
-        return new CallOptions(0L, cancellation, pipeline, expectation);
+        return new CallOptions(0L, cancellation, pipeline, expectation, dispatchPolicy);
     }
 
     /**
@@ -86,7 +91,7 @@ public final class CallOptions {
      * @return the new options
      */
     public CallOptions cancellation(CancellationSignal signal) {
-        return new CallOptions(readTimeoutMs, signal, pipeline, expectation);
+        return new CallOptions(readTimeoutMs, signal, pipeline, expectation, dispatchPolicy);
     }
 
     /**
@@ -101,7 +106,11 @@ public final class CallOptions {
      */
     public CallOptions expecting(Expectation<HttpResponseHead> expectation) {
         return new CallOptions(
-                readTimeoutMs, cancellation, pipeline, Objects.requireNonNull(expectation, "expectation"));
+                readTimeoutMs,
+                cancellation,
+                pipeline,
+                Objects.requireNonNull(expectation, "expectation"),
+                dispatchPolicy);
     }
 
     /**
@@ -114,7 +123,8 @@ public final class CallOptions {
      * @return the new options
      */
     public CallOptions resilience(ResiliencePipeline pipeline) {
-        return new CallOptions(readTimeoutMs, cancellation, Objects.requireNonNull(pipeline, "pipeline"), expectation);
+        return new CallOptions(
+                readTimeoutMs, cancellation, Objects.requireNonNull(pipeline, "pipeline"), expectation, dispatchPolicy);
     }
 
     /**
@@ -124,7 +134,28 @@ public final class CallOptions {
      * @return the new options
      */
     public CallOptions noResilience() {
-        return new CallOptions(readTimeoutMs, cancellation, null, expectation);
+        return new CallOptions(readTimeoutMs, cancellation, null, expectation, dispatchPolicy);
+    }
+
+    /**
+     * Returns options that bind the call to {@code policy}: the call's one request must have the method
+     * and exact URI the policy names, is refused otherwise before any credential is resolved, and is
+     * submitted only after the policy's {@link HttpDispatchPolicy#claim()} succeeded. The call makes no
+     * other request and follows no redirect, and a refused claim is not retried. Both
+     * {@link HttpClient#execute(CallOptions, java.util.function.Function) execute} and
+     * {@link HttpClient#stream stream} honor it. Calls without a policy behave as before.
+     *
+     * <p>The policy is read when the call starts. An unusable method or URI or a simultaneous
+     * {@link #resilience(ResiliencePipeline) resilience pipeline} fails the returned future with
+     * {@link IllegalArgumentException} before preparation. Apply retries outside this call and bind
+     * a fresh policy for every attempt.
+     *
+     * @param policy the policy the call's final send is bound to
+     * @return the new options
+     */
+    public CallOptions dispatchPolicy(HttpDispatchPolicy policy) {
+        return new CallOptions(
+                readTimeoutMs, cancellation, pipeline, expectation, Objects.requireNonNull(policy, "policy"));
     }
 
     /** The call's attempt timeout in milliseconds: {@code 0} for none, {@code null} for the client's. */
@@ -141,6 +172,11 @@ public final class CallOptions {
     @Nullable
     ResiliencePipeline pipeline() {
         return pipeline;
+    }
+
+    @Nullable
+    HttpDispatchPolicy dispatchPolicy() {
+        return dispatchPolicy;
     }
 
     /** The expectation a stream head must meet. */
