@@ -176,9 +176,9 @@ class DefaultOutboxService implements DeadlineOutbox {
     /**
      * {@inheritDoc}
      *
-     * <p>Validates the entry as {@link #publish} does and refuses what a guarded entry cannot carry: another
-     * destination type than {@link DeadlineOutbox#DESTINATION_TYPE}, a missing, blank or deferred
-     * {@link OutboxReplyControl}, and any {@code scheduledAt}, {@code availableAt} or delayed-job control. The
+     * <p>Validates the entry as {@link #publish} does and requires {@link DeadlineOutbox#DESTINATION_TYPE}
+     * and an immediate {@link OutboxReplyControl} with a canonical handle. It refuses entries with
+     * {@code scheduledAt}, {@code availableAt} or delayed-job control. The
      * cutoff must be a whole number of microseconds in the years 0001 to 9999 UTC, and the budget a positive
      * whole number of milliseconds that fits a {@code long}. Each refusal fails the returned future with an
      * {@link IllegalArgumentException} (a {@link NullPointerException} for a missing argument) before the
@@ -293,6 +293,9 @@ class DefaultOutboxService implements DeadlineOutbox {
         OutboxReplyControl reply = entry.reply();
         if (reply == null || reply.completesLater() || reply.handle().isBlank()) {
             throw new IllegalArgumentException("A deadline entry needs an immediate reply control with a handle");
+        }
+        if (!DeadlineControl.canonicalHandle(reply.handle())) {
+            throw new IllegalArgumentException("A deadline entry needs a canonical reply handle");
         }
         if (entry.scheduledAt() != null || entry.availableAt() != null || entry.delayedJob() != null) {
             throw new IllegalArgumentException("A deadline entry cannot be scheduled, delayed or deferred");

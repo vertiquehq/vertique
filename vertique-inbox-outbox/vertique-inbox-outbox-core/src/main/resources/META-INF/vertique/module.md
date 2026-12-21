@@ -148,7 +148,9 @@ It is outside the module's compatibility promise. Read the stored row id, admiss
 through the accessors on `DeadlineWrite`. Later releases may add record components.
 
 - **Inputs.** Use `DeadlineOutbox.DESTINATION_TYPE` (`WF_DEADLINE_V1`) with an immediate reply
-  and a nonblank handle. Omit `scheduledAt`, `availableAt` and delayed-job control. The cutoff must
+  handle of the form `instanceId:waitId`. Both UUIDs must use canonical lowercase text.
+  The wait UUID must be version 4 with the RFC variant. Omit `scheduledAt`, `availableAt`
+  and delayed-job control. The cutoff must
   be representable in whole microseconds in UTC years 0001–9999. The budget must be positive
   and fit a signed `long` in whole milliseconds. Invalid arguments fail the future before database
   work. Headers, scope, attempt limit, carrier allocation and context capture follow `publish`.

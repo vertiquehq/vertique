@@ -131,7 +131,12 @@ The scope is a label, not authorization. Nothing checks the caller's right to a 
 
 A custom `OutboxRepository` must persist `scopeKey` with the row and return it on every read; a store that drops it returns rows that read `default`.
 
-**Reserved type.** `publish` refuses an entry of destination type `WF_DEADLINE_V1` with an `IllegalArgumentException` and inserts nothing. A plain `INSERT` of that type that carries no timing or reply control, through `PgInboxOutboxRepository.insert` or SQL, is refused by the table (see [Database Schema](#database-schema)) and fails the statement, which aborts the caller's transaction. The constraints check the shape and timing consistency of the row only. Raw SQL that supplies consistent values is not refused, because the table cannot tell how a row was admitted; admission is guaranteed only for rows written by `publishBefore`.
+**Reserved type.** `publish` refuses an entry of destination type `WF_DEADLINE_V1` with an `IllegalArgumentException` and inserts nothing. A plain `INSERT` of that type that carries no timing or reply control, through `PgInboxOutboxRepository.insert` or SQL, is refused by the table (see [Database Schema](#database-schema)) and fails the statement, which aborts the caller's transaction. The constraints check the shape and timing consistency of the row only. Only `publishBefore` guarantees admission timing. The table cannot tell how a row was admitted.
+
+The reply handle must have the form `instanceId:waitId`. Both UUIDs must use canonical lowercase text.
+The wait UUID must be version 4 with the RFC variant. Before any database write, `publishBefore`
+rejects a malformed handle with an `IllegalArgumentException` that omits the handle.
+Raw SQL can still store a malformed nonblank handle. The delivery decoder quarantines that row as invalid control.
 
 **Guarded write (`publishBefore`).** The existing Dagger binding for `OutboxService` supplies
 the package-private `DefaultOutboxService`, which also implements the internal `DeadlineOutbox`

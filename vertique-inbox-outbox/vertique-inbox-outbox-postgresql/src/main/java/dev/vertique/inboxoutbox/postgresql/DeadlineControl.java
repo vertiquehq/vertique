@@ -108,18 +108,28 @@ final class DeadlineControl {
         return reply != null && !reply.completesLater() && canonicalHandle(reply.handle());
     }
 
-    /** Service reply waits use random version-4 ids. A keyed signal wait cannot identify a service reply. */
-    private static boolean canonicalHandle(String handle) {
+    /**
+     * Checks both UUIDs for canonical lowercase text and the wait UUID for version 4 and the RFC variant.
+     * A keyed signal wait cannot identify a service reply. Discard parser errors because they quote the input.
+     *
+     * @param handle the non-null reply handle
+     * @return {@code true} for a canonical handle
+     */
+    static boolean canonicalHandle(String handle) {
         if (handle.length() != 2 * UUID_LENGTH + 1 || handle.charAt(UUID_LENGTH) != ':') {
             return false;
         }
         String instance = handle.substring(0, UUID_LENGTH);
         String wait = handle.substring(UUID_LENGTH + 1);
-        UUID waitId = UUID.fromString(wait);
-        return waitId.version() == 4
-                && waitId.variant() == 2
-                && waitId.toString().equals(wait)
-                && UUID.fromString(instance).toString().equals(instance);
+        try {
+            UUID waitId = UUID.fromString(wait);
+            return waitId.version() == 4
+                    && waitId.variant() == 2
+                    && waitId.toString().equals(wait)
+                    && UUID.fromString(instance).toString().equals(instance);
+        } catch (IllegalArgumentException notUuid) {
+            return false;
+        }
     }
 
     private static boolean validTiming(Row row) {

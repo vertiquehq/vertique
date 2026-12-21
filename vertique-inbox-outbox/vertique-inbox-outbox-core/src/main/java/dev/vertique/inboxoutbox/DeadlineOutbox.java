@@ -27,8 +27,10 @@ public interface DeadlineOutbox extends OutboxService {
     /**
      * Records the entry in the caller's transaction only if {@code deadline} has not passed.
      *
-     * <p>The entry must have {@link #DESTINATION_TYPE}, an immediate {@link OutboxReplyControl} with a
-     * non-blank handle, and no {@code scheduledAt}, {@code availableAt} or delayed-job control. Headers, scope
+     * <p>The entry must have {@link #DESTINATION_TYPE} and an immediate {@link OutboxReplyControl}.
+     * The handle joins the instance UUID and the wait UUID with one colon. Both use canonical lowercase
+     * text. The wait UUID must be version 4 with the RFC variant. Omit {@code scheduledAt},
+     * {@code availableAt} and delayed-job control. Headers, scope
      * and attempt limit follow {@link #publish}. A request that breaks a rule, or whose {@code deadline} is
      * not a whole number of microseconds in the years 0001 to 9999 UTC, or whose {@code budget} is not a
      * positive whole number of milliseconds that fits a {@code long}, fails the returned future and writes

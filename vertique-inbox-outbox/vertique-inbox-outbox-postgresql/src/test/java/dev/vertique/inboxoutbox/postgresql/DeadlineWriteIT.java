@@ -8,6 +8,7 @@ import static dev.vertique.inboxoutbox.postgresql.OutboxFixture.failureOf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -53,6 +54,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -330,6 +332,57 @@ class DeadlineWriteIT {
             fixture.exec("DROP TRIGGER IF EXISTS zz_vanish ON outbox");
             fixture.exec("DROP FUNCTION IF EXISTS zz_vanish()");
             fixture.exec("DROP SEQUENCE IF EXISTS zz_vanished");
+        }
+    }
+
+    @Test
+    @DisplayName("a guarded write refuses a malformed reply handle without a row or notification, even when handled")
+    void rejectMalformedReplyHandle() throws Exception {
+        Instant cutoff = databaseNow().plus(FAR);
+
+        // Given/When: the valid control goes through a caller transaction that handles any failure and commits
+        fixture.reset();
+        try (OutboxFixture.Listener listener = fixture.listen(CHANNEL)) {
+            HandledWrite control = writeHandlingFailure(newHandle(), cutoff);
+
+            // Then: it is admitted, stored as one reserved row and announced once, ahead of the entry after it
+            assertNull(control.failure(), "the valid control must be admitted");
+            DeadlineWrite admitted = control.write().orElseThrow(() -> new AssertionError("the control elapsed"));
+            assertEquals(
+                    1L,
+                    fixture.longValue("SELECT count(*) FROM outbox WHERE destination_type = 'WF_DEADLINE_V1'"),
+                    "the control stored one reserved row");
+            assertEquals(
+                    List.of(Long.toString(admitted.entryId()), Long.toString(control.controlId())),
+                    notificationsThrough(listener, control.controlId()));
+        }
+
+        // When: each malformed, nonblank handle goes through the same caller transaction
+        for (Map.Entry<String, String> malformed : malformedReplyHandles().entrySet()) {
+            String label = malformed.getKey();
+            fixture.reset();
+            try (OutboxFixture.Listener listener = fixture.listen(CHANNEL)) {
+                HandledWrite handled = writeHandlingFailure(malformed.getValue(), cutoff);
+
+                // Then: the write failed as an invalid argument that shows neither the handle nor a parser cause
+                Throwable failure = handled.failure();
+                assertNotNull(failure, label + ": the malformed handle was admitted");
+                assertEquals(IllegalArgumentException.class, failure.getClass(), label);
+                assertNull(failure.getCause(), label + ": no cause");
+                assertEquals(0, failure.getSuppressed().length, label + ": nothing suppressed");
+                assertDoesNotShow(label, failure, malformed.getValue());
+
+                // And: the transaction committed only the control entry, with no reserved row or notification
+                assertEquals(
+                        0L,
+                        fixture.longValue("SELECT count(*) FROM outbox WHERE destination_type = 'WF_DEADLINE_V1'"),
+                        label + ": no reserved row");
+                assertEquals(1L, fixture.longValue("SELECT count(*) FROM outbox"), label + ": only the control row");
+                assertEquals(
+                        List.of(Long.toString(handled.controlId())),
+                        notificationsThrough(listener, handled.controlId()),
+                        label + ": only the control entry was announced");
+            }
         }
     }
 
@@ -1068,6 +1121,67 @@ class DeadlineWriteIT {
             }
         }
         return ids;
+    }
+
+    /** The outcome of a guarded write whose failure the caller handled before it committed a later control entry. */
+    private record HandledWrite(Optional<DeadlineWrite> write, Throwable failure, long controlId) {}
+
+    /**
+     * Runs the guarded write on a caller transaction that recovers from its failure, publishes an ordinary control
+     * entry and commits, so a write the service wrongly admits stays stored and announced.
+     */
+    private static HandledWrite writeHandlingFailure(String handle, Instant cutoff) throws Exception {
+        OutboxEntry entry = entry(RESERVED, handle);
+        return await(inTransaction(fixture.pool(), tx -> {
+            Future<Optional<DeadlineWrite>> write = deadlines.publishBefore(tx, entry, cutoff, Duration.ofSeconds(30));
+            return write.transform(outcome -> {
+                Optional<DeadlineWrite> written = outcome.succeeded() ? outcome.result() : Optional.empty();
+                return service.publish(tx, controlEntry())
+                        .map(control -> new HandledWrite(written, outcome.cause(), control));
+            });
+        }));
+    }
+
+    /**
+     * Nonblank handles that are not an instance id and a random version-4 wait id in lower-case canonical text,
+     * separated by one colon. The first ones are the right length and make the UUID parser throw.
+     */
+    private static Map<String, String> malformedReplyHandles() {
+        String instance = UUID.randomUUID().toString();
+        String wait = UUID.randomUUID().toString();
+        String upperCase = "3F2A9C1E-5B7D-4E8A-9C3B-1D2E4F6A8B0C";
+        Map<String, String> malformed = new LinkedHashMap<>();
+        malformed.put("no uuid on either side", "z".repeat(36) + ":" + "z".repeat(36));
+        malformed.put("non-hex wait id", instance + ":gggggggg-gggg-4ggg-8ggg-gggggggggggg");
+        malformed.put("non-hex instance id", "gggggggg-gggg-4ggg-8ggg-gggggggggggg:" + wait);
+        malformed.put("wait id of version 1", instance + ":123e4567-e89b-12d3-a456-426614174000");
+        malformed.put("wait id of version 7", instance + ":0190e5a0-7b1c-7a3e-8b2d-1f2e3d4c5b6a");
+        malformed.put("nil wait id", instance + ":00000000-0000-0000-0000-000000000000");
+        malformed.put("wait id of version 4 with another variant", instance + ":123e4567-e89b-42d3-0456-426614174000");
+        malformed.put("upper-case wait id", instance + ":" + upperCase);
+        malformed.put("upper-case instance id", upperCase + ":" + wait);
+        malformed.put("another separator", instance + "-" + wait);
+        malformed.put("no separator", instance + wait);
+        malformed.put("leading space", " " + instance + ":" + wait);
+        malformed.put("trailing space", instance + ":" + wait + " ");
+        malformed.put("suffix after the wait id", instance + ":" + wait + ":1");
+        malformed.put("signal key in place of a wait id", instance + ":order-approved");
+        malformed.put("instance id alone", instance);
+        return malformed;
+    }
+
+    /** The failure text, in any letter case, repeats neither the handle nor any part of it. */
+    private static void assertDoesNotShow(String label, Throwable failure, String handle) {
+        String shown = failure.toString().toLowerCase(Locale.ROOT);
+        List<String> raw = new ArrayList<>(List.of(handle.strip()));
+        for (String part : handle.strip().split(":")) {
+            if (part.strip().length() >= 6) {
+                raw.add(part.strip());
+            }
+        }
+        for (String value : raw) {
+            assertFalse(shown.contains(value.toLowerCase(Locale.ROOT)), label + ": the failure repeats the handle");
+        }
     }
 
     private static Future<Optional<DeadlineWrite>> guardedWrite(
