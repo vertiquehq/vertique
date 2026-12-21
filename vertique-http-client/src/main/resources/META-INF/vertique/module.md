@@ -252,6 +252,7 @@ Creates clients: `HttpClientBuilder.create(vertx)`. Resilience reaches a call on
 | `credentials(CredentialSource)` | Per-exchange credential headers, resolved for hops to the original origin only; see Credentials |
 | `register(HttpClientInterceptor)` | Adds an interceptor that prepares requests before credentials and is told how each exchange ended; see Interceptors |
 | `captureBodies(boolean)` | Hands interceptors the request and response bodies in `onAttemptCompleted`; default `false`; see Request and response bodies |
+| `propagateTrace(boolean)` | Whether trace and baggage propagation headers may be sent; default `true`; see Dispatch policy |
 | `allowCredentialsOverPlainHttp(boolean)` | Lets a credential source be used over plain HTTP to a non-loopback host; default `false` |
 | `config(HttpClientConfig)` | External `httpClient.{name}` configuration: every key it sets wins over the matching setter above, applied at `build()`; `null` removes it |
 | `webClientOptions(WebClientOptions)` | Copied; replaces the base options, which do not follow redirects |
@@ -367,12 +368,55 @@ settings.
 | `cancellation(CancellationSignal)` | Binds the call to a signal a caller can cancel from any thread |
 | `resilience(ResiliencePipeline)` | Runs the call in a prebuilt pipeline, used as given |
 | `noResilience()` | Runs the call as one attempt without a pipeline; of the two resilience methods the last call wins |
+| `dispatchPolicy(HttpDispatchPolicy)` | Binds the call's one request to an exact method and URI and to a final claim before the write; see Dispatch policy |
 
 The attempt timeout is, in this order, the call's `readTimeout` or `noReadTimeout()`, then the client's `readTimeout`. It covers the whole attempt including the response
 body. When it fires, every exchange the attempt has open is reset and the attempt fails with a
 `java.util.concurrent.TimeoutException` with a constant message; a prebuilt pipeline's own timeout concern, when it has one, turns that into its own
 `ResilienceTimeoutException`. A request sent straight through `webClient()` is one attempt bounded by the client's `readTimeout` in the same way, resetting just that exchange. A request still waiting for a pooled connection when the attempt ends sends
 nothing once the connection frees.
+
+### Dispatch policy
+
+`CallOptions.dispatchPolicy(HttpDispatchPolicy)` lets the caller bind a call, `execute` or `stream`, to
+its final send. Implement `expectedMethod()`, `expectedUri()`, `claim()` and `openScope()` on the policy.
+Calls without a policy retain their usual behavior.
+
+- **Pinned at call entry.** The client reads the method and the URI once when the call starts. A policy that
+  throws, or names a blank method or a URI that is not an absolute `http` or `https` URI without user
+  information or fragment, fails the call with `IllegalArgumentException` and sends nothing.
+- **Exact match before credentials.** After the request interceptors and the egress rules, and before the
+  `CredentialSource` is asked, the request's method, origin, raw path and raw query must equal the pinned
+  ones. A trailing dot on the host matters. For example, `%2F` and `%2f` differ, and so do repeated or
+  reordered query keys. A difference, a connect address, a proxy or a virtual host of the request's
+  own fails the exchange with
+  `HttpEgressDeniedException` and no credential is resolved.
+- **One request.** A second exchange or redirect hop fails with `HttpEgressDeniedException` (`HOST`).
+  Combining a dispatch policy and a prebuilt HTTP resilience pipeline fails the returned future with
+  `IllegalArgumentException` before request preparation. To retry, wrap the whole operation in the
+  resilience pipeline and bind a fresh dispatch policy for each attempt.
+- **Claim right before the write.** Once the credentials were applied and a pooled connection was acquired,
+  the client checks on the call's context that the call is neither cancelled nor past its attempt deadline
+  and then calls `claim()` once. If the call is cancelled or timed out, it fails with that failure and
+  `claim()` is not called. If `claim()` returns `false` or throws, the exchange fails with
+  `HttpExchangeCancelledException` before any request bytes are written.
+- **Scope around the submission.** After a successful claim the client calls `openScope()`, submits the
+  request on the same thread and closes the returned handle in a `finally` block. A failure to open or to
+  close the scope is reported without stopping or repeating the send. This includes exceptions,
+  `AssertionError`, `StackOverflowError` and `LinkageError`. Linkage failures are rate-limited at error
+  level. The scope runs on the original call context even if the request was created elsewhere.
+
+`propagateTrace(false)` stops this client from propagating traces. The agent's tracing policy becomes
+`TracingPolicy.IGNORE`, so no installed tracer opens a span for the client's requests or injects
+headers, and the W3C (`traceparent`, `tracestate`, `baggage`), B3, Jaeger, AWS, Google Cloud, Sentry
+and Datadog propagation headers are removed from every request just before it is written, whether the
+caller, an interceptor or a default header set them. It applies to calls with and without a dispatch
+policy. The default, `true`, preserves the configured tracer's behavior.
+
+For local tracing with propagation disabled, the tracing adapter can start a local client span in
+`openScope()` with an explicit parent. The returned handle restores the previous context immediately
+after submission. End the span at exchange completion, including cancellation. Keep the span handle
+separate from the scope handle so no thread-local scope stays open across an asynchronous wait.
 
 ### Resilience
 

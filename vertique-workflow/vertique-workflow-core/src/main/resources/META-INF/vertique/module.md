@@ -108,6 +108,53 @@ OrderReceipt receipt = operations.result(id, OrderReceipt.class).await();
 - **Seams.** `WorkflowCallbackRegistry.outputMapper(CallbackId)` returns the registered mapper (a default method that throws `UnsupportedOperationException` for a registry that holds none, like `subjectResolver`), `WorkflowBuilder.outputType()` is the INTERNAL seam the registry uses to index the output class, and `WorkflowInstance.withOutput` replaces both stored components.
 - **Do not publish secrets.** The output leaves the workflow through the `WORKFLOW_COMPLETED` event and `result`. `WorkflowHistoryRedactor` covers history only, so a mapper that copies a redacted state field publishes it. `result` is not an authorization boundary, just as `query` is not.
 
+### Reusable steps
+
+Return a `WorkflowStep<S>` from a library factory. The application supplies the host step ids.
+For example, a warehouse holding a lot before packaging can declare the following factory.
+
+```java
+public static WorkflowStep<Lot> coolingHold(Duration hold, String release, String quarantine) {
+    return c -> {
+        c.exit("release", release);
+        c.exit("quarantine", quarantine);
+        c.timer("entry", hold, "check");
+        c.decide("check", lot -> lot.sealIntact() ? "ok" : "damaged",
+                Map.of("ok", "@release", "damaged", "@quarantine"));
+    };
+}
+```
+
+Place the result in a definition with state `Lot`.
+
+```java
+workflow.init(Lot.class, lot -> lot)
+        .step("cool", coolingHold(Duration.ofMinutes(30), "pack", "isolate"))
+        .complete("pack")
+        .fail("isolate", "BrokenSeal", lot -> "The seal is damaged");
+```
+
+- **Assembly.** Each placement invokes the contributor once per definition compilation. It must
+  be synchronous and deterministic. Use immutable inputs. Never capture the builder or retain the
+  context. A failed contribution invalidates the builder even if caught. A callback exception
+  is fatal to its enclosing operation. Keep application exception messages free of sensitive data.
+- **Names.** Use `[A-Za-z][A-Za-z0-9_-]{0,63}` for placements, locals, exit names and labels.
+  The first operation, `entry`, becomes `cool` here. The decision becomes `cool.check`. The first
+  emitted node is the default start, even if a native call was opened earlier and finished later.
+  Set `initialStep` explicitly when interleaving stages.
+- **Routing.** Use a finite acyclic graph of `timer`, `timerAt`, `call` and `decide`. Choose a
+  declared label in each decision. Null and unknown labels fail. Bind every exit to an ordinary
+  top-level step or another placement's entry. No branch placements. Never target internals from
+  a dynamic host decision, which cannot be checked statically.
+- **Services.** Supply a typed reducer for the reply, a service failure reducer, a positive timeout
+  and an expiry mutator with their respective routes. The call owns its `.reply` wait and both
+  reply signals. Reserve the local name `reply`. Delays must also be positive.
+- **Upgrades.** Changing a route changes the decision callback id and plan hash. Callback bodies
+  are invisible to the hash. Ship old and new factories and callbacks side by side in one library,
+  and register each with its own definition version. Keep old variants until pins drain and the
+  version is retired. Explicit migration to a reply wait sends the request again. Reconcile
+  ambiguous delivery before choosing that position.
+
 ### Service call reply plans
 
 `call(stepId, targetId, payloadFactory)` describes a dispatch followed by a reply wait. Chain `onReply(replyType, reducer).toStepOnReply(next)` and `onFailure(reducer).toStepOnFailure(next)`; `onFailure()` leaves the state unchanged. `compensateWith(stepId)` is optional. The returned wait stage accepts the same timeout methods as `waitForSignal`; `completesLater()` requires a timeout, and `build()` does not check that: registration refuses a later completion without a timeout, and a generated reply signal name that is over 255 characters, with a `WorkflowDefinitionException` that names the step and the definition. The generated wait step is named `<stepId>.reply`, so that id must not be declared separately. The call and its failure route must be completed before building the plan. The engine opens the reply wait when it dispatches; the workflow services module records the relay outcome.

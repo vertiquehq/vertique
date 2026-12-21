@@ -20,6 +20,7 @@ import dev.vertique.workflow.definition.expression.ExpressionProfile;
 import dev.vertique.workflow.definition.schema.CompensationStep;
 import dev.vertique.workflow.definition.schema.CompleteStep;
 import dev.vertique.workflow.definition.schema.DecisionStep;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.schema.FailStep;
 import dev.vertique.workflow.definition.schema.ForkStep;
 import dev.vertique.workflow.definition.schema.HumanTaskStep;
@@ -53,6 +54,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -164,9 +166,25 @@ public final class WorkflowDefinitionCompiler {
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void emit(WorkflowBuilder builder, Class<?> stateType, Class<?> contract, WorkflowDefinitionDocument doc) {
+        emitChecked(builder, stateType, doc, Map.of());
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void emitChecked(
+            WorkflowBuilder builder,
+            Class<?> stateType,
+            WorkflowDefinitionDocument doc,
+            Map<String, Consumer<WorkflowBuilder<?>>> extensions) {
         Objects.requireNonNull(builder, "builder");
         Objects.requireNonNull(stateType, "stateType");
         Objects.requireNonNull(doc, "doc");
+
+        // Check before init and before the fork/join duplicate-id shortcut.
+        if (doc.steps().stream()
+                .anyMatch(node -> node instanceof ExtensionStep
+                        && (classLoaderFallback || node.id() == null || !extensions.containsKey(node.id())))) {
+            throw new WorkflowDefinitionException("No checked extension binding");
+        }
 
         // --- Init ---
         NamedStartStateMapper<?, ?> startMapper = lookup.startStateMappers().lookup(doc.initialStateMapper());
@@ -205,7 +223,7 @@ public final class WorkflowDefinitionCompiler {
                 // Already emitted as part of a fork/join coupling — skip
                 continue;
             }
-            emitStep(builder, doc, node, env, emittedStepIds);
+            emitStep(builder, doc, node, env, emittedStepIds, extensions);
         }
     }
 
@@ -218,6 +236,7 @@ public final class WorkflowDefinitionCompiler {
      * @param doc the full document (needed for fork/join forward scan)
      * @param node the step node to emit
      * @param env the expression environment for decision steps
+     * @param extensions checked library steps indexed by placement
      * @param emittedStepIds the set of step ids already emitted; updated by this method
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -226,9 +245,11 @@ public final class WorkflowDefinitionCompiler {
             WorkflowDefinitionDocument doc,
             StepNode node,
             ExpressionEnv env,
-            Set<String> emittedStepIds) {
+            Set<String> emittedStepIds,
+            Map<String, Consumer<WorkflowBuilder<?>>> extensions) {
         emittedStepIds.add(node.id());
         switch (node) {
+            case ExtensionStep step -> extensions.get(step.id()).accept(builder);
             case ServiceStep step -> emitService(builder, step);
             case WaitSignalStep step -> emitWaitSignal(builder, step);
             case TimerStep step -> emitTimer(builder, step);

@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
  *
  * <p>Permitted subtypes:
  * <ul>
+ *   <li>{@code "extension"} → {@link ExtensionStep}
  *   <li>{@code "service"} → {@link ServiceStep}
  *   <li>{@code "wait-signal"} → {@link WaitSignalStep}
  *   <li>{@code "timer"} → {@link TimerStep}
@@ -36,6 +37,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
  */
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type", visible = false)
 @JsonSubTypes({
+    @JsonSubTypes.Type(value = ExtensionStep.class, name = "extension"),
     @JsonSubTypes.Type(value = ServiceStep.class, name = "service"),
     @JsonSubTypes.Type(value = WaitSignalStep.class, name = "wait-signal"),
     @JsonSubTypes.Type(value = TimerStep.class, name = "timer"),
@@ -48,7 +50,8 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
     @JsonSubTypes.Type(value = JoinStep.class, name = "join"),
 })
 public sealed interface StepNode
-        permits ServiceStep,
+        permits ExtensionStep,
+                ServiceStep,
                 WaitSignalStep,
                 TimerStep,
                 HumanTaskStep,

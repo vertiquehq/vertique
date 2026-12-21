@@ -100,6 +100,7 @@ public final class WorkflowBuilder<S> {
     private String initialStepIdInternal;
     private boolean initCalled = false;
     private boolean stepCalled = false;
+    private StepExpansion expansion;
 
     /** Nodes in declaration order; insertion-ordered. */
     private final List<WorkflowNode> nodes = new ArrayList<>();
@@ -275,6 +276,67 @@ public final class WorkflowBuilder<S> {
 
     // --- Step DSL methods ---
 
+    /**
+     * Expands a trusted library step into ordinary nodes at definition time. A placement may
+     * only appear at the top level. Its entry has the supplied id. Other operations are named
+     * {@code id.local}. A failed placement invalidates this builder.
+     *
+     * @param id unique placement name matching {@code [A-Za-z][A-Za-z0-9_-]{0,63}}
+     * @param fragment synchronous contributor for this state type
+     * @return this builder for chaining
+     * @throws WorkflowDefinitionException if the contribution or graph is invalid
+     */
+    public WorkflowBuilder<S> step(String id, WorkflowStep<S> fragment) {
+        if (expansion == null) expansion = new StepExpansion();
+        var recorder = new StepRecorder<S>(id);
+        expansion.begin(recorder.id);
+        try {
+            requireInit();
+            recorder.record(fragment);
+            preflight(recorder);
+            recorder.emit(this);
+            expansion.finish(recorder);
+            return this;
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable ignored) {
+            // A contributor's exceptions and assertion failures may carry user data.
+            throw expansion.failed(recorder.diagnostic());
+        }
+    }
+
+    /** Check all slots before the first write, including callbacks installed by unfinished native stages. */
+    private void preflight(StepRecorder<S> recorder) {
+        for (String id : recorder.nodes) {
+            try {
+                requireUniqueStepId(id);
+            } catch (WorkflowDefinitionException duplicate) {
+                throw expansion.failed("Placement " + recorder.id + ": duplicate step " + id);
+            }
+        }
+        for (String id : recorder.calls) {
+            String wait = ReplySignals.waitStepId(id);
+            if (signalPayloadTypes.containsKey(ReplySignals.replyName(id))
+                    || signalPayloadTypes.containsKey(ReplySignals.failureName(id))
+                    || payloadFactories.containsKey(id + ".payload")
+                    || stateUpdaters.containsKey(wait + ".updater")
+                    || stateUpdaters.containsKey(wait + ".failureUpdater")
+                    || stateMutators.containsKey(wait + ".timeoutMutator")) {
+                throw expansion.failed("Placement " + recorder.id + ": duplicate reply binding at " + id);
+            }
+        }
+        for (String id : recorder.stateTimers) {
+            if (timerResolvers.containsKey(id + ".timerResolver")) {
+                throw expansion.failed("Placement " + recorder.id + ": duplicate timer resolver at " + id);
+            }
+        }
+        for (String resolver : recorder.resolvers.values()) {
+            if (decisionResolvers.containsKey(resolver)) {
+                throw expansion.failed("Placement " + recorder.id + ": duplicate decision resolver");
+            }
+        }
+    }
+
     /** Starts a service call whose reply resumes the workflow. */
     public CallBuilder call(String stepId, String targetId, Function<S, Object> payloadFactory) {
         requireInit();
@@ -407,7 +469,7 @@ public final class WorkflowBuilder<S> {
             String waitStep = ReplySignals.waitStepId(stepId);
             CallbackId updater = callbackId(waitStep, "updater");
             stateUpdaters.put(updater.value(), (BiFunction<Object, Object, Object>) (BiFunction<?, ?, ?>) applicator);
-            signalPayloadTypes.put(ReplySignals.replyName(stepId), replyType);
+            bindSignal(ReplySignals.replyName(stepId), replyType);
             return new CallReplyTerminator(this, replyType, updater);
         }
     }
@@ -602,7 +664,7 @@ public final class WorkflowBuilder<S> {
         requireUniqueStepId(stepId);
         CallbackId cbId = callbackId(stepId, "updater");
         stateUpdaters.put(cbId.value(), (BiFunction<Object, Object, Object>) (BiFunction<?, ?, ?>) stateUpdater);
-        signalPayloadTypes.put(signalName, payloadClass);
+        bindSignal(signalName, payloadClass);
         nodes.add(new WaitSignalNode(stepId, signalName, payloadName(payloadClass), cbId, nextStepId, null));
         return this;
     }
@@ -839,6 +901,7 @@ public final class WorkflowBuilder<S> {
         stepCalled = true;
         requireUniqueStepId(stepId);
         Objects.requireNonNull(explicitCallbackId, "explicitCallbackId");
+        if (expansion != null) expansion.checkResolver(explicitCallbackId.value());
         decisionResolvers.put(explicitCallbackId.value(), (Function<Object, String>) (Function<?, ?>) nextStepResolver);
         nodes.add(new DecisionNode(stepId, explicitCallbackId));
         return this;
@@ -1139,6 +1202,7 @@ public final class WorkflowBuilder<S> {
         }
 
         requireNotRefused();
+        if (expansion != null) expansion.validate(effectiveInitialStep, nodes);
         validateStepReferences();
         validateBoundedCalls(definitionId, definitionVersion, effectiveInitialStep);
 
@@ -1191,6 +1255,7 @@ public final class WorkflowBuilder<S> {
         }
 
         requireNotRefused();
+        if (expansion != null) expansion.validate(effectiveInitialStep, nodes);
         validateStepReferences();
         validateBoundedCalls(definitionId, definitionVersion, effectiveInitialStep);
 
@@ -1214,6 +1279,11 @@ public final class WorkflowBuilder<S> {
                 subjectResolverCallbackId,
                 outputTypeNameInternal,
                 outputMapperId);
+    }
+
+    private void bindSignal(String name, Class<?> type) {
+        if (expansion != null) expansion.checkSignal(name);
+        signalPayloadTypes.put(name, type);
     }
 
     /** Names a signal or decision payload class for the plan and remembers that the plan refers to it. */
@@ -1505,7 +1575,7 @@ public final class WorkflowBuilder<S> {
         public SignalWaitTerminator onSignal(BiFunction<S, P, S> applicator) {
             CallbackId cbId = callbackId(stepId, "updater");
             stateUpdaters.put(cbId.value(), (BiFunction<Object, Object, Object>) (BiFunction<?, ?, ?>) applicator);
-            signalPayloadTypes.put(signalName, payloadType);
+            bindSignal(signalName, payloadType);
             return new SignalWaitTerminator(stepId, signalName, payloadType, cbId, correlationKeyCbId);
         }
     }
@@ -2466,6 +2536,7 @@ public final class WorkflowBuilder<S> {
      * @param stepId the step id to check for uniqueness
      */
     private void requireUniqueStepId(String stepId) {
+        if (expansion != null) expansion.checkNode(stepId);
         if (reservedCallSteps.contains(stepId)) {
             throw new WorkflowDefinitionException(
                     "duplicate stepId '" + stepId + "'; each step must have a unique id within the plan");
@@ -2488,7 +2559,9 @@ public final class WorkflowBuilder<S> {
      * @param role the role suffix (e.g., {@code "payload"}, {@code "updater"})
      * @return the allocated callback id
      */
-    private static CallbackId callbackId(String stepId, String role) {
+    private CallbackId callbackId(String stepId, String role) {
+        // Match the exact representation used by the native callback key, including a null id.
+        if (expansion != null) expansion.checkNode(String.valueOf(stepId));
         return new CallbackId(stepId + "." + role);
     }
 

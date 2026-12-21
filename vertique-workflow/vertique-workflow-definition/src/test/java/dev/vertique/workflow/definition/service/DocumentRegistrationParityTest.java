@@ -470,7 +470,7 @@ class DocumentRegistrationParityTest {
             DecisionRouteCompiler routes =
                     new DecisionRouteCompiler(profile, new DefaultNamedConditionRegistry(Set.of()), mapperFactory);
             pipeline = new WorkflowDefinitionPipeline(
-                    ServiceTestHelpers.realParser(),
+                    dev.vertique.workflow.definition.parser.ProductionParserFixture.parser(),
                     new WorkflowDefinitionDocumentValidator(lookup, profile, typeNames),
                     new WorkflowDefinitionCompiler(lookup, profile, routes, typeNames),
                     typeNames);

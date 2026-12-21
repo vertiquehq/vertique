@@ -22,6 +22,7 @@ import java.util.Map;
  * @param credentials the source of per-exchange credential headers, or null for none
  * @param allowCredentialsOverPlainHttp whether credentials may travel over plain HTTP to a non-loopback host
  * @param captureBodies whether the interceptors receive the request and response bodies
+ * @param propagateTrace whether trace and baggage propagation headers may be sent
  */
 record ClientSettings(
         String basePath,
@@ -35,7 +36,8 @@ record ClientSettings(
         EgressPolicy egress,
         @Nullable CredentialSource credentials,
         boolean allowCredentialsOverPlainHttp,
-        boolean captureBodies) {
+        boolean captureBodies,
+        boolean propagateTrace) {
 
     /** Renders no setting, so a credential source or a default header never reaches a log line. */
     @Override

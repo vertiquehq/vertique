@@ -63,7 +63,7 @@ public final class HttpClient {
         this.webClientOptions = webClientOptions;
         this.settings = settings;
         this.interceptors = HttpClientInterceptors.of(registered, name, webClientOptions.isSsl());
-        this.clientScope = new AttemptScope(interceptors, null, 1);
+        this.clientScope = new AttemptScope(interceptors, null, 1, null);
         this.webClient = scopedWebClient(clientScope, settings.readTimeoutMs(), false);
     }
 
@@ -216,6 +216,19 @@ public final class HttpClient {
         }
         Context caller = Vertx.currentContext();
         Context context = caller != null ? caller : vertx.getOrCreateContext();
+        DispatchBinding dispatch = null;
+        HttpDispatchPolicy policy = options.dispatchPolicy();
+        if (policy != null) {
+            if (options.pipeline() != null) {
+                return Future.failedFuture(new IllegalArgumentException(
+                        "A dispatch policy requires a single attempt without an HTTP resilience pipeline"));
+            }
+            try {
+                dispatch = DispatchBinding.pin(policy, context);
+            } catch (IllegalArgumentException invalid) {
+                return Future.failedFuture(invalid);
+            }
+        }
         Long callTimeoutMs = options.readTimeoutMs();
         long timeoutMs = callTimeoutMs != null ? callTimeoutMs : settings.readTimeoutMs();
         CallExecution<T> call = new CallExecution<>(
@@ -226,6 +239,7 @@ public final class HttpClient {
                 interceptors,
                 options.pipeline(),
                 webClients,
+                dispatch,
                 activeCalls::remove);
         activeCalls.add(call);
         if (closeFuture.get() != null) {
@@ -292,6 +306,16 @@ public final class HttpClient {
                     webClientOptions.getDefaultHost(),
                     webClientOptions.getDefaultPort(),
                     EgressPolicy::isLoopbackHost));
+        }
+        if (scope.dispatch() != null || !settings.propagateTrace()) {
+            // last, so that it sees what every other interceptor decided: it admits the one request of a
+            // call before credentials and claims it right before the write
+            governed.addInterceptor(new DispatchInterceptor(
+                    scope,
+                    settings.propagateTrace(),
+                    webClientOptions.isSsl(),
+                    webClientOptions.getDefaultHost(),
+                    webClientOptions.getDefaultPort()));
         }
         return new WebClientView(
                 governed, settings, () -> scope == clientScope && closeFuture.get() != null, scope, trackRequests);
