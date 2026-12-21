@@ -8,9 +8,8 @@ import dev.vertique.workflow.exception.WorkflowDefinitionException;
 /**
  * Unchecked exception thrown when a workflow definition document cannot be parsed.
  *
- * <p>Wraps Jackson {@code IOException} or {@code JacksonException} failures that arise during
- * YAML or JSON deserialization. The cause carries the full Jackson diagnostic (line number,
- * column, path) so callers can surface actionable error messages to document authors.
+ * <p>Parser failures report the format and available line and column. The original exception
+ * and source excerpt are omitted because either can contain submitted data.
  *
  * <p>This class extends {@link WorkflowDefinitionException} so that any {@code catch} block for
  * {@code WorkflowDefinitionException} in the bootstrap or pipeline aggregates parse failures
@@ -23,7 +22,7 @@ public class WorkflowDefinitionParseException extends WorkflowDefinitionExceptio
      * Constructs a parse exception with a descriptive message and the underlying cause.
      *
      * @param message human-readable description of the parse failure
-     * @param cause   the original Jackson (or IO) exception; must not be {@code null}
+     * @param cause   an optional safe cause, absent for parser failures
      */
     public WorkflowDefinitionParseException(String message, Throwable cause) {
         super(message, cause);

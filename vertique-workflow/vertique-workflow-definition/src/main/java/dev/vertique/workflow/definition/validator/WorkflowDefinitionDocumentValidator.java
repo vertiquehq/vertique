@@ -3,14 +3,17 @@
 
 package dev.vertique.workflow.definition.validator;
 
+import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.contract.WorkflowContract;
 import dev.vertique.workflow.definition.callbacks.RegisteredIdentifierLookup;
 import dev.vertique.workflow.definition.expression.ExpressionEnv;
 import dev.vertique.workflow.definition.expression.ExpressionParseException;
 import dev.vertique.workflow.definition.expression.ExpressionProfile;
+import dev.vertique.workflow.definition.extension.ExtensionRegistry;
 import dev.vertique.workflow.definition.schema.CompensationStep;
 import dev.vertique.workflow.definition.schema.CompleteStep;
 import dev.vertique.workflow.definition.schema.DecisionStep;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.schema.FailStep;
 import dev.vertique.workflow.definition.schema.ForkStep;
 import dev.vertique.workflow.definition.schema.HumanTaskStep;
@@ -21,6 +24,7 @@ import dev.vertique.workflow.definition.schema.TimerStep;
 import dev.vertique.workflow.definition.schema.WaitSignalStep;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import dev.vertique.workflow.plan.ReplySignals;
+import dev.vertique.workflow.registry.store.DefinitionKey;
 import dev.vertique.workflow.types.DefaultWorkflowTypeNames;
 import dev.vertique.workflow.types.WorkflowTypeNames;
 import jakarta.annotation.Nullable;
@@ -61,6 +65,13 @@ import java.util.function.Supplier;
  *   <li>{@code STATE_TYPE_MISSING}, {@code CONTRACT_MISSING}, {@code START_PAYLOAD_TYPE_MISSING},
  *       {@code INITIAL_STATE_MAPPER_MISSING} — the field is null or blank.</li>
  *   <li>{@code STEPS_MISSING} — {@code steps} is null or empty.</li>
+ *   <li>{@code DEFINITION_ID_INVALID} — invalid durable id for an extension document.</li>
+ *   <li>{@code EXTENSION_INVALID}, {@code EXTENSION_UNAVAILABLE} — invalid placement or no scope grant.</li>
+ *   <li>{@code EXTENSION_STATE_TYPE_MISMATCH}, {@code EXTENSION_INPUT_INVALID},
+ *       {@code EXTENSION_EXIT_INVALID} — incompatible state, literal fields or destinations.</li>
+ *   <li>{@code EXTENSION_PLACEMENT_INVALID} — an extension occurs inside a fork branch.
+ *       Compilation also uses this code for generated step id conflicts.</li>
+ *   <li>{@code EXTENSION_LIMIT} — too many placements, fields or exits, or an overlong string.</li>
  *   <li>{@code STEP_ID_MISSING} — a step's {@code id} is null or blank; the message gives the step's position in
  *       the steps list.</li>
  *   <li>{@code STATE_TYPE_UNRESOLVABLE} — {@code stateType} name not found.</li>
@@ -79,7 +90,7 @@ import java.util.function.Supplier;
  *       names.</li>
  *   <li>{@code INITIAL_STEP_UNKNOWN} — {@code initialStep} does not match any step id.</li>
  *   <li>{@code STEP_ID_DUPLICATE} — same step id appears more than once in the steps list.</li>
- *   <li>{@code UNREACHABLE_STEP} — a step cannot be reached from {@code initialStep}. Reachability follows every
+ *   <li>{@code UNREACHABLE_STEP} — a step cannot be reached from {@code initialStep}. Reachability follows declared extension exits and every
  *       step reference: {@code next}, a wait-signal {@code timeout.next}, a human-task decision or due
  *       {@code next}, a decision route {@code to} and {@code default}, a service step's {@code compensation},
  *       {@code reply.next}, {@code reply.onFailure.next} and {@code reply.timeout.next}, a fork's branch {@code startStep} and {@code join}, and a join's {@code next} and {@code onFailure}. One
@@ -198,6 +209,8 @@ public final class WorkflowDefinitionDocumentValidator {
     /** Whether a name the index does not hold is looked up on the class loader; false when an index was given. */
     private final boolean classLoaderFallback;
 
+    private final ExtensionRegistry extensions;
+
     // --- Construction ---
 
     /**
@@ -220,7 +233,7 @@ public final class WorkflowDefinitionDocumentValidator {
      * @throws NullPointerException if {@code lookup} is null
      */
     public WorkflowDefinitionDocumentValidator(RegisteredIdentifierLookup lookup, @Nullable ExpressionProfile profile) {
-        this(lookup, profile, new DefaultWorkflowTypeNames(), true);
+        this(lookup, profile, new DefaultWorkflowTypeNames(), true, new ExtensionRegistry(Set.of()));
     }
 
     /**
@@ -235,17 +248,34 @@ public final class WorkflowDefinitionDocumentValidator {
      * @param typeNames the type-name index that resolves the names; non-null
      * @throws NullPointerException if {@code lookup} or {@code typeNames} is null
      */
-    @Inject
     public WorkflowDefinitionDocumentValidator(
             RegisteredIdentifierLookup lookup, @Nullable ExpressionProfile profile, WorkflowTypeNames typeNames) {
-        this(lookup, profile, typeNames, false);
+        this(lookup, profile, typeNames, new ExtensionRegistry(Set.of()));
+    }
+
+    /**
+     * INTERNAL indexed validator installed by the application graph.
+     * @param lookup named callback registries
+     * @param profile optional expression profile
+     * @param typeNames indexed type names
+     * @param extensions immutable host registrations
+     */
+    @Inject
+    public WorkflowDefinitionDocumentValidator(
+            RegisteredIdentifierLookup lookup,
+            @Nullable ExpressionProfile profile,
+            WorkflowTypeNames typeNames,
+            ExtensionRegistry extensions) {
+        this(lookup, profile, typeNames, false, extensions);
     }
 
     private WorkflowDefinitionDocumentValidator(
             RegisteredIdentifierLookup lookup,
             @Nullable ExpressionProfile profile,
             WorkflowTypeNames typeNames,
-            boolean classLoaderFallback) {
+            boolean classLoaderFallback,
+            ExtensionRegistry extensions) {
+        this.extensions = Objects.requireNonNull(extensions);
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.profile = profile;
         this.typeNames = Objects.requireNonNull(typeNames, "typeNames");
@@ -279,18 +309,37 @@ public final class WorkflowDefinitionDocumentValidator {
      * @throws NullPointerException if {@code doc} is null
      */
     public WorkflowDefinitionViolations validate(WorkflowDefinitionDocument doc) {
+        return validate(doc, null, new LinkedHashMap<>());
+    }
+
+    /**
+     * INTERNAL validation for a document with a trusted owning scope.
+     * @param scopeKey owning scope
+     * @param doc parsed document
+     * @return checked bindings by placement id, only if the entire document is valid
+     * @throws WorkflowDefinitionLoadException if validation fails
+     */
+    public Map<String, ExtensionRegistry.Binding<?>> validateScoped(String scopeKey, WorkflowDefinitionDocument doc) {
+        ScopeKey.requireValid(scopeKey);
+        Map<String, ExtensionRegistry.Binding<?>> bindings = new LinkedHashMap<>();
+        var result = validate(doc, classLoaderFallback ? null : scopeKey, bindings);
+        if (!result.isEmpty()) throw new WorkflowDefinitionLoadException(result);
+        return Map.copyOf(bindings);
+    }
+
+    private WorkflowDefinitionViolations validate(
+            WorkflowDefinitionDocument doc,
+            @Nullable String scopeKey,
+            Map<String, ExtensionRegistry.Binding<?>> bindings) {
         Objects.requireNonNull(doc, "doc");
 
         List<Violation> violations = new ArrayList<>();
-        String definitionId = doc.definitionId() != null ? doc.definitionId() : "";
         long definitionVersion = doc.definitionVersion();
+        StepIds stepIds = collectStepIds(doc);
 
-        // --- Document-level checks ---
-        checkDefinitionIdAndVersion(doc, violations);
-        checkRequiredFieldsPresent(doc, violations);
-
-        // Collect step ids early for forward-reference resolution.
-        Set<String> stepIds = collectStepIds(doc);
+        // All diagnostics, including native ones, need a nonblank identity at construction.
+        String definitionId = checkDefinitionIdAndVersion(doc, stepIds, violations);
+        checkRequiredFieldsPresent(doc, definitionId, violations);
 
         // Class-resolution checks that don't depend on step ids.
         // The resolved stateType class is retained for expression pre-compilation in decision
@@ -388,30 +437,52 @@ public final class WorkflowDefinitionDocumentValidator {
                         null,
                         null,
                         "INITIAL_STEP_UNKNOWN",
-                        "`initialStep` '" + doc.initialStep() + "' does not match any step id in this document"));
+                        "`initialStep` '" + stepIds.display(doc.initialStep())
+                                + "' does not match any step id in this document"));
             }
         }
 
-        checkReachability(doc, definitionId, definitionVersion, violations);
+        checkReachability(doc, stepIds, definitionId, definitionVersion, violations);
 
         // --- Step-level checks ---
-        checkStepDuplicates(doc, violations);
-        checkSignalDuplicates(doc, violations);
+        checkStepDuplicates(doc, definitionId, violations);
+        checkSignalDuplicates(doc, definitionId, violations);
 
         if (doc.steps() != null) {
+            int index = 0;
+            int placements = 0;
+            Set<String> exits = stepIds.hasExtensions() ? allowedExits(doc.steps()) : Set.of();
             for (StepNode step : doc.steps()) {
-                checkStep(
-                        definitionId,
-                        definitionVersion,
-                        step,
-                        stepIds,
-                        doc.steps(),
-                        resolvedStateType,
-                        resolvedStartPayloadType,
-                        violations);
+                if (step instanceof ExtensionStep extension) {
+                    var binding = extensions.check(
+                            scopeKey,
+                            blankFallback(definitionId),
+                            definitionVersion,
+                            extension,
+                            index,
+                            ++placements,
+                            resolvedStateType,
+                            exits,
+                            violations);
+                    if (binding != null) bindings.put(extension.id(), binding);
+                } else {
+                    checkStep(
+                            definitionId,
+                            definitionVersion,
+                            step,
+                            stepIds,
+                            doc.steps(),
+                            resolvedStateType,
+                            resolvedStartPayloadType,
+                            violations);
+                }
+                index++;
             }
         }
 
+        if (stepIds != null && !stepIds.unsafe().isEmpty()) {
+            violations.replaceAll(stepIds::safeFields);
+        }
         return new WorkflowDefinitionViolations(violations);
     }
 
@@ -430,6 +501,29 @@ public final class WorkflowDefinitionDocumentValidator {
         }
     }
 
+    // Keep exact graph identity separate from the names allowed in diagnostics.
+    private record StepIds(Set<String> values, Set<String> unsafe, boolean hasExtensions) {
+        boolean contains(String id) {
+            return values.contains(id);
+        }
+
+        String display(String id) {
+            return unsafe.contains(id) ? "<invalid>" : id;
+        }
+
+        List<String> displayNames() {
+            return values.stream().map(this::display).toList();
+        }
+
+        Violation safeFields(Violation v) {
+            if (!unsafe.contains(v.stepId())) return v;
+            // A native step may share an invalid placement id, including in its message.
+            String message = !v.code().startsWith("EXTENSION_") ? "Invalid step identifier <invalid>" : v.message();
+            return new Violation(
+                    v.definitionId(), v.definitionVersion(), display(v.stepId()), v.routeIndex(), v.code(), message);
+        }
+    }
+
     // --- Private implementation helpers ---
 
     /**
@@ -437,8 +531,8 @@ public final class WorkflowDefinitionDocumentValidator {
      * {@code STEP_ID_MISSING} violation for each step without an id. The resolution rules skip a missing value, so
      * this is the only rule that reports it.
      */
-    private static void checkRequiredFieldsPresent(WorkflowDefinitionDocument doc, List<Violation> violations) {
-        String definitionId = blankFallback(doc.definitionId());
+    private static void checkRequiredFieldsPresent(
+            WorkflowDefinitionDocument doc, String definitionId, List<Violation> violations) {
         long definitionVersion = doc.definitionVersion();
         requirePresent(
                 definitionId, definitionVersion, doc.stateType(), "STATE_TYPE_MISSING", "`stateType`", violations);
@@ -474,7 +568,7 @@ public final class WorkflowDefinitionDocumentValidator {
                 violations.add(new Violation(
                         definitionId,
                         definitionVersion,
-                        null,
+                        step instanceof ExtensionStep ? "<invalid>" : null,
                         null,
                         "STEP_ID_MISSING",
                         "the step at position " + i + " in `steps` has no `id`"));
@@ -496,16 +590,26 @@ public final class WorkflowDefinitionDocumentValidator {
     }
 
     /**
-     * Checks that {@code definitionId} is non-blank and {@code definitionVersion >= 1}.
+     * Checks identity and version and returns the safe definition id for all diagnostics.
      */
-    private static void checkDefinitionIdAndVersion(WorkflowDefinitionDocument doc, List<Violation> violations) {
+    private static String checkDefinitionIdAndVersion(
+            WorkflowDefinitionDocument doc, StepIds ids, List<Violation> violations) {
         String defId = doc.definitionId();
         long defVer = doc.definitionVersion();
-        String safeId = (defId == null || defId.isBlank()) ? "<unknown>" : defId;
+        String safeId = blankFallback(defId);
 
         if (defId == null || defId.isBlank()) {
             violations.add(new Violation(
                     safeId, defVer, null, null, "DEFINITION_ID_BLANK", "`definitionId` must not be blank"));
+        } else if (ids != null && ids.hasExtensions()) {
+            try {
+                DefinitionKey.requireValidDefinitionId(defId);
+                safeId = ids.display(defId);
+            } catch (IllegalArgumentException invalid) {
+                safeId = "<invalid>";
+                violations.add(new Violation(
+                        safeId, defVer, null, null, "DEFINITION_ID_INVALID", "Invalid definition identifier"));
+            }
         }
         if (defVer < 1) {
             violations.add(new Violation(
@@ -516,6 +620,7 @@ public final class WorkflowDefinitionDocumentValidator {
                     "DEFINITION_VERSION_INVALID",
                     "`definitionVersion` must be >= 1, but was " + defVer));
         }
+        return safeId;
     }
 
     /**
@@ -649,7 +754,11 @@ public final class WorkflowDefinitionDocumentValidator {
      * {@code INITIAL_STEP_UNKNOWN} already reports that and every step would otherwise be flagged as well.
      */
     private static void checkReachability(
-            WorkflowDefinitionDocument doc, String definitionId, long definitionVersion, List<Violation> violations) {
+            WorkflowDefinitionDocument doc,
+            StepIds stepIds,
+            String definitionId,
+            long definitionVersion,
+            List<Violation> violations) {
         if (doc.steps() == null || doc.initialStep() == null) {
             return;
         }
@@ -681,16 +790,43 @@ public final class WorkflowDefinitionDocumentValidator {
                         id,
                         null,
                         "UNREACHABLE_STEP",
-                        "step '" + id + "' cannot be reached from `initialStep` '" + doc.initialStep()
+                        "step '" + id + "' cannot be reached from `initialStep` '" + stepIds.display(doc.initialStep())
                                 + "'; no step references it"));
             }
         }
+    }
+
+    // A branch ends at its join. Visiting each id once also bounds cyclic or malformed input.
+    private static Set<String> allowedExits(List<StepNode> steps) {
+        Map<String, StepNode> allowed = new LinkedHashMap<>();
+        ArrayDeque<String> pending = new ArrayDeque<>();
+        for (StepNode node : steps) {
+            if (node instanceof ForkStep fork && fork.branches() != null) {
+                for (var branch : fork.branches()) {
+                    if (branch.startStep() != null) pending.add(branch.startStep());
+                }
+            }
+            if (node.id() != null && !(node instanceof JoinStep || node instanceof CompensationStep)) {
+                allowed.put(node.id(), node);
+            }
+        }
+        while (!pending.isEmpty()) {
+            StepNode node = allowed.remove(pending.remove());
+            if (node == null || node instanceof ExtensionStep) continue;
+            for (String target : successors(node)) {
+                if (target != null) pending.add(target);
+            }
+        }
+        return allowed.keySet();
     }
 
     /** Returns every step id the step references, in document order; entries may be null. */
     private static List<String> successors(StepNode step) {
         List<String> targets = new ArrayList<>();
         switch (step) {
+            case ExtensionStep s -> {
+                if (s.exits() != null) targets.addAll(s.exits().values());
+            }
             case ServiceStep s -> {
                 targets.add(s.next());
                 targets.add(s.compensation());
@@ -753,27 +889,33 @@ public final class WorkflowDefinitionDocumentValidator {
      * Collects all step ids from the document into a set for forward-reference checks.
      * Returns {@code null} (and adds no violations) if {@code doc.steps()} is null.
      */
-    private static Set<String> collectStepIds(WorkflowDefinitionDocument doc) {
+    private static StepIds collectStepIds(WorkflowDefinitionDocument doc) {
         if (doc.steps() == null) {
             return null;
         }
         Set<String> ids = new LinkedHashSet<>();
+        Set<String> unsafe = new HashSet<>();
+        boolean hasExtensions = false;
         for (StepNode step : doc.steps()) {
+            if (step instanceof ExtensionStep) {
+                hasExtensions = true;
+                if (step.id() != null && !step.id().matches("[A-Za-z][A-Za-z0-9_-]{0,63}")) unsafe.add(step.id());
+            }
             if (step.id() != null && !step.id().isBlank()) {
                 ids.add(step.id());
             }
         }
-        return ids;
+        return new StepIds(ids, unsafe, hasExtensions);
     }
 
     /**
      * Adds {@code STEP_ID_DUPLICATE} violations for any step ids that appear more than once.
      */
-    private static void checkStepDuplicates(WorkflowDefinitionDocument doc, List<Violation> violations) {
+    private static void checkStepDuplicates(
+            WorkflowDefinitionDocument doc, String definitionId, List<Violation> violations) {
         if (doc.steps() == null) return;
         Set<String> seen = new HashSet<>();
         Set<String> reported = new HashSet<>();
-        String definitionId = blankFallback(doc.definitionId());
         long definitionVersion = doc.definitionVersion();
         for (StepNode step : doc.steps()) {
             String id = step.id();
@@ -794,11 +936,11 @@ public final class WorkflowDefinitionDocumentValidator {
      * Adds {@code SIGNAL_NAME_DUPLICATE} violations for any wait-signal steps that share a signal
      * name.
      */
-    private static void checkSignalDuplicates(WorkflowDefinitionDocument doc, List<Violation> violations) {
+    private static void checkSignalDuplicates(
+            WorkflowDefinitionDocument doc, String definitionId, List<Violation> violations) {
         if (doc.steps() == null) return;
         Set<String> seen = new HashSet<>();
         Set<String> reported = new HashSet<>();
-        String definitionId = blankFallback(doc.definitionId());
         long definitionVersion = doc.definitionVersion();
         for (StepNode step : doc.steps()) {
             if (!(step instanceof WaitSignalStep ws)) continue;
@@ -829,7 +971,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             StepNode step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             List<StepNode> allSteps,
             @Nullable Class<?> resolvedStateType,
             @Nullable Class<?> resolvedStartPayloadType,
@@ -870,7 +1012,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             ServiceStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -1042,7 +1184,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             CompensationStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             List<StepNode> allSteps,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
@@ -1087,11 +1229,11 @@ public final class WorkflowDefinitionDocumentValidator {
                     null,
                     "COMPENSATION_FORWARD_UNKNOWN",
                     "compensation step '" + sid + "' references unknown `forwardStep` '" + step.forwardStep()
-                            + "'; known step ids: " + allStepIds));
+                            + "'; known step ids: " + allStepIds.displayNames()));
         } else if (allSteps != null) {
             // COMPENSATION_PAIR_MISMATCH — forward step resolves; verify it is a ServiceStep
             // whose `compensation` equals this compensation step's id.
-            checkCompensationPairMismatch(definitionId, definitionVersion, step, allSteps, violations);
+            checkCompensationPairMismatch(definitionId, definitionVersion, step, allStepIds, allSteps, violations);
         }
     }
 
@@ -1106,6 +1248,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             CompensationStep step,
+            StepIds allStepIds,
             List<StepNode> allSteps,
             List<Violation> violations) {
         String sid = step.id();
@@ -1119,7 +1262,7 @@ public final class WorkflowDefinitionDocumentValidator {
                         sid,
                         null,
                         "COMPENSATION_PAIR_MISMATCH",
-                        "compensation step '" + sid + "' `forwardStep` '" + forwardId
+                        "compensation step '" + sid + "' `forwardStep` '" + allStepIds.display(forwardId)
                                 + "' resolves but is not a `service` step"));
                 return;
             }
@@ -1130,9 +1273,9 @@ public final class WorkflowDefinitionDocumentValidator {
                         sid,
                         null,
                         "COMPENSATION_PAIR_MISMATCH",
-                        "compensation step '" + sid + "' `forwardStep` '" + forwardId
+                        "compensation step '" + sid + "' `forwardStep` '" + allStepIds.display(forwardId)
                                 + "' is a `service` step but its `compensation` field is '"
-                                + forwardService.compensation()
+                                + allStepIds.display(forwardService.compensation())
                                 + "' — expected '" + sid + "'"));
             }
             return;
@@ -1148,7 +1291,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             WaitSignalStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -1271,7 +1414,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             TimerStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -1298,7 +1441,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             DecisionStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -1371,7 +1514,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String stepId,
             int routeIndex,
             DecisionStep.RouteEntry route,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable ExpressionEnv env,
             List<Violation> violations) {
         boolean hasWhen = route.when() != null;
@@ -1496,7 +1639,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             HumanTaskStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -1606,7 +1749,7 @@ public final class WorkflowDefinitionDocumentValidator {
             long definitionVersion,
             String stepId,
             List<HumanTaskStep.TaskDecisionBlock> decisions,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         if (decisions == null || decisions.isEmpty()) return;
@@ -1678,7 +1821,7 @@ public final class WorkflowDefinitionDocumentValidator {
             long definitionVersion,
             String stepId,
             HumanTaskStep.DueBlock due,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         boolean atMissing = due.at() == null || due.at().isBlank();
@@ -1778,7 +1921,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             ForkStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             List<StepNode> allSteps,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
@@ -1792,7 +1935,8 @@ public final class WorkflowDefinitionDocumentValidator {
                     sid,
                     null,
                     "FORK_JOIN_UNKNOWN",
-                    "fork step '" + sid + "' references unknown `join` step '" + step.join() + "'"));
+                    "fork step '" + sid + "' references unknown `join` step '" + allStepIds.display(step.join())
+                            + "'"));
         } else if (allSteps != null) {
             // FORK_JOIN_NOT_JOIN_TYPE — join id resolves but target is not a JoinStep
             for (StepNode candidate : allSteps) {
@@ -1803,7 +1947,7 @@ public final class WorkflowDefinitionDocumentValidator {
                             sid,
                             null,
                             "FORK_JOIN_NOT_JOIN_TYPE",
-                            "fork step '" + sid + "' `join` '" + step.join()
+                            "fork step '" + sid + "' `join` '" + allStepIds.display(step.join())
                                     + "' resolves to a step of type '"
                                     + candidate.getClass().getSimpleName()
                                     + "' — expected a `join` step"));
@@ -1897,7 +2041,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String definitionId,
             long definitionVersion,
             JoinStep step,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             @Nullable Class<?> resolvedStateType,
             List<Violation> violations) {
         String sid = step.id();
@@ -2246,7 +2390,7 @@ public final class WorkflowDefinitionDocumentValidator {
             String stepRefId,
             String fieldLabel,
             String code,
-            Set<String> allStepIds,
+            StepIds allStepIds,
             List<Violation> violations) {
         if (stepRefId == null || stepRefId.isBlank()) {
             violations.add(new Violation(
@@ -2267,7 +2411,7 @@ public final class WorkflowDefinitionDocumentValidator {
                     code,
                     "step '" + stepId + "' " + fieldLabel + " '" + stepRefId
                             + "' does not resolve to any step id in this document; "
-                            + "known step ids: " + allStepIds));
+                            + "known step ids: " + allStepIds.displayNames()));
         }
     }
 

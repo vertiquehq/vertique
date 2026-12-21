@@ -6,6 +6,7 @@ package dev.vertique.workflow.definition.parser;
 import dagger.Module;
 import dagger.Provides;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
+import dev.vertique.workflow.definition.service.DocumentDefinitionLoader.CheckedSource;
 import jakarta.inject.Singleton;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -39,6 +40,12 @@ public final class WorkflowDefinitionParserProbe {
                 public WorkflowDefinitionDocument parse(byte[] bytes, DocumentFormat format) {
                     probe.calls.incrementAndGet();
                     return super.parse(bytes, format);
+                }
+
+                @Override
+                public WorkflowDefinitionDocument parseStored(CheckedSource source) {
+                    probe.calls.incrementAndGet();
+                    return super.parseStored(source);
                 }
             };
         }

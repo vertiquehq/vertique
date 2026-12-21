@@ -54,6 +54,7 @@ public class WorkflowDefinitionMapperFactory {
 
     // --- Cached mapper instances ---
 
+    private final int codePointLimit;
     private final ObjectMapper yamlMapper;
     private final ObjectMapper jsonMapper;
 
@@ -67,24 +68,21 @@ public class WorkflowDefinitionMapperFactory {
     /** Constructs the real mappers after resolving the optional typed input policy. */
     @Inject
     WorkflowDefinitionMapperFactory(Optional<WorkflowDefinitionsConfig> config) {
-        this.yamlMapper = buildMapper(safeYamlFactory(
-                config.orElseGet(WorkflowDefinitionsConfig::defaults).maxDocumentSizeBytes()));
+        this.codePointLimit =
+                config.orElseGet(WorkflowDefinitionsConfig::defaults).maxDocumentSizeBytes();
+        this.yamlMapper =
+                buildMapper(YAMLFactory.builder().loaderOptions(yamlOptions()).build());
         this.jsonMapper = buildMapper(new JsonFactory());
     }
 
     // --- Private factory ---
 
-    /**
-     * Builds a {@link YAMLFactory} with explicit SnakeYAML {@link LoaderOptions} that enforce
-     * document-size and alias-bomb caps.
-     *
-     * @return a YAML factory with safety limits applied
-     */
-    private static YAMLFactory safeYamlFactory(int codePointLimit) {
+    /** Same limits for Jackson binding and the optional discriminator anchor check. */
+    LoaderOptions yamlOptions() {
         LoaderOptions loaderOptions = new LoaderOptions();
         loaderOptions.setCodePointLimit(codePointLimit);
         loaderOptions.setMaxAliasesForCollections(YAML_MAX_ALIASES);
-        return YAMLFactory.builder().loaderOptions(loaderOptions).build();
+        return loaderOptions;
     }
 
     /**

@@ -7,6 +7,7 @@ import dev.vertique.workflow.definition.parser.WorkflowDefinitionParseException;
 import dev.vertique.workflow.definition.pipeline.CompiledDefinition;
 import dev.vertique.workflow.definition.pipeline.DocumentTypeReferences;
 import dev.vertique.workflow.definition.pipeline.WorkflowDefinitionPipeline;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import dev.vertique.workflow.definition.source.DefinitionResource;
 import dev.vertique.workflow.definition.source.WorkflowDefinitionSource;
@@ -178,8 +179,12 @@ public final class WorkflowDefinitionBootstrap implements WorkflowContributor {
             for (DefinitionResource resource : source.resources()) {
                 List<Runnable> documentReleases = new ArrayList<>();
                 try {
-                    CompiledDefinition compiled =
-                            pipeline.load(resource, doc -> documentReleases.addAll(indexPackagedTypes(doc)));
+                    CompiledDefinition compiled = pipeline.loadScoped(WorkflowScopes.DEFAULT, resource, doc -> {
+                        if (doc.steps() != null && doc.steps().stream().anyMatch(ExtensionStep.class::isInstance)) {
+                            DefinitionSourceText.checkPackage(resource.content(), resource.format(), config);
+                        }
+                        documentReleases.addAll(indexPackagedTypes(doc));
+                    });
                     // Key, provenance and record are built for every resource before anything is
                     // retained, so an over-bound value fails startup rather than a later record.
                     DefinitionKey key = new DefinitionKey(

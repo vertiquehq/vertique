@@ -3,7 +3,11 @@
 
 package dev.vertique.workflow.definition.parser;
 
+import com.fasterxml.jackson.core.JacksonException;
+import com.fasterxml.jackson.core.JsonLocation;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -49,13 +53,66 @@ public class WorkflowDefinitionParser {
      *         step type, unknown property, missing required field, null for a primitive, etc.)
      */
     public WorkflowDefinitionDocument parse(byte[] bytes, DocumentFormat format) {
+        return read(bytes, format, false);
+    }
+
+    /**
+     * INTERNAL framework seam for a checked store row. Only built-ins may use legacy duplicate binding.
+     * @param source checked source from the durable loader
+     * @return the parsed model
+     */
+    public WorkflowDefinitionDocument parseStored(
+            dev.vertique.workflow.definition.service.DocumentDefinitionLoader.CheckedSource source) {
+        var document = source.document();
+        return read(
+                document.document().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                DocumentFormat.valueOf(document.documentFormat()),
+                true);
+    }
+
+    private WorkflowDefinitionDocument read(byte[] bytes, DocumentFormat format, boolean stored) {
         ObjectMapper mapper = selectMapper(format);
-        try {
-            return mapper.readValue(bytes, WorkflowDefinitionDocument.class);
-        } catch (IOException e) {
-            throw new WorkflowDefinitionParseException(
-                    "Failed to parse workflow definition document (" + format + "): " + e.getMessage(), e);
+        byte[] source = bytes.clone();
+        int expected = parseStage(
+                mapper, source, format, parser -> new DocumentSyntax().inspect(parser, stored, source, mapperFactory));
+        return parseStage(mapper, source, format, binding -> {
+            var document = mapper.readValue(binding, WorkflowDefinitionDocument.class);
+            if (document == null) throw new IOException();
+            int actual = 0;
+            if (document.steps() != null) {
+                for (var step : document.steps()) {
+                    if (step == null) throw new IOException();
+                    if (step instanceof ExtensionStep) actual++;
+                }
+            }
+            if (actual != expected) throw new IOException();
+            return document;
+        });
+    }
+
+    @FunctionalInterface
+    private interface Stage<T> {
+        T read(JsonParser parser) throws IOException;
+    }
+
+    private static <T> T parseStage(ObjectMapper mapper, byte[] source, DocumentFormat format, Stage<T> stage) {
+        try (var parser = mapper.getFactory().createParser(source)) {
+            try {
+                return stage.read(parser);
+            } catch (IOException | RuntimeException invalid) {
+                JsonLocation location = invalid instanceof JacksonException jackson ? jackson.getLocation() : null;
+                if (location == null || location.getLineNr() < 1) location = parser.currentTokenLocation();
+                if (location == null || location.getLineNr() < 1) location = parser.currentLocation();
+                throw failure(format, location);
+            }
+        } catch (IOException invalid) {
+            throw failure(format, null);
         }
+    }
+
+    private static WorkflowDefinitionParseException failure(DocumentFormat format, JsonLocation location) {
+        String at = location == null ? "" : " at line " + location.getLineNr() + ", column " + location.getColumnNr();
+        return new WorkflowDefinitionParseException("Invalid workflow definition (" + format + ")" + at, null);
     }
 
     // --- Private helpers ---

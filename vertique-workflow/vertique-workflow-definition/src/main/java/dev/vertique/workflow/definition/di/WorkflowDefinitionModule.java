@@ -48,6 +48,7 @@ import dev.vertique.workflow.definition.callbacks.TimerResolverContributor;
 import dev.vertique.workflow.definition.callbacks.TimerResolverRegistry;
 import dev.vertique.workflow.definition.expression.ExpressionProfile;
 import dev.vertique.workflow.definition.expression.cel.CelExpressionProfile;
+import dev.vertique.workflow.definition.extension.WorkflowDocumentExtensionContributor;
 import dev.vertique.workflow.definition.service.DefaultWorkflowDefinitionService;
 import dev.vertique.workflow.definition.service.WorkflowDefinitionBootstrap;
 import dev.vertique.workflow.definition.service.WorkflowDefinitionService;
@@ -106,6 +107,10 @@ public abstract class WorkflowDefinitionModule {
     abstract ContextHolder contextHolder();
 
     // --- Multibinds (empty-set defaults, one per registry + sources) ---
+
+    /** @return the host grants, empty by default */
+    @Multibinds
+    abstract Set<WorkflowDocumentExtensionContributor> extensionContributors();
 
     /**
      * Declares the empty-set default for {@link BranchResultReducerContributor} multibinding.

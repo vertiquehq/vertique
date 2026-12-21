@@ -8,7 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Status:** Stable
 > **Package:** `dev.vertique.workflow.definition`
 > **Artifact:** `vertique-workflow-definition`
-> **Depends on:** workflow-core, vertique-core, jackson-databind, jackson-dataformat-yaml, jackson-module-parameter-names, dev.cel:cel
+> **Depends on:** workflow-core, vertique-core, jackson-databind, jackson-dataformat-yaml, org.yaml:snakeyaml, jackson-module-parameter-names, dev.cel:cel
 
 `vertique-workflow-definition` adds YAML/JSON workflow authoring on top of `workflow-core`. A definition document is parsed, validated, compiled into the same `WorkflowPlan` used by code-first definitions, and stored as a row of the definition table; a node builds the plan from the row when it is first used.
 
@@ -165,6 +165,7 @@ Each step has an `id` and `type`. Common step fields:
 
 | Type | Purpose | Important fields |
 |---|---|---|
+| `extension` | Request a host-provided step | `kind`, `version`, `inputs`, `exits` |
 | `service` | Record a service-dispatch side effect | `target`, `payloadMapper`, exactly one of `next` or `reply`, optional `compensation` |
 | `wait-signal` | Suspend until a named signal arrives | `signal`, `payloadType`, `stateReducer`, `next`, optional `timeout`, optional `correlationKey` |
 | `timer` | Suspend until a resolved time | `fireAt`, `next` |
@@ -185,6 +186,170 @@ A service may declare `reply` instead of `next`. Its `payloadType` names a catal
 A `wait-signal` step may declare `correlationKey: order.paymentReference`, the id of a registered correlation-key resolver (state -> key string). The compiler maps it to `correlateBy(...)` on the same `waitForSignal` chain a Java definition uses, so the document and the builder produce the same `WaitSignalNode`, with `correlationKeyCallbackId` set. An absent field leaves the id `null` and the plan hash unchanged. The engine evaluates the key when an instance enters the wait.
 
 ---
+
+## Extension documents
+
+The parser recognizes `type: extension` in YAML and JSON. Add an `ExtensionStep` case
+to exhaustive switches over `StepNode`. An unbound request fails with
+`EXTENSION_UNAVAILABLE`. Parsing alone cannot authorize a factory.
+
+Use a qualified kind and an exact positive integer version. Supply flat maps for inputs
+(strings, booleans and signed 64-bit decimal integers) and exits (host step ids).
+YAML plain `yes` and `on` are booleans. Quote them for strings. A quoted integer stays a
+string. Nulls, nested values, aliases and floating point inputs are invalid.
+
+### Grant a factory to a scope
+
+Install `WorkflowDefinitionModule` and contribute a
+`dev.vertique.workflow.definition.extension.WorkflowDocumentExtensionContributor`
+with Dagger `@Provides @IntoSet`. The contributor set is unordered and empty by default. A registration binds
+one owning scope, qualified kind and positive schema version to an exact indexed
+state class, required fields and exits, permitted service ids and reply classes,
+and a typed Java factory. Authorize the publisher separately.
+
+Use a dot-separated kind of at least two names, up to 128 characters total.
+Each name, placement id, field and exit matches `[A-Za-z][A-Za-z0-9_-]{0,63}`.
+Register synchronously during contribution. The registrar expires on return.
+The registry snapshots all collections and rejects invalid or duplicate keys
+at startup, even when both declarations are identical.
+
+Declare 0–16 fields of `ScalarType.STRING`, `LONG` or `BOOLEAN` and 1–16 exits.
+Both maps are required in the document. Use `ExtensionInput.stringValue`,
+`longValue`, `booleanValue` and `exit` with the declared names. Wrong getters
+throw `IllegalArgumentException`. Each string value may contain up to 255 Unicode
+code points. A document may place up to 32 extensions. Validation checks all
+placements before any factory runs. Each exit must name another host step.
+
+### Use one cooling hold in Java, YAML and JSON
+
+A library supplies the typed factory. An application can place it directly with
+`workflow.step("cool", coolingHold(Duration.ofMinutes(30), "pack", "isolate"))`.
+For document authors, the application grants the same factory explicitly.
+
+```java
+static WorkflowStep<Lot> coolingHold(Duration delay, String release, String quarantine) {
+    return step -> {
+        step.exit("release", release);
+        step.exit("quarantine", quarantine);
+        step.timer("entry", delay, "check");
+        step.decide("check", lot -> lot.sealIntact() ? "ok" : "damaged",
+                Map.of("ok", "@release", "damaged", "@quarantine"));
+    };
+}
+
+@Provides @IntoSet
+static WorkflowDocumentExtensionContributor warehouse() {
+    return registry -> registry.register(
+            "default", "warehouse.cooling-hold", 1, Lot.class,
+            Map.of("holdMs", ScalarType.LONG),
+            Set.of("release", "quarantine"), Map.of(),
+            input -> {
+                long ms = input.longValue("holdMs");
+                if (ms < 1 || ms > 86_400_000) {
+                    throw input.invalid("holdMs");
+                }
+                return coolingHold(Duration.ofMillis(ms),
+                        input.exit("release"), input.exit("quarantine"));
+            });
+}
+```
+
+Index `Lot` as `lot` and the workflow contract as `warehouse`. Register
+`lot.identity` as the start mapper and `lot.broken` as the failure message
+factory. The host owns both terminal steps.
+
+```yaml
+definitionId: cooling
+definitionVersion: 1
+stateType: lot
+contract: warehouse
+startPayloadType: lot
+initialStateMapper: lot.identity
+initialStep: cool
+steps:
+  - type: extension
+    id: cool
+    kind: warehouse.cooling-hold
+    version: 1
+    inputs: {holdMs: 1800000}
+    exits: {release: pack, quarantine: isolate}
+  - {type: complete, id: pack}
+  - {type: fail, id: isolate, errorType: BrokenSeal, messageFactory: lot.broken}
+```
+
+The same JSON document produces the same timer, decision and plan hash.
+
+```json
+{
+  "definitionId": "cooling", "definitionVersion": 1,
+  "stateType": "lot", "contract": "warehouse", "startPayloadType": "lot",
+  "initialStateMapper": "lot.identity", "initialStep": "cool",
+  "steps": [
+    {"type": "extension", "id": "cool", "kind": "warehouse.cooling-hold", "version": 1,
+     "inputs": {"holdMs": 1800000}, "exits": {"release": "pack", "quarantine": "isolate"}},
+    {"type": "complete", "id": "pack"},
+    {"type": "fail", "id": "isolate", "errorType": "BrokenSeal", "messageFactory": "lot.broken"}
+  ]
+}
+```
+
+### Authorize calls and deploy upgrades
+
+- **Authority.** Packages use `default`. The service uses its validated scope argument.
+  Replay uses the stored key. A tenant following a default definition still uses the
+  default grant. Neither source metadata nor a scope in the document grants access.
+  Unscoped loads and class-loader fallback cannot translate extensions.
+- **Calls.** The empty service map above forbids calls. For a service step, grant
+  a fixed target and exact reply class, for example `Map.of("inventory", Receipt.class)`.
+  Supply a `WorkflowTypeCatalog` entry for `Receipt` on every reader under the name
+  from its `@WorkflowType` annotation. Use the binary name only for an unannotated class. The reader checks the
+  indexed class on every build. A grant never registers a reply type.
+- **Factory.** Use only deterministic code with fixed callbacks and declared exits.
+  Check business ranges before constructing durations or allocating resources.
+  Never interpret strings as code, class names, targets, callback names or secrets.
+  Each placement may add up to 32 nodes, 64 directed edges and 64 callback slots.
+  A call consumes two nodes, four edges and four slots. Each decision label counts
+  as one edge. Direct Java placements have no document budget.
+- **Failures.** Validation reports codes such as `EXTENSION_INPUT_INVALID` with
+  paths like `steps[0].inputs.holdMs`. Throw `input.invalid("holdMs")` from the
+  factory to flag a domain error on that declared field. Undeclared names,
+  submitted values and arbitrary exception text stay out of the report.
+  Duplicate registrations identify the conflicting scope, kind and version at startup.
+  A placement inside a fork branch or a collision with a generated step id reports
+  `EXTENSION_PLACEMENT_INVALID` at the placement id. An exit targeting a join,
+  compensation or branch step reports `EXTENSION_EXIT_INVALID` at the named exit.
+  This includes terminals reachable inside a branch before its join. An exit may
+  target the fork itself or a top-level step after the join.
+  A rejected declaration invalidates the
+  whole build, even if the adapter catches the exception. A failed initial load
+  inserts no candidate. Failed publication leaves the existing candidate available
+  for a compatible reader to retry.
+- **Rollout.** Install compatible readers, grants, callbacks and catalogs on all
+  workers before publishing or packaging. Even an inactive package can be rebuilt
+  at startup. A changed timer or route changes the native hash. A selector change
+  or a literal used only by a callback can leave the hash unchanged. Release a new
+  registration version and definition version for any change of interpretation.
+  Ship both factory variants in the same artifact until old pins drain or migrate
+  and the old version is retired. Deactivation alone cannot make old readers safe.
+
+### Upgrade warning for YAML step types
+
+Check both stored and packaged YAML before rollout. Search for step type aliases
+in mappings (`type: *timer`) and sequences (`[*timer, {...}]`). Test the original
+documents in staging to catch other spellings. The same check applies to new submissions.
+A rejected package can stop startup. The parser reports `Invalid workflow definition (YAML)`
+with a line and column when available. Replace a worker that cached a refusal before retrying.
+A workflow that loaded with `type: *timer` can fail to rebuild if the preceding
+anchor is missing or says `&timer orders`. Only a preceding scalar such as
+`&timer timer` qualifies. This applies even to built-ins without duplicate keys.
+The reader compares Jackson positions with SnakeYAML events without expanding aliases.
+
+Test rebuilding affected versions in staging.
+Use a compatible reader to publish a new version with literal step types.
+Move new starts to it, deprecate the affected version, drain or migrate its
+instances and retire that version before upgrading workers. Eager default-scope
+workers rebuild AVAILABLE and DEPRECATED rows even with zero pinned instances.
+Keep the original stored source intact.
 
 ## Expressions And Conditions
 
@@ -216,7 +381,18 @@ CEL is intentionally isolated behind `ExpressionProfile`; replacing CEL should r
 
 A well-formed definition is one that passes both parsing and semantic validation:
 
-- Jackson YAML/JSON parsing is strict: unknown fields and invalid step types fail.
+- Unknown fields, invalid step types and repeated mapping keys fail admission in both formats.
+  Parser errors include the format and available line and column. The original cause and
+  source text are omitted. Only stored built-in workflows retain legacy duplicate-key binding.
+  For a legacy YAML step type alias, the most recent preceding anchor must
+  declare the same built-in name as a scalar. Unresolved or conflicting type aliases and aliased extension
+  types fail. The reader never expands aliases.
+  A stored extension anywhere in a document requires unique keys throughout.
+- Check every packaged resource with the strict parser before rollout. A previously stored
+  package with corrected text needs a new version even if its hash is unchanged. Omit the
+  old resource but keep its type catalogs, callbacks and stored row for live instances.
+  Set `activateOnDeploy: false` on the replacement and activate it through the lifecycle
+  after deployment. Changing that header in place also causes drift.
 - Required top-level fields and required step fields must be present. A null or blank `stateType`, `contract`, `startPayloadType` or `initialStateMapper` fails with `STATE_TYPE_MISSING`, `CONTRACT_MISSING`, `START_PAYLOAD_TYPE_MISSING` or `INITIAL_STATE_MAPPER_MISSING`; null or empty `steps` fails with `STEPS_MISSING`; a step with a null or blank `id` fails with `STEP_ID_MISSING`, naming its position. All of them are reported together with the other violations.
 - Type and contract names resolve through the `WorkflowTypeNames` index only (types for state and payload names, contracts for the contract name). The index holds the classes of every contributed `WorkflowTypeCatalog` and of every registered definition, under their logical and binary names. Before validation the pipeline resolves the contract, the state type, the start payload type, then the signal, service reply and decision payload types in step order, and the first name the index does not hold fails the load with `WorkflowUnknownTypeNameException`, which names the document field, and repeats the name only when it consists of letters, digits, underscore, dot, dollar sign and hyphen and is at most 255 characters long. No class is loaded by a name the document supplies.
 - The contract class must be annotated with `@WorkflowContract`. A contract names no definition, so several documents and versions can share one contract. A document's plan is built under the same plan rules as a Java definition's, including the check that every signal it waits for is declared on its contract.
@@ -224,7 +400,7 @@ A well-formed definition is one that passes both parsing and semantic validation
 - Named callbacks must resolve through the registered callback registries. An unregistered `correlationKey` resolver id fails with `CORRELATION_KEY_RESOLVER_UNKNOWN`, naming the step and the id and suggesting the nearest registered ids. A registered resolver whose state type is not the document's state type fails with `CORRELATION_KEY_RESOLVER_STATE_TYPE_MISMATCH`, naming the step, the resolver id and both types.
 - A registered callback must declare exactly the document's state type, and the initial state mapper must also declare exactly the document's start payload type. A mismatch fails with the `*_STATE_TYPE_MISMATCH` code of the callback's category (for example `PAYLOAD_MAPPER_STATE_TYPE_MISMATCH`), or `INITIAL_STATE_MAPPER_PAYLOAD_TYPE_MISMATCH` for the payload type, naming the callback id and both types.
 - Decision expressions must parse through the expression profile.
-- Step ids must be unique, and all step references must point to existing steps. Every step must be reachable from `initialStep`: a step that no chain of references reaches fails with `UNREACHABLE_STEP`, one violation per step, naming it. Reachability follows `next`, a wait-signal `timeout.next`, a human-task decision or `due.next`, a decision route's `to` and `default`, a service step's `compensation`, `reply.next`, `reply.onFailure.next` and `reply.timeout.next`, a fork's branch `startStep` and `join`, and a join's `next` and `onFailure`. A document with an unknown `initialStep` reports `INITIAL_STEP_UNKNOWN` only. Documents that loaded before this rule existed and carry an orphan step are refused; remove the step or reference it.
+- Step ids must be unique, and all step references must point to existing steps. Every step must be reachable from `initialStep`: a step that no chain of references reaches fails with `UNREACHABLE_STEP`, one violation per step, naming it. Reachability follows declared extension exits, `next`, a wait-signal `timeout.next`, a human-task decision or `due.next`, a decision route's `to` and `default`, a service step's `compensation`, `reply.next`, `reply.onFailure.next` and `reply.timeout.next`, a fork's branch `startStep` and `join`, and a join's `next` and `onFailure`. A document with an unknown `initialStep` reports `INITIAL_STEP_UNKNOWN` only. Documents that loaded before this rule existed and carry an orphan step are refused; remove the step or reference it.
 - The plan of a document is built through the registry's build path, so core plan validation and the contributed validators still apply. Publishing a loaded definition through the service builds its plan once to validate it and completes the row; nothing is registered, and the node builds the plan again from the row when it is first used. A definition loaded into one scope is not found under the default scope. Documents packaged with the application are recorded in the default scope.
 
 There is currently no separate published JSON Schema or YAML Schema file for workflow definitions. The authoritative validation is strict Jackson mapping plus `WorkflowDefinitionDocumentValidator`.
@@ -322,9 +498,9 @@ and it must be available in the target scope, otherwise the Future fails with `I
 for an invalid scope combination, with `IllegalArgumentException`. Publishing through this service never activates anything. A packaged document (a `WorkflowDefinitionSource` contribution
 loaded at startup) is activated in the default scope when it is first published, like code, unless its header sets
 `activateOnDeploy: false`; the optional boolean header is absent (true) by default. A document loaded through the service
-ignores the header: it stays `CANDIDATE` until published and stays inactive until an operator activates it. To roll a new
-packaged version out across a mixed fleet, ship it with `activateOnDeploy: false` and activate it once every node runs the new
-code. `follow(scopeKey,
+ignores the header: it stays `CANDIDATE` until published and stays inactive until an operator activates it. For built-in documents that every reader can already rebuild,
+ship the new package with `activateOnDeploy: false` and activate it when all nodes run the new code.
+For extension documents install compatible readers and grants everywhere before packaging. `follow(scopeKey,
 definitionId)` removes a non-default scope's record so it follows the default again, `deactivateDefault(definitionId)` clears
 the default scope's record (an absent record is accepted), and `activations(scopeKeys)` lists records
 whose owning scope belongs to the set. Pass null for all records,
@@ -388,7 +564,7 @@ expression limits, and collection-alias settings remain independent.
 | Source path | Admission |
 |---|---|
 | Runtime `load` | Original input at most L bytes, checked before parsing |
-| Static source | Existing pipeline first, then strict whole-source conversion and stored-text envelope; no runtime raw-byte cap |
+| Static source | Packaged extensions check decoded size immediately after parsing, before indexing or translation. All packages check the stored-text envelope before retention. No runtime raw-byte cap |
 | Durable restore | Guarded stored text, at most floor(3L/2) UTF-8 bytes and L Unicode code points; no raw-L restore cap |
 
 Durable storage preserves decoded source characters, comments, whitespace, and line endings, rather
@@ -437,6 +613,7 @@ Applications must also contribute at least one `WorkflowDefinitionSource` for bo
 - **workflow-core** - builder DSL, registry, plan model, callback ids, and workflow errors.
 - **vertique-core** - common exception hierarchy.
 - **jackson-databind** and **jackson-dataformat-yaml** - strict JSON/YAML parsing.
+- **org.yaml:snakeyaml** - reads alias and anchor events at the version managed by the platform.
 - **jackson-module-parameter-names** - lets the parser bind the document records without per-component annotations.
 - **dev.cel:cel** - default expression engine, isolated behind `ExpressionProfile`.
 
