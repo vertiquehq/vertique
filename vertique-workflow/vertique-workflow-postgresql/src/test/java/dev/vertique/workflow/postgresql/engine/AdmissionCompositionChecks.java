@@ -58,7 +58,7 @@ import java.util.concurrent.TimeoutException;
 final class AdmissionCompositionChecks {
 
     /** The definition of the plan, whose step makes one bounded call. */
-    private static final String DEFINITION = "p7-compose-bounded";
+    private static final String DEFINITION = "compose-bounded";
 
     /** What the reserved scope lists on a stack that carries the ready operations. */
     private static final String RESERVED_SCOPE =

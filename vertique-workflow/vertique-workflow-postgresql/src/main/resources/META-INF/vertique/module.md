@@ -678,9 +678,104 @@ This module implements the workflow-side durable context propagation surfaces fo
 
 ---
 
+## Deadline delivery rollout and operations
+
+A bounded definition sends its call under a deadline through the outbox, using the reserved destination type `WF_DEADLINE_V1`. Roll it out in this order, and read the limits at the end before relying on it.
+
+### Before activating bounded definitions
+
+1. **Check the reserved type is free.** No application may use `WF_DEADLINE_V1`, neither in stored outbox rows nor in a destination handler set. A stored row of that type fails the inbox-outbox `V003` migration. A handler of that type refuses startup.
+2. **Apply migrations before upgraded binaries.** See [Flyway Configuration](#flyway-configuration). `V003` adds the deadline constraints, which validate existing rows under a lock that blocks every read and write of `outbox` until it commits. On a very large outbox, add them `NOT VALID` and validate them first, as the script's header describes.
+3. **Confirm readiness.** Check the schema, the capability wiring, the health of the outbox database's clock and destination readiness. A stack whose handlers lack the reserved handler refuses a bounded definition and keeps ordinary ones.
+4. **Keep ordinary definitions active.** They are unaffected.
+5. **Know the older relays.** A relay that only claims `SERVICE` rows cannot claim the new type. It still claims and settles ordinary rows as before.
+
+### Fleet cutover
+
+Mixed Workflow writers are unsupported. Before you publish a bounded definition:
+
+1. **Drain** the old executors, recording nodes, maintenance and administration writers.
+2. **Use separate database credentials** for the upgraded fleet.
+3. **Revoke the legacy writers' grants and terminate their sessions.** Make sure no shared legacy writer can restart.
+4. **Expect closed failure.** A missing capability fails registration or processing closed. The engine never reconstructs a deadline from wall time.
+
+### Versions, migration and old attempts
+
+- **Pins and callback maps are kept per scope.** A visit stays on the version it pinned.
+- **Retrying a waiting visit** keeps its operation id, expiry and timer.
+- **A migration** closes the old wait and timer and invalidates the old handles, so a late reply finds no match.
+  - Before the deadline, the migration re-enters the call and admits a fresh operation id.
+  - After the deadline, it takes the elapsed edge.
+  - An ordinary call that waits for a mapped reply still re-drives its call.
+- **Old in-flight attempts can still reach a target.** The target must guard its own effect; see "Guarding a bounded target" in the `vertique-inbox-outbox-services` module reference.
+
+### Rollback
+
+The product has no rollback command. To go back to an older stack:
+
+1. Stop new admissions.
+2. Keep compatible readers and recovery running until every pin, actionable row, timer, reply command and redrivable record is resolved or retired.
+3. Keep the additive schema and capable workers while any of these remain.
+
+Startup refuses the previous stack while a non-terminal instance is pinned to a version that stack lacks. The schema refuses a type-only downgrade or stripping the timing. Nothing else stops an early rollback, so check the remaining work yourself. Never downgrade by editing the control columns or by replaying a row as `SERVICE`. A privileged writer can still rewrite a whole row, which is why separate credentials matter.
+
+### Redrive
+
+A redriven deadline row keeps its expiry and carrier. A row redriven after its expiry is skipped as `EXPIRED`, with no send and no attempt charge.
+
+### Clocks
+
+The bounds use the outbox database's clock.
+
+- Monitor that clock for discontinuities, such as a failover or a backward jump.
+- While the clock is unsafe, suspend bounded admissions: stop publishing bounded definitions or stop the admitting nodes.
+- Faults outside that monitoring are outside the guarantee.
+
+### Missed notifications
+
+`LISTEN`/`NOTIFY` wake-ups are best-effort. If the relay's listener connection is lost, the relay does not listen again until it restarts. Polling still claims rows whose wake-up was lost, within the poll interval. There is no hard wake-up bound.
+
+### Counting settled skips
+
+The relay's own counters cannot tell you how many bounded rows were skipped without a send. Count them from the stored rows:
+
+```sql
+SELECT skip_reason, count(*) AS settled
+  FROM outbox
+ WHERE destination_type = 'WF_DEADLINE_V1'
+   AND state = 'PUBLISHED'
+   AND skip_reason IN ('CLOSED', 'EXPIRED')
+   AND published_at >= GREATEST($1, now() - make_interval(days => $3::int))
+   AND published_at < $2
+ GROUP BY skip_reason
+ ORDER BY skip_reason
+```
+
+- **`$1`** is the start of the window by settlement time, **`$2`** its end (exclusive), and **`$3`** the published-row retention: the `inboxOutbox.cleanup.publishedRetentionDays` value (default `7`). Bind them as parameters or with `PREPARE`.
+- **Query a settled window.** Settlement time is the settling transaction's start, so a settlement still committing can land just inside a window you already counted. Leave a short lag before `$2`.
+- **Keep the window narrow.** The published-time index bounds the scan to published rows in the window, of every destination type.
+- **Counted:** `CLOSED` and `EXPIRED` skips, including those settled by the expiry sweep.
+- **Not counted:** a write that failed or was lost, dead letters, and an authorized preparation failure, which dead-letters with no reason and no send.
+
+Why the native attempt and published counters cannot establish delivery:
+
+- A relay skip is reported like a send, as one successful published attempt.
+- A sweep settlement reaches no observer.
+- A failed or lost settlement is reported as unrecorded and settled later, so counting reports counts a row twice or not at all.
+- A missing skip reason does not prove a send.
+
+Count actual sends at the target, the only place that sees one.
+
+### What is not guaranteed
+
+Admission, attempted delivery and the external effect are separate events. Once a call is in flight, nothing stops it, and an attempt can outlive the expiry. The target decides whether the effect happens.
+
+---
+
 ## Upgrade notes
 
 - **The `V1` script comments changed, so its checksum changed.** `V1__create_workflow_tables.sql` creates the same objects as before; only comments were reworded. Flyway checksums the file text, so a database that applied the earlier `V1` fails validation with a checksum mismatch: `MIGRATE` mode stops at startup while `validateOnMigrate` is `true` (the default), and `VALIDATE` mode reports the mismatch. The framework has no repair setting of its own. Run Flyway's `repair` once, before the first node of this version starts, against every history that holds the script, with the same `locations`, schemas and history table the application uses: `flyway_schema_history_workflow` in the schema of the `workflow` instance in the named layout, or `flyway_schema_history` in the single layout. `repair` realigns the recorded checksum with the shipped file and applies no migration. A new database is unaffected.
+- **Bounded deadline delivery rolls out in order and has no rollback command.** Follow [Deadline delivery rollout and operations](#deadline-delivery-rollout-and-operations) before you publish a bounded definition, and keep the additive schema and capable workers until all bounded work is resolved.
 
 ---
 
