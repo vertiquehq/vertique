@@ -525,11 +525,25 @@ Two modules are available:
 | `OutboxQueryConfig` | Singleton | Query configuration deserialized from `inboxOutbox.query`; an absent section yields the defaults |
 | `OutboxRelayConfig` | Singleton | Relay configuration deserialized from `inboxOutbox.relay` |
 | `InboxOutboxCleanupConfig` | Singleton | Cleanup configuration deserialized from `inboxOutbox.cleanup` |
-| `Set<VerticleDeployment>` | `@ElementsIntoSet` | `OutboxRelay` verticle; SERVICES phase, priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order |
+| `Set<VerticleDeployment>` | `@ElementsIntoSet` | `OutboxRelay` verticle; SERVICES phase, priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order. Building it refuses a handler registered for `WF_DEADLINE_V1` that is not the framework's own (see [Reserved destination type](#reserved-destination-type)) |
+| `@DeadlineConsumer.Framework Set<DeadlineHandler>` | `@Multibinds` | Internal binding for the framework handler. Empty by default. |
 | `@Services Set<Object>` | `@IntoSet` | `OutboxMaintenanceCron` — provides cluster-singleton `@CronJob` entry points for stale-lease recovery and table cleanup |
 | `Set<ComposeValidator>` | `@IntoSet` | `InboxOutboxPostgresqlComposeValidator`, the cron-wiring check described under [Configuration](#configuration) |
 
 **Compatibility note.** `PgInboxOutboxRepository` is now provided by an explicit `@Provides` method. A component that installs this module and also provides `PgInboxOutboxRepository` itself sees a duplicate binding; remove its own provider. The `@Inject` two-argument constructor remains for components that do not install this module.
+
+#### Reserved destination type
+
+The services adapter contributes the reserved handler only when this node
+can authorize attempts and has an eligible operation. At startup the relay
+checks for duplicate destination types, then verifies that the handler for
+`WF_DEADLINE_V1` is the same instance the framework supplied through
+`@DeadlineConsumer.Framework`. A lone application handler or a duplicate
+fails startup with `IllegalStateException` before the relay can claim rows.
+
+This check assumes trusted Dagger bindings. Leave the qualified set to
+the framework. Register custom destinations through the usual
+`OutboxDestinationHandler` set. Ordinary service claims keep their scope.
 
 `RelayCapabilities` are derived at startup by `OutboxRelay.deriveCapabilities(handlerMap)` from the registered `Set<OutboxDestinationHandler>`. No `@ServiceTargetIds`- or `@DelayedJobTargetIds`-qualified `Set<String>` bindings are provided by this module — each adapter handler owns its own claim scope.
 

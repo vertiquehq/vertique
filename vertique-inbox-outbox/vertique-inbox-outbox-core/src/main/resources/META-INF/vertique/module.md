@@ -172,6 +172,14 @@ method fails. The relay passes a fresh `DeadlineClaim` separately to `publishCla
 each claim. Keep the claim out of persisted metadata, envelopes, logs and observer events.
 The ordinary `SERVICE` capability cannot claim these rows.
 
+- **Registration** requires a `DeadlineConsumer` and at least one operation
+  that accepts a deadline. The PostgreSQL relay refuses an application handler
+  for this type at startup, even if it is the only handler for the type.
+  Other destination types retain their usual handlers and scopes.
+- **Authorization** uses `DeadlineConsumer.authorize(handle, claim)`. A failed
+  or null future, a null answer or an uncertain commit defers the row without
+  charge. A committed `Permit.SEND` allows one send or one chargeable
+  preparation failure. Each retry needs fresh permission.
 - **Attempt** uses the existing publish result and retry rules. A broken handler that throws,
   fails its future or returns a null future or result causes an uncharged deferral.
 - **Skip** settles a closed or expired entry without an attempt, service call or reply.
@@ -415,6 +423,24 @@ Publish-side access to the application/transport headers for an outbound message
 
 The record is the canonical seven-component form with `scopeKey` and `replyHandle` last; public five- and six-argument constructors without them remain and read `default` and `null`.
 
+### `DispatchDeadline`
+
+Declare one `DispatchDeadline` parameter on the service handler to receive
+the timing of a bounded call. The relay builds the value from the reserved
+row and its durable carrier. Headers cannot supply it. The framework does
+not propagate it onward. The target still authenticates and authorizes its caller.
+
+| Field | Description |
+|-------|-------------|
+| `deadline` | Absolute cutoff of the call |
+| `expiresAt` | Exclusive cutoff for authorizing an attempt, at or before `deadline` |
+| `operationId` | Durable carrier UUID shared by every attempt of the row. Use it to deduplicate retries. |
+
+The constructor throws `NullPointerException` for a missing field and
+`IllegalArgumentException` for an expiry after the deadline. `toString()`
+masks the operation id. A permitted request can still arrive after expiry.
+The target must enforce its own cutoff before applying an effect.
+
 ### Reading and administering entries
 
 `OutboxQueryService` and `OutboxOperations` are the in-process API an administration adapter (for example a REST module) uses to look at outbox entries and act on them. They are programmatic only: this module exposes no endpoint, and neither service performs authorization or takes an acting identity. The adapter authorizes the caller and records who acted. Neither service decides which scopes a caller may see. A listing narrows to the caller's scopes when the query carries `visibleTo` (below), and an adapter checks a single entry's `scopeKey` against the same scopes before it reads or acts on it; a query without `visibleTo` lists every scope, so a caller that has not resolved its scopes must not rely on it for isolation. Carrier, security and context metadata are never returned.
@@ -516,7 +542,8 @@ A service may implement `OutboxPermanentFailure` on an exception to stop retries
 
 `OutboxBackoff`, `RelayStrategy`, `OutboxDeliveryMetadata`,
 `DelayedJobControl`, `OutboxRelayControl`, `OutboxReplyControl`, `OutboxOutcome`,
-`OutboxOutcomeConsumer`, `DeadlineOutbox`, `DeadlineWrite`, and `TransactionalMessagingModule` are public for the
+`OutboxOutcomeConsumer`, `DeadlineConsumer` (with its `Framework` qualifier), `DeadlineHandler`, `DeadlineClaim`,
+`Permit`, `DeadlineOutbox`, `DeadlineWrite`, and `TransactionalMessagingModule` are public for the
 inbox-outbox adapters and sibling framework modules; their Javadoc marks them INTERNAL and they are
 outside this module's compatibility promise. Applications install the store adapter module
 (`TransactionalMessagingPostgresqlModule`, which includes the core wiring, or `InboxPostgresqlModule`

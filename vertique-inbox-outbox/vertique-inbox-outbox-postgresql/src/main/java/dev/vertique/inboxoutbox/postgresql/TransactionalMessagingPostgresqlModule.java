@@ -7,6 +7,7 @@ import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.ElementsIntoSet;
 import dagger.multibindings.IntoSet;
+import dagger.multibindings.Multibinds;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.config.JsonConfigPaths;
@@ -18,6 +19,9 @@ import dev.vertique.db.DbSchemasModule;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.deploy.VerticleDeployment;
 import dev.vertique.inboxoutbox.ClaimScope;
+import dev.vertique.inboxoutbox.DeadlineConsumer;
+import dev.vertique.inboxoutbox.DeadlineHandler;
+import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.InboxOutboxCleanupConfig;
 import dev.vertique.inboxoutbox.InboxRepository;
@@ -101,6 +105,17 @@ public abstract class TransactionalMessagingPostgresqlModule {
     @Qualifier
     @Retention(RetentionPolicy.RUNTIME)
     @interface LegacyFactory {}
+
+    /**
+     * The framework's own deadline handlers: empty unless an adapter module contributes its handler for the reserved
+     * destination type under {@link DeadlineConsumer.Framework}. A stack without such an adapter has none.
+     */
+    @Multibinds
+    @DeadlineConsumer.Framework
+    abstract Set<DeadlineHandler> frameworkDeadlineHandlers();
+
+    private static final String RESERVED_HANDLER_REFUSAL =
+            "Only the framework handler may serve " + DeadlineOutbox.DESTINATION_TYPE.id();
 
     @Provides
     @LegacyFactory
@@ -340,9 +355,16 @@ public abstract class TransactionalMessagingPostgresqlModule {
      * with a {@link NullPointerException} naming the offending destination type
      * (see {@link OutboxRelay#deriveCapabilities(Map)}).
      *
+     * <p>The reserved deadline destination type is served only by the framework's own handler. After the duplicate
+     * check, a handler for that type that is not, by reference, one of the {@code frameworkDeadlineHandlers} fails
+     * this provider with an {@link IllegalStateException} before any relay is deployed and so before any claim. That
+     * covers an application handler registered alone as well as beside the framework's.
+     *
      * @param relayConfig      outbox relay configuration (polling interval, batch size, etc.)
      * @param pgRepository     the concrete PostgreSQL repository (provides nodeId)
      * @param handlers         the set of destination handlers contributed by adapter modules
+     * @param frameworkDeadlineHandlers the deadline handlers the framework itself supplies; empty when no installed
+     *                         adapter can serve the reserved destination type
      * @param observers        the set of publish observers contributed by applications and adapter
      *                         modules; empty when nothing observes publish attempts
      * @param connectOptions   PostgreSQL connect options for the LISTEN/NOTIFY connection
@@ -359,10 +381,12 @@ public abstract class TransactionalMessagingPostgresqlModule {
             OutboxRelayConfig relayConfig,
             PgInboxOutboxRepository pgRepository,
             Set<OutboxDestinationHandler> handlers,
+            @DeadlineConsumer.Framework Set<DeadlineHandler> frameworkDeadlineHandlers,
             Set<OutboxPublishObserver> observers,
             PgConnectOptions connectOptions,
             @SuppressWarnings("unused") InboxOutboxPostgresqlComposeValidator composeValidator) {
         Map<DestinationType, OutboxDestinationHandler> handlerMap = OutboxRelay.buildHandlerMap(handlers);
+        requireFrameworkReservedHandler(handlerMap, frameworkDeadlineHandlers);
         RelayCapabilities capabilities = OutboxRelay.deriveCapabilities(handlerMap);
         List<OutboxPublishObserver> observerList = List.copyOf(observers);
 
@@ -382,5 +406,23 @@ public abstract class TransactionalMessagingPostgresqlModule {
                 new DeploymentOptions().setInstances(relayConfig.instances()),
                 LifecyclePhase.SERVICES,
                 100));
+    }
+
+    /**
+     * Refuses a handler for the reserved destination type that is not one of the framework's own, compared by
+     * reference.
+     *
+     * @param handlerMap the deduped handlers by destination type
+     * @param framework  the deadline handlers the framework supplies
+     * @throws IllegalStateException if the reserved type has a handler that the framework did not supply
+     */
+    private static void requireFrameworkReservedHandler(
+            Map<DestinationType, OutboxDestinationHandler> handlerMap, Set<DeadlineHandler> framework) {
+        OutboxDestinationHandler reserved = handlerMap.get(DeadlineOutbox.DESTINATION_TYPE);
+        if (reserved == null) return;
+        for (DeadlineHandler own : framework) {
+            if (own == reserved) return;
+        }
+        throw new IllegalStateException(RESERVED_HANDLER_REFUSAL);
     }
 }
