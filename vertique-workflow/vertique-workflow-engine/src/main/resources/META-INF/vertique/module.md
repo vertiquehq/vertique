@@ -1525,7 +1525,10 @@ straight to the generated reply wait also fail with `WorkflowDefinitionException
 Under the instance lock the engine resolves the cutoff from persisted state.
 If the resolver throws, returns null, or gives an instant outside UTC years
 0001–9999 or finer than one microsecond, the segment fails with a
-`WorkflowDefinitionException`. The diagnostic omits the original exception text.
+`WorkflowDefinitionException`. The same exception reports a failure in the
+payload factory or the reply wait's `onTimeout` callback. For bounded calls,
+these diagnostics identify the failing step and omit the original exception
+text and cause.
 
 The recorder receives the cutoff, relative reply budget and attributed intent
 in the segment transaction. The engine uses the result as follows.

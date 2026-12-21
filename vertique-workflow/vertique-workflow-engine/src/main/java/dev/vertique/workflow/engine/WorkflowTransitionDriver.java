@@ -387,6 +387,22 @@ final class WorkflowTransitionDriver {
      * @return the definition failure to fail the step with, or {@code null} for any other node
      */
     static @Nullable WorkflowDefinitionException boundedCallRefusal(WorkflowNode node, RuntimeWorkflow rw) {
+        ServiceDispatchNode call = boundedCallFor(node, rw);
+        if (call == null) {
+            return null;
+        }
+        return new WorkflowDefinitionException("Step '" + node.stepId() + "' belongs to the call '" + call.stepId()
+                + "', which requires deadline support");
+    }
+
+    /**
+     * Finds the bounded dispatch for a call or its generated reply wait in the pinned plan.
+     *
+     * @param node the node being executed
+     * @param rw the resolved runtime workflow
+     * @return the dispatch, or {@code null} if the node does not belong to a bounded call
+     */
+    static @Nullable ServiceDispatchNode boundedCallFor(WorkflowNode node, RuntimeWorkflow rw) {
         ServiceDispatchNode call = null;
         if (node instanceof ServiceDispatchNode dispatch) {
             call = dispatch;
@@ -395,11 +411,7 @@ final class WorkflowTransitionDriver {
                 && rw.nodeById().get(wait.reply().callStepId()) instanceof ServiceDispatchNode dispatch) {
             call = dispatch;
         }
-        if (call == null || call.deadline() == null) {
-            return null;
-        }
-        return new WorkflowDefinitionException("Step '" + node.stepId() + "' belongs to the call '" + call.stepId()
-                + "', which requires deadline support");
+        return call != null && call.deadline() != null ? call : null;
     }
 
     /**
@@ -451,6 +463,9 @@ final class WorkflowTransitionDriver {
                     (java.util.function.Function<?, ?>) rw.callbacks().payloadFactory(sdn.payloadCallbackId());
             return factory.apply(stateObj);
         } catch (Exception e) {
+            if (sdn.deadline() != null) {
+                throw new WorkflowDefinitionException("The payload factory of step '" + sdn.stepId() + "' failed");
+            }
             throw new WorkflowDefinitionException(
                     "payloadFactory threw for step '" + sdn.stepId() + "': " + e.getMessage());
         }

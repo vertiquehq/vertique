@@ -3,25 +3,39 @@
 
 package dev.vertique.workflow.engine;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import dev.vertique.workflow.actor.WorkflowActor;
+import dev.vertique.workflow.engine.spi.SegmentCommand;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
+import dev.vertique.workflow.sideeffect.Admission;
+import dev.vertique.workflow.sideeffect.DeadlineRecorder;
 import dev.vertique.workflow.sideeffect.IntentKind;
 import dev.vertique.workflow.sideeffect.RecorderResult;
 import dev.vertique.workflow.sideeffect.WorkflowSideEffectIntent;
 import dev.vertique.workflow.sideeffect.WorkflowSideEffectRecorder;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 /**
  * Unit tests for {@link RecorderRouter}.
@@ -31,7 +45,10 @@ import org.junit.jupiter.api.Test;
  * the documented message; routing to an optional kind with no registered recorder returns a
  * succeeded future with an empty result; construction with duplicate kind recorders throws
  * immediately; and independent routing when multiple kinds are registered each invokes only the
- * correct recorder.
+ * correct recorder. It also verifies deadline-guarded routing: only a {@link DeadlineRecorder} registered for
+ * {@link IntentKind#SERVICE} is supported and receives the attributed intent, deadline, budget and transaction;
+ * a missing recorder (mandatory or optional) or an ordinary-only recorder fails the returned {@link Future} with an
+ * {@link IllegalStateException} and never records.
  */
 class RecorderRouterTest {
 
@@ -62,6 +79,19 @@ class RecorderRouterTest {
     @SuppressWarnings("unchecked")
     private static WorkflowSideEffectRecorder<SqlClient> recorderFor(IntentKind kind) {
         WorkflowSideEffectRecorder<SqlClient> recorder = mock(WorkflowSideEffectRecorder.class);
+        when(recorder.kind()).thenReturn(kind);
+        return recorder;
+    }
+
+    /**
+     * Creates a mock {@link DeadlineRecorder} for the given kind.
+     *
+     * @param kind the kind the mock recorder should declare
+     * @return a configured mock deadline recorder
+     */
+    @SuppressWarnings("unchecked")
+    private static DeadlineRecorder<SqlClient> deadlineRecorderFor(IntentKind kind) {
+        DeadlineRecorder<SqlClient> recorder = mock(DeadlineRecorder.class);
         when(recorder.kind()).thenReturn(kind);
         return recorder;
     }
@@ -194,5 +224,130 @@ class RecorderRouterTest {
         assertTrue(delayedJobResult.succeeded(), "DELAYED_JOB routing must succeed");
         verify(serviceRecorder).record(serviceIntent, tx);
         verify(delayedJobRecorder).record(delayedJobIntent, tx);
+    }
+
+    // --- Deadline-guarded routing ---
+
+    private static void assertUnsupportedDeadline(Future<Optional<Admission>> result) {
+        assertTrue(result.failed(), "Future must be failed, never an elapsed or no-op result");
+        Throwable cause = result.cause();
+        assertInstanceOf(IllegalStateException.class, cause);
+        assertTrue(
+                cause.getMessage().startsWith("No DeadlineRecorder registered for kind"),
+                "Message must start with the documented prefix; was: " + cause.getMessage());
+    }
+
+    @Test
+    @DisplayName("mandatory SERVICE with no recorder: deadline is unsupported and routeBefore fails")
+    void missingMandatoryServiceRecorderRejectsDeadlineRouting() {
+        RecorderRouter router = new RecorderRouter(Set.of(), Set.of());
+        SqlClient tx = mock(SqlClient.class);
+
+        Future<Optional<Admission>> result =
+                router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
+
+        assertFalse(router.supportsDeadline(IntentKind.SERVICE), "No recorder must not support a deadline");
+        assertUnsupportedDeadline(result);
+    }
+
+    @Test
+    @DisplayName("optional SERVICE with no recorder: deadline is unsupported and routeBefore fails, not elapsed")
+    void missingOptionalServiceRecorderRejectsDeadlineRouting() {
+        RecorderRouter router = new RecorderRouter(Set.of(), Set.of(IntentKind.SERVICE));
+        SqlClient tx = mock(SqlClient.class);
+
+        Future<Optional<Admission>> result =
+                router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
+
+        assertFalse(router.supportsDeadline(IntentKind.SERVICE), "An optional kind must not support a deadline");
+        assertUnsupportedDeadline(result);
+    }
+
+    @Test
+    @DisplayName("ordinary-only SERVICE recorder: deadline is unsupported, routeBefore fails and never records")
+    void ordinaryOnlyServiceRecorderRejectsDeadlineRouting() {
+        WorkflowSideEffectRecorder<SqlClient> recorder = recorderFor(IntentKind.SERVICE);
+        RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of(IntentKind.SERVICE));
+        SqlClient tx = mock(SqlClient.class);
+
+        Future<Optional<Admission>> result =
+                router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
+
+        assertFalse(router.supportsDeadline(IntentKind.SERVICE), "An ordinary recorder must not support a deadline");
+        assertUnsupportedDeadline(result);
+        verify(recorder, never()).record(any(), any());
+    }
+
+    @Test
+    @DisplayName("deadline recorder for a non-SERVICE kind: deadline is unsupported and routeBefore fails")
+    void deadlineRecorderForOtherKindRejectsDeadlineRouting() {
+        DeadlineRecorder<SqlClient> recorder = deadlineRecorderFor(IntentKind.DELAYED_JOB);
+        RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
+        SqlClient tx = mock(SqlClient.class);
+
+        Future<Optional<Admission>> result =
+                router.routeBefore(intent(IntentKind.DELAYED_JOB), Instant.now(), Duration.ofSeconds(5), tx);
+
+        assertFalse(router.supportsDeadline(IntentKind.DELAYED_JOB), "Only SERVICE supports a deadline");
+        assertUnsupportedDeadline(result);
+        verify(recorder, never()).recordBefore(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("capable SERVICE recorder: routeBefore passes the attributed intent, deadline, budget and tx")
+    void capableServiceRecorderReceivesAttributedIntentDeadlineBudgetAndTx() {
+        DeadlineRecorder<SqlClient> recorder = deadlineRecorderFor(IntentKind.SERVICE);
+        SqlClient tx = mock(SqlClient.class);
+        Instant deadline = Instant.parse("2026-01-01T00:00:10Z");
+        Duration budget = Duration.ofSeconds(3);
+        Admission admission =
+                new Admission(7L, Instant.parse("2026-01-01T00:00:01Z"), Instant.parse("2026-01-01T00:00:04Z"));
+        when(recorder.recordBefore(any(), eq(deadline), eq(budget), eq(tx)))
+                .thenReturn(Future.succeededFuture(Optional.of(admission)));
+        RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
+        WorkflowInstanceId id = new WorkflowInstanceId(UUID.randomUUID());
+        Object payload = new Object();
+        WorkflowSideEffectIntent intent = new WorkflowSideEffectIntent(
+                IntentKind.SERVICE,
+                "billing.charge",
+                payload,
+                Map.of("X-Workflow-Actor-Id", "mallory", "x-app", "kept"),
+                WorkflowSideEffectIntent.Correlation.singlePath(id, 1L, "def", "acme", "tenant-1", "charge"));
+        SegmentCommand command = new SegmentCommand(
+                1L, id, "SIGNAL", null, null, null, null, null, null, null, null, new WorkflowActor.User("alice"));
+
+        Future<Optional<Admission>> result =
+                router.executing(command, tx, () -> router.routeBefore(intent, deadline, budget, tx));
+
+        assertTrue(router.supportsDeadline(IntentKind.SERVICE), "A deadline recorder must support SERVICE");
+        assertTrue(result.succeeded(), "Future must succeed");
+        assertEquals(Optional.of(admission), result.result());
+        ArgumentCaptor<WorkflowSideEffectIntent> routed = ArgumentCaptor.forClass(WorkflowSideEffectIntent.class);
+        verify(recorder).recordBefore(routed.capture(), eq(deadline), eq(budget), eq(tx));
+        WorkflowSideEffectIntent attributed = routed.getValue();
+        assertEquals(IntentKind.SERVICE, attributed.kind());
+        assertEquals("billing.charge", attributed.targetId());
+        assertSame(payload, attributed.payload());
+        assertEquals(intent.correlation(), attributed.correlation());
+        assertEquals(
+                Map.of("x-workflow-actor-kind", "USER", "x-workflow-actor-id", "alice", "x-app", "kept"),
+                attributed.headers());
+        verify(recorder, never()).record(any(), any());
+    }
+
+    @Test
+    @DisplayName("capable SERVICE recorder failure: routeBefore returns the same failure, not an elapsed result")
+    void capableServiceRecorderFailureIsReturnedUnchanged() {
+        DeadlineRecorder<SqlClient> recorder = deadlineRecorderFor(IntentKind.SERVICE);
+        SqlClient tx = mock(SqlClient.class);
+        IllegalStateException failure = new IllegalStateException("clock unavailable");
+        when(recorder.recordBefore(any(), any(), any(), any())).thenReturn(Future.failedFuture(failure));
+        RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
+
+        Future<Optional<Admission>> result =
+                router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
+
+        assertTrue(result.failed(), "Future must be failed");
+        assertSame(failure, result.cause());
     }
 }
