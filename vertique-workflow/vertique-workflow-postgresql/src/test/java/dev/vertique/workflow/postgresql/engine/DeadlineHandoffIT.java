@@ -718,6 +718,7 @@ public class DeadlineHandoffIT {
     @Test
     void loseAuthorizationConnection(Vertx vertx) throws Exception {
         HandoffTransportChecks.loseAuthorizationConnection(vertx, db);
+        HandoffAuthorizationChecks.rejectUnsafePermission(vertx, db);
     }
 
     @Test

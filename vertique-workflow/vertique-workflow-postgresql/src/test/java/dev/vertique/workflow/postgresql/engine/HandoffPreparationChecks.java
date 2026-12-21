@@ -45,6 +45,7 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.SqlClient;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -275,6 +276,11 @@ final class HandoffPreparationChecks {
                 failures,
                 "an ordinary send over the actual sender carries no deadline",
                 () -> HandoffBusChecks.ordinarySendCarriesNoDeadline(vertx));
+        for (Reply reply : Reply.values()) {
+            for (boolean propagated : new boolean[] {false, true}) {
+                run(failures, outcomeLabel(reply, propagated), () -> outcomeCarriesNoDeadline(reply, propagated));
+            }
+        }
         if (!failures.isEmpty()) {
             throw new AssertionError(
                     failures.size() + " carrier scenario(s) failed:\n\n" + String.join("\n\n", failures));
@@ -716,6 +722,102 @@ final class HandoffPreparationChecks {
                 .doesNotContainKey(DispatchDeadline.class.getName());
     }
 
+    // --- Carrier and control: the outcome of a bounded entry ---
+
+    /** How the target answers a bounded entry that was sent. */
+    enum Reply {
+        /** The target replies with a value. */
+        SUCCESS,
+        /** The target replies with a failed result. */
+        FAILED_RESULT,
+        /** The send itself fails after it began. */
+        FAILED_FUTURE;
+
+        Future<?> answer() {
+            return switch (this) {
+                case SUCCESS -> Future.succeededFuture(Result.success("charged"));
+                case FAILED_RESULT ->
+                    Future.succeededFuture(Result.failure(new IllegalStateException("service unavailable")));
+                case FAILED_FUTURE -> Future.failedFuture(new IllegalStateException("service unreachable"));
+            };
+        }
+    }
+
+    /** A dispatch-context entry that is compatible with the claim and must reach both the target and the outcome. */
+    private static final String COMPATIBLE_KEY = HandoffPreparationChecks.class.getName() + ".carried";
+
+    private static String outcomeLabel(Reply reply, boolean propagated) {
+        return "outcome of a bounded entry, reply " + reply + ", "
+                + (propagated ? "propagated deadline equal to the claim" : "no propagated deadline");
+    }
+
+    /**
+     * The deadline of a bounded entry reaches the target in the envelope it is sent and nowhere else: the success
+     * outcome and the terminal failure outcome of the last attempt carry the rest of the dispatch context without it,
+     * with and without a durable context that decoded to a separate but equal deadline.
+     */
+    private static void outcomeCarriesNoDeadline(Reply reply, boolean propagated) throws Exception {
+        String label = outcomeLabel(reply, propagated);
+        String key = DispatchDeadline.class.getName();
+        Wiring wiring = new Wiring(
+                meta(Parcel.class, true, false, "services/handoff/probe/charge"),
+                DispatchEnvelopeBuilder.forTesting(),
+                Wiring.answeringSender(reply::answer));
+        Entry entry = Entry.at(MAX_ATTEMPTS - 1);
+        FakeClaim claim = entry.claim();
+        DispatchDeadline claimed = new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier());
+        Map<String, Object> decoded = new HashMap<>();
+        decoded.put(COMPATIBLE_KEY, "kept");
+        if (propagated) {
+            // A separate instance that equals the claim, as a durable context would decode it.
+            decoded.put(key, new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier()));
+        }
+        wiring.propagate(decoded);
+        wiring.consumer.permit(Permit.SEND);
+
+        DeadlineResult result = await(wiring.bounded.publishClaimed(entry.envelope(), claim));
+
+        assertThat(result).as(label + ": an answered attempt").isInstanceOf(DeadlineResult.Attempt.class);
+        assertThat(wiring.sent).as(label + ": one send").hasSize(1);
+        Map<String, Object> sentContext = wiring.sent.getFirst().metadata().dispatchContext();
+        assertThat(sentContext)
+                .as(label + ": the target receives exactly the claimed deadline")
+                .containsEntry(key, claimed);
+        assertThat(sentContext)
+                .as(label + ": the compatible entry reaches the target")
+                .containsEntry(COMPATIBLE_KEY, "kept");
+        expectOneAuthorization(label, wiring, entry, claim);
+        assertThat(wiring.consumer.outcomes).as(label + ": one outcome").hasSize(1);
+        OutboxOutcome outcome = wiring.consumer.outcomes.getFirst();
+        if (reply == Reply.SUCCESS) {
+            assertThat(outcome).as(label).isInstanceOf(OutboxOutcome.Success.class);
+            assertThat(outcome.entryId()).as(label + ": the entry").isEqualTo(entry.id());
+            assertThat(outcome.handle()).as(label + ": the reply handle").isEqualTo(entry.handle());
+            assertThat(outcome.attempts()).as(label + ": the one-based attempt").isEqualTo(MAX_ATTEMPTS);
+        } else {
+            expectFailure(label, outcome, entry, OutboxOutcome.Failure.Kind.RETRIES_EXHAUSTED);
+        }
+        Map<String, Object> outcomeContext = outcome.dispatchContext();
+        assertThat(outcomeContext)
+                .as(label + ": the outcome context must not carry the typed deadline the target received")
+                .doesNotContainKey(key);
+        assertThat(outcomeContext)
+                .as(label + ": the compatible entry stays in the outcome context")
+                .containsEntry(COMPATIBLE_KEY, "kept");
+        Map<String, Object> expected = new HashMap<>(sentContext);
+        expected.remove(key);
+        assertThat(outcomeContext)
+                .as(label + ": the outcome context is the context the target received, without the deadline")
+                .isEqualTo(expected);
+        assertThat(wiring.events)
+                .as(label + ": one permission, then one send, then one outcome")
+                .containsExactly("authorize", "send", "outcome");
+        assertThat(claim.checks.get())
+                .as(label + ": the handler never checks a claim itself")
+                .isZero();
+        wiring.consumer.requireScripted();
+    }
+
     // --- Runner ---
 
     private static void run(List<String> failures, String scenario, Scenario body) throws Exception {
@@ -1015,13 +1117,18 @@ final class HandoffPreparationChecks {
 
         /** A sender that records the envelope and answers one successful reply. */
         static Function<Wiring, ServiceRequestSender> recordingSender() {
+            return answeringSender(() -> Future.succeededFuture(Result.success("charged")));
+        }
+
+        /** A sender that records the envelope, then answers as the scenario scripts; the answer is read after the send. */
+        static Function<Wiring, ServiceRequestSender> answeringSender(Supplier<Future<?>> answer) {
             return wiring -> {
                 ServiceRequestSender sender = mock(ServiceRequestSender.class);
                 when(sender.send(any(ResolvedServiceTarget.class), any(DispatchEnvelope.class)))
                         .thenAnswer(invocation -> {
                             wiring.events.add("send");
                             wiring.sent.add(invocation.getArgument(1));
-                            return Future.succeededFuture(Result.success("charged"));
+                            return answer.get();
                         });
                 return sender;
             };

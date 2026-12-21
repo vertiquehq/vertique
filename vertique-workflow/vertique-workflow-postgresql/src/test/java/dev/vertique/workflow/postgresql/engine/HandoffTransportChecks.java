@@ -51,6 +51,7 @@ import dev.vertique.services.ServiceContractContributor;
 import dev.vertique.services.ServiceContractEntries;
 import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
 import dev.vertique.workflow.config.WorkflowRecordingConfig;
+import dev.vertique.workflow.dedup.WorkflowDedupScopes;
 import dev.vertique.workflow.di.WorkflowDefinitionsConfigModule;
 import dev.vertique.workflow.di.WorkflowExecutorConfigModule;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
@@ -137,6 +138,7 @@ final class HandoffTransportChecks {
     private static final DestinationType RESERVED = DeadlineOutbox.DESTINATION_TYPE;
     private static final String APPLICATION = "handoff-permission";
     private static final String PARK_TRIGGER = "handoff_park";
+    private static final String HOLD_TRIGGER = "handoff_hold_signal";
     private static final Duration SETTLE = Duration.ofSeconds(30);
     private static final Duration BOUND = Duration.ofSeconds(20);
 
@@ -443,10 +445,12 @@ final class HandoffTransportChecks {
     /**
      * Every send of a bounded call follows one committed permission of its own: a first send, a retry after a failed
      * send, a delivery after the claim was recovered before the permission and one after it, and a preparation that
-     * fails after its permission and so sends nothing. The proof runs one claim at a time and holds a claim before its
-     * permission with a gate of the test, so a missing request for permission shows as a send, a charge or a report
-     * and never as a hang. Run it with no other application of the same database alive: any other relay would claim
-     * its entries.
+     * fails after its permission and so sends nothing. It also covers a wait that stops being open after the early
+     * check of the handler: answered but still present, and removed. The permission then is CLOSED for a valid and for
+     * an undecodable payload, at the first and at the last attempt. The proof runs one claim at a time and holds a
+     * claim before its permission with a gate of the test, so a missing request for permission shows as a send, a
+     * charge or a report and never as a hang. Run it with no other application of the same database alive: any other
+     * relay would claim its entries.
      *
      * @param vertx the Vert.x instance of the test
      * @param db    the migrated test database
@@ -461,6 +465,7 @@ final class HandoffTransportChecks {
             reclaimBeforeThePermit(rig);
             reclaimAfterThePermit(rig);
             int consumedWithoutASend = authorizedPreparationFailure(rig);
+            closedAfterTheEarlyCheck(rig);
             accountForEverySend(rig, consumedWithoutASend);
         }
     }
@@ -694,7 +699,7 @@ final class HandoffTransportChecks {
 
     /**
      * The claim is recovered while its owner waits to ask for a permission. The stale owner's permission is LOST and
-     * nothing is sent, charged, reported or written; the next claim has a new generation, a permission of its own
+     * nothing is sent, charged or reported; the next claim has a new generation, a permission of its own
      * and the one send.
      */
     private static void reclaimBeforeThePermit(Rig rig) {
@@ -876,6 +881,260 @@ final class HandoffTransportChecks {
                 .as("failed preparation: a nonfinal failure reports nothing")
                 .isZero();
         return 1;
+    }
+
+    /** What became of the reply wait after the early check of the handler returned true and before the permission. */
+    private enum Waiting {
+        /** A real answer is committed for the wait, but the engine has not applied it: the wait is still present. */
+        ANSWERED("answered wait still present", true),
+        /** The same answer was applied by the engine and the wait is gone. */
+        REMOVED("removed wait", false);
+
+        private final String description;
+        private final boolean present;
+
+        Waiting(String description, boolean present) {
+            this.description = description;
+            this.present = present;
+        }
+    }
+
+    /** Whether the stored payload of the entry can be decoded to the request of the operation. */
+    private enum Payload {
+        VALID("valid payload"),
+        UNDECODABLE("undecodable payload");
+
+        private final String description;
+
+        Payload(String description) {
+            this.description = description;
+        }
+
+        Tuning tuning(String reference, Position position) {
+            return this == VALID
+                    ? Tuning.decodable(reference, position.attempt, position.maxAttempts)
+                    : Tuning.undecodable(position.attempt, position.maxAttempts);
+        }
+    }
+
+    /** Where the claimed attempt is within the three attempts of the entry. */
+    private enum Position {
+        /** The first of three. */
+        FIRST(0, 3),
+        /** The last of three. */
+        LAST(2, 3);
+
+        private final int attempt;
+        private final int maxAttempts;
+
+        Position(int attempt, int maxAttempts) {
+            this.attempt = attempt;
+            this.maxAttempts = maxAttempts;
+        }
+    }
+
+    /**
+     * The early check of the handler found the wait open; then the wait stops being open while the claim waits to ask
+     * for its permission, and the cutoff is still ahead. The permission must be CLOSED, whichever way the wait stopped
+     * being open and whatever the entry would have done with its permission: the handler sends nothing, charges no attempt and
+     * reports no outcome. The entry is skipped as closed, and the slot goes back. Both ways run for a valid and an undecodable
+     * payload at the first and at the last attempt, and every failure is collected, so that a single run names every
+     * scenario that does not hold.
+     */
+    private static void closedAfterTheEarlyCheck(Rig rig) {
+        List<String> failures = new ArrayList<>();
+        int scenarios = 0;
+        for (Waiting waiting : Waiting.values()) {
+            for (Payload payload : Payload.values()) {
+                for (Position position : Position.values()) {
+                    scenarios++;
+                    String label = waiting.description + ", " + payload.description + " at attempt " + position.attempt
+                            + " of " + position.maxAttempts;
+                    try {
+                        closedAfterTheEarlyCheck(rig, waiting, payload, position, label);
+                    } catch (AssertionError | RuntimeException failure) {
+                        failures.add(label + "\n" + failure.getMessage());
+                    }
+                }
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new AssertionError(failures.size() + " of " + scenarios
+                    + " closed-after-the-early-check scenario(s) failed:\n\n" + String.join("\n\n", failures));
+        }
+    }
+
+    private static void closedAfterTheEarlyCheck(
+            Rig rig, Waiting waiting, Payload payload, Position position, String label) {
+        Visit visit = rig.startBounded("closed-" + waiting.name().toLowerCase(Locale.ROOT) + "-"
+                + payload.name().toLowerCase(Locale.ROOT) + "-"
+                + position.name().toLowerCase(Locale.ROOT));
+        String reference = visit.reference();
+        String handle = visit.handle();
+        rig.replies.outcomes.clear();
+        Controls.Gate gate = rig.controls.pauseAuthorization(handle);
+        Rig.SignalHold hold = null;
+        long row = -1;
+        try {
+            // Given: a claim whose early check returned true, held before its permission
+            row = rig.publishReserved(visit, payload.tuning(reference, position));
+            long entry = row;
+            rig.until(
+                    "the claim to pause before its permission, or to be settled, reported or sent",
+                    () -> gate.arrivals() > 0
+                            || !rig.events.of(entry).isEmpty()
+                            || rig.controls.outcomeCalls(handle) > 0
+                            || rig.probe.calls(reference) > 0);
+            assertThat(gate.arrivals())
+                    .as(label + ": the early check found the wait open, so the claim asks for a permission")
+                    .isEqualTo(1);
+            assertThat(rig.controls.awaitsCalls(handle))
+                    .as(label + ": the early check ran once")
+                    .isEqualTo(1);
+            assertThat(rig.replies.outcomes)
+                    .as(label + ": the early check found no stale wait")
+                    .isEmpty();
+            UUID claimed = gate.generation(0);
+            assertThat(rig.waitsOpen(visit))
+                    .as(label + ": the wait is open before the answer")
+                    .isEqualTo(1);
+            assertThat(rig.answered(visit))
+                    .as(label + ": the wait is unanswered before the answer")
+                    .isFalse();
+
+            // When the wait stops being open before the permission is asked for
+            if (waiting == Waiting.ANSWERED) {
+                hold = rig.holdSignals(visit);
+            }
+            await(rig.controls.outcomes.onOutcome(
+                    new OutboxOutcome.Success(row, TRACK, handle, Map.of(), 1, new Reply("competing-" + reference))));
+            if (waiting == Waiting.REMOVED) {
+                rig.until("the engine to apply the answer and close the wait", () -> rig.waitsOpen(visit) == 0);
+            }
+
+            // Then the wait is present or absent as the state says, the answer is committed once, and the claim is
+            // still the current one and still before its cutoff, so that nothing else can account for a skip
+            assertThat(rig.waitsOpen(visit))
+                    .as(label + ": the wait is " + (waiting.present ? "still present" : "gone")
+                            + " when the permission is asked for")
+                    .isEqualTo(waiting.present ? 1 : 0);
+            assertThat(rig.answered(visit))
+                    .as(label + ": the answer is committed for the wait")
+                    .isTrue();
+            assertThat(rig.signals(visit))
+                    .as(label + ": the competing answer is the one recorded signal")
+                    .isEqualTo(1);
+            if (waiting.present) {
+                assertThat(rig.signalStates(visit))
+                        .as(label + ": the engine has not applied the answer")
+                        .containsExactly("PENDING");
+            } else {
+                assertThat(rig.signalStates(visit))
+                        .as(label + ": the engine applied the answer")
+                        .hasSize(1)
+                        .doesNotContain("PENDING", "DEFERRED", "CLAIMED");
+            }
+            RowState paused = rig.row(row);
+            assertThat(paused.state()).as(label + ": the claim is still held").isEqualTo("PROCESSING");
+            assertThat(paused.generation())
+                    .as(label + ": the claim is still the one that paused")
+                    .isEqualTo(claimed);
+            assertThat(paused.attempt()).as(label + ": nothing is charged yet").isEqualTo(position.attempt);
+            assertThat(rig.cutoffAhead(row))
+                    .as(label + ": the cutoff is still ahead")
+                    .isTrue();
+            assertThat(rig.events.of(row))
+                    .as(label + ": nothing is settled while the permission is outstanding")
+                    .isEmpty();
+            assertThat(rig.probe.calls(reference))
+                    .as(label + ": nothing is sent while the permission is outstanding")
+                    .isZero();
+            assertThat(rig.controls.outcomeCalls(handle))
+                    .as(label + ": nothing is reported while the permission is outstanding")
+                    .isZero();
+            assertThat(rig.controls.authorizations(handle))
+                    .as(label + ": no permission has been given yet")
+                    .isEmpty();
+
+            gate.release();
+            rig.awaitEvents(row, 1);
+
+            // Then the permission is CLOSED on the paused claim and nothing is sent, charged or reported
+            assertThat(rig.controls.authorizations(handle))
+                    .as(label + ": one permission, asked on the paused claim")
+                    .singleElement()
+                    .satisfies(authorization -> {
+                        assertThat(authorization.failure())
+                                .as(label + ": the check did not fail")
+                                .isNull();
+                        assertThat(authorization.permit())
+                                .as(label + ": the permit of a wait that is no longer open and unanswered")
+                                .isEqualTo(Permit.CLOSED);
+                        assertThat(authorization.generation()).isEqualTo(claimed);
+                    });
+            assertThat(rig.probe.calls(reference))
+                    .as(label + ": nothing is sent")
+                    .isZero();
+            assertThat(rig.probe.deadlines(reference))
+                    .as(label + ": nothing reached the service")
+                    .isEmpty();
+            assertThat(rig.controls.outcomeCalls(handle))
+                    .as(label + ": no outcome call reached the consumer")
+                    .isZero();
+            RowState skipped = rig.row(row);
+            assertThat(skipped.state())
+                    .as(label + ": the skipped row is settled")
+                    .isEqualTo("PUBLISHED");
+            assertThat(skipped.skipReason()).as(label + ": the row is skipped").isEqualTo("CLOSED");
+            assertThat(skipped.attempt()).as(label + ": no charge").isEqualTo(position.attempt);
+            assertThat(skipped.lastError())
+                    .as(label + ": no failure is recorded")
+                    .isNull();
+            assertThat(skipped.claimedBy())
+                    .as(label + ": the claim is released")
+                    .isNull();
+            assertThat(skipped.generation())
+                    .as(label + ": the claim generation is cleared")
+                    .isNull();
+            assertThat(rig.events.of(row)).as(label + ": one observer event").hasSize(1);
+            OutboxPublishCompletedEvent event = rig.events.of(row).getFirst();
+            assertEvent(event, OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED);
+            assertThat(event.attempt())
+                    .as(label + ": the event carries the claimed attempt")
+                    .isEqualTo(position.attempt);
+            assertThat(event.nextAttemptAt()).as(label + ": no next attempt").isNull();
+            assertThat(event.errorType()).as(label + ": no failure").isNull();
+            assertThat(rig.signals(visit))
+                    .as(label + ": nothing is recorded beyond the competing answer")
+                    .isEqualTo(1);
+            assertThat(rig.replies.outcomes)
+                    .as(label + ": nothing is reported beyond the competing answer")
+                    .containsExactly(ReplyOutcomeObserver.Outcome.RECORDED);
+            assertThat(rig.cutoffAhead(row))
+                    .as(label + ": the cutoff is still ahead after the skip")
+                    .isTrue();
+
+            // And the slot went back
+            // The workflow reference starts with hold-, which would park an ordinary row for a day.
+            String siblingReference = "sibling-" + reference;
+            long sibling = rig.publishOrdinary(siblingReference);
+            rig.until(label + ": the sibling to be delivered", () -> "PUBLISHED"
+                    .equals(rig.row(sibling).state()));
+            assertThat(rig.probe.calls(siblingReference))
+                    .as(label + ": the freed slot delivered the ordinary sibling once")
+                    .isEqualTo(1);
+            assertThat(rig.events.of(row))
+                    .as(label + ": the skipped row was not claimed again")
+                    .hasSize(1);
+        } finally {
+            gate.release();
+            if (hold != null) {
+                hold.close();
+            }
+            if (row >= 0) {
+                rig.exec("DELETE FROM outbox WHERE id = $1", row);
+            }
+        }
     }
 
     /** Over the whole run: SEND permissions equal sends plus the permissions consumed by a failed preparation. */
@@ -1765,6 +2024,11 @@ final class HandoffTransportChecks {
         static Tuning undecodable(int attempt, int maxAttempts) {
             return new Tuning(UNDECODABLE.copy(), attempt, maxAttempts);
         }
+
+        /** A payload the operation can decode, at the given attempt of the given limit. */
+        static Tuning decodable(String reference, int attempt, int maxAttempts) {
+            return new Tuning(new JsonObject().put("reference", reference), attempt, maxAttempts);
+        }
     }
 
     /** What a test reads of an outbox row. */
@@ -2143,6 +2407,88 @@ final class HandoffTransportChecks {
                     .intValue();
         }
 
+        /** The reply wait rows of the visit: one while the wait is present, none once it is closed. */
+        int waitsOpen(Visit visit) {
+            return rows("SELECT count(*) AS n FROM workflow_signal_waits WHERE wait_id = $1", visit.waitId())
+                    .getFirst()
+                    .getLong("n")
+                    .intValue();
+        }
+
+        /** Whether a reply is committed for the wait of the visit. */
+        boolean answered(Visit visit) {
+            long committed = rows(
+                            "SELECT count(*) AS n FROM workflow_dedup WHERE kind = 'correlated'"
+                                    + " AND dedup_namespace = $1 AND key = $2 AND workflow_id = $3",
+                            WorkflowDedupScopes.REPLY_NAMESPACE,
+                            WorkflowDedupScopes.correlatedKey(visit.waitId().toString()),
+                            visit.instance().value())
+                    .getFirst()
+                    .getLong("n");
+            return committed > 0;
+        }
+
+        /** The states of the signal commands of the visit, oldest first. */
+        List<String> signalStates(Visit visit) {
+            return rows(
+                            "SELECT state FROM workflow_commands WHERE workflow_id = $1 AND kind = 'SIGNAL'"
+                                    + " ORDER BY seq",
+                            visit.instance().value())
+                    .stream()
+                    .map(command -> command.getString("state"))
+                    .toList();
+        }
+
+        /** Whether the cutoff of the entry is still ahead on the database clock. */
+        boolean cutoffAhead(long id) {
+            return rows("SELECT expires_at > clock_timestamp() AS ahead FROM outbox WHERE id = $1", id)
+                    .getFirst()
+                    .getBoolean("ahead");
+        }
+
+        /**
+         * Keeps every signal command the instance of the visit records from becoming claimable for a day, so that the
+         * engine cannot apply an answer that is committed while the hold is open.
+         */
+        SignalHold holdSignals(Visit visit) {
+            return new SignalHold(visit);
+        }
+
+        /** The hold of the signal commands of one instance; closing it removes the trigger that keeps them back. */
+        final class SignalHold implements AutoCloseable {
+            private SignalHold(Visit visit) {
+                try (Connection connection = ParcelFixture.connect(db);
+                        Statement statement = connection.createStatement()) {
+                    statement.execute("""
+                            CREATE OR REPLACE FUNCTION handoff_hold_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN
+                                NEW.available_at := clock_timestamp() + interval '1 day';
+                                RETURN NEW;
+                            END $$
+                            """);
+                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
+                    statement.execute("CREATE TRIGGER " + HOLD_TRIGGER
+                            + " BEFORE INSERT ON workflow_commands FOR EACH ROW"
+                            + " WHEN (NEW.kind = 'SIGNAL' AND NEW.workflow_id = '"
+                            + visit.instance().value() + "')"
+                            + " EXECUTE FUNCTION handoff_hold_signal()");
+                } catch (SQLException failure) {
+                    throw new AssertionError("The signal hold could not be installed", failure);
+                }
+            }
+
+            @Override
+            public void close() {
+                try (Connection connection = ParcelFixture.connect(db);
+                        Statement statement = connection.createStatement()) {
+                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
+                    statement.execute("DROP FUNCTION IF EXISTS handoff_hold_signal()");
+                } catch (SQLException failure) {
+                    throw new AssertionError("The signal hold could not be removed", failure);
+                }
+            }
+        }
+
         /** The sessions of the permission pool that sit in an open transaction. */
         int idleInTransaction() {
             return rows(
@@ -2249,6 +2595,8 @@ final class HandoffTransportChecks {
                         Statement statement = connection.createStatement()) {
                     statement.execute("DROP TRIGGER IF EXISTS " + PARK_TRIGGER + " ON outbox");
                     statement.execute("DROP FUNCTION IF EXISTS handoff_park()");
+                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
+                    statement.execute("DROP FUNCTION IF EXISTS handoff_hold_signal()");
                 }
                 ParcelFixture.clearLeftoverRows(db);
             }
