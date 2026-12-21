@@ -198,6 +198,28 @@ Use a qualified kind and an exact positive integer version. Supply flat maps for
 YAML plain `yes` and `on` are booleans. Quote them for strings. A quoted integer stays a
 string. Nulls, nested values, aliases and floating point inputs are invalid.
 
+### Grant a factory to a scope
+
+Install `WorkflowDefinitionModule` and contribute a
+`dev.vertique.workflow.definition.extension.WorkflowDocumentExtensionContributor`
+with Dagger `@Provides @IntoSet`. The contributor set is unordered and empty by default. A registration binds
+one owning scope, qualified kind and positive schema version to an exact indexed
+state class, required fields and exits, permitted service ids and reply classes,
+and a typed Java factory. Authorize the publisher separately.
+
+Use a dot-separated kind of at least two names, up to 128 characters total.
+Each name, placement id, field and exit matches `[A-Za-z][A-Za-z0-9_-]{0,63}`.
+Register synchronously during contribution. The registrar expires on return.
+The registry snapshots all collections and rejects invalid or duplicate keys
+at startup, even when both declarations are identical.
+
+Declare 0–16 fields of `ScalarType.STRING`, `LONG` or `BOOLEAN` and 1–16 exits.
+Both maps are required in the document. Use `ExtensionInput.stringValue`,
+`longValue`, `booleanValue` and `exit` with the declared names. Wrong getters
+throw `IllegalArgumentException`. Each string value may contain up to 255 Unicode
+code points. A document may place up to 32 extensions. Validation checks all
+placements before any factory runs. Each exit must name another host step.
+
 ## Expressions And Conditions
 
 Decision routes support two mutually exclusive condition forms:
@@ -244,7 +266,7 @@ A well-formed definition is one that passes both parsing and semantic validation
 - Named callbacks must resolve through the registered callback registries. An unregistered `correlationKey` resolver id fails with `CORRELATION_KEY_RESOLVER_UNKNOWN`, naming the step and the id and suggesting the nearest registered ids. A registered resolver whose state type is not the document's state type fails with `CORRELATION_KEY_RESOLVER_STATE_TYPE_MISMATCH`, naming the step, the resolver id and both types.
 - A registered callback must declare exactly the document's state type, and the initial state mapper must also declare exactly the document's start payload type. A mismatch fails with the `*_STATE_TYPE_MISMATCH` code of the callback's category (for example `PAYLOAD_MAPPER_STATE_TYPE_MISMATCH`), or `INITIAL_STATE_MAPPER_PAYLOAD_TYPE_MISMATCH` for the payload type, naming the callback id and both types.
 - Decision expressions must parse through the expression profile.
-- Step ids must be unique, and all step references must point to existing steps. Every step must be reachable from `initialStep`: a step that no chain of references reaches fails with `UNREACHABLE_STEP`, one violation per step, naming it. Reachability follows `next`, a wait-signal `timeout.next`, a human-task decision or `due.next`, a decision route's `to` and `default`, a service step's `compensation`, `reply.next`, `reply.onFailure.next` and `reply.timeout.next`, a fork's branch `startStep` and `join`, and a join's `next` and `onFailure`. A document with an unknown `initialStep` reports `INITIAL_STEP_UNKNOWN` only. Documents that loaded before this rule existed and carry an orphan step are refused; remove the step or reference it.
+- Step ids must be unique, and all step references must point to existing steps. Every step must be reachable from `initialStep`: a step that no chain of references reaches fails with `UNREACHABLE_STEP`, one violation per step, naming it. Reachability follows declared extension exits, `next`, a wait-signal `timeout.next`, a human-task decision or `due.next`, a decision route's `to` and `default`, a service step's `compensation`, `reply.next`, `reply.onFailure.next` and `reply.timeout.next`, a fork's branch `startStep` and `join`, and a join's `next` and `onFailure`. A document with an unknown `initialStep` reports `INITIAL_STEP_UNKNOWN` only. Documents that loaded before this rule existed and carry an orphan step are refused; remove the step or reference it.
 - The plan of a document is built through the registry's build path, so core plan validation and the contributed validators still apply. Publishing a loaded definition through the service builds its plan once to validate it and completes the row; nothing is registered, and the node builds the plan again from the row when it is first used. A definition loaded into one scope is not found under the default scope. Documents packaged with the application are recorded in the default scope.
 
 There is currently no separate published JSON Schema or YAML Schema file for workflow definitions. The authoritative validation is strict Jackson mapping plus `WorkflowDefinitionDocumentValidator`.
