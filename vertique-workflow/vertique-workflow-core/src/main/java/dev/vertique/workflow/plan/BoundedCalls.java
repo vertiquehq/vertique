@@ -81,30 +81,29 @@ public final class BoundedCalls {
         return value.getBytes(StandardCharsets.UTF_8);
     }
 
+    /** The largest budget a signed long of milliseconds can state. */
+    private static final Duration MAX_BUDGET = Duration.ofMillis(Long.MAX_VALUE);
+
     /**
      * Checks the relative budget of a bounded call: a positive whole number of milliseconds that fits a signed long.
      *
      * @param delay the budget; may be null, which is refused
-     * @throws IllegalArgumentException if the budget is null, not positive, has a fraction of a millisecond or
-     *     exceeds a signed long of milliseconds
+     * @return why the budget is refused, or {@code null} when it is valid
      */
-    public static void requireBudget(@Nullable Duration delay) {
+    public static @Nullable String budgetProblem(@Nullable Duration delay) {
         if (delay == null) {
-            throw new IllegalArgumentException("the budget of a bounded call must not be null");
+            return "the budget of a bounded call must not be null";
         }
         if (delay.isNegative() || delay.isZero()) {
-            throw new IllegalArgumentException("the budget of a bounded call must be positive; got " + delay);
+            return "the budget of a bounded call must be positive; got " + delay;
         }
         if (delay.getNano() % 1_000_000 != 0) {
-            throw new IllegalArgumentException(
-                    "the budget of a bounded call must be a whole number of milliseconds; got " + delay);
+            return "the budget of a bounded call must be a whole number of milliseconds; got " + delay;
         }
-        try {
-            delay.toMillis();
-        } catch (ArithmeticException e) {
-            throw new IllegalArgumentException(
-                    "the budget of a bounded call must fit a signed long of milliseconds; got " + delay, e);
+        if (delay.compareTo(MAX_BUDGET) > 0) {
+            return "the budget of a bounded call must fit a signed long of milliseconds; got " + delay;
         }
+        return null;
     }
 
     /**
@@ -294,13 +293,10 @@ public final class BoundedCalls {
                 throw refusal("needs a relative timeoutAfter budget on '" + wait.stepId()
                         + "'; an absolute or state-derived timeout is not supported");
             }
-            try {
-                requireBudget(after.delay());
-            } catch (IllegalArgumentException e) {
-                throw new WorkflowDefinitionException(
-                        "bounded call '" + display(call.stepId()) + "' (elapsed step '" + display(elapsedId) + "') on '"
-                                + wait.stepId() + "': " + e.getMessage() + " in " + label,
-                        e);
+            String problem = budgetProblem(after.delay());
+            if (problem != null) {
+                throw new WorkflowDefinitionException("bounded call '" + display(call.stepId()) + "' (elapsed step '"
+                        + display(elapsedId) + "') on '" + wait.stepId() + "': " + problem + " in " + label);
             }
             return wait;
         }

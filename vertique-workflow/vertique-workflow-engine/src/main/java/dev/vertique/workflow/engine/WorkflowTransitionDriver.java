@@ -59,6 +59,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -560,7 +561,8 @@ final class WorkflowTransitionDriver {
         return history.nextSequence(inst.id(), tx).compose(seq -> {
             WorkflowSideEffectIntent intent = serviceIntent(inst, sdn, payload, seq, waitId, replyWait);
             return recorders.routeBefore(intent, deadline, budget, tx).compose(admission -> {
-                if (admission == null) {
+                // A recorder is an extension point; one that completes with no decision is refused, not trusted.
+                if (Objects.isNull(admission)) {
                     return Future.failedFuture(new IllegalStateException(
                             "The recorder returned no admission decision for step '" + sdn.stepId() + "'"));
                 }

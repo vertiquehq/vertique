@@ -2513,15 +2513,15 @@ public final class WorkflowBuilder<S> {
 
     /** Checks the budget of a bounded call and, when it is invalid, poisons the build before rethrowing. */
     private void requireBoundedBudget(String callStepId, @Nullable Duration delay) {
-        try {
-            BoundedCalls.requireBudget(delay);
-        } catch (IllegalArgumentException e) {
-            if (refusal == null) {
-                refusal = new WorkflowDefinitionException(
-                        "bounded call '" + callStepId + "' has an invalid timeoutAfter budget: " + e.getMessage(), e);
-            }
-            throw e;
+        String problem = BoundedCalls.budgetProblem(delay);
+        if (problem == null) {
+            return;
         }
+        if (refusal == null) {
+            refusal = new WorkflowDefinitionException(
+                    "bounded call '" + callStepId + "' has an invalid timeoutAfter budget: " + problem);
+        }
+        throw new IllegalArgumentException(problem);
     }
 
     /** Checks the bounded calls of the declared nodes; does nothing beyond one scan when there is none. */
