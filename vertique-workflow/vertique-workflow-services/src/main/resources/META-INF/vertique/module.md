@@ -44,6 +44,23 @@ Recorder behavior:
 
 The recorder must never make a live downstream call. The outbox row is the durable handoff.
 
+### Bounded calls
+
+For a bounded call the engine uses `DeadlineRecorder.recordBefore`. The service
+recorder writes a `WF_DEADLINE_V1` entry through `DeadlineOutbox.publishBefore`
+on the caller's transaction. It keeps the same target, correlation, scope, actor
+headers and reply handle as ordinary delivery. A header cannot select this route.
+
+Use an immediate reply and a request/reply target with one payload parameter
+in `ServiceMethodMeta.params()`. The actual handler must declare exactly one
+injected `DispatchDeadline` in `handlerParams()`. For a split implementation,
+declaring it only on the contract is insufficient.
+
+The recorder forwards the precise admission time and expiry supplied by the
+outbox. An empty result means the cutoff was reached before admission. Missing
+support or a failed write fails the segment. There is no fallback to ordinary
+publication. Ordinary `record` continues to work with a plain `OutboxService`.
+
 ---
 
 ## Signal Ingress
@@ -199,7 +216,21 @@ public interface AppComponent {
 
 `TransactionalMessagingServiceModule` is required for the `SERVICE` outbox destination handler. Without it, service-dispatch intents cannot be delivered after commit.
 
-`WorkflowOutboxComposeValidator` is a per-plan `WorkflowDefinitionValidator` that `WorkflowServicesModule` contributes into the registry's validator set, so the registry runs it once for every plan it builds, at startup and for a definition loaded or published later. A plan that dispatches to a service (a service-dispatch or compensation step) is refused when no `SERVICE` outbox handler is bound, or when a target id does not resolve or has the wrong shape (`@OneWay`, a return type other than `Future<Void>` for an ordinary dispatch or a return type that differs from a reply wait, other than one payload parameter). A graph whose plans dispatch to no service starts without a `SERVICE` handler. A code plan that fails a check aborts startup with an `IllegalStateException` naming the definition, step and target; a document that fails one is refused at publication with the same text. The validator is no longer a `ComposeValidator`, no accessor is needed on the component, and `OutboxSideEffectRecorder` no longer takes it as a constructor dependency. Its two-argument constructor takes the outbox destination handlers and the `ServiceTargetResolver` and supports plans without replies. For reply plans, use its constructor that also takes the shared `WorkflowTypeNames` index; the application graph supplies it automatically.
+`WorkflowOutboxComposeValidator` is a per-plan `WorkflowDefinitionValidator` that `WorkflowServicesModule` contributes into the registry's validator set, so the registry runs it once for every plan it builds, at startup and for a definition loaded or published later. A plan that dispatches to a service (a service-dispatch or compensation step) is refused when no `SERVICE` outbox handler is bound, or when a target id does not resolve or has the wrong shape (`@OneWay`, a return type other than `Future<Void>` for an ordinary dispatch or a return type that differs from a reply wait, other than one payload parameter).
+
+For a bounded call the validator also checks the immediate reply, the actual
+handler's deadline parameter and a single reserved handler whose claim scope
+includes this target. Other ready targets cannot satisfy that check. The
+framework supplies the handler only with an outcome consumer that can
+authorize delivery.
+
+A graph whose plans dispatch to no service starts without a `SERVICE` handler.
+A failed check aborts startup for a code plan or refuses publication for a document.
+The `IllegalStateException` identifies the failed rule. For a bounded call, locate
+the target using the definition, version and step. Deadline-specific diagnostics
+omit the target id.
+
+The validator is no longer a `ComposeValidator`, no accessor is needed on the component, and `OutboxSideEffectRecorder` no longer takes it as a constructor dependency. Its two-argument constructor takes the outbox destination handlers and the `ServiceTargetResolver` and supports plans without replies. For reply plans, use its constructor that also takes the shared `WorkflowTypeNames` index; the application graph supplies it automatically.
 
 ---
 

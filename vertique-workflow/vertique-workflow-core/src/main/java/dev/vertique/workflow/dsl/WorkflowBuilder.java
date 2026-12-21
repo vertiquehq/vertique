@@ -357,8 +357,10 @@ public final class WorkflowBuilder<S> {
          * even if the application caught the exception.
          *
          * <p>This stage is returned unchanged, so the declaration chains. Running a bounded call needs an engine and a
-         * service stack that support it. Where none does, the plan can be built and registered, and the engine refuses
-         * to run the call before it records anything.
+         * service stack that support it, including a {@code SERVICE} recorder that implements
+         * {@link dev.vertique.workflow.sideeffect.DeadlineRecorder}. A stack without the required support refuses
+         * registration or dispatch. The engine never falls back to an ordinary call. The request, reply wait and
+         * timer share the segment transaction and roll back together on failure.
          *
          * @param deadline reads the cutoff instant from the workflow state; must not be null
          * @param elapsedStepId id of the step that runs when the cutoff has passed at admission; must not be blank

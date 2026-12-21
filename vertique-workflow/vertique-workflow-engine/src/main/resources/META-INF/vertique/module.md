@@ -1517,13 +1517,31 @@ which case `WorkflowReminderComposeValidator` refuses the plan (aborting startup
 
 ### Calls with a deadline
 
-This engine refuses calls declared with `before` because its ordinary service recorder
-cannot enforce a deadline. Entering either the dispatch or its generated reply wait
-fails with `WorkflowDefinitionException`. This includes a `decide` callback that
-returns the wait's name and a branch that reaches the call.
+A call declared with `before` requires a main-path dispatch and a `DeadlineRecorder`
+for service intents. The engine refuses unsupported dispatches before calling the
+payload factory or opening a wait. Branch execution and a decision that jumps
+straight to the generated reply wait also fail with `WorkflowDefinitionException`.
 
-The engine checks before evaluating the call's payload or deadline, recording an
-intent, opening a reply wait or scheduling a timer. Ordinary calls keep their existing behavior.
+Under the instance lock the engine resolves the cutoff from persisted state.
+If the resolver throws, returns null, or gives an instant outside UTC years
+0001–9999 or finer than one microsecond, the segment fails with a
+`WorkflowDefinitionException`. The diagnostic omits the original exception text.
+
+The recorder receives the cutoff, relative reply budget and attributed intent
+in the segment transaction. The engine uses the result as follows.
+
+- **Elapsed.** The engine logs one `elapsed` decision and continues at the elapsed
+  step with unchanged state. This visit creates no outbox entry, reply wait,
+  timer or recorded side effect.
+- **Admitted.** The engine opens the reply wait once, records the side effect
+  and enters the generated wait. The dispatch and wait each count as a step and
+  each produces a decision. The wait and its timer use the exact expiry returned
+  by the recorder, even if it is already due by the time the timer is recorded.
+- **Failure.** An error during recording or a later write rolls back the segment.
+
+A retry that rearms the same wait keeps its original expiry. A migration to a
+bounded reply wait re-enters the dispatch and makes a fresh admission decision.
+It can take the elapsed step even if the original call was admitted.
 
 ---
 

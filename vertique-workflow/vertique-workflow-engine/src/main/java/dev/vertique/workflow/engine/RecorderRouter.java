@@ -6,6 +6,8 @@ package dev.vertique.workflow.engine;
 import dev.vertique.workflow.actor.WorkflowActor;
 import dev.vertique.workflow.actor.WorkflowActorMaps;
 import dev.vertique.workflow.engine.spi.SegmentCommand;
+import dev.vertique.workflow.sideeffect.Admission;
+import dev.vertique.workflow.sideeffect.DeadlineRecorder;
 import dev.vertique.workflow.sideeffect.IntentKind;
 import dev.vertique.workflow.sideeffect.RecorderResult;
 import dev.vertique.workflow.sideeffect.WorkflowRecorders;
@@ -18,11 +20,14 @@ import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Supplier;
@@ -41,6 +46,10 @@ import java.util.function.Supplier;
  *   <li>If no recorder is registered and the kind is not optional → fails the returned future
  *       with an {@link IllegalStateException} (rolls back the workflow transaction).</li>
  * </ul>
+ *
+ * <p>A deadline-guarded call takes a separate path, {@link #routeBefore(WorkflowSideEffectIntent, Instant, Duration,
+ * SqlClient)}: only a {@link IntentKind#SERVICE} intent whose registered recorder is a {@link DeadlineRecorder} can be
+ * admitted, and the optional-kind no-op never applies to it.
  */
 @Singleton
 final class RecorderRouter {
@@ -99,6 +108,52 @@ final class RecorderRouter {
      */
     Future<RecorderResult> route(WorkflowSideEffectIntent intent, SqlClient tx) {
         return route(intent, executing.get(tx), tx);
+    }
+
+    /**
+     * Whether a deadline-guarded intent of the kind can be admitted: the kind is {@link IntentKind#SERVICE} and the
+     * recorder registered for it is a {@link DeadlineRecorder}. A kind that has no recorder, or whose recorder lacks
+     * the capability, is not supported, and a bounded call that needs it must not be started.
+     *
+     * @param kind the intent kind
+     * @return {@code true} when {@link #routeBefore(WorkflowSideEffectIntent, Instant, Duration, SqlClient)} can admit
+     *     an intent of the kind
+     */
+    boolean supportsDeadline(IntentKind kind) {
+        return deadlineRecorder(kind) != null;
+    }
+
+    private @Nullable DeadlineRecorder<SqlClient> deadlineRecorder(IntentKind kind) {
+        return kind == IntentKind.SERVICE && byKind.get(kind) instanceof DeadlineRecorder<SqlClient> recorder
+                ? recorder
+                : null;
+    }
+
+    /**
+     * Routes a deadline-guarded intent to the {@link DeadlineRecorder} registered for {@link IntentKind#SERVICE}, which
+     * records it only if it can be admitted before {@code deadline}. The intent is attributed to the command the
+     * segment on the transaction executes exactly as {@link #route(WorkflowSideEffectIntent, SqlClient)} attributes
+     * it. A failure of the recorder fails the returned future unchanged; it is never turned into an elapsed decision.
+     *
+     * <p>Only a capable service recorder may handle the intent. Declaring a kind optional never turns a missing
+     * recorder into an elapsed result.
+     *
+     * @param intent   the side-effect intent to record
+     * @param deadline the instant before which the intent must be admitted
+     * @param budget   the time allowed after admission for the intent to be delivered and answered
+     * @param tx       the active SQL transaction; passed through to the recorder
+     * @return the admission, or an empty result when the deadline had already been reached
+     */
+    Future<Optional<Admission>> routeBefore(
+            WorkflowSideEffectIntent intent, Instant deadline, Duration budget, SqlClient tx) {
+        WorkflowSideEffectIntent attributed = attributed(intent, executing.get(tx));
+        DeadlineRecorder<SqlClient> recorder = deadlineRecorder(attributed.kind());
+        if (recorder != null) {
+            return recorder.recordBefore(attributed, deadline, budget, tx);
+        }
+        return Future.failedFuture(new IllegalStateException("No DeadlineRecorder registered for kind "
+                + intent.kind()
+                + "; a deadline-guarded call needs a SERVICE recorder that supports deadlines."));
     }
 
     /**
