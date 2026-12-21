@@ -20,6 +20,7 @@ import dev.vertique.workflow.definition.expression.ExpressionProfile;
 import dev.vertique.workflow.definition.schema.CompensationStep;
 import dev.vertique.workflow.definition.schema.CompleteStep;
 import dev.vertique.workflow.definition.schema.DecisionStep;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.schema.FailStep;
 import dev.vertique.workflow.definition.schema.ForkStep;
 import dev.vertique.workflow.definition.schema.HumanTaskStep;
@@ -168,6 +169,11 @@ public final class WorkflowDefinitionCompiler {
         Objects.requireNonNull(stateType, "stateType");
         Objects.requireNonNull(doc, "doc");
 
+        // Check before init and before the fork/join duplicate-id shortcut.
+        if (doc.steps().stream().anyMatch(ExtensionStep.class::isInstance)) {
+            throw new WorkflowDefinitionException("No checked extension binding");
+        }
+
         // --- Init ---
         NamedStartStateMapper<?, ?> startMapper = lookup.startStateMappers().lookup(doc.initialStateMapper());
         // Raw casts are safe by construction: the validator has confirmed type compatibility via
@@ -229,6 +235,7 @@ public final class WorkflowDefinitionCompiler {
             Set<String> emittedStepIds) {
         emittedStepIds.add(node.id());
         switch (node) {
+            case ExtensionStep step -> throw new WorkflowDefinitionException("No checked extension binding");
             case ServiceStep step -> emitService(builder, step);
             case WaitSignalStep step -> emitWaitSignal(builder, step);
             case TimerStep step -> emitTimer(builder, step);

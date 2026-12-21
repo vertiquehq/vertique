@@ -1,0 +1,562 @@
+// SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
+// SPDX-License-Identifier: EUPL-1.2
+
+package dev.vertique.workflow.definition.parser;
+
+import static dev.vertique.workflow.definition.parser.DocumentFormat.JSON;
+import static dev.vertique.workflow.definition.parser.DocumentFormat.YAML;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import dagger.Component;
+import dagger.Module;
+import dagger.Provides;
+import dagger.multibindings.IntoSet;
+import dev.vertique.workflow.contract.WorkflowContract;
+import dev.vertique.workflow.definition.callbacks.FailMessageFactoryContributor;
+import dev.vertique.workflow.definition.callbacks.NamedFailMessageFactory;
+import dev.vertique.workflow.definition.callbacks.NamedStartStateMapper;
+import dev.vertique.workflow.definition.callbacks.StartStateMapperContributor;
+import dev.vertique.workflow.definition.compiler.WorkflowDefinitionCompiler;
+import dev.vertique.workflow.definition.di.WorkflowDefinitionModule;
+import dev.vertique.workflow.definition.pipeline.WorkflowDefinitionPipeline;
+import dev.vertique.workflow.definition.schema.ExtensionStep;
+import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
+import dev.vertique.workflow.definition.service.DocumentDefinitionLoader;
+import dev.vertique.workflow.definition.service.WorkflowDefinitionBootstrap;
+import dev.vertique.workflow.definition.service.WorkflowDefinitionService;
+import dev.vertique.workflow.definition.source.DefinitionResource;
+import dev.vertique.workflow.definition.source.SourceMetadata;
+import dev.vertique.workflow.definition.validator.Violation;
+import dev.vertique.workflow.definition.validator.WorkflowDefinitionLoadException;
+import dev.vertique.workflow.di.WorkflowCoreModule;
+import dev.vertique.workflow.dsl.WorkflowBuilder;
+import dev.vertique.workflow.engine.testsupport.InMemoryDefinitionRegistryModule;
+import dev.vertique.workflow.exception.WorkflowDefinitionException;
+import dev.vertique.workflow.registry.DefaultWorkflowRegistry;
+import dev.vertique.workflow.registry.store.DefinitionKey;
+import dev.vertique.workflow.registry.store.DefinitionKind;
+import dev.vertique.workflow.registry.store.DefinitionProvenance;
+import dev.vertique.workflow.registry.store.DefinitionStatus;
+import dev.vertique.workflow.registry.store.WorkflowDefinitionRecord;
+import dev.vertique.workflow.registry.store.WorkflowDefinitionRegistryStore;
+import dev.vertique.workflow.registry.store.WorkflowScopes;
+import dev.vertique.workflow.types.WorkflowType;
+import dev.vertique.workflow.types.WorkflowTypeCatalog;
+import dev.vertique.workflow.types.WorkflowTypeCatalogEntry;
+import dev.vertique.workflow.types.WorkflowTypeCatalogEntry.Kind;
+import jakarta.inject.Singleton;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** Verifies the literal extension wire format and the boundary between new and stored documents. */
+class ExtensionEnvelopeTest {
+    private static final String COOLING_YAML = """
+            definitionId: cooling
+            definitionVersion: 1
+            stateType: lot
+            contract: warehouse
+            startPayloadType: lot
+            initialStateMapper: lot.identity
+            initialStep: cool
+            steps:
+              - type: extension
+                id: cool
+                kind: warehouse.cooling-hold
+                version: 1
+                inputs: {holdMs: 1800000}
+                exits: {release: pack, quarantine: isolate}
+              - {type: complete, id: pack}
+              - {type: fail, id: isolate, errorType: BrokenSeal, messageFactory: lot.broken}
+            """;
+
+    private static final String COOLING_JSON = """
+            {
+              "definitionId": "cooling", "definitionVersion": 1,
+              "stateType": "lot", "contract": "warehouse",
+              "startPayloadType": "lot", "initialStateMapper": "lot.identity",
+              "initialStep": "cool",
+              "steps": [
+                {"type": "extension", "id": "cool", "kind": "warehouse.cooling-hold", "version": 1,
+                 "inputs": {"holdMs": 1800000}, "exits": {"release": "pack", "quarantine": "isolate"}},
+                {"type": "complete", "id": "pack"},
+                {"type": "fail", "id": "isolate", "errorType": "BrokenSeal", "messageFactory": "lot.broken"}
+              ]
+            }
+            """;
+
+    private final WorkflowDefinitionParser parser = ProductionParserFixture.parser();
+    private final Reader reader = DaggerExtensionEnvelopeTest_Reader.create();
+
+    @Test
+    @DisplayName("YAML and JSON encode the same cooling hold")
+    void readBothFormats() {
+        WorkflowDefinitionDocument yaml = parser.parse(COOLING_YAML.getBytes(UTF_8), YAML);
+        WorkflowDefinitionDocument json = parser.parse(COOLING_JSON.getBytes(UTF_8), JSON);
+
+        assertThat(json).isEqualTo(yaml);
+        var hold = assertInstanceOf(ExtensionStep.class, yaml.steps().getFirst());
+        assertThat(hold)
+                .isEqualTo(new ExtensionStep(
+                        "cool",
+                        "warehouse.cooling-hold",
+                        1,
+                        Map.of("holdMs", 1800000L),
+                        Map.of("release", "pack", "quarantine", "isolate")));
+        assertThat(hold.inputs().get("holdMs")).isEqualTo(1800000L);
+        assertThrows(UnsupportedOperationException.class, () -> hold.inputs().clear());
+        assertThrows(UnsupportedOperationException.class, () -> hold.exits().clear());
+    }
+
+    @Test
+    @DisplayName("An extension owns snapshots of its literal inputs and exits")
+    void snapshotMaps() {
+        var inputs = new HashMap<String, Object>(Map.of("holdMs", 1L));
+        var exits = new HashMap<>(Map.of("release", "pack"));
+        var step = new ExtensionStep("cool", "warehouse.cooling-hold", 1, inputs, exits);
+
+        inputs.clear();
+        exits.clear();
+
+        assertThat(step.inputs()).containsEntry("holdMs", 1L);
+        assertThat(step.exits()).containsEntry("release", "pack");
+    }
+
+    @Test
+    @DisplayName("Quoted YAML strings stay distinct from booleans and signed integer tokens")
+    void retainScalarTypes() {
+        String text = COOLING_YAML.replace(
+                "holdMs: 1800000",
+                "a: yes, b: on, c: 'yes', d: 'on', e: '1800000', f: -9223372036854775808, g: 9223372036854775807");
+        var parsed = parser.parse(text.getBytes(UTF_8), YAML);
+        var step = assertInstanceOf(ExtensionStep.class, parsed.steps().getFirst());
+        assertThat(step.inputs())
+                .isEqualTo(Map.of(
+                        "a",
+                        true,
+                        "b",
+                        true,
+                        "c",
+                        "yes",
+                        "d",
+                        "on",
+                        "e",
+                        "1800000",
+                        "f",
+                        Long.MIN_VALUE,
+                        "g",
+                        Long.MAX_VALUE));
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("New documents reject duplicates, undeclared properties and scalar coercion safely")
+    void rejectInvalidSyntax(DocumentFormat format) {
+        reject(format, legacy(format));
+        reject(format, builtIn(format).replace("complete", "private-token"));
+        reject(format, COOLING_JSON.replace("\"extension\"", "\"private-token\""));
+        reject(format, COOLING_JSON.replace("\"steps\":", "\"private-token\": 1, \"steps\":"));
+        for (String key : List.of("scope", "target", "callback", "class", "expression", "credential", "$schema")) {
+            reject(format, COOLING_JSON.replace("\"kind\":", "\"" + key + "\": \"private-token\", \"kind\":"));
+        }
+        for (String value : List.of("null", "[]", "{}", "0.5", "9223372036854775808", "-9223372036854775809")) {
+            reject(format, COOLING_JSON.replace("1800000", value));
+        }
+        for (String version : List.of("\"1\"", "true", "1.0", "null", "2147483648", "-2147483649")) {
+            reject(format, COOLING_JSON.replace("\"version\": 1", "\"version\": " + version));
+        }
+        reject(format, COOLING_JSON.replace("\"id\": \"cool\"", "\"id\": true"));
+        reject(format, COOLING_JSON.replace("\"warehouse.cooling-hold\"", "42"));
+        reject(format, COOLING_JSON.replace("\"release\": \"pack\"", "\"release\": 1"));
+        reject(format, COOLING_JSON.replace("{\"holdMs\": 1800000}", "null"));
+        reject(format, COOLING_JSON.replace("{\"release\": \"pack\", \"quarantine\": \"isolate\"}", "[]"));
+    }
+
+    @Test
+    @DisplayName("YAML integers must be decimal even before the extension discriminator")
+    void rejectNonDecimalIntegers() {
+        String lateType =
+                COOLING_YAML.replace("type: extension\n    ", "").replace("exits:", "type: extension\n    exits:");
+        for (String token : List.of("0x1F", "1_000", "012")) {
+            for (String source : List.of(COOLING_YAML, lateType)) {
+                reject(YAML, source.replace("1800000", token));
+                reject(YAML, source.replace("version: 1", "version: " + token));
+            }
+        }
+    }
+
+    private void reject(DocumentFormat format, String text) {
+        var failure = assertThrows(
+                WorkflowDefinitionParseException.class, () -> parser.parse(text.getBytes(UTF_8), format), text);
+        assertSafe(format, failure);
+    }
+
+    private static void assertSafe(DocumentFormat format, WorkflowDefinitionParseException failure) {
+        assertThat(failure.getMessage())
+                .contains(format.name())
+                .doesNotContain("private-token")
+                .containsPattern("(?i)line\\D*[1-9]\\d*\\D+column\\D*[1-9]\\d*");
+        assertThat(failure.getCause()).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A complete step cannot redefine its id")
+    void rejectRepeatedStepId(DocumentFormat format) {
+        reject(format, repeatedId(format));
+    }
+
+    @Test
+    @DisplayName("An ungranted hold reaches both terminals but cannot be loaded or emitted directly")
+    void followParsedExits() {
+        var source = resource(COOLING_YAML, YAML);
+        var failure = assertThrows(
+                WorkflowDefinitionLoadException.class, () -> reader.pipeline().load(source));
+
+        assertThat(failure.violations().toList()).extracting(Violation::code).containsExactly("EXTENSION_UNAVAILABLE");
+        var document = parser.parse(source.content(), YAML);
+        assertThrows(WorkflowDefinitionException.class, () -> reader.compiler()
+                .emit(new WorkflowBuilder<Lot>(), Lot.class, Warehouse.class, document));
+    }
+
+    @Test
+    @DisplayName("An already emitted id cannot hide an unchecked extension from the compiler")
+    void rejectShadowedExtensionBeforeInit() {
+        String text = COOLING_YAML.replace("steps:\n", "steps:\n  - {type: complete, id: cool}\n");
+        var document = parser.parse(text.getBytes(UTF_8), YAML);
+        var builder = new WorkflowBuilder<Lot>();
+
+        assertThrows(WorkflowDefinitionException.class, () -> reader.compiler()
+                .emit(builder, Lot.class, Warehouse.class, document));
+
+        assertThat(builder.startPayloadType()).isNull();
+        assertThat(builder.initialState()).isNull();
+    }
+
+    @Test
+    @DisplayName("A definition id cannot repeat an unsafe extension id in structured or formatted errors")
+    void redactMatchingDefinitionId() {
+        String text = COOLING_YAML
+                .replace("definitionId: cooling", "definitionId: \"private-token\\nnext\"")
+                .replace("id: cool", "id: \"private-token\\nnext\"");
+
+        var failure = assertThrows(
+                WorkflowDefinitionLoadException.class, () -> reader.pipeline().load(resource(text, YAML)));
+
+        assertThat(failure.violations().toList()).isNotEmpty().allSatisfy(v -> {
+            assertThat(v.definitionId()).doesNotContain("private-token");
+            assertThat(v.message()).doesNotContain("private-token");
+        });
+        assertThat(failure.getMessage()).doesNotContain("private-token");
+    }
+
+    @Test
+    @DisplayName("A blank extension id leaves the native timer's unknown destination diagnostic intact")
+    void preserveTimerReasonAlongsideBlankId() {
+        String text = COOLING_YAML
+                .replace("id: cool", "id: ' '")
+                .replace("steps:\n", "steps:\n  - {type: timer, id: cool, fireAt: PT1S, next: missing}\n");
+
+        var failure = assertThrows(
+                WorkflowDefinitionLoadException.class, () -> reader.pipeline().load(resource(text, YAML)));
+
+        assertThat(failure.violations().toList())
+                .filteredOn(v -> v.code().equals("STEP_NEXT_UNKNOWN"))
+                .singleElement()
+                .satisfies(v -> {
+                    assertThat(v.stepId()).isEqualTo("cool");
+                    assertThat(v.message()).contains("next", "missing");
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"next", "known step ids: ["})
+    @DisplayName("Duplicate and unreachable diagnostics hide newline-bearing extension ids")
+    void redactInvalidIds(String suffix) {
+        String hold = """
+                  - type: extension
+                    id: "private-token\\n%s"
+                    kind: warehouse.cooling-hold
+                    version: 1
+                    inputs: {holdMs: 1800000}
+                    exits: {release: cool, quarantine: cool}
+                """.formatted(suffix);
+        String text = builtIn(YAML)
+                .replace(
+                        "steps: [{type: complete, id: cool}]",
+                        "steps:\n  - {type: complete, id: cool}\n" + hold.repeat(2));
+
+        var failure = assertThrows(
+                WorkflowDefinitionLoadException.class, () -> reader.pipeline().load(resource(text, YAML)));
+
+        assertThat(failure.getMessage()).contains("<invalid>").doesNotContain("private-token");
+        assertThat(failure.violations().toList()).allSatisfy(v -> {
+            assertThat(v.stepId()).isEqualTo("<invalid>");
+            assertThat(v.message()).doesNotContain("private-token");
+        });
+        assertThat(failure.violations().toList())
+                .filteredOn(v -> !v.code().startsWith("EXTENSION_"))
+                .extracting(Violation::code)
+                .containsExactlyInAnyOrder("STEP_ID_DUPLICATE", "UNREACHABLE_STEP");
+    }
+
+    @Test
+    @DisplayName("The public parser and pipeline cannot accept unchecked stored source directly")
+    void requireCheckedStoredSource() {
+        var storedType = dev.vertique.workflow.registry.store.WorkflowDefinitionDocument.class;
+        for (Class<?> entryPoint : List.of(WorkflowDefinitionParser.class, WorkflowDefinitionPipeline.class)) {
+            assertThat(entryPoint.getMethods())
+                    .as("public methods of %s accepting unchecked stored source", entryPoint.getSimpleName())
+                    .noneMatch(method -> List.of(method.getParameterTypes()).contains(storedType));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("Only stored built-ins retain typed binding of a repeated definition id")
+    void preserveStoredBuiltIns(DocumentFormat format) {
+        var row = storedRow(format);
+        var source = storedText(row, legacy(format));
+        var loader = reader.loader();
+
+        var definition = loader.load(row, source);
+
+        assertThat(definition.definitionId()).isEqualTo("cooling");
+        assertThat(reader.pipeline().nameBinding(definition)).isEqualTo(row.nameBinding());
+        assertThat(loader.planHash(definition, row.nameBinding())).isEqualTo(row.planHash());
+        assertThat(source.document()).isEqualTo(legacy(format));
+        assertSafe(
+                format,
+                assertThrows(
+                        WorkflowDefinitionParseException.class,
+                        () -> loader.load(row, storedText(row, repeatedId(format)))));
+    }
+
+    @Test
+    @DisplayName("A YAML tag can still select a built-in complete step")
+    void preserveTaggedBuiltIn() {
+        String text = builtIn(YAML).replace("steps: [{type: complete, id: cool}]", "steps:\n  - !complete {id: cool}");
+        assertBuiltInReplay(YAML, text);
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A wrapper array can still select a built-in complete step")
+    void preserveWrappedBuiltIn(DocumentFormat format) {
+        String text = format == YAML
+                ? builtIn(YAML).replace("{type: complete, id: cool}", "[complete, {id: cool}]")
+                : builtIn(JSON)
+                        .replace("{\"type\": \"complete\", \"id\": \"cool\"}", "[\"complete\", {\"id\": \"cool\"}]");
+        assertBuiltInReplay(format, text);
+    }
+
+    private void assertBuiltInReplay(DocumentFormat format, String text) {
+        String repeated = withRepeatedHeader(format, text);
+        var row = storedRow(format);
+        var loader = reader.loader();
+
+        assertThat(reader.pipeline().load(resource(text, format)).planHash()).isEqualTo(row.planHash());
+        reject(format, repeated);
+        for (String source : List.of(text, repeated)) {
+            var definition = loader.load(row, storedText(row, source));
+            assertThat(definition.definitionId()).isEqualTo("cooling");
+            assertThat(reader.pipeline().nameBinding(definition)).isEqualTo(row.nameBinding());
+            assertThat(loader.planHash(definition, row.nameBinding())).isEqualTo(row.planHash());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("Repeated steps cannot hide a wrapped extension behind a built-in")
+    void rejectHiddenWrappedExtension(DocumentFormat format) {
+        String text = format == YAML
+                ? builtIn(YAML)
+                        .replace("steps:", "steps: [[extension, {id: cool, inputs: {private-token: 1}}]]\nsteps:")
+                : builtIn(JSON)
+                        .replace(
+                                "\"steps\":",
+                                "\"st\\u0065ps\": [[\"extension\", {\"id\": \"cool\", \"inputs\": {\"private-token\": 1}}]], \"steps\":");
+        rejectBoth(storedRow(format), text);
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("Stored source metadata cannot relax package, pipeline or service admission")
+    void rejectLegacyAdmissions(DocumentFormat format) throws Exception {
+        var source = resource(legacy(format), format);
+        var bootstrap = new WorkflowDefinitionBootstrap(
+                reader.pipeline(), Set.of(() -> List.of(source)), reader.store(), Optional.empty());
+
+        assertThrows(
+                WorkflowDefinitionParseException.class, () -> reader.pipeline().load(source));
+        var failure = assertThrows(
+                WorkflowDefinitionLoadException.class, () -> bootstrap.contribute(new DefaultWorkflowRegistry()));
+        assertThat(failure.violations().toList()).extracting(Violation::code).containsExactly("DOCUMENT_PARSE_FAILURE");
+        var result = reader.service().load(WorkflowScopes.DEFAULT, source.content(), format, source.metadata());
+        assertThatThrownBy(
+                        () -> result.toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(WorkflowDefinitionParseException.class);
+        var key = new DefinitionKey(WorkflowScopes.DEFAULT, "cooling", 1);
+        assertThat(reader.store()
+                        .find(key)
+                        .toCompletionStage()
+                        .toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS))
+                .isEmpty();
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A duplicate anywhere excludes an extension from stored compatibility in either key order")
+    void rejectAmbiguousStoredSteps(DocumentFormat format) {
+        var row = storedRow(format);
+        String steps = "\"steps\":";
+        String complete = "[{\"type\": \"complete\", \"id\": \"cool\"}]";
+        String type = "\"type\": \"extension\"";
+        String other = "\"type\": \"complete\"";
+        for (String text : List.of(
+                COOLING_JSON.replace("\"definitionId\":", "\"definitionId\": \"old\", \"definitionId\":"),
+                COOLING_JSON.replace("\"holdMs\":", "\"holdMs\": 0, \"holdMs\":"),
+                COOLING_JSON.replace("\"release\":", "\"release\": \"private-token\", \"release\":"),
+                COOLING_JSON.replace("\"id\": \"pack\"", "\"id\": \"old\", \"id\": \"pack\""),
+                COOLING_JSON.replace("\"errorType\":", "\"errorType\": \"old\", \"errorType\":"),
+                COOLING_JSON.replace(steps, steps + complete + ", " + steps),
+                COOLING_JSON.replace("]\n}", "], \"st\\u0065ps\": " + complete + "}"),
+                COOLING_JSON.replace(type, type + ", " + other),
+                COOLING_JSON.replace(type, other + ", " + type),
+                COOLING_JSON.replace(type, type + ", \"t\\u0079pe\": \"extension\""))) {
+            rejectBoth(row, text);
+        }
+    }
+
+    @Test
+    @DisplayName("Tagged steps and aliased type values cannot hide a stored YAML extension")
+    void rejectAmbiguousYaml() {
+        var row = storedRow(YAML);
+        rejectBoth(row, "definitionId: old\n" + COOLING_YAML.replace("- type: extension", "- !extension"));
+        rejectBoth(row, "definitionId: &hold extension\n" + COOLING_YAML.replace("type: extension", "type: *hold"));
+        rejectBoth(row, "definitionId: &extension old\n" + COOLING_YAML.replace("type: extension", "type: *extension"));
+    }
+
+    private void rejectBoth(WorkflowDefinitionRecord row, String text) {
+        var format = DocumentFormat.valueOf(row.documentFormat());
+        reject(format, text);
+        var failure = assertThrows(
+                WorkflowDefinitionParseException.class, () -> reader.loader().load(row, storedText(row, text)), text);
+        assertSafe(format, failure);
+    }
+
+    private WorkflowDefinitionRecord storedRow(DocumentFormat format) {
+        var compiled = reader.pipeline().load(resource(builtIn(format), format));
+        return new WorkflowDefinitionRecord(
+                new DefinitionKey(WorkflowScopes.DEFAULT, "cooling", 1),
+                DefinitionKind.DOCUMENT,
+                compiled.contractName(),
+                compiled.stateTypeName(),
+                compiled.planHash(),
+                DefinitionStatus.AVAILABLE,
+                new DefinitionProvenance("stored", null, null, null, null, Instant.EPOCH),
+                format.name(),
+                Instant.EPOCH,
+                Instant.EPOCH,
+                reader.pipeline().nameBinding(compiled.definition()),
+                null);
+    }
+
+    private static dev.vertique.workflow.registry.store.WorkflowDefinitionDocument storedText(
+            WorkflowDefinitionRecord row, String text) {
+        return new dev.vertique.workflow.registry.store.WorkflowDefinitionDocument(
+                row.key(), text, row.documentFormat());
+    }
+
+    private static DefinitionResource resource(String text, DocumentFormat format) {
+        return new DefinitionResource(
+                text.getBytes(UTF_8), format, new SourceMetadata("stored", null, null, null, null, Instant.EPOCH));
+    }
+
+    private static String builtIn(DocumentFormat format) {
+        return format == YAML
+                ? COOLING_YAML.substring(0, COOLING_YAML.indexOf("steps:")) + "steps: [{type: complete, id: cool}]"
+                : COOLING_JSON.substring(0, COOLING_JSON.indexOf("\"steps\""))
+                        + "\"steps\": [{\"type\": \"complete\", \"id\": \"cool\"}]}";
+    }
+
+    private static String legacy(DocumentFormat format) {
+        return withRepeatedHeader(format, builtIn(format));
+    }
+
+    private static String withRepeatedHeader(DocumentFormat format, String text) {
+        return format == YAML ? "definitionId: old\n" + text : "{\"definitionId\": \"old\"," + text.substring(1);
+    }
+
+    private static String repeatedId(DocumentFormat format) {
+        String text = builtIn(format);
+        return format == YAML
+                ? text.replace("id: cool", "id: old, id: cool")
+                : text.replace("\"id\": \"cool\"", "\"id\": \"old\", \"id\": \"cool\"");
+    }
+
+    @WorkflowType("lot")
+    record Lot(String id) {}
+
+    @WorkflowContract("warehouse")
+    interface Warehouse {}
+
+    @Module
+    static class WarehouseModule {
+        @Provides
+        @IntoSet
+        static WorkflowTypeCatalog catalog() {
+            return () -> List.of(
+                    new WorkflowTypeCatalogEntry(Kind.CONTRACT, "warehouse", Warehouse.class),
+                    new WorkflowTypeCatalogEntry(Kind.TYPE, "lot", Lot.class));
+        }
+
+        @Provides
+        @IntoSet
+        static StartStateMapperContributor identity() {
+            return b -> b.register(new NamedStartStateMapper<>("lot.identity", Lot.class, Lot.class, lot -> lot));
+        }
+
+        @Provides
+        @IntoSet
+        static FailMessageFactoryContributor broken() {
+            return b -> b.register(new NamedFailMessageFactory<>("lot.broken", Lot.class, lot -> "broken seal"));
+        }
+    }
+
+    @Singleton
+    @Component(
+            modules = {
+                WorkflowDefinitionModule.class,
+                InMemoryDefinitionRegistryModule.class,
+                WorkflowCoreModule.class,
+                WarehouseModule.class
+            })
+    interface Reader {
+        WorkflowDefinitionPipeline pipeline();
+
+        DocumentDefinitionLoader loader();
+
+        WorkflowDefinitionCompiler compiler();
+
+        WorkflowDefinitionRegistryStore store();
+
+        WorkflowDefinitionService service();
+    }
+}

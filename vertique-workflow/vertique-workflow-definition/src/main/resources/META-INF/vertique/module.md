@@ -165,6 +165,7 @@ Each step has an `id` and `type`. Common step fields:
 
 | Type | Purpose | Important fields |
 |---|---|---|
+| `extension` | Request a host-provided step | `kind`, `version`, `inputs`, `exits` |
 | `service` | Record a service-dispatch side effect | `target`, `payloadMapper`, exactly one of `next` or `reply`, optional `compensation` |
 | `wait-signal` | Suspend until a named signal arrives | `signal`, `payloadType`, `stateReducer`, `next`, optional `timeout`, optional `correlationKey` |
 | `timer` | Suspend until a resolved time | `fireAt`, `next` |
@@ -185,6 +186,17 @@ A service may declare `reply` instead of `next`. Its `payloadType` names a catal
 A `wait-signal` step may declare `correlationKey: order.paymentReference`, the id of a registered correlation-key resolver (state -> key string). The compiler maps it to `correlateBy(...)` on the same `waitForSignal` chain a Java definition uses, so the document and the builder produce the same `WaitSignalNode`, with `correlationKeyCallbackId` set. An absent field leaves the id `null` and the plan hash unchanged. The engine evaluates the key when an instance enters the wait.
 
 ---
+
+## Extension documents
+
+The parser recognizes `type: extension` in YAML and JSON. Add an `ExtensionStep` case
+to exhaustive switches over `StepNode`. An unbound request fails with
+`EXTENSION_UNAVAILABLE`. Parsing alone cannot authorize a factory.
+
+Use a qualified kind and an exact positive integer version. Supply flat maps for inputs
+(strings, booleans and signed 64-bit decimal integers) and exits (host step ids).
+YAML plain `yes` and `on` are booleans. Quote them for strings. A quoted integer stays a
+string. Nulls, nested values, aliases and floating point inputs are invalid.
 
 ## Expressions And Conditions
 
@@ -216,7 +228,15 @@ CEL is intentionally isolated behind `ExpressionProfile`; replacing CEL should r
 
 A well-formed definition is one that passes both parsing and semantic validation:
 
-- Jackson YAML/JSON parsing is strict: unknown fields and invalid step types fail.
+- Unknown fields, invalid step types and repeated mapping keys fail admission in both formats.
+  Parser errors include the format and available line and column. The original cause and
+  source text are omitted. Only stored built-in workflows retain legacy duplicate-key binding.
+  A stored extension anywhere in a document requires unique keys throughout.
+- Check every packaged resource with the strict parser before rollout. A previously stored
+  package with corrected text needs a new version even if its hash is unchanged. Omit the
+  old resource but keep its type catalogs, callbacks and stored row for live instances.
+  Set `activateOnDeploy: false` on the replacement and activate it through the lifecycle
+  after deployment. Changing that header in place also causes drift.
 - Required top-level fields and required step fields must be present. A null or blank `stateType`, `contract`, `startPayloadType` or `initialStateMapper` fails with `STATE_TYPE_MISSING`, `CONTRACT_MISSING`, `START_PAYLOAD_TYPE_MISSING` or `INITIAL_STATE_MAPPER_MISSING`; null or empty `steps` fails with `STEPS_MISSING`; a step with a null or blank `id` fails with `STEP_ID_MISSING`, naming its position. All of them are reported together with the other violations.
 - Type and contract names resolve through the `WorkflowTypeNames` index only (types for state and payload names, contracts for the contract name). The index holds the classes of every contributed `WorkflowTypeCatalog` and of every registered definition, under their logical and binary names. Before validation the pipeline resolves the contract, the state type, the start payload type, then the signal, service reply and decision payload types in step order, and the first name the index does not hold fails the load with `WorkflowUnknownTypeNameException`, which names the document field, and repeats the name only when it consists of letters, digits, underscore, dot, dollar sign and hyphen and is at most 255 characters long. No class is loaded by a name the document supplies.
 - The contract class must be annotated with `@WorkflowContract`. A contract names no definition, so several documents and versions can share one contract. A document's plan is built under the same plan rules as a Java definition's, including the check that every signal it waits for is declared on its contract.

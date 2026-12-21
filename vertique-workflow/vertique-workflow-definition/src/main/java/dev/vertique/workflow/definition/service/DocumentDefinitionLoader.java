@@ -3,9 +3,7 @@
 
 package dev.vertique.workflow.definition.service;
 
-import dev.vertique.workflow.definition.parser.DocumentFormat;
 import dev.vertique.workflow.definition.pipeline.WorkflowDefinitionPipeline;
-import dev.vertique.workflow.definition.source.DefinitionResource;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
 import dev.vertique.workflow.registry.store.DocumentOrigin;
@@ -17,7 +15,6 @@ import dev.vertique.workflow.types.DefaultWorkflowTypeNames;
 import dev.vertique.workflow.types.WorkflowTypeNames;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -25,6 +22,20 @@ import java.util.Optional;
 /** Internal source compiler for durable YAML/JSON definitions. */
 @Singleton
 public final class DocumentDefinitionLoader implements PersistedDefinitionLoader {
+    /** Internal proof that the stored source matched its record and passed source policy. */
+    public static final class CheckedSource {
+        private final WorkflowDefinitionDocument document;
+
+        private CheckedSource(WorkflowDefinitionDocument document) {
+            this.document = document;
+        }
+
+        /** @return the verified immutable source */
+        public WorkflowDefinitionDocument document() {
+            return document;
+        }
+    }
+
     private final WorkflowDefinitionPipeline pipeline;
     private final WorkflowDefinitionBootstrap bootstrap;
     private final WorkflowDefinitionsConfig config;
@@ -82,10 +93,8 @@ public final class DocumentDefinitionLoader implements PersistedDefinitionLoader
                 || !java.util.Objects.equals(record.documentFormat(), document.documentFormat()))
             throw new IllegalArgumentException("Stored source identity/format does not match " + record.key());
         DefinitionSourceText.validate(document, config);
-        return pipeline.load(new DefinitionResource(
-                        document.document().getBytes(StandardCharsets.UTF_8),
-                        DocumentFormat.valueOf(document.documentFormat()),
-                        DefaultWorkflowDefinitionService.source(record.provenance())))
+        return pipeline.loadStored(
+                        new CheckedSource(document), DefaultWorkflowDefinitionService.source(record.provenance()))
                 .definition();
     }
 

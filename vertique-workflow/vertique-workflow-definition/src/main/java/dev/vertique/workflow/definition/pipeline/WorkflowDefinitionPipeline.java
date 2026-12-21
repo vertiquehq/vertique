@@ -177,8 +177,25 @@ public final class WorkflowDefinitionPipeline {
     public CompiledDefinition load(DefinitionResource resource, Consumer<WorkflowDefinitionDocument> afterParse) {
         Objects.requireNonNull(resource, "resource");
 
-        // --- Stage 1: Parse ---
-        WorkflowDefinitionDocument doc = parser.parse(resource.content(), resource.format());
+        return compile(parser.parse(resource.content(), resource.format()), resource.metadata(), afterParse);
+    }
+
+    /**
+     * INTERNAL framework seam for the persisted definition loader after identity and size checks.
+     * @param stored immutable row text and format
+     * @param metadata stored provenance
+     * @return the rebuilt definition
+     */
+    public CompiledDefinition loadStored(
+            dev.vertique.workflow.definition.service.DocumentDefinitionLoader.CheckedSource stored,
+            dev.vertique.workflow.definition.source.SourceMetadata metadata) {
+        return compile(parser.parseStored(stored), metadata, null);
+    }
+
+    private CompiledDefinition compile(
+            WorkflowDefinitionDocument doc,
+            dev.vertique.workflow.definition.source.SourceMetadata metadata,
+            Consumer<WorkflowDefinitionDocument> afterParse) {
         if (afterParse != null) {
             afterParse.accept(doc);
         }
@@ -201,7 +218,7 @@ public final class WorkflowDefinitionPipeline {
         return new CompiledDefinition(
                 definition,
                 planHash,
-                resource.metadata(),
+                metadata,
                 typeNames.nameOf(definition.stateType()),
                 typeNames.contractNameOf(definition.contract()));
     }
