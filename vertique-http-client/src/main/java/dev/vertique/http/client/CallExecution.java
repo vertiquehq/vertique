@@ -15,6 +15,7 @@ import io.vertx.core.Vertx;
 import io.vertx.ext.web.client.WebClient;
 import jakarta.annotation.Nullable;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -47,6 +48,7 @@ final class CallExecution<T> implements CancellationSignal.Registration {
     private final Promise<T> promise = Promise.promise();
     private final AtomicReference<Throwable> cancelReason = new AtomicReference<>();
     private final @Nullable ResilienceCancellation cancellation;
+    private final @Nullable DispatchBinding dispatch;
     private Function<WebClient, Future<T>> attemptFunction;
     private Attempt current;
     private int ordinal;
@@ -60,6 +62,7 @@ final class CallExecution<T> implements CancellationSignal.Registration {
             HttpClientInterceptors interceptors,
             @Nullable ResiliencePipeline pipeline,
             Function<AttemptScope, WebClient> webClients,
+            @Nullable DispatchBinding dispatch,
             Consumer<CallExecution<?>> onSettled) {
         this.vertx = vertx;
         this.context = context;
@@ -70,6 +73,10 @@ final class CallExecution<T> implements CancellationSignal.Registration {
         this.webClients = webClients;
         this.onSettled = onSettled;
         this.cancellation = pipeline == null ? null : ResilienceCancellation.create();
+        this.dispatch = dispatch;
+        if (dispatch != null) {
+            dispatch.cancelledBy(cancelReason);
+        }
     }
 
     /**
@@ -206,10 +213,13 @@ final class CallExecution<T> implements CancellationSignal.Registration {
         private boolean done;
 
         private Attempt(int ordinal) {
-            this.scope = new AttemptScope(interceptors, callId, ordinal);
+            this.scope = new AttemptScope(interceptors, callId, ordinal, dispatch);
         }
 
         private void start() {
+            if (dispatch != null && timeoutMs > 0) {
+                scope.deadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs));
+            }
             WebClient web = webClients.apply(scope);
             if (timeoutMs > 0) {
                 timerId = vertx.setTimer(timeoutMs, id -> onContext(this::timedOut));
