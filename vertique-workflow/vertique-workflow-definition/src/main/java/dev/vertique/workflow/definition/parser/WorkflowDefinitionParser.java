@@ -3,6 +3,7 @@
 
 package dev.vertique.workflow.definition.parser;
 
+import com.fasterxml.jackson.core.JacksonException;
 import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -72,24 +73,40 @@ public class WorkflowDefinitionParser {
     private WorkflowDefinitionDocument read(byte[] bytes, DocumentFormat format, boolean stored) {
         ObjectMapper mapper = selectMapper(format);
         byte[] source = bytes.clone();
-        JsonParser active = null;
-        try (var syntax = mapper.getFactory().createParser(source)) {
-            active = syntax;
-            int expected = new DocumentSyntax().inspect(syntax, stored);
-            try (var binding = mapper.getFactory().createParser(source)) {
-                active = binding;
-                var document = mapper.readValue(binding, WorkflowDefinitionDocument.class);
-                if (document == null) throw new IOException();
-                long actual = document.steps() == null
-                        ? 0
-                        : document.steps().stream()
-                                .filter(ExtensionStep.class::isInstance)
-                                .count();
-                if (actual != expected) throw new IOException();
-                return document;
+        int expected = parseStage(
+                mapper, source, format, parser -> new DocumentSyntax().inspect(parser, stored, source, mapperFactory));
+        return parseStage(mapper, source, format, binding -> {
+            var document = mapper.readValue(binding, WorkflowDefinitionDocument.class);
+            if (document == null) throw new IOException();
+            int actual = 0;
+            if (document.steps() != null) {
+                for (var step : document.steps()) {
+                    if (step == null) throw new IOException();
+                    if (step instanceof ExtensionStep) actual++;
+                }
             }
-        } catch (IOException | RuntimeException invalid) {
-            throw failure(format, active == null ? null : active.currentLocation());
+            if (actual != expected) throw new IOException();
+            return document;
+        });
+    }
+
+    @FunctionalInterface
+    private interface Stage<T> {
+        T read(JsonParser parser) throws IOException;
+    }
+
+    private static <T> T parseStage(ObjectMapper mapper, byte[] source, DocumentFormat format, Stage<T> stage) {
+        try (var parser = mapper.getFactory().createParser(source)) {
+            try {
+                return stage.read(parser);
+            } catch (IOException | RuntimeException invalid) {
+                JsonLocation location = invalid instanceof JacksonException jackson ? jackson.getLocation() : null;
+                if (location == null || location.getLineNr() < 1) location = parser.currentTokenLocation();
+                if (location == null || location.getLineNr() < 1) location = parser.currentLocation();
+                throw failure(format, location);
+            }
+        } catch (IOException invalid) {
+            throw failure(format, null);
         }
     }
 

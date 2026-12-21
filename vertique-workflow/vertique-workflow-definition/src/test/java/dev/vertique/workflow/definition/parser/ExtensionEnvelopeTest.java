@@ -49,6 +49,7 @@ import dev.vertique.workflow.types.WorkflowTypeCatalog;
 import dev.vertique.workflow.types.WorkflowTypeCatalogEntry;
 import dev.vertique.workflow.types.WorkflowTypeCatalogEntry.Kind;
 import jakarta.inject.Singleton;
+import java.io.IOException;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -57,6 +58,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -221,6 +223,54 @@ class ExtensionEnvelopeTest {
     }
 
     @Test
+    @DisplayName("A duplicate JSON header points within the repeated key's source line without exposing source text")
+    void locateDuplicateJsonHeader() {
+        String text = """
+                {
+                  "definitionId": "private-token",
+                  "definitionVersion": 1,
+                  "definitionId": "cooling",
+                  "steps": []
+                }
+                """;
+
+        var failure =
+                assertThrows(WorkflowDefinitionParseException.class, () -> parser.parse(text.getBytes(UTF_8), JSON));
+
+        assertSafe(JSON, failure);
+        assertThat(failure.getMessage()).doesNotContain("definitionId", "cooling");
+        var position = Pattern.compile("line (\\d+), column (\\d+)").matcher(failure.getMessage());
+        assertThat(position.find()).isTrue();
+        assertThat(Integer.parseInt(position.group(1))).isEqualTo(4);
+        assertThat(Integer.parseInt(position.group(2)))
+                .isBetween(3, text.lines().toList().get(3).length());
+    }
+
+    @Test
+    @DisplayName("An unknown JSON step type reports the binding location without revealing the discriminator")
+    void locateUnknownJsonType() {
+        String text = """
+                {
+                  "definitionId": "cooling",
+                  "definitionVersion": 1,
+                  "steps": [
+                    {"type": "private-token", "id": "cool"}
+                  ]
+                }
+                """;
+        var failure =
+                assertThrows(WorkflowDefinitionParseException.class, () -> parser.parse(text.getBytes(UTF_8), JSON));
+
+        assertSafe(JSON, failure);
+        assertThat(failure.getMessage()).doesNotContain("known type ids", "cooling");
+        var position = Pattern.compile("line (\\d+), column (\\d+)").matcher(failure.getMessage());
+        assertThat(position.find()).isTrue();
+        assertThat(Integer.parseInt(position.group(1))).isEqualTo(5);
+        assertThat(Integer.parseInt(position.group(2)))
+                .isBetween(5, text.lines().toList().get(4).length());
+    }
+
+    @Test
     @DisplayName("An ungranted hold reaches both terminals but cannot be loaded or emitted directly")
     void followParsedExits() {
         var source = resource(COOLING_YAML, YAML);
@@ -365,8 +415,11 @@ class ExtensionEnvelopeTest {
     }
 
     private void assertBuiltInReplay(DocumentFormat format, String text) {
+        assertBuiltInReplay(format, text, storedRow(format));
+    }
+
+    private void assertBuiltInReplay(DocumentFormat format, String text, WorkflowDefinitionRecord row) {
         String repeated = withRepeatedHeader(format, text);
-        var row = storedRow(format);
         var loader = reader.loader();
 
         assertThat(reader.pipeline().load(resource(text, format)).planHash()).isEqualTo(row.planHash());
@@ -377,6 +430,130 @@ class ExtensionEnvelopeTest {
             assertThat(reader.pipeline().nameBinding(definition)).isEqualTo(row.nameBinding());
             assertThat(loader.planHash(definition, row.nameBinding())).isEqualTo(row.planHash());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A built-in YAML alias keeps the typed reader's meaning with and without a repeated stored header")
+    void preserveBuiltInAlias(String step) throws IOException {
+        String canonical = builtIn(YAML)
+                .replace("initialStep: cool", "initialStep: complete")
+                .replace("id: cool", "id: complete");
+        String text = canonical
+                .replace("initialStep: complete", "initialStep: &complete complete")
+                .replace("{type: complete, id: complete}", step);
+        var mapper = new WorkflowDefinitionMapperFactory().yamlMapper();
+        var expected = mapper.readValue(canonical.getBytes(UTF_8), WorkflowDefinitionDocument.class);
+
+        var row = storedRow(YAML, canonical);
+        String shadowed =
+                text.replace("initialStateMapper: lot.identity", "initialStateMapper: &complete lot.identity");
+        String afterSelector =
+                text.replace("initialStateMapper: lot.identity\n", "") + "\ninitialStateMapper: &complete lot.identity";
+        String aliasInId = text.replace("id: complete", "&complete id: *complete");
+        for (String variant : List.of(text, shadowed, afterSelector, aliasInId)) {
+            for (String source : List.of(variant, withRepeatedHeader(YAML, variant))) {
+                assertThat(mapper.readValue(source.getBytes(UTF_8), WorkflowDefinitionDocument.class))
+                        .isEqualTo(expected);
+            }
+            assertBuiltInReplay(YAML, variant, row);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: cool}", "[*complete, {id: cool}]"})
+    @DisplayName("Neither an extension anchor value nor an extension alias name permits stored duplicate binding")
+    void rejectExtensionAlias(String step) {
+        String text = builtIn(YAML).replace("{type: complete, id: cool}", step);
+        var row = storedRow(YAML);
+        rejectBoth(row, "definitionId: &complete extension\n" + text);
+        rejectBoth(row, "definitionId: &extension private-token\n" + text.replace("*complete", "*extension"));
+        rejectBoth(row, text.replace("initialStep: cool", "initialStep: &complete extension"));
+        rejectBoth(
+                row,
+                text.replace("initialStep: cool", "initialStep: &extension complete")
+                        .replace("*complete", "*extension"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A YAML discriminator alias needs a matching scalar anchor before it is used")
+    void rejectAmbiguousBuiltInAlias(String step) {
+        String text = builtIn(YAML)
+                .replace("initialStep: cool", "initialStep: complete")
+                .replace("{type: complete, id: cool}", step);
+        var row = storedRow(YAML);
+        rejectBoth(row, text);
+        rejectBoth(row, text.replace("id: complete", "id: &complete complete"));
+        rejectBoth(row, text.replace("initialStep: complete", "initialStep: &complete private-token"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A later scalar or container cannot reuse a trusted built-in anchor before the discriminator")
+    void rejectRedefinedAlias(String step) {
+        String text = builtIn(YAML)
+                .replace("initialStep: cool", "initialStep: &complete complete")
+                .replace("{type: complete, id: cool}", step);
+        var row = storedRow(YAML);
+        rejectBoth(
+                row,
+                text.replace("initialStateMapper: lot.identity\n", "")
+                        .replace("steps:", "initialStateMapper: &complete lot.identity\nsteps:"));
+        rejectBoth(row, text.replace("steps:", "steps: &complete"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A second selector sees a conflicting rebind even when a later steps list overwrites it")
+    void rejectReboundSecondSelector(String step) {
+        String first = step.replace("id: complete", "id: &complete private-token");
+        String text = builtIn(YAML)
+                .replace("initialStep: cool", "initialStep: &complete complete")
+                .replace("{type: complete, id: cool}", first + ", " + step);
+        var row = storedRow(YAML);
+        rejectBoth(row, text);
+        rejectBoth(row, text + "\nsteps: [{type: complete, id: complete}]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A matching anchor after the selector cannot repair a conflicting earlier binding")
+    void rejectSelectorBeforeMatchingRebind(String step) {
+        String text = builtIn(YAML)
+                .replace("initialStateMapper: lot.identity", "initialStateMapper: &complete lot.identity")
+                .replace("initialStep: cool\n", "")
+                .replace("{type: complete, id: cool}", step);
+        rejectBoth(storedRow(YAML), text + "\ninitialStep: &complete complete");
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A stored built-in can overwrite an earlier null step if typed binding discards it")
+    void preserveOverwrittenNullStep(DocumentFormat format) throws IOException {
+        String clean = builtIn(format);
+        String repeated = format == YAML
+                ? clean.replace("steps:", "steps: [null]\nsteps:")
+                : clean.replace("\"steps\":", "\"steps\": [null], \"steps\":");
+        var mappers = new WorkflowDefinitionMapperFactory();
+        var mapper = format == YAML ? mappers.yamlMapper() : mappers.jsonMapper();
+        assertThat(mapper.readValue(repeated.getBytes(UTF_8), WorkflowDefinitionDocument.class))
+                .isEqualTo(mapper.readValue(clean.getBytes(UTF_8), WorkflowDefinitionDocument.class));
+        reject(format, repeated);
+
+        var row = storedRow(format);
+        var definition = reader.loader().load(row, storedText(row, repeated));
+
+        assertThat(reader.pipeline().nameBinding(definition)).isEqualTo(row.nameBinding());
+        assertThat(reader.loader().planHash(definition, row.nameBinding())).isEqualTo(row.planHash());
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A null step that survives binding is rejected on both paths")
+    void rejectSurvivingNullStep(DocumentFormat format) {
+        String text = builtIn(format).replace("[{", "[null, {");
+        rejectBoth(storedRow(format), text);
     }
 
     @ParameterizedTest
@@ -462,7 +639,11 @@ class ExtensionEnvelopeTest {
     }
 
     private WorkflowDefinitionRecord storedRow(DocumentFormat format) {
-        var compiled = reader.pipeline().load(resource(builtIn(format), format));
+        return storedRow(format, builtIn(format));
+    }
+
+    private WorkflowDefinitionRecord storedRow(DocumentFormat format, String text) {
+        var compiled = reader.pipeline().load(resource(text, format));
         return new WorkflowDefinitionRecord(
                 new DefinitionKey(WorkflowScopes.DEFAULT, "cooling", 1),
                 DefinitionKind.DOCUMENT,

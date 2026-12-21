@@ -356,6 +356,9 @@ A well-formed definition is one that passes both parsing and semantic validation
 - Unknown fields, invalid step types and repeated mapping keys fail admission in both formats.
   Parser errors include the format and available line and column. The original cause and
   source text are omitted. Only stored built-in workflows retain legacy duplicate-key binding.
+  For a legacy YAML step type alias, the most recent preceding anchor must
+  declare the same built-in name as a scalar. Unresolved or conflicting type aliases and aliased extension
+  types fail. The reader never expands aliases.
   A stored extension anywhere in a document requires unique keys throughout.
 - Check every packaged resource with the strict parser before rollout. A previously stored
   package with corrected text needs a new version even if its hash is unchanged. Omit the
