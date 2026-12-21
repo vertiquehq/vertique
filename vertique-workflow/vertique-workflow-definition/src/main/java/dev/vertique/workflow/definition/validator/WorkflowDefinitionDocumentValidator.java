@@ -69,6 +69,8 @@ import java.util.function.Supplier;
  *   <li>{@code EXTENSION_INVALID}, {@code EXTENSION_UNAVAILABLE} — invalid placement or no scope grant.</li>
  *   <li>{@code EXTENSION_STATE_TYPE_MISMATCH}, {@code EXTENSION_INPUT_INVALID},
  *       {@code EXTENSION_EXIT_INVALID} — incompatible state, literal fields or destinations.</li>
+ *   <li>{@code EXTENSION_PLACEMENT_INVALID} — an extension occurs inside a fork branch.
+ *       Compilation also uses this code for generated step id conflicts.</li>
  *   <li>{@code EXTENSION_LIMIT} — too many placements, fields or exits, or an overlong string.</li>
  *   <li>{@code STEP_ID_MISSING} — a step's {@code id} is null or blank; the message gives the step's position in
  *       the steps list.</li>
@@ -449,6 +451,7 @@ public final class WorkflowDefinitionDocumentValidator {
         if (doc.steps() != null) {
             int index = 0;
             int placements = 0;
+            Set<String> exits = stepIds.hasExtensions() ? allowedExits(doc.steps()) : Set.of();
             for (StepNode step : doc.steps()) {
                 if (step instanceof ExtensionStep extension) {
                     var binding = extensions.check(
@@ -459,7 +462,7 @@ public final class WorkflowDefinitionDocumentValidator {
                             index,
                             ++placements,
                             resolvedStateType,
-                            stepIds.values(),
+                            exits,
                             violations);
                     if (binding != null) bindings.put(extension.id(), binding);
                 } else {
@@ -791,6 +794,30 @@ public final class WorkflowDefinitionDocumentValidator {
                                 + "'; no step references it"));
             }
         }
+    }
+
+    // A branch ends at its join. Visiting each id once also bounds cyclic or malformed input.
+    private static Set<String> allowedExits(List<StepNode> steps) {
+        Map<String, StepNode> allowed = new LinkedHashMap<>();
+        ArrayDeque<String> pending = new ArrayDeque<>();
+        for (StepNode node : steps) {
+            if (node instanceof ForkStep fork && fork.branches() != null) {
+                for (var branch : fork.branches()) {
+                    if (branch.startStep() != null) pending.add(branch.startStep());
+                }
+            }
+            if (node.id() != null && !(node instanceof JoinStep || node instanceof CompensationStep)) {
+                allowed.put(node.id(), node);
+            }
+        }
+        while (!pending.isEmpty()) {
+            StepNode node = allowed.remove(pending.remove());
+            if (node == null || node instanceof ExtensionStep) continue;
+            for (String target : successors(node)) {
+                if (target != null) pending.add(target);
+            }
+        }
+        return allowed.keySet();
     }
 
     /** Returns every step id the step references, in document order; entries may be null. */

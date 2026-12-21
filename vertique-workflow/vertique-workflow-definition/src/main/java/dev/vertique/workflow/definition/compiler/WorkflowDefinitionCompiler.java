@@ -33,7 +33,6 @@ import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import dev.vertique.workflow.dsl.ForkScope;
 import dev.vertique.workflow.dsl.JoinScope;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
-import dev.vertique.workflow.dsl.WorkflowStep;
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.exception.WorkflowUnknownTypeNameException;
 import dev.vertique.workflow.plan.BranchResult;
@@ -55,6 +54,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -174,7 +174,7 @@ public final class WorkflowDefinitionCompiler {
             WorkflowBuilder builder,
             Class<?> stateType,
             WorkflowDefinitionDocument doc,
-            Map<String, WorkflowStep<?>> extensions) {
+            Map<String, Consumer<WorkflowBuilder<?>>> extensions) {
         Objects.requireNonNull(builder, "builder");
         Objects.requireNonNull(stateType, "stateType");
         Objects.requireNonNull(doc, "doc");
@@ -246,10 +246,10 @@ public final class WorkflowDefinitionCompiler {
             StepNode node,
             ExpressionEnv env,
             Set<String> emittedStepIds,
-            Map<String, WorkflowStep<?>> extensions) {
+            Map<String, Consumer<WorkflowBuilder<?>>> extensions) {
         emittedStepIds.add(node.id());
         switch (node) {
-            case ExtensionStep step -> builder.step(step.id(), extensions.get(step.id()));
+            case ExtensionStep step -> extensions.get(step.id()).accept(builder);
             case ServiceStep step -> emitService(builder, step);
             case WaitSignalStep step -> emitWaitSignal(builder, step);
             case TimerStep step -> emitTimer(builder, step);

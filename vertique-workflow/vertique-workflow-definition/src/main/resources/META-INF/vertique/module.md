@@ -8,7 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Status:** Stable
 > **Package:** `dev.vertique.workflow.definition`
 > **Artifact:** `vertique-workflow-definition`
-> **Depends on:** workflow-core, vertique-core, jackson-databind, jackson-dataformat-yaml, jackson-module-parameter-names, dev.cel:cel
+> **Depends on:** workflow-core, vertique-core, jackson-databind, jackson-dataformat-yaml, org.yaml:snakeyaml, jackson-module-parameter-names, dev.cel:cel
 
 `vertique-workflow-definition` adds YAML/JSON workflow authoring on top of `workflow-core`. A definition document is parsed, validated, compiled into the same `WorkflowPlan` used by code-first definitions, and stored as a row of the definition table; a node builds the plan from the row when it is first used.
 
@@ -246,7 +246,7 @@ static WorkflowDocumentExtensionContributor warehouse() {
             input -> {
                 long ms = input.longValue("holdMs");
                 if (ms < 1 || ms > 86_400_000) {
-                    throw new IllegalArgumentException("Invalid cooling hold");
+                    throw input.invalid("holdMs");
                 }
                 return coolingHold(Duration.ofMillis(ms),
                         input.exit("release"), input.exit("quarantine"));
@@ -311,7 +311,16 @@ The same JSON document produces the same timer, decision and plan hash.
   A call consumes two nodes, four edges and four slots. Each decision label counts
   as one edge. Direct Java placements have no document budget.
 - **Failures.** Validation reports codes such as `EXTENSION_INPUT_INVALID` with
-  paths like `steps[0].inputs.holdMs`. A rejected declaration invalidates the
+  paths like `steps[0].inputs.holdMs`. Throw `input.invalid("holdMs")` from the
+  factory to flag a domain error on that declared field. Undeclared names,
+  submitted values and arbitrary exception text stay out of the report.
+  Duplicate registrations identify the conflicting scope, kind and version at startup.
+  A placement inside a fork branch or a collision with a generated step id reports
+  `EXTENSION_PLACEMENT_INVALID` at the placement id. An exit targeting a join,
+  compensation or branch step reports `EXTENSION_EXIT_INVALID` at the named exit.
+  This includes terminals reachable inside a branch before its join. An exit may
+  target the fork itself or a top-level step after the join.
+  A rejected declaration invalidates the
   whole build, even if the adapter catches the exception. A failed initial load
   inserts no candidate. Failed publication leaves the existing candidate available
   for a compatible reader to retry.
@@ -322,6 +331,25 @@ The same JSON document produces the same timer, decision and plan hash.
   registration version and definition version for any change of interpretation.
   Ship both factory variants in the same artifact until old pins drain or migrate
   and the old version is retired. Deactivation alone cannot make old readers safe.
+
+### Upgrade warning for YAML step types
+
+Check both stored and packaged YAML before rollout. Search for step type aliases
+in mappings (`type: *timer`) and sequences (`[*timer, {...}]`). Test the original
+documents in staging to catch other spellings. The same check applies to new submissions.
+A rejected package can stop startup. The parser reports `Invalid workflow definition (YAML)`
+with a line and column when available. Replace a worker that cached a refusal before retrying.
+A workflow that loaded with `type: *timer` can fail to rebuild if the preceding
+anchor is missing or says `&timer orders`. Only a preceding scalar such as
+`&timer timer` qualifies. This applies even to built-ins without duplicate keys.
+The reader compares Jackson positions with SnakeYAML events without expanding aliases.
+
+Test rebuilding affected versions in staging.
+Use a compatible reader to publish a new version with literal step types.
+Move new starts to it, deprecate the affected version, drain or migrate its
+instances and retire that version before upgrading workers. Eager default-scope
+workers rebuild AVAILABLE and DEPRECATED rows even with zero pinned instances.
+Keep the original stored source intact.
 
 ## Expressions And Conditions
 
@@ -585,6 +613,7 @@ Applications must also contribute at least one `WorkflowDefinitionSource` for bo
 - **workflow-core** - builder DSL, registry, plan model, callback ids, and workflow errors.
 - **vertique-core** - common exception hierarchy.
 - **jackson-databind** and **jackson-dataformat-yaml** - strict JSON/YAML parsing.
+- **org.yaml:snakeyaml** - reads alias and anchor events at the version managed by the platform.
 - **jackson-module-parameter-names** - lets the parser bind the document records without per-component annotations.
 - **dev.cel:cel** - default expression engine, isolated behind `ExpressionProfile`.
 

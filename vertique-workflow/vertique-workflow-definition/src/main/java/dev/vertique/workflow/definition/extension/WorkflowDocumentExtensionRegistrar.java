@@ -23,7 +23,8 @@ public interface WorkflowDocumentExtensionRegistrar {
      * @param fields up to sixteen required literal fields
      * @param exits one to sixteen required exit names
      * @param serviceReplies allowed service ids and exact reply classes, empty to forbid calls
-     * @param factory constructs a fresh step on each build from checked inputs
+     * @param factory constructs a fresh step on each build from checked inputs.
+     *                Throw {@link ExtensionInput#invalid(String)} to reject a declared field.
      */
     <S> void register(
             String scopeKey,

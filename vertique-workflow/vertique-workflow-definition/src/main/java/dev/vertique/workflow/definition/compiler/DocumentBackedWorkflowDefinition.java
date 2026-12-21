@@ -4,18 +4,22 @@
 package dev.vertique.workflow.definition.compiler;
 
 import dev.vertique.workflow.definition.extension.ExtensionRegistry;
+import dev.vertique.workflow.definition.schema.ServiceStep;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import dev.vertique.workflow.definition.validator.WorkflowDefinitionDocumentValidator;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
-import dev.vertique.workflow.dsl.WorkflowStep;
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.exception.WorkflowUnknownTypeNameException;
+import dev.vertique.workflow.plan.ReplySignals;
 import dev.vertique.workflow.types.DefaultWorkflowTypeNames;
 import dev.vertique.workflow.types.WorkflowTypeNames;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Adapter that implements {@link WorkflowDefinition} backed by a deserialized
@@ -46,7 +50,7 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
     private final Class<C> contract;
     private final WorkflowDefinitionDocument document;
     private final WorkflowDefinitionCompiler compiler;
-    private final Map<String, WorkflowStep<?>> extensions;
+    private final Map<String, Consumer<WorkflowBuilder<?>>> extensions;
 
     // --- Construction ---
 
@@ -71,7 +75,7 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
             Class<C> contract,
             WorkflowDefinitionDocument document,
             WorkflowDefinitionCompiler compiler,
-            Map<String, WorkflowStep<?>> extensions) {
+            Map<String, Consumer<WorkflowBuilder<?>>> extensions) {
         this.extensions = Map.copyOf(extensions);
         this.stateType = Objects.requireNonNull(stateType, "stateType");
         this.contract = Objects.requireNonNull(contract, "contract");
@@ -240,8 +244,17 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
         Class<?> contractClass = typeNames
                 .findContract(doc.contract())
                 .orElseThrow(() -> DefaultWorkflowTypeNames.unknownName("contract", doc.contract()));
-        Map<String, WorkflowStep<?>> extensions = new HashMap<>();
-        bindings.forEach((id, binding) -> extensions.put(id, binding.fragment(stateClass, typeNames)));
+        Map<String, Consumer<WorkflowBuilder<?>>> extensions = new HashMap<>();
+        if (!bindings.isEmpty()) {
+            Set<String> occupied = new HashSet<>();
+            for (var node : doc.steps()) {
+                occupied.add(node.id());
+                if (node instanceof ServiceStep service && service.reply() != null)
+                    occupied.add(ReplySignals.waitStepId(service.id()));
+            }
+            Set<String> hostIds = Set.copyOf(occupied);
+            bindings.forEach((id, binding) -> extensions.put(id, binding.placement(stateClass, typeNames, hostIds)));
+        }
         return new DocumentBackedWorkflowDefinition<>(stateClass, contractClass, doc, compiler, extensions);
     }
 

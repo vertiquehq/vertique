@@ -25,4 +25,14 @@ public interface ExtensionInput {
      * @return the destination step id
      */
     String exit(String name);
+
+    /**
+     * Throw the result from a factory to reject a declared field without disclosing its value.
+     * For example, {@code if (ms < 1) throw input.invalid("holdMs");}.
+     * @param field declared field name
+     * @return a rejection mapped to an indexed input violation for a declared field
+     */
+    default IllegalArgumentException invalid(String field) {
+        return new CheckedInput.Rejection(field);
+    }
 }

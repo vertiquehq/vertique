@@ -45,6 +45,8 @@ record PlacementCheck(String definition, long version, ExtensionStep step, int i
     }
 
     void arguments(ExtensionRegistry.Grant<?> grant, Class<?> state, Set<String> ids) {
+        if (ExtensionRegistry.name(step.id()) && !ids.contains(step.id()))
+            error("EXTENSION_PLACEMENT_INVALID", ".id", "Placement must be outside fork branches");
         if (state != null && state != grant.stateType())
             error("EXTENSION_STATE_TYPE_MISMATCH", "", "Incompatible state type");
         if (step.inputs() == null) {
@@ -69,7 +71,7 @@ record PlacementCheck(String definition, long version, ExtensionStep step, int i
             for (String exit : grant.exits()) {
                 String target = step.exits().get(exit);
                 if (target == null || target.isBlank() || target.equals(step.id()) || !ids.contains(target))
-                    error("EXTENSION_EXIT_INVALID", ".exits." + exit, "Expected another host step");
+                    error("EXTENSION_EXIT_INVALID", ".exits." + exit, "Expected another top-level host step");
             }
             if (!grant.exits().containsAll(step.exits().keySet()))
                 error("EXTENSION_EXIT_INVALID", ".exits.<unknown>", "Undeclared exit");

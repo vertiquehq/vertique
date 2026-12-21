@@ -461,6 +461,24 @@ class ExtensionEnvelopeTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"{type: *complete, id: complete}", "[*complete, {id: complete}]"})
+    @DisplayName("A YAML selector after multibyte text in a flow sequence still requires a matching anchor")
+    void checkAliasAfterMultibyteText(String step) {
+        String canonical = builtIn(YAML)
+                .replace("initialStep: cool", "initialStep: café🚚")
+                .replace("{type: complete, id: cool}", """
+                        {type: timer, id: café🚚, fireAt: PT1S, next: complete}, {type: complete, id: complete}""");
+        var row = storedRow(YAML, canonical);
+        String alias = canonical.replace("{type: complete, id: complete}", step);
+        String matching = alias.replace("next: complete", "next: &complete complete");
+        String conflicting = alias.replace("id: café🚚", "id: &complete café🚚");
+
+        assertBuiltInReplay(YAML, matching, row);
+        rejectBoth(row, conflicting);
+        rejectBoth(row, withRepeatedHeader(YAML, conflicting));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"{type: *complete, id: cool}", "[*complete, {id: cool}]"})
     @DisplayName("Neither an extension anchor value nor an extension alias name permits stored duplicate binding")
     void rejectExtensionAlias(String step) {

@@ -6,6 +6,15 @@ package dev.vertique.workflow.definition.extension;
 import dev.vertique.workflow.definition.schema.ExtensionStep;
 
 record CheckedInput(ExtensionStep step) implements ExtensionInput {
+    static final class Rejection extends IllegalArgumentException {
+        final String field;
+
+        Rejection(String field) {
+            super("Invalid extension input");
+            this.field = field;
+        }
+    }
+
     private <T> T get(String name, Class<T> type) {
         Object value = name == null ? null : step.inputs().get(name);
         if (!type.isInstance(value)) throw new IllegalArgumentException("Invalid extension field");

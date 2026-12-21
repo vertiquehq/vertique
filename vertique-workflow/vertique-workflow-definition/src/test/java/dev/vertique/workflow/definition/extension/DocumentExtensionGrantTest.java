@@ -128,10 +128,6 @@ class DocumentExtensionGrantTest {
         reject(validator, "west", original, "EXTENSION_UNAVAILABLE");
         assertThat(validator.validateScoped("default", original)).containsOnlyKeys("cool");
 
-        assertThrows(IllegalStateException.class, () -> graph(
-                        coolingHold(),
-                        registry -> registry.register("default", KIND, 1, Lot.class, FIELDS, EXITS, Map.of(), factory))
-                .validator());
         assertThrows(IllegalStateException.class, () -> graph(registry -> {
                     coolingHold().contribute(registry);
                     throw new IllegalArgumentException("failed after a valid grant");
@@ -160,6 +156,21 @@ class DocumentExtensionGrantTest {
                 .validator());
         assertThat(failedContributor.getMessage()).doesNotContain("private-token");
         assertThat(failedContributor.getCause()).isNull();
+    }
+
+    @Test
+    @DisplayName("An identical duplicate identifies only the conflicting registration key")
+    void identifyDuplicateRegistration() {
+        var duplicate = assertThrows(IllegalStateException.class, () -> graph(
+                        coolingHold(),
+                        registry -> registry.register("default", KIND, 1, Lot.class, FIELDS, EXITS, Map.of(), factory))
+                .validator());
+
+        assertThat(duplicate.getMessage())
+                .containsIgnoringCase("duplicate")
+                .contains("default", KIND, "1")
+                .doesNotContain("Lot", "holdMs", "quarantine", "release");
+        assertThat(duplicate.getCause()).isNull();
     }
 
     private void assertInvalidRegistrations() {
@@ -219,6 +230,78 @@ class DocumentExtensionGrantTest {
         var absent = parse(COOLING.replace("\"initialStep\":\"cool\"", "\"initialStep\":\"absent\""));
         var unknown = reject(validator, "default", absent, "INITIAL_STEP_UNKNOWN");
         assertThat(unknown.violations().toList()).extracting(Violation::code).containsExactly("INITIAL_STEP_UNKNOWN");
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("An extension exit cannot enter a join, a branch or a compensation step")
+    void rejectRestrictedExitTargets(DocumentFormat format) {
+        var validator = graph(coolingHold()).validator();
+        var ordinary = empty.parser().parse(COOLING.getBytes(UTF_8), format);
+        assertThat(validator.validateScoped("default", ordinary)).containsOnlyKeys("cool");
+
+        String branches = """
+                {"type":"timer","id":"left","fireAt":"PT1S","next":"inside"},
+                {"type":"timer","id":"inside","fireAt":"PT1S","next":"merge"}
+                """;
+        for (String target : List.of("merge", "left", "inside")) {
+            String hold = HOLD.replace("\"pack\"", "\"" + target + "\"").replace("\"isolate\"", "\"split\"");
+            String text = document(hold, forkAndJoin("left"), branches, TERMINALS);
+            var parsed = empty.parser().parse(text.getBytes(UTF_8), format);
+
+            var failure = reject(validator, "default", parsed, "JOIN_REDUCER_UNKNOWN");
+
+            assertInvalidExit(failure, target);
+        }
+
+        String compensation = """
+                {"type":"compensation","id":"undo","forwardStep":"reserve","target":"cancel","payloadMapper":"lot"}
+                """;
+        String text = document(HOLD.replace("\"pack\"", "\"undo\""), compensation, TERMINALS);
+        var parsed = empty.parser().parse(text.getBytes(UTF_8), format);
+        assertInvalidExit(reject(validator, "default", parsed, "EXTENSION_EXIT_INVALID"), "undo");
+    }
+
+    private static void assertInvalidExit(WorkflowDefinitionLoadException failure, String target) {
+        assertThat(failure.violations().toList()).as(target).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo("EXTENSION_EXIT_INVALID");
+            assertThat(v.stepId()).isEqualTo("cool");
+            assertThat(v.message()).contains("steps[0].exits.release");
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(DocumentFormat.class)
+    @DisplayName("A fork branch cannot start at or lead to an extension")
+    void rejectBranchPlacements(DocumentFormat format) {
+        var validator = graph(coolingHold()).validator();
+        String timer = """
+                {"type":"timer","id":"left","fireAt":"PT1S","next":"cool"}
+                """;
+        for (String scenario : List.of(
+                document(forkAndJoin("cool"), HOLD, TERMINALS),
+                document(forkAndJoin("left"), HOLD, timer, TERMINALS))) {
+            String text = scenario.replace("\"initialStep\":\"cool\"", "\"initialStep\":\"split\"");
+            var parsed = empty.parser().parse(text.getBytes(UTF_8), format);
+
+            var failure = reject(validator, "default", parsed, "EXTENSION_PLACEMENT_INVALID");
+
+            assertThat(failure.violations().toList()).anySatisfy(v -> {
+                assertThat(v.code()).isEqualTo("EXTENSION_PLACEMENT_INVALID");
+                assertThat(v.stepId()).isEqualTo("cool");
+                assertThat(v.message()).contains("steps[3].id");
+            });
+        }
+    }
+
+    private static String forkAndJoin(String start) {
+        return """
+                {"type":"fork","id":"split","branches":[
+                    {"branchId":"a","startStep":"%s"},{"branchId":"b","startStep":"right"}],"join":"merge"},
+                {"type":"timer","id":"right","fireAt":"PT1S","next":"merge"},
+                {"type":"join","id":"merge","policy":"all-required","reducer":"unregistered",
+                 "next":"pack","onFailure":"isolate"}
+                """.formatted(start);
     }
 
     @ParameterizedTest

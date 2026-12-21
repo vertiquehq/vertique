@@ -6,6 +6,9 @@ package dev.vertique.workflow.definition.extension;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.validator.Violation;
+import dev.vertique.workflow.definition.validator.WorkflowDefinitionLoadException;
+import dev.vertique.workflow.definition.validator.WorkflowDefinitionViolations;
+import dev.vertique.workflow.dsl.WorkflowBuilder;
 import dev.vertique.workflow.dsl.WorkflowStep;
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.types.WorkflowTypeNames;
@@ -17,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -38,8 +42,8 @@ public final class ExtensionRegistry {
             } catch (VirtualMachineError fatal) {
                 throw fatal;
             } catch (Throwable ignored) {
-                // User callbacks can put sensitive values in exceptions and assertion failures.
-                throw invalid();
+                // Only report the trusted key recorded by the registrar, never contributor text.
+                throw registrar.failure();
             } finally {
                 registrar.closed = true;
             }
@@ -91,6 +95,13 @@ public final class ExtensionRegistry {
         private final Map<Key, Grant<?>> entries;
         private boolean closed;
         private boolean failed;
+        private Key duplicate;
+
+        private IllegalStateException failure() {
+            if (duplicate == null) return invalid();
+            return new IllegalStateException("Duplicate document extension registration for scope " + duplicate.scope()
+                    + ", kind " + duplicate.kind() + ", version " + duplicate.version());
+        }
 
         Registrar(Map<Key, Grant<?>> entries) {
             this.entries = entries;
@@ -114,7 +125,10 @@ public final class ExtensionRegistry {
                 var key = new Key(ScopeKey.requireValid(scopeKey), kind, version);
                 if (!qualified(kind) || version < 1) throw invalid();
                 var grant = new Grant<>(stateType, fields, exits, serviceReplies, factory);
-                if (entries.putIfAbsent(key, grant) != null) throw invalid();
+                if (entries.putIfAbsent(key, grant) != null) {
+                    duplicate = key;
+                    throw invalid();
+                }
                 failed = false;
             } catch (RuntimeException failure) {
                 throw invalid();
@@ -131,7 +145,7 @@ public final class ExtensionRegistry {
      * @param index zero-based document step index
      * @param ordinal one-based placement count
      * @param state resolved state type
-     * @param ids host step ids
+     * @param ids allowed top-level exit destinations
      * @param violations document validation aggregate
      * @return the checked placement or null if invalid
      */
@@ -159,7 +173,9 @@ public final class ExtensionRegistry {
             return null;
         }
         check.arguments(grant, state, ids);
-        return state != null && violations.size() == before ? new Binding<>(grant, step) : null;
+        return state != null && violations.size() == before
+                ? new Binding<>(grant, step, definition, version, index)
+                : null;
     }
 
     /** INTERNAL checked placement retained by the compiled definition.
@@ -168,19 +184,35 @@ public final class ExtensionRegistry {
         final Grant<S> grant;
         final ExtensionStep step;
         final ExtensionInput input;
+        private final String definition;
+        private final long version;
+        private final int index;
+
+        WorkflowDefinitionLoadException error(String code, String path, String reason) {
+            var violation = new Violation(
+                    definition, version, step.id(), null, code, "steps[" + index + "]" + path + ": " + reason);
+            return new WorkflowDefinitionLoadException(new WorkflowDefinitionViolations(List.of(violation)));
+        }
 
         /**
          * INTERNAL create the placement used on each native build.
          * @param stateType resolved state class
          * @param typeNames reader's type-name index
-         * @return a synchronous library step
+         * @param hostIds immutable set of occupied node ids
+         * @return a synchronous placement that creates a fresh guard for each build
          */
-        public WorkflowStep<S> fragment(Class<?> stateType, WorkflowTypeNames typeNames) {
+        @SuppressWarnings("unchecked")
+        public Consumer<WorkflowBuilder<?>> placement(
+                Class<?> stateType, WorkflowTypeNames typeNames, Set<String> hostIds) {
             if (grant.stateType() != stateType) throw new WorkflowDefinitionException("Incompatible extension state");
-            return context -> new DocumentStepContext<>(context, this, typeNames).record();
+            // The compiler initializes this builder with the exact state class checked above.
+            return builder -> new DocumentStepContext<>(this, typeNames, hostIds).place((WorkflowBuilder<S>) builder);
         }
 
-        Binding(Grant<S> grant, ExtensionStep step) {
+        Binding(Grant<S> grant, ExtensionStep step, String definition, long version, int index) {
+            this.definition = definition;
+            this.version = version;
+            this.index = index;
             this.grant = grant;
             this.step = step;
             this.input = new CheckedInput(step);
