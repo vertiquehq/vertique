@@ -186,6 +186,44 @@ arrive after expiry, so the target must guard its own effect and deduplicate
 retries using the stable operation id. The relay uses fixed failure messages
 for reserved rows.
 
+#### Guarding a bounded target
+
+The deadline is a bound, not a permission. A target that accepts
+`DispatchDeadline` takes these steps on every attempt, including its own
+internal retries:
+
+1. **Authorize before anything else, including a stored result.** Require
+   the service identity your `ServiceIdentityResolver` gives the exact
+   `outbox-relay` origin for this operation, that origin itself, and a
+   non-null `DispatchDeadline`. Read the origin from the `ContextHolder`
+   before the first asynchronous step. Never trust headers, the user who
+   started the workflow, workflow attribution or the scope label. Missing
+   or incomplete context is a refusal. Configure the same identity on
+   every node.
+2. **Take the tenant from your own record.** Lock the business record in the
+   effect transaction and use its tenant. Require your configured grant for
+   that tenant and operation. Refuse a request tenant that differs.
+3. **Deduplicate durably.** Key stored outcomes by issuer, tenant, operation
+   and `operationId`, plus a business key when different visits mean the
+   same action. Keep them for at least as long as a retry or manual
+   replay can arrive. A repeat returns the stored result with no new effect.
+4. **Guard the change in one statement.** Change the record only while it is
+   open and while fresh database time (`clock_timestamp()`, not the
+   transaction start) is before both `expiresAt` and the business closure.
+   Commit the stored outcome with the change. The bounds come from the
+   outbox database's clock. If your clock is a different one, subtract a
+   verified worst-case skew, and refuse when you have no trusted bound.
+5. **Refuse with a constant message.** Leave out the tenant, operation id and
+   times. Map unexpected failures, such as a database error whose detail
+   names a key, to the same refusal.
+
+This assumes a trusted in-deployment event bus: no untrusted publishers,
+bridges or shared buses. It covers only the guarded operation. Once an
+external call is in flight, nothing here stops it, so a later external
+system must enforce the cutoff itself. Make the target's tests fail when
+its authorization check is removed. The framework cannot inspect handler
+bodies.
+
 ## Extension Points
 
 None beyond the `OutboxDestinationHandler` SPI already defined in `inbox-outbox-core`.
