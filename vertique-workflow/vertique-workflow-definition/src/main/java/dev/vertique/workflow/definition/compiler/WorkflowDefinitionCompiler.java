@@ -33,6 +33,7 @@ import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
 import dev.vertique.workflow.dsl.ForkScope;
 import dev.vertique.workflow.dsl.JoinScope;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
+import dev.vertique.workflow.dsl.WorkflowStep;
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.exception.WorkflowUnknownTypeNameException;
 import dev.vertique.workflow.plan.BranchResult;
@@ -165,12 +166,23 @@ public final class WorkflowDefinitionCompiler {
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     public void emit(WorkflowBuilder builder, Class<?> stateType, Class<?> contract, WorkflowDefinitionDocument doc) {
+        emitChecked(builder, stateType, doc, Map.of());
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void emitChecked(
+            WorkflowBuilder builder,
+            Class<?> stateType,
+            WorkflowDefinitionDocument doc,
+            Map<String, WorkflowStep<?>> extensions) {
         Objects.requireNonNull(builder, "builder");
         Objects.requireNonNull(stateType, "stateType");
         Objects.requireNonNull(doc, "doc");
 
         // Check before init and before the fork/join duplicate-id shortcut.
-        if (doc.steps().stream().anyMatch(ExtensionStep.class::isInstance)) {
+        if (doc.steps().stream()
+                .anyMatch(node -> node instanceof ExtensionStep
+                        && (classLoaderFallback || node.id() == null || !extensions.containsKey(node.id())))) {
             throw new WorkflowDefinitionException("No checked extension binding");
         }
 
@@ -211,7 +223,7 @@ public final class WorkflowDefinitionCompiler {
                 // Already emitted as part of a fork/join coupling — skip
                 continue;
             }
-            emitStep(builder, doc, node, env, emittedStepIds);
+            emitStep(builder, doc, node, env, emittedStepIds, extensions);
         }
     }
 
@@ -224,6 +236,7 @@ public final class WorkflowDefinitionCompiler {
      * @param doc the full document (needed for fork/join forward scan)
      * @param node the step node to emit
      * @param env the expression environment for decision steps
+     * @param extensions checked library steps indexed by placement
      * @param emittedStepIds the set of step ids already emitted; updated by this method
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -232,10 +245,11 @@ public final class WorkflowDefinitionCompiler {
             WorkflowDefinitionDocument doc,
             StepNode node,
             ExpressionEnv env,
-            Set<String> emittedStepIds) {
+            Set<String> emittedStepIds,
+            Map<String, WorkflowStep<?>> extensions) {
         emittedStepIds.add(node.id());
         switch (node) {
-            case ExtensionStep step -> throw new WorkflowDefinitionException("No checked extension binding");
+            case ExtensionStep step -> builder.step(step.id(), extensions.get(step.id()));
             case ServiceStep step -> emitService(builder, step);
             case WaitSignalStep step -> emitWaitSignal(builder, step);
             case TimerStep step -> emitTimer(builder, step);

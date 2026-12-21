@@ -184,7 +184,7 @@ public final class DefaultWorkflowDefinitionService implements WorkflowDefinitio
             // Snapshot caller-owned bytes before asynchronous compilation.
             DefinitionResource resource = new DefinitionResource(content.clone(), format, metadata);
             return work(() -> {
-                        CompiledDefinition compiled = pipeline.load(resource);
+                        CompiledDefinition compiled = pipeline.loadScoped(scopeKey, resource, null);
                         DefinitionKey key = new DefinitionKey(
                                 scopeKey,
                                 compiled.definition().definitionId(),

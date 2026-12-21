@@ -3,13 +3,18 @@
 
 package dev.vertique.workflow.definition.compiler;
 
+import dev.vertique.workflow.definition.extension.ExtensionRegistry;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
+import dev.vertique.workflow.definition.validator.WorkflowDefinitionDocumentValidator;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
 import dev.vertique.workflow.dsl.WorkflowDefinition;
+import dev.vertique.workflow.dsl.WorkflowStep;
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.exception.WorkflowUnknownTypeNameException;
 import dev.vertique.workflow.types.DefaultWorkflowTypeNames;
 import dev.vertique.workflow.types.WorkflowTypeNames;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -41,6 +46,7 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
     private final Class<C> contract;
     private final WorkflowDefinitionDocument document;
     private final WorkflowDefinitionCompiler compiler;
+    private final Map<String, WorkflowStep<?>> extensions;
 
     // --- Construction ---
 
@@ -57,6 +63,16 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
             Class<C> contract,
             WorkflowDefinitionDocument document,
             WorkflowDefinitionCompiler compiler) {
+        this(stateType, contract, document, compiler, Map.of());
+    }
+
+    private DocumentBackedWorkflowDefinition(
+            Class<S> stateType,
+            Class<C> contract,
+            WorkflowDefinitionDocument document,
+            WorkflowDefinitionCompiler compiler,
+            Map<String, WorkflowStep<?>> extensions) {
+        this.extensions = Map.copyOf(extensions);
         this.stateType = Objects.requireNonNull(stateType, "stateType");
         this.contract = Objects.requireNonNull(contract, "contract");
         this.document = Objects.requireNonNull(document, "document");
@@ -129,7 +145,8 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
     public void define(WorkflowBuilder<S> wf) {
         @SuppressWarnings({"rawtypes", "unchecked"})
         WorkflowBuilder raw = wf;
-        compiler.emit(raw, stateType, contract, document);
+        if (extensions.isEmpty()) compiler.emit(raw, stateType, contract, document);
+        else compiler.emitChecked(raw, stateType, document, extensions);
     }
 
     // --- Factory ---
@@ -187,6 +204,32 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
     @SuppressWarnings("unchecked")
     public static DocumentBackedWorkflowDefinition<?, ?> fromDocument(
             WorkflowDefinitionDocument doc, WorkflowDefinitionCompiler compiler, WorkflowTypeNames typeNames) {
+        return indexed(doc, compiler, typeNames, Map.of());
+    }
+
+    /**
+     * INTERNAL indexed compilation. Validate the entire document before capturing any grants.
+     * @param doc parsed document
+     * @param compiler definition compiler
+     * @param typeNames reader's index
+     * @param scopeKey owning scope
+     * @param validator host validator with the application grants
+     * @return a definition that reuses the checked bindings on every build
+     */
+    public static DocumentBackedWorkflowDefinition<?, ?> fromScopedDocument(
+            WorkflowDefinitionDocument doc,
+            WorkflowDefinitionCompiler compiler,
+            WorkflowTypeNames typeNames,
+            String scopeKey,
+            WorkflowDefinitionDocumentValidator validator) {
+        return indexed(doc, compiler, typeNames, validator.validateScoped(scopeKey, doc));
+    }
+
+    private static DocumentBackedWorkflowDefinition<?, ?> indexed(
+            WorkflowDefinitionDocument doc,
+            WorkflowDefinitionCompiler compiler,
+            WorkflowTypeNames typeNames,
+            Map<String, ExtensionRegistry.Binding<?>> bindings) {
         Objects.requireNonNull(doc, "doc");
         Objects.requireNonNull(compiler, "compiler");
         Objects.requireNonNull(typeNames, "typeNames");
@@ -197,7 +240,9 @@ public final class DocumentBackedWorkflowDefinition<S, C> implements WorkflowDef
         Class<?> contractClass = typeNames
                 .findContract(doc.contract())
                 .orElseThrow(() -> DefaultWorkflowTypeNames.unknownName("contract", doc.contract()));
-        return new DocumentBackedWorkflowDefinition<>(stateClass, contractClass, doc, compiler);
+        Map<String, WorkflowStep<?>> extensions = new HashMap<>();
+        bindings.forEach((id, binding) -> extensions.put(id, binding.fragment(stateClass, typeNames)));
+        return new DocumentBackedWorkflowDefinition<>(stateClass, contractClass, doc, compiler, extensions);
     }
 
     // --- Private helper ---

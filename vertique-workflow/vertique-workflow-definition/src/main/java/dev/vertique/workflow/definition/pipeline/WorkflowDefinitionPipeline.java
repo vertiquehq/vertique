@@ -8,7 +8,9 @@ import dev.vertique.workflow.definition.compiler.WorkflowDefinitionCompiler;
 import dev.vertique.workflow.definition.parser.WorkflowDefinitionParseException;
 import dev.vertique.workflow.definition.parser.WorkflowDefinitionParser;
 import dev.vertique.workflow.definition.schema.WorkflowDefinitionDocument;
+import dev.vertique.workflow.definition.service.DocumentDefinitionLoader.CheckedSource;
 import dev.vertique.workflow.definition.source.DefinitionResource;
+import dev.vertique.workflow.definition.source.SourceMetadata;
 import dev.vertique.workflow.definition.validator.WorkflowDefinitionDocumentValidator;
 import dev.vertique.workflow.definition.validator.WorkflowDefinitionLoadException;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
@@ -177,7 +179,23 @@ public final class WorkflowDefinitionPipeline {
     public CompiledDefinition load(DefinitionResource resource, Consumer<WorkflowDefinitionDocument> afterParse) {
         Objects.requireNonNull(resource, "resource");
 
-        return compile(parser.parse(resource.content(), resource.format()), resource.metadata(), afterParse);
+        return compile(parser.parse(resource.content(), resource.format()), resource.metadata(), afterParse, null);
+    }
+
+    /**
+     * INTERNAL indexed compilation for the service and packaged bootstrap.
+     * @param scopeKey trusted owning scope supplied by the caller
+     * @param resource submitted source
+     * @param afterParse optional packaged type indexing hook
+     * @return the checked definition and native plan hash
+     */
+    public CompiledDefinition loadScoped(
+            String scopeKey, DefinitionResource resource, Consumer<WorkflowDefinitionDocument> afterParse) {
+        return compile(
+                parser.parse(resource.content(), resource.format()),
+                resource.metadata(),
+                afterParse,
+                Objects.requireNonNull(scopeKey, "scopeKey"));
     }
 
     /**
@@ -186,16 +204,19 @@ public final class WorkflowDefinitionPipeline {
      * @param metadata stored provenance
      * @return the rebuilt definition
      */
-    public CompiledDefinition loadStored(
-            dev.vertique.workflow.definition.service.DocumentDefinitionLoader.CheckedSource stored,
-            dev.vertique.workflow.definition.source.SourceMetadata metadata) {
-        return compile(parser.parseStored(stored), metadata, null);
+    public CompiledDefinition loadStored(CheckedSource stored, SourceMetadata metadata) {
+        return compile(
+                parser.parseStored(stored),
+                metadata,
+                null,
+                stored.document().key().scopeKey());
     }
 
     private CompiledDefinition compile(
             WorkflowDefinitionDocument doc,
-            dev.vertique.workflow.definition.source.SourceMetadata metadata,
-            Consumer<WorkflowDefinitionDocument> afterParse) {
+            SourceMetadata metadata,
+            Consumer<WorkflowDefinitionDocument> afterParse,
+            String scopeKey) {
         if (afterParse != null) {
             afterParse.accept(doc);
         }
@@ -204,13 +225,17 @@ public final class WorkflowDefinitionPipeline {
         if (!classLoaderFallback) {
             requireKnownNames(doc);
         }
-        validator.validateOrThrow(doc);
-
-        // --- Stage 3: Compile ---
-        DocumentBackedWorkflowDefinition<?, ?> definition = classLoaderFallback
-                ? DocumentBackedWorkflowDefinition.fromDocument(
-                        doc, compiler, Thread.currentThread().getContextClassLoader())
-                : DocumentBackedWorkflowDefinition.fromDocument(doc, compiler, typeNames);
+        DocumentBackedWorkflowDefinition<?, ?> definition;
+        if (!classLoaderFallback && scopeKey != null) {
+            definition =
+                    DocumentBackedWorkflowDefinition.fromScopedDocument(doc, compiler, typeNames, scopeKey, validator);
+        } else {
+            validator.validateOrThrow(doc);
+            definition = classLoaderFallback
+                    ? DocumentBackedWorkflowDefinition.fromDocument(
+                            doc, compiler, Thread.currentThread().getContextClassLoader())
+                    : DocumentBackedWorkflowDefinition.fromDocument(doc, compiler, typeNames);
+        }
 
         // --- Compute plan hash eagerly ---
         String planHash = computePlanHash(definition, doc);

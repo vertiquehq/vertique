@@ -29,27 +29,7 @@ final class DefinitionSourceText {
     static WorkflowDefinitionDocument decode(
             DefinitionKey key, byte[] bytes, DocumentFormat format, WorkflowDefinitionsConfig config) {
         try {
-            Charset charset = StandardCharsets.UTF_8;
-            if (format == DocumentFormat.JSON) {
-                try (IOContext context = new IOContext(
-                        StreamReadConstraints.defaults(),
-                        StreamWriteConstraints.defaults(),
-                        ErrorReportConfiguration.defaults(),
-                        new BufferRecycler(),
-                        ContentReference.rawReference(bytes),
-                        false)) {
-                    JsonEncoding encoding =
-                            new ByteSourceJsonBootstrapper(context, bytes, 0, bytes.length).detectEncoding();
-                    charset = Charset.forName(encoding.getJavaName());
-                }
-            }
-            String text = charset.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes))
-                    .toString();
-            // JSON's byte bootstrap consumes its leading encoding marker; YAML's UTF8 reader preserves it.
-            if (format == DocumentFormat.JSON && text.startsWith("\uFEFF")) text = text.substring(1);
+            String text = decodeText(bytes, format);
             WorkflowDefinitionDocument document = new WorkflowDefinitionDocument(key, text, format.name());
             validate(document, config);
             return document;
@@ -59,12 +39,49 @@ final class DefinitionSourceText {
         }
     }
 
+    // Before translation there is no validated definition key to use for attribution.
+    static void checkPackage(byte[] bytes, DocumentFormat format, WorkflowDefinitionsConfig config) {
+        try {
+            checkSize(decodeText(bytes, format), "Packaged document", config);
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new WorkflowDefinitionException("Invalid packaged source representation");
+        }
+    }
+
+    private static String decodeText(byte[] bytes, DocumentFormat format) throws IOException {
+        Charset charset = StandardCharsets.UTF_8;
+        if (format == DocumentFormat.JSON) {
+            try (IOContext context = new IOContext(
+                    StreamReadConstraints.defaults(),
+                    StreamWriteConstraints.defaults(),
+                    ErrorReportConfiguration.defaults(),
+                    new BufferRecycler(),
+                    ContentReference.rawReference(bytes),
+                    false)) {
+                JsonEncoding encoding =
+                        new ByteSourceJsonBootstrapper(context, bytes, 0, bytes.length).detectEncoding();
+                charset = Charset.forName(encoding.getJavaName());
+            }
+        }
+        String text = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString();
+        // JSON's byte bootstrap consumes its leading encoding marker; YAML's UTF8 reader preserves it.
+        if (format == DocumentFormat.JSON && text.startsWith("\uFEFF")) text = text.substring(1);
+        return text;
+    }
+
     static void validate(WorkflowDefinitionDocument document, WorkflowDefinitionsConfig config) {
-        String text = document.document();
+        checkSize(document.document(), "Stored document " + document.key(), config);
+    }
+
+    private static void checkSize(String text, String label, WorkflowDefinitionsConfig config) {
         int bytes = text.getBytes(StandardCharsets.UTF_8).length;
         int points = text.codePointCount(0, text.length());
         if (bytes > config.maxStoredDocumentSizeBytes() || points > config.maxDocumentSizeBytes())
-            throw new WorkflowDefinitionException("Stored document " + document.key()
+            throw new WorkflowDefinitionException(label
                     + " exceeds source envelope: UTF8 bytes " + bytes + "/" + config.maxStoredDocumentSizeBytes()
                     + ", code points " + points + "/" + config.maxDocumentSizeBytes());
     }

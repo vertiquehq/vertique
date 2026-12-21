@@ -7,6 +7,8 @@ import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.workflow.definition.schema.ExtensionStep;
 import dev.vertique.workflow.definition.validator.Violation;
 import dev.vertique.workflow.dsl.WorkflowStep;
+import dev.vertique.workflow.exception.WorkflowDefinitionException;
+import dev.vertique.workflow.types.WorkflowTypeNames;
 import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -166,6 +168,17 @@ public final class ExtensionRegistry {
         final Grant<S> grant;
         final ExtensionStep step;
         final ExtensionInput input;
+
+        /**
+         * INTERNAL create the placement used on each native build.
+         * @param stateType resolved state class
+         * @param typeNames reader's type-name index
+         * @return a synchronous library step
+         */
+        public WorkflowStep<S> fragment(Class<?> stateType, WorkflowTypeNames typeNames) {
+            if (grant.stateType() != stateType) throw new WorkflowDefinitionException("Incompatible extension state");
+            return context -> new DocumentStepContext<>(context, this, typeNames).record();
+        }
 
         Binding(Grant<S> grant, ExtensionStep step) {
             this.grant = grant;

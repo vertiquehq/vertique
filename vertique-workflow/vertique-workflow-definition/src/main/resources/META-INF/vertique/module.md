@@ -220,6 +220,109 @@ throw `IllegalArgumentException`. Each string value may contain up to 255 Unicod
 code points. A document may place up to 32 extensions. Validation checks all
 placements before any factory runs. Each exit must name another host step.
 
+### Use one cooling hold in Java, YAML and JSON
+
+A library supplies the typed factory. An application can place it directly with
+`workflow.step("cool", coolingHold(Duration.ofMinutes(30), "pack", "isolate"))`.
+For document authors, the application grants the same factory explicitly.
+
+```java
+static WorkflowStep<Lot> coolingHold(Duration delay, String release, String quarantine) {
+    return step -> {
+        step.exit("release", release);
+        step.exit("quarantine", quarantine);
+        step.timer("entry", delay, "check");
+        step.decide("check", lot -> lot.sealIntact() ? "ok" : "damaged",
+                Map.of("ok", "@release", "damaged", "@quarantine"));
+    };
+}
+
+@Provides @IntoSet
+static WorkflowDocumentExtensionContributor warehouse() {
+    return registry -> registry.register(
+            "default", "warehouse.cooling-hold", 1, Lot.class,
+            Map.of("holdMs", ScalarType.LONG),
+            Set.of("release", "quarantine"), Map.of(),
+            input -> {
+                long ms = input.longValue("holdMs");
+                if (ms < 1 || ms > 86_400_000) {
+                    throw new IllegalArgumentException("Invalid cooling hold");
+                }
+                return coolingHold(Duration.ofMillis(ms),
+                        input.exit("release"), input.exit("quarantine"));
+            });
+}
+```
+
+Index `Lot` as `lot` and the workflow contract as `warehouse`. Register
+`lot.identity` as the start mapper and `lot.broken` as the failure message
+factory. The host owns both terminal steps.
+
+```yaml
+definitionId: cooling
+definitionVersion: 1
+stateType: lot
+contract: warehouse
+startPayloadType: lot
+initialStateMapper: lot.identity
+initialStep: cool
+steps:
+  - type: extension
+    id: cool
+    kind: warehouse.cooling-hold
+    version: 1
+    inputs: {holdMs: 1800000}
+    exits: {release: pack, quarantine: isolate}
+  - {type: complete, id: pack}
+  - {type: fail, id: isolate, errorType: BrokenSeal, messageFactory: lot.broken}
+```
+
+The same JSON document produces the same timer, decision and plan hash.
+
+```json
+{
+  "definitionId": "cooling", "definitionVersion": 1,
+  "stateType": "lot", "contract": "warehouse", "startPayloadType": "lot",
+  "initialStateMapper": "lot.identity", "initialStep": "cool",
+  "steps": [
+    {"type": "extension", "id": "cool", "kind": "warehouse.cooling-hold", "version": 1,
+     "inputs": {"holdMs": 1800000}, "exits": {"release": "pack", "quarantine": "isolate"}},
+    {"type": "complete", "id": "pack"},
+    {"type": "fail", "id": "isolate", "errorType": "BrokenSeal", "messageFactory": "lot.broken"}
+  ]
+}
+```
+
+### Authorize calls and deploy upgrades
+
+- **Authority.** Packages use `default`. The service uses its validated scope argument.
+  Replay uses the stored key. A tenant following a default definition still uses the
+  default grant. Neither source metadata nor a scope in the document grants access.
+  Unscoped loads and class-loader fallback cannot translate extensions.
+- **Calls.** The empty service map above forbids calls. For a service step, grant
+  a fixed target and exact reply class, for example `Map.of("inventory", Receipt.class)`.
+  Supply a `WorkflowTypeCatalog` entry for `Receipt` on every reader under the name
+  from its `@WorkflowType` annotation. Use the binary name only for an unannotated class. The reader checks the
+  indexed class on every build. A grant never registers a reply type.
+- **Factory.** Use only deterministic code with fixed callbacks and declared exits.
+  Check business ranges before constructing durations or allocating resources.
+  Never interpret strings as code, class names, targets, callback names or secrets.
+  Each placement may add up to 32 nodes, 64 directed edges and 64 callback slots.
+  A call consumes two nodes, four edges and four slots. Each decision label counts
+  as one edge. Direct Java placements have no document budget.
+- **Failures.** Validation reports codes such as `EXTENSION_INPUT_INVALID` with
+  paths like `steps[0].inputs.holdMs`. A rejected declaration invalidates the
+  whole build, even if the adapter catches the exception. A failed initial load
+  inserts no candidate. Failed publication leaves the existing candidate available
+  for a compatible reader to retry.
+- **Rollout.** Install compatible readers, grants, callbacks and catalogs on all
+  workers before publishing or packaging. Even an inactive package can be rebuilt
+  at startup. A changed timer or route changes the native hash. A selector change
+  or a literal used only by a callback can leave the hash unchanged. Release a new
+  registration version and definition version for any change of interpretation.
+  Ship both factory variants in the same artifact until old pins drain or migrate
+  and the old version is retired. Deactivation alone cannot make old readers safe.
+
 ## Expressions And Conditions
 
 Decision routes support two mutually exclusive condition forms:
@@ -364,9 +467,9 @@ and it must be available in the target scope, otherwise the Future fails with `I
 for an invalid scope combination, with `IllegalArgumentException`. Publishing through this service never activates anything. A packaged document (a `WorkflowDefinitionSource` contribution
 loaded at startup) is activated in the default scope when it is first published, like code, unless its header sets
 `activateOnDeploy: false`; the optional boolean header is absent (true) by default. A document loaded through the service
-ignores the header: it stays `CANDIDATE` until published and stays inactive until an operator activates it. To roll a new
-packaged version out across a mixed fleet, ship it with `activateOnDeploy: false` and activate it once every node runs the new
-code. `follow(scopeKey,
+ignores the header: it stays `CANDIDATE` until published and stays inactive until an operator activates it. For built-in documents that every reader can already rebuild,
+ship the new package with `activateOnDeploy: false` and activate it when all nodes run the new code.
+For extension documents install compatible readers and grants everywhere before packaging. `follow(scopeKey,
 definitionId)` removes a non-default scope's record so it follows the default again, `deactivateDefault(definitionId)` clears
 the default scope's record (an absent record is accepted), and `activations(scopeKeys)` lists records
 whose owning scope belongs to the set. Pass null for all records,
@@ -430,7 +533,7 @@ expression limits, and collection-alias settings remain independent.
 | Source path | Admission |
 |---|---|
 | Runtime `load` | Original input at most L bytes, checked before parsing |
-| Static source | Existing pipeline first, then strict whole-source conversion and stored-text envelope; no runtime raw-byte cap |
+| Static source | Packaged extensions check decoded size immediately after parsing, before indexing or translation. All packages check the stored-text envelope before retention. No runtime raw-byte cap |
 | Durable restore | Guarded stored text, at most floor(3L/2) UTF-8 bytes and L Unicode code points; no raw-L restore cap |
 
 Durable storage preserves decoded source characters, comments, whitespace, and line endings, rather
