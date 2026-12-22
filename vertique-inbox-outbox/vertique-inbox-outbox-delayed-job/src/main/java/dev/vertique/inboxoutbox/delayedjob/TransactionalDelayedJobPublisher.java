@@ -6,6 +6,7 @@ package dev.vertique.inboxoutbox.delayedjob;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.inboxoutbox.DelayedJobControl;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.job.delayed.DelayedJobClient;
@@ -154,6 +155,6 @@ public class TransactionalDelayedJobPublisher {
                 .scopeKey(scopeKey)
                 .build();
 
-        return outboxService.publish(tx, entry);
+        return outboxService.publish(tx, entry).map(OutboxAdmission::entryId);
     }
 }

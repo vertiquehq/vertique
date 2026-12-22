@@ -23,6 +23,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxMetadata;
 import dev.vertique.security.AuthenticationState;
@@ -244,16 +245,18 @@ class IdentitySnapshotOutboxCarriageIT {
         });
 
         return merged.future()
-                .compose(context -> pool.withTransaction(tx -> repository.insert(
-                        OutboxEntry.builder()
-                                .destinationType(DestinationType.SERVICE)
-                                .destination("identity-snapshot-test")
-                                .eventType("test.event")
-                                .payload(new JsonObject().put("k", "v"))
-                                .build(),
-                        new OutboxMetadata(context, dev.vertique.inboxoutbox.OutboxDeliveryMetadata.empty()),
-                        carrierId,
-                        tx)));
+                .compose(context -> pool.withTransaction(tx -> repository
+                        .insert(
+                                OutboxEntry.builder()
+                                        .destinationType(DestinationType.SERVICE)
+                                        .destination("identity-snapshot-test")
+                                        .eventType("test.event")
+                                        .payload(new JsonObject().put("k", "v"))
+                                        .build(),
+                                new OutboxMetadata(context, dev.vertique.inboxoutbox.OutboxDeliveryMetadata.empty()),
+                                carrierId,
+                                tx)
+                        .map(OutboxAdmission::entryId)));
     }
 
     /** Reads the persisted metadata document back out of the row and returns its context section. */

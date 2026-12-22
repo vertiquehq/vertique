@@ -45,9 +45,12 @@ public interface OutboxRepository {
      *                  producer before this call; persisted into the first-class {@code carrier_id}
      *                  column; must not be {@code null}
      * @param tx        open database transaction to use for the insert
-     * @return a {@link Future} that completes with the surrogate primary key assigned to the entry
+     * @return a {@link Future} that completes with the {@link OutboxAdmission} naming the inserted row: an
+     *         {@link OutboxAdmission.Admitted} carrying the row id and its {@code created_at} for an entry without
+     *         expiry; for an entry with expiry the guarded write of {@link OutboxService#publish} decides between
+     *         {@link OutboxAdmission.Admitted} and {@link OutboxAdmission.Expired}
      */
-    Future<Long> insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx);
+    Future<OutboxAdmission> insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx);
 
     /**
      * INTERNAL framework seam: inserts an entry of the reserved {@link DeadlineOutbox#DESTINATION_TYPE} only if the

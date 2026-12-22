@@ -11,6 +11,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.workflow.events.WorkflowEventEnvelope;
@@ -115,7 +116,8 @@ class WorkflowEventSideEffectRecorderTest {
             WorkflowSideEffectIntent intent = new WorkflowSideEffectIntent(
                     IntentKind.WORKFLOW_EVENT, null, eventIntent, Map.of("x-tenant-id", "acme"), correlation);
 
-            when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             // Act
             Future<RecorderResult> result = recorder.record(intent, tx);
@@ -178,7 +180,8 @@ class WorkflowEventSideEffectRecorderTest {
                     "corr-abc",
                     "cause-xyz");
             WorkflowSideEffectIntent intent = intentWith(eventIntent, Map.of());
-            when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             // When: the recorder records it
             Future<RecorderResult> result = recorder.record(intent, tx);
@@ -208,7 +211,8 @@ class WorkflowEventSideEffectRecorderTest {
             WorkflowEventIntent eventIntent = minimalEventIntent(WorkflowEventType.WORKFLOW_STARTED);
             WorkflowSideEffectIntent intent = intentWith(eventIntent, null);
 
-            when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             recorder.record(intent, tx);
 

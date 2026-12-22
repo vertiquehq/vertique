@@ -18,6 +18,7 @@ import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.inboxoutbox.TransactionalMessageContext;
@@ -108,7 +109,8 @@ final class AdmissionRecorderChecks {
 
     private static void ordinaryCallWritesOneOrdinaryRow() throws Exception {
         Rig rig = rig(plainMeta());
-        when(rig.outbox().publish(same(rig.tx()), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(7L));
+        when(rig.outbox().publish(same(rig.tx()), any(OutboxEntry.class)))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(7L, Instant.now(), null)));
 
         Future<RecorderResult> result = rig.recorder().record(intent(Map.of(), true, false), rig.tx());
 
@@ -124,7 +126,7 @@ final class AdmissionRecorderChecks {
         WorkflowSideEffectIntent intent = intent(headers(), true, false);
         Rig ordinary = rig(plainMeta());
         when(ordinary.outbox().publish(same(ordinary.tx()), any(OutboxEntry.class)))
-                .thenReturn(Future.succeededFuture(7L));
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(7L, Instant.now(), null)));
         assertThat(ordinary.recorder().record(intent, ordinary.tx()).succeeded())
                 .isTrue();
         OutboxEntry plain = ordinaryEntry(ordinary);
@@ -321,7 +323,8 @@ final class AdmissionRecorderChecks {
         verifyNoInteractions(ordinary);
 
         Rig forged = rig(readyMeta());
-        when(forged.outbox().publish(same(forged.tx()), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+        when(forged.outbox().publish(same(forged.tx()), any(OutboxEntry.class)))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
         Map<String, String> reserved = Map.of("x-destination-type", DeadlineOutbox.DESTINATION_TYPE.id());
         assertThat(forged.recorder()
                         .record(intent(reserved, true, false), forged.tx())

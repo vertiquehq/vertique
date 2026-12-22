@@ -51,7 +51,7 @@ final class DeadlineClaimChecks {
      */
     DeadlineClaimChecks(String outbox, Function<Throwable, Throwable> translate) {
         this.sqlLock = "SELECT id FROM " + outbox + " WHERE id = $1 FOR UPDATE";
-        this.sqlRead = "SELECT state, claimed_by, claim_generation, " + DeadlineControl.COLUMNS + " FROM " + outbox
+        this.sqlRead = "SELECT state, claimed_by, claim_token, " + DeadlineControl.COLUMNS + " FROM " + outbox
                 + " WHERE id = $1";
         this.translate = translate;
     }
@@ -108,7 +108,7 @@ final class DeadlineClaimChecks {
     private static boolean holds(PgDeadlineClaim claim, Row row) {
         return OutboxEntryState.PROCESSING.name().equals(row.getString(OutboxRecordMapper.COL_STATE))
                 && Objects.equals(claim.claimedBy(), row.getString(OutboxRecordMapper.COL_CLAIMED_BY))
-                && claim.generation().equals(row.getUUID(OutboxRecordMapper.COL_CLAIM_GENERATION));
+                && claim.generation().equals(row.getUUID(OutboxRecordMapper.COL_CLAIM_TOKEN));
     }
 
     /** Whether the immutable identity and control of the row are those the claim was made with. */

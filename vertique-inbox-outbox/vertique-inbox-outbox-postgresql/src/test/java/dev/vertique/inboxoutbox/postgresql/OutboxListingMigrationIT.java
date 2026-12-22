@@ -53,7 +53,7 @@ class OutboxListingMigrationIT {
             Set.of("idx_outbox_listing_updated", "idx_outbox_listing_created", "idx_outbox_discarded");
     /** The columns the migration adds for the reserved deadline type; a legacy row leaves every one of them NULL. */
     private static final List<String> DEADLINE_COLUMNS =
-            List.of("admitted_at", "deadline_at", "expires_at", "claim_generation", "skip_reason");
+            List.of("admitted_at", "deadline_at", "expires_at", "claim_token", "skip_reason");
 
     static final PostgresContainer db = new PostgresContainer().withDatabaseName("outbox_listing_migration");
 
@@ -258,12 +258,13 @@ class OutboxListingMigrationIT {
                         + " WHERE c.relname IN ('idx_outbox_listing_updated', 'idx_outbox_listing_created',"
                         + " 'idx_outbox_discarded') AND i.indpred IS NOT NULL AND i.indisvalid"));
 
-        // the expiry sweep of the reserved deadline type: pending entries of that type only, in expiry order
-        String deadline = string("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_outbox_deadline_pending'");
+        // the expiry sweep: pending entries that carry an expiry, of any destination type, in expiry order
+        String deadline = string("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_outbox_expiring_pending'");
         assertTrue(deadline.contains("USING btree (expires_at, id)"), deadline);
         assertTrue(deadline.contains(" WHERE "), deadline);
         assertTrue(deadline.contains("'PENDING'"), deadline);
-        assertTrue(deadline.contains("'WF_DEADLINE_V1'"), deadline);
+        assertTrue(deadline.contains("expires_at IS NOT NULL"), deadline);
+        assertFalse(deadline.contains("destination_type"), deadline);
         for (OutboxEntryState state : OutboxEntryState.values()) {
             if (state != OutboxEntryState.PENDING) {
                 assertFalse(deadline.contains("'" + state.name() + "'"), deadline);
@@ -272,8 +273,24 @@ class OutboxListingMigrationIT {
         assertEquals(
                 "1",
                 string("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
-                        + " WHERE c.relname = 'idx_outbox_deadline_pending' AND i.indpred IS NOT NULL"
+                        + " WHERE c.relname = 'idx_outbox_expiring_pending' AND i.indpred IS NOT NULL"
                         + " AND i.indisvalid"));
+
+        // the claim fence: one row trigger on the outbox, with its predicate in the WHEN clause
+        String fence = string(
+                "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t WHERE t.tgname = 'outbox_expiring_claim_fence'"
+                        + " AND t.tgrelid = 'outbox'::regclass AND NOT t.tgisinternal");
+        assertTrue(fence.contains("BEFORE UPDATE OF state ON"), fence);
+        assertTrue(fence.contains("FOR EACH ROW"), fence);
+        assertTrue(fence.contains("WHEN ("), fence);
+        assertTrue(fence.contains("new.expires_at IS NOT NULL"), fence);
+        assertTrue(fence.contains("IS DISTINCT FROM"), fence);
+
+        // the ordinary arm of the timing constraint allows a finite expiry and skip reasons CLOSED and EXPIRED only
+        String timing = string("SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                + " WHERE conname = 'outbox_deadline_timing_ck' AND conrelid = 'outbox'::regclass");
+        assertTrue(timing.contains("isfinite(expires_at)"), timing);
+        assertTrue(timing.contains("'CLOSED'") && timing.contains("'EXPIRED'"), timing);
     }
 
     private static String plan(Statement statement, String sql) throws SQLException {

@@ -189,7 +189,7 @@ class DeadlineClaimIT {
             assertEquals("DEAD_LETTER", quarantined.get("state"));
             assertEquals("INVALID_CONTROL", quarantined.get("skip_reason"));
             assertEquals(invalidBefore.get("attempt"), quarantined.get("attempt"), "a quarantine charges no attempt");
-            assertNull(quarantined.get("claim_generation"));
+            assertNull(quarantined.get("claim_token"));
             assertFalse(
                     String.valueOf(quarantined.get("last_error")).contains(JUNK_HANDLE),
                     "no raw control in a diagnostic");
@@ -229,7 +229,7 @@ class DeadlineClaimIT {
                     "aggregate_id")) {
                 assertEquals(original.get(kept), repaired.get(kept), kept + " is retained by a repaired retry");
             }
-            assertNull(repaired.get("claim_generation"));
+            assertNull(repaired.get("claim_token"));
             OutboxRecord claimed = env.claimOne(NODE_A);
             DeadlineClaim claim = claimed.deadlineClaim();
             assertEquals(discarded, claimed.id());
@@ -261,7 +261,7 @@ class DeadlineClaimIT {
             assertEquals("INVALID_CONTROL", row.get("skip_reason"));
             assertEquals(0, row.get("attempt"));
             assertNull(row.get("claimed_by"));
-            assertNull(row.get("claim_generation"));
+            assertNull(row.get("claim_token"));
             assertFalse(String.valueOf(row.get("last_error")).contains(JUNK_HANDLE));
             assertEquals("PROCESSING", env.row(healthy).get("state"));
         }
@@ -307,7 +307,7 @@ class DeadlineClaimIT {
                 assertEquals(NODE_A, env.row(control).get("claimed_by"));
                 assertEquals(
                         claimed.get(control).deadlineClaim().generation(),
-                        env.row(control).get("claim_generation"));
+                        env.row(control).get("claim_token"));
             }
 
             // And: the entry is quarantined without a charge, a claim or a raw control in its diagnostics
@@ -318,7 +318,7 @@ class DeadlineClaimIT {
             assertEquals(0, row.get("attempt"));
             assertNull(row.get("claimed_by"));
             assertNull(row.get("claimed_at"));
-            assertNull(row.get("claim_generation"));
+            assertNull(row.get("claim_token"));
             assertFalse(
                     String.valueOf(row.get("last_error")).contains(WAIT_ID_V7_TEXT), "no raw control in a diagnostic");
             assertFalse(
@@ -533,7 +533,7 @@ class DeadlineClaimIT {
         env.exec("UPDATE outbox SET attempt = 2 WHERE id = ?", id);
         OutboxRecord firstClaim = env.claimOne(NODE_A);
         UUID obsolete = firstClaim.deadlineClaim().generation();
-        assertEquals(obsolete, env.row(id).get("claim_generation"));
+        assertEquals(obsolete, env.row(id).get("claim_token"));
         env.exec("UPDATE outbox SET claimed_at = claimed_at - interval '1 hour' WHERE id = ?", id);
         await(env.maintenance.recoverStaleLeases());
         assertEquals("PENDING", env.stateOf(id));
@@ -543,7 +543,7 @@ class DeadlineClaimIT {
         assertNotEquals(obsolete, current);
         assertEquals(NODE_A, secondClaim.claimedBy());
         Map<String, Object> lease = env.row(id);
-        assertEquals(current, lease.get("claim_generation"));
+        assertEquals(current, lease.get("claim_token"));
 
         // When/Then: every write of the obsolete generation, with the same owner, is refused and leaves the lease as it
         // was
@@ -580,7 +580,7 @@ class DeadlineClaimIT {
         assertEquals(Integer.valueOf(2), released.get("attempt"));
         assertNull(released.get("claimed_by"));
         assertNull(released.get("claimed_at"));
-        assertNull(released.get("claim_generation"));
+        assertNull(released.get("claim_token"));
         assertEquals(Permit.LOST, env.permit(claim, true));
         assertRefused(env, id, released, fenced(env, id, NODE_A, current));
 
@@ -639,7 +639,7 @@ class DeadlineClaimIT {
             Map<String, Object> after = env.row(id);
             assertEquals(state, after.get("state"), "state after write " + kind);
             assertEquals(skipReason, after.get("skip_reason"), "skip reason after write " + kind);
-            assertNull(after.get("claim_generation"), "the generation is released by write " + kind);
+            assertNull(after.get("claim_token"), "the generation is released by write " + kind);
             assertEquals(
                     kind == 2 ? Integer.valueOf(3) : Integer.valueOf(2),
                     after.get("attempt"),
@@ -708,7 +708,7 @@ class DeadlineClaimIT {
         assertEquals(Set.of(reserved, ordinary), claimed.keySet());
         assertNotNull(claimed.get(reserved).deadlineClaim());
         assertNull(claimed.get(ordinary).deadlineClaim());
-        assertNull(env.row(ordinary).get("claim_generation"));
+        assertNull(env.row(ordinary).get("claim_token"));
         assertTrue(await(env.repository.markPublished(ordinary, NODE_A)));
         Map<String, Object> settled = env.row(ordinary);
         assertEquals("PUBLISHED", settled.get("state"));
@@ -811,7 +811,7 @@ class DeadlineClaimIT {
         assertEquals(reason, after.get("skip_reason"));
         assertNotNull(after.get("published_at"));
         assertEquals(before.get("attempt"), after.get("attempt"), "no attempt is charged");
-        for (String cleared : List.of("claimed_at", "claimed_by", "claim_generation", "last_error", "error_type")) {
+        for (String cleared : List.of("claimed_at", "claimed_by", "claim_token", "last_error", "error_type")) {
             assertNull(after.get(cleared), cleared);
         }
         for (String kept : List.of(
@@ -947,7 +947,7 @@ class DeadlineClaimIT {
                     .payload(Map.of("n", 1))
                     .scopeKey(SCOPE)
                     .build();
-            return await(inTransaction(tx -> service.publish(tx, entry)));
+            return await(inTransaction(tx -> service.publish(tx, entry))).entryId();
         }
 
         private static OutboxEntry reservedEntry(String aggregate) {

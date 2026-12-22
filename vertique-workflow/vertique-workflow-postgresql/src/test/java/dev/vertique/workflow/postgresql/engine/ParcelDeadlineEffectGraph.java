@@ -816,8 +816,9 @@ final class ParcelDeadlineEffectGraph {
                     .payload(new Track(reference, ""))
                     .headers(headers)
                     .build();
-            return await(inAmbientScope(
-                    () -> pool.withTransaction(tx -> graph.outboxService().publish(tx, entry))));
+            return await(inAmbientScope(() ->
+                            pool.withTransaction(tx -> graph.outboxService().publish(tx, entry))))
+                    .entryId();
         }
 
         private <T> Future<T> inAmbientScope(Supplier<Future<T>> work) {

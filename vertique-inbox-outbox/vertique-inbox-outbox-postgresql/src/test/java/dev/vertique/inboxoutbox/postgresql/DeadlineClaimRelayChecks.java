@@ -216,7 +216,7 @@ final class DeadlineClaimRelayChecks {
             assertEquals(0, intOf(lost, "attempt"), "a lost claim must not be charged an attempt");
             assertEquals("PROCESSING", lost.get("state"));
             assertEquals("relay-settle", lost.get("claimed_by"));
-            assertEquals(rig.deadline.calls("lost").get(0).claim().generation(), lost.get("claim_generation"));
+            assertEquals(rig.deadline.calls("lost").get(0).claim().generation(), lost.get("claim_token"));
             assertNull(lost.get("skip_reason"));
             assertNull(lost.get("published_at"));
             assertEvent(
@@ -269,7 +269,7 @@ final class DeadlineClaimRelayChecks {
             // Then: the row is neither charged nor written, and the failed write is reported as not recorded
             assertEquals(0, intOf(row, "attempt"), "a failed skip write must not charge an attempt");
             assertEquals("PROCESSING", row.get("state"));
-            assertEquals(rig.deadline.calls("refused").get(0).claim().generation(), row.get("claim_generation"));
+            assertEquals(rig.deadline.calls("refused").get(0).claim().generation(), row.get("claim_token"));
             assertNull(row.get("skip_reason"));
             assertEvent(rig.event(refused), OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, false);
 
@@ -308,7 +308,7 @@ final class DeadlineClaimRelayChecks {
             rig.awaitCalls(rig.deadline, "stale", 1);
             assertEquals(
                     rig.deadline.calls("stale").get(0).claim().generation(),
-                    rig.row(stale).get("claim_generation"));
+                    rig.row(stale).get("claim_token"));
             rig.expireLease(stale);
             rig.recover();
             rig.awaitCalls(rig.deadline, "stale", 2);
@@ -319,7 +319,7 @@ final class DeadlineClaimRelayChecks {
                     calls.get(0).claim().generation(), calls.get(1).claim().generation());
             Map<String, Object> current = rig.row(stale);
             assertEquals("relay-same", current.get("claimed_by"));
-            assertEquals(calls.get(1).claim().generation(), current.get("claim_generation"));
+            assertEquals(calls.get(1).claim().generation(), current.get("claim_token"));
             assertEquals(0, intOf(current, "attempt"));
             assertEquals(2, rig.deadline.active.get());
 
@@ -376,7 +376,7 @@ final class DeadlineClaimRelayChecks {
             List<Call<DeadlineResult>> calls = rig.deadline.calls("contested");
             Map<String, Object> current = rig.row(contested);
             assertEquals("relay-b", current.get("claimed_by"));
-            assertEquals(calls.get(1).claim().generation(), current.get("claim_generation"));
+            assertEquals(calls.get(1).claim().generation(), current.get("claim_token"));
             assertNotEquals(
                     calls.get(0).claim().generation(), calls.get(1).claim().generation());
 
@@ -552,7 +552,7 @@ final class DeadlineClaimRelayChecks {
             // sibling was served, so the slot came back
             assertEquals(0, intOf(row, "attempt"));
             assertEquals("PROCESSING", row.get("state"));
-            assertEquals(rig.deadline.calls("broken").get(0).claim().generation(), row.get("claim_generation"));
+            assertEquals(rig.deadline.calls("broken").get(0).claim().generation(), row.get("claim_token"));
             assertEvent(rig.event(broken), OutboxPublishOutcome.UNRESOLVABLE, OutboxEntryDisposition.DEFERRED, false);
             assertEquals("PUBLISHED", rig.row(sibling).get("state"));
 
@@ -648,7 +648,7 @@ final class DeadlineClaimRelayChecks {
             assertNotNull(refusal, "a handler that is not a deadline handler must not serve the reserved type");
             assertEquals(0, rig.plainCalls.get());
             assertEquals("PENDING", rig.row(row).get("state"));
-            assertNull(rig.row(row).get("claim_generation"));
+            assertNull(rig.row(row).get("claim_token"));
         }
     }
 
@@ -689,7 +689,7 @@ final class DeadlineClaimRelayChecks {
     private static void assertClaimCleared(Map<String, Object> row) {
         assertNull(row.get("claimed_by"));
         assertNull(row.get("claimed_at"));
-        assertNull(row.get("claim_generation"));
+        assertNull(row.get("claim_token"));
     }
 
     private static void assertEvent(
@@ -912,7 +912,7 @@ final class DeadlineClaimRelayChecks {
 
         long ordinary(String label) throws Exception {
             OutboxEntry entry = draft(DestinationType.SERVICE, label).build();
-            return await(inTransaction(tx -> service.publish(tx, entry)));
+            return await(inTransaction(tx -> service.publish(tx, entry))).entryId();
         }
 
         private static OutboxEntry.OutboxEntryBuilder draft(DestinationType type, String label) {

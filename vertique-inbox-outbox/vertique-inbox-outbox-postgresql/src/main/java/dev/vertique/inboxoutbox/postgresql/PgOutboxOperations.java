@@ -198,7 +198,7 @@ public class PgOutboxOperations implements OutboxOperations {
         // becomes available at its scheduled time when that is still ahead, so the claim order by availability stays
         // meaningful.
         this.sqlRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = 0,"
-                + " claimed_at = NULL, claimed_by = NULL, claim_generation = NULL, last_error = NULL,"
+                + " claimed_at = NULL, claimed_by = NULL, claim_token = NULL, last_error = NULL,"
                 + " error_type = NULL, skip_reason = NULL,"
                 + " available_at = GREATEST(NOW(), COALESCE(scheduled_at, NOW())), updated_at = NOW()"
                 + " WHERE id = $1 AND state = $2";
@@ -207,7 +207,7 @@ public class PgOutboxOperations implements OutboxOperations {
 
         // The attempt count and the last error stay, as the record of why the entry was dropped; only the lease goes.
         this.sqlDiscard = "UPDATE " + outbox + " SET state = 'DISCARDED', claimed_at = NULL, claimed_by = NULL,"
-                + " claim_generation = NULL, updated_at = NOW() WHERE id = $1 AND state = $2";
+                + " claim_token = NULL, updated_at = NOW() WHERE id = $1 AND state = $2";
     }
 
     @Override

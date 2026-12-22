@@ -2212,7 +2212,7 @@ final class HandoffTransportChecks {
             OutboxService service = graph.outboxService();
             OutboxEntry entry =
                     draft(DestinationType.SERVICE, ORDINARY, reference).build();
-            return await(inTransaction(tx -> service.publish(tx, entry)));
+            return await(inTransaction(tx -> service.publish(tx, entry))).entryId();
         }
 
         private static OutboxEntry.OutboxEntryBuilder draft(DestinationType type, String target, String reference) {
@@ -2287,7 +2287,7 @@ final class HandoffTransportChecks {
 
         RowState row(long id) {
             Row row = rows(
-                            "SELECT state, attempt, claimed_by, claim_generation, skip_reason, last_error,"
+                            "SELECT state, attempt, claimed_by, claim_token, skip_reason, last_error,"
                                     + " available_at > clock_timestamp() + interval '30 seconds' AS deferred"
                                     + " FROM outbox WHERE id = $1",
                             id)
@@ -2296,7 +2296,7 @@ final class HandoffTransportChecks {
                     row.getString("state"),
                     row.getInteger("attempt"),
                     row.getString("claimed_by"),
-                    row.getUUID("claim_generation"),
+                    row.getUUID("claim_token"),
                     row.getString("skip_reason"),
                     row.getString("last_error"),
                     row.getBoolean("deferred"));
@@ -2319,14 +2319,14 @@ final class HandoffTransportChecks {
                     switch (how) {
                         case MAINTENANCE ->
                             "UPDATE outbox SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL,"
-                                    + " claim_generation = NULL, available_at = clock_timestamp() + interval '1 day',"
+                                    + " claim_token = NULL, available_at = clock_timestamp() + interval '1 day',"
                                     + " updated_at = NOW() WHERE id = $1 AND state = 'PROCESSING'";
                         case PEER_CLAIM ->
-                            "UPDATE outbox SET claimed_by = 'peer-relay', claim_generation = gen_random_uuid(),"
+                            "UPDATE outbox SET claimed_by = 'peer-relay', claim_token = gen_random_uuid(),"
                                     + " claimed_at = clock_timestamp(), updated_at = NOW()"
                                     + " WHERE id = $1 AND state = 'PROCESSING'";
                         case NEW_GENERATION ->
-                            "UPDATE outbox SET claim_generation = gen_random_uuid(), claimed_at = clock_timestamp(),"
+                            "UPDATE outbox SET claim_token = gen_random_uuid(), claimed_at = clock_timestamp(),"
                                     + " updated_at = NOW() WHERE id = $1 AND state = 'PROCESSING'";
                     };
             int changed = await(pool.preparedQuery(sql).execute(Tuple.of(id))).rowCount();

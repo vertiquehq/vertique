@@ -142,7 +142,7 @@ final class RecoveryRolloutChecks {
 
     /** The columns of the deadline timing and its settlement, all null on a row that never took the reserved path. */
     private static final String RESERVED_COLUMNS =
-            "SELECT admitted_at, deadline_at, expires_at, claim_generation, skip_reason FROM outbox WHERE id = $1";
+            "SELECT admitted_at, deadline_at, expires_at, claim_token, skip_reason FROM outbox WHERE id = $1";
 
     private RecoveryRolloutChecks() {}
 
@@ -223,7 +223,7 @@ final class RecoveryRolloutChecks {
             softly.assertThat(List.of(
                             guardedAfter.getString("state"),
                             String.valueOf(guardedAfter.getValue("claimed_by")),
-                            String.valueOf(guardedAfter.getValue("claim_generation")),
+                            String.valueOf(guardedAfter.getValue("claim_token")),
                             String.valueOf(guardedAfter.getInteger("attempt")),
                             String.valueOf(guardedAfter.getValue("updated_at"))))
                     .as("older relay: the guarded row is untouched")
@@ -701,7 +701,7 @@ final class RecoveryRolloutChecks {
                 softly.assertThat(List.of(
                                 row.getString("state"),
                                 String.valueOf(row.getValue("claimed_by")),
-                                String.valueOf(row.getValue("claim_generation")),
+                                String.valueOf(row.getValue("claim_token")),
                                 String.valueOf(row.getInteger("attempt")),
                                 String.valueOf(row.getValue("updated_at"))))
                         .as("reserved collision: the reserved row stays as written with %s", collision.name())
@@ -982,7 +982,7 @@ final class RecoveryRolloutChecks {
     private static List<String> snapshot(RecoveryNode node) {
         List<String> values = new ArrayList<>();
         for (String sql : List.of(
-                "SELECT id, state, destination_type, claimed_by, claim_generation, attempt, skip_reason, admitted_at,"
+                "SELECT id, state, destination_type, claimed_by, claim_token, attempt, skip_reason, admitted_at,"
                         + " deadline_at, expires_at, available_at, updated_at FROM outbox ORDER BY id",
                 "SELECT id, status, plan_hash, definition_version, current_step_id, wait_aux_id FROM workflow_instances"
                         + " ORDER BY created_at, id",

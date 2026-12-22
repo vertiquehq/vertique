@@ -35,6 +35,7 @@ import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.exception.DataAccessException;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxMetadata;
@@ -49,6 +50,8 @@ import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.sqlclient.SqlClient;
 import jakarta.inject.Singleton;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -100,19 +103,64 @@ class DefaultOutboxServiceTest {
                 new PgInboxOutboxExceptionMapper(),
                 OutboxRelayConfig.builder().build());
         when(entry.scopeKey()).thenReturn(ScopeKey.DEFAULT.value());
+        when(entry.timeToLive()).thenReturn(null);
         when(entry.withDefaultMaxAttempts(anyInt())).thenReturn(entry);
+    }
+
+    private static OutboxAdmission admitted(long id) {
+        return new OutboxAdmission.Admitted(id, Instant.parse("2030-01-01T00:00:00Z"), null);
+    }
+
+    @Test
+    @DisplayName("publish fails when the repository ignores the expiry of an entry that carries one")
+    void failWhenRepositoryIgnoresExpiry() {
+        // Given: an entry with an absolute cutoff and a lifetime, and a repository that is told apart from a correct
+        // one
+        Instant cutoff = Instant.parse("2030-01-01T00:10:00Z");
+        Instant admittedAt = Instant.parse("2030-01-01T00:00:00Z");
+        OutboxEntry expiring = OutboxEntry.builder()
+                .eventType("order.placed")
+                .destinationType(DestinationType.SERVICE)
+                .destination("orders/handle")
+                .payload("p")
+                .expiresAt(cutoff)
+                .timeToLive(Duration.ofHours(1))
+                .build();
+        List<OutboxAdmission> ignoring = List.of(
+                new OutboxAdmission.Admitted(1L, admittedAt, null),
+                new OutboxAdmission.Admitted(1L, admittedAt, cutoff.plusSeconds(1)),
+                new OutboxAdmission.Admitted(1L, admittedAt, cutoff.plusNanos(1_000)),
+                new OutboxAdmission.Expired(1L, admittedAt, null));
+
+        for (OutboxAdmission ignored : ignoring) {
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(ignored));
+
+            // When: the entry is published
+            Future<OutboxAdmission> result = service.publish(tx, expiring);
+
+            // Then: the future fails with no success, so the caller never sees an Admitted
+            assertTrue(result.failed(), "a result that ignores the expiry must fail publish: " + ignored);
+            assertInstanceOf(IllegalStateException.class, result.cause(), "failure type for " + ignored);
+        }
+
+        // And: a correct admission, with the expiry the entry asked for, succeeds as the control
+        OutboxAdmission correct = new OutboxAdmission.Admitted(1L, admittedAt, cutoff);
+        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(correct));
+        Future<OutboxAdmission> control = service.publish(tx, expiring);
+        assertTrue(control.succeeded(), "a correct Admitted must succeed: " + control.cause());
+        assertEquals(correct, control.result());
     }
 
     @Test
     @DisplayName("publish delegates to repository insert with captured metadata")
     void publishDelegatesToRepositoryInsertWithMetadata() {
         when(repository.insert(eq(entry), any(OutboxMetadata.class), any(UUID.class), eq(tx)))
-                .thenReturn(Future.succeededFuture(42L));
+                .thenReturn(Future.succeededFuture(admitted(42L)));
 
-        Future<Long> result = service.publish(tx, entry);
+        Future<OutboxAdmission> result = service.publish(tx, entry);
 
         assertTrue(result.succeeded(), "publish future should succeed");
-        assertEquals(42L, result.result(), "should return the repository-assigned id");
+        assertEquals(42L, result.result().entryId(), "should return the repository-assigned id");
         verify(repository).insert(eq(entry), any(OutboxMetadata.class), any(UUID.class), eq(tx));
     }
 
@@ -120,7 +168,8 @@ class DefaultOutboxServiceTest {
     @DisplayName("publish passes OutboxMetadata with empty delivery and captured context")
     void publishPassesOutboxMetadataWithCapturedContext() {
         ArgumentCaptor<OutboxMetadata> metadataCaptor = forClass(OutboxMetadata.class);
-        when(repository.insert(any(), metadataCaptor.capture(), any(), any())).thenReturn(Future.succeededFuture(1L));
+        when(repository.insert(any(), metadataCaptor.capture(), any(), any()))
+                .thenReturn(Future.succeededFuture(admitted(1L)));
 
         service.publish(tx, entry);
 
@@ -139,8 +188,9 @@ class DefaultOutboxServiceTest {
         OutboxEntry entryWithHeaders = mock(OutboxEntry.class);
         when(entryWithHeaders.headers()).thenReturn(java.util.Map.of("x-app", "val"));
         when(entryWithHeaders.scopeKey()).thenReturn(ScopeKey.DEFAULT.value());
+        when(entryWithHeaders.timeToLive()).thenReturn(null);
         when(entryWithHeaders.withDefaultMaxAttempts(anyInt())).thenReturn(entryWithHeaders);
-        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
 
         service.publish(tx, entryWithHeaders);
 
@@ -158,7 +208,7 @@ class DefaultOutboxServiceTest {
         DataAccessException dbFailure = new DataAccessException("connection lost", null, null, null, null);
         when(repository.insert(any(), any(), any(), any())).thenReturn(Future.failedFuture(dbFailure));
 
-        Future<Long> result = service.publish(tx, entry);
+        Future<OutboxAdmission> result = service.publish(tx, entry);
 
         assertTrue(result.failed(), "publish future should fail when repository fails");
         assertInstanceOf(
@@ -204,11 +254,11 @@ class DefaultOutboxServiceTest {
     @DisplayName("publish stores an omitted, default or valid scope key, and fails on a null or invalid key")
     void publishSelectsScope(ScopeSelection selection) {
         // Given: a repository that accepts an insert, and an entry with the scope selection
-        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(7L));
+        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(7L)));
         OutboxEntry published = selection.given() ? entryIn(selection.key()) : plainEntry();
 
         // When: it is published
-        Future<Long> result = service.publish(tx, published);
+        Future<OutboxAdmission> result = service.publish(tx, published);
 
         // Then: a valid selection is stored as given, and the default when omitted
         if (selection.stored() != null) {
@@ -246,7 +296,7 @@ class DefaultOutboxServiceTest {
                 graph.propagator(),
                 new PgInboxOutboxExceptionMapper(),
                 OutboxRelayConfig.builder().build());
-        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+        when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
         ContextInternal producer = ((ContextInternal) vertx.getOrCreateContext()).duplicate();
 
         producer.runOnContext(ignored -> {
@@ -321,7 +371,8 @@ class DefaultOutboxServiceTest {
 
         private int storedLimit(OutboxEntry published, DefaultOutboxService publisher) {
             ArgumentCaptor<OutboxEntry> stored = forClass(OutboxEntry.class);
-            when(repository.insert(stored.capture(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(stored.capture(), any(), any(), any()))
+                    .thenReturn(Future.succeededFuture(admitted(1L)));
             publisher.publish(tx, published);
             return stored.getValue().maxAttempts();
         }
@@ -380,6 +431,7 @@ class DefaultOutboxServiceTest {
             OutboxEntry candidate = mock(OutboxEntry.class);
             when(candidate.headers()).thenReturn(headers);
             when(candidate.scopeKey()).thenReturn(ScopeKey.DEFAULT.value());
+            when(candidate.timeToLive()).thenReturn(null);
             when(candidate.withDefaultMaxAttempts(anyInt())).thenReturn(candidate);
             return candidate;
         }
@@ -387,12 +439,12 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("a header key with the reserved framework prefix fails the future and inserts nothing")
         void reservedPrefixHeaderKeyFailsBeforeInsert() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
             java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
             headers.put("x-app", "ok");
             headers.put("vertique-correlation", "secret-value");
 
-            Future<Long> result = service.publish(tx, entryWithHeaders(headers));
+            Future<OutboxAdmission> result = service.publish(tx, entryWithHeaders(headers));
 
             assertTrue(result.failed(), "publish must fail for a reserved-prefix header key");
             assertInstanceOf(IllegalArgumentException.class, result.cause());
@@ -407,11 +459,11 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("a null header value fails the future naming the key and inserts nothing")
         void nullHeaderValueFailsBeforeInsert() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             headers.put("x-tenant", null);
 
-            Future<Long> result = service.publish(tx, entryWithHeaders(headers));
+            Future<OutboxAdmission> result = service.publish(tx, entryWithHeaders(headers));
 
             assertTrue(result.failed(), "publish must fail for a null header value");
             assertInstanceOf(IllegalArgumentException.class, result.cause());
@@ -424,11 +476,11 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("control characters in a rejected header key are replaced in the message")
         void controlCharactersInARejectedKeyAreReplaced() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             headers.put("x-tenant\r\nforged log line\there", null);
 
-            Future<Long> result = service.publish(tx, entryWithHeaders(headers));
+            Future<OutboxAdmission> result = service.publish(tx, entryWithHeaders(headers));
 
             assertTrue(result.failed(), "publish must fail for a null header value");
             String message = result.cause().getMessage();
@@ -440,12 +492,12 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("an overlong rejected header key is cut to the maximum length in the message")
         void overlongRejectedKeyIsCut() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
             String longKey = "vertique-" + "k".repeat(500);
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             headers.put(longKey, "value");
 
-            Future<Long> result = service.publish(tx, entryWithHeaders(headers));
+            Future<OutboxAdmission> result = service.publish(tx, entryWithHeaders(headers));
 
             assertTrue(result.failed(), "publish must fail for a reserved-prefix header key");
             String message = result.cause().getMessage();
@@ -462,11 +514,11 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("a null header key fails the future and inserts nothing")
         void nullHeaderKeyFailsBeforeInsert() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(1L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(1L)));
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             headers.put(null, "secret-value");
 
-            Future<Long> result = service.publish(tx, entryWithHeaders(headers));
+            Future<OutboxAdmission> result = service.publish(tx, entryWithHeaders(headers));
 
             assertTrue(result.failed(), "publish must fail for a null header key");
             assertInstanceOf(IllegalArgumentException.class, result.cause());
@@ -478,20 +530,20 @@ class DefaultOutboxServiceTest {
         @Test
         @DisplayName("a null headers map is treated as no headers and the entry is inserted")
         void nullHeadersMapIsTreatedAsNoHeaders() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(9L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(9L)));
             OutboxEntry nullHeaders = entryWithHeaders(null);
 
-            Future<Long> result = service.publish(tx, nullHeaders);
+            Future<OutboxAdmission> result = service.publish(tx, nullHeaders);
 
             assertTrue(result.succeeded(), "a null headers map must not fail publish");
-            assertEquals(9L, result.result());
+            assertEquals(9L, result.result().entryId());
             verify(repository).insert(eq(nullHeaders), any(OutboxMetadata.class), any(UUID.class), eq(tx));
         }
 
         @Test
         @DisplayName("a real entry built with headers(null) reports an empty header map to the repository")
         void entryBuiltWithNullHeadersReportsEmptyMap() {
-            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(9L));
+            when(repository.insert(any(), any(), any(), any())).thenReturn(Future.succeededFuture(admitted(9L)));
             OutboxEntry built = OutboxEntry.builder()
                     .eventType("order.placed")
                     .destinationType(dev.vertique.inboxoutbox.DestinationType.SERVICE)
@@ -500,7 +552,7 @@ class DefaultOutboxServiceTest {
                     .headers(null)
                     .build();
 
-            Future<Long> result = service.publish(tx, built);
+            Future<OutboxAdmission> result = service.publish(tx, built);
 
             assertTrue(result.succeeded(), "publish must succeed for an entry built with headers(null)");
             ArgumentCaptor<OutboxEntry> inserted = forClass(OutboxEntry.class);
@@ -566,7 +618,7 @@ class DefaultOutboxServiceTest {
 
             ArgumentCaptor<UUID> carrierIdCaptor = forClass(UUID.class);
             when(repository.insert(eq(entry), any(OutboxMetadata.class), carrierIdCaptor.capture(), eq(tx)))
-                    .thenReturn(Future.succeededFuture(1L));
+                    .thenReturn(Future.succeededFuture(admitted(1L)));
 
             runOnDuplicated(vertx, v -> {
                 try (ContextHolder.Scope scope = holder.bind(TestValue.class, new TestValue("v-1"))) {
@@ -603,7 +655,7 @@ class DefaultOutboxServiceTest {
         void publishGeneratesDistinctCarrierIdsPerCall() {
             ArgumentCaptor<UUID> carrierIdCaptor = forClass(UUID.class);
             when(repository.insert(any(), any(), carrierIdCaptor.capture(), any()))
-                    .thenReturn(Future.succeededFuture(1L));
+                    .thenReturn(Future.succeededFuture(admitted(1L)));
 
             service.publish(tx, entry);
             service.publish(tx, entry);

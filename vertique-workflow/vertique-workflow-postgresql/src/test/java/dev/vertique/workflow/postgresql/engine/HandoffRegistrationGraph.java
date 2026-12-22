@@ -382,7 +382,8 @@ final class HandoffRegistrationGraph implements AutoCloseable {
      */
     long seedOrdinary(String label) {
         OutboxEntry entry = draft(DestinationType.SERVICE, "guard.plain", label).build();
-        return await(inTransaction(tx -> graph.outboxService().publish(tx, entry)));
+        return await(inTransaction(tx -> graph.outboxService().publish(tx, entry)))
+                .entryId();
     }
 
     private static OutboxEntry.OutboxEntryBuilder draft(DestinationType type, String target, String label) {
@@ -429,7 +430,7 @@ final class HandoffRegistrationGraph implements AutoCloseable {
 
     /** The stored row of an entry: what a claim or a settlement would have changed. */
     Row row(long id) {
-        return await(pool.preparedQuery("SELECT state, claimed_by, claim_generation, attempt, updated_at FROM outbox"
+        return await(pool.preparedQuery("SELECT state, claimed_by, claim_token, attempt, updated_at FROM outbox"
                                 + " WHERE id = $1")
                         .execute(Tuple.of(id)))
                 .iterator()

@@ -172,7 +172,8 @@ class DeadlineWriteIT {
         Instant before = databaseNow();
         try (OutboxFixture.Listener listener = fixture.listen(CHANNEL)) {
             // When: it is published and committed through the ordinary service
-            long id = await(inTransaction(fixture.pool(), tx -> service.publish(tx, ordinary)));
+            long id = await(inTransaction(fixture.pool(), tx -> service.publish(tx, ordinary)))
+                    .entryId();
             Instant after = databaseNow();
 
             // Then: one row holds the entry, with the defaults of an ordinary row and the relay's attempt limit
@@ -184,8 +185,7 @@ class DeadlineWriteIT {
             assertEquals(created, instantOf(row.get("updated_at")));
             assertFalse(created.isBefore(before), "the transaction began after the first clock reading");
             assertFalse(created.isAfter(after), "the transaction began before the last clock reading");
-            for (String absent :
-                    List.of("admitted_at", "deadline_at", "expires_at", "claim_generation", "skip_reason")) {
+            for (String absent : List.of("admitted_at", "deadline_at", "expires_at", "claim_token", "skip_reason")) {
                 assertNull(row.get(absent), "an ordinary row carries no " + absent);
             }
 
@@ -216,7 +216,8 @@ class DeadlineWriteIT {
 
             // Then: nothing was written, and the next committed row is the first one announced
             assertEquals(0L, fixture.longValue("SELECT count(*) FROM outbox"));
-            long control = await(inTransaction(fixture.pool(), tx -> service.publish(tx, controlEntry())));
+            long control = await(inTransaction(fixture.pool(), tx -> service.publish(tx, controlEntry())))
+                    .entryId();
             assertEquals(List.of(Long.toString(control)), notificationsThrough(listener, control));
         }
     }
@@ -638,15 +639,19 @@ class DeadlineWriteIT {
         assertRefusedRow(
                 target, "blank handle", "WF_DEADLINE_V1", admitted, expires, cutoff, metadataJson("  ", false));
 
-        // Refused: an ordinary row carries no deadline timing, however consistent
+        // Accepted: an ordinary row may carry a finite expiry
+        insertRaw(target, "SERVICE", null, expires, null, reply);
+        assertEquals(3L, target.longValue("SELECT count(*) FROM outbox"), "an ordinary row may expire");
+
+        // Refused: an ordinary row carries no admission or cutoff, and its expiry must be finite
         assertRefusedRow(target, "ordinary with admission", "SERVICE", admitted, null, null, reply);
-        assertRefusedRow(target, "ordinary with expiry", "SERVICE", null, expires, null, reply);
+        assertRefusedRow(target, "ordinary with infinite expiry", "SERVICE", null, "infinity", null, reply);
         assertRefusedRow(target, "ordinary with cutoff", "SERVICE", null, null, cutoff, reply);
         assertRefusedRow(target, "ordinary with all three", "SERVICE", admitted, expires, cutoff, reply);
 
-        assertEquals(2L, target.longValue("SELECT count(*) FROM outbox"), "only the two consistent rows exist");
+        assertEquals(3L, target.longValue("SELECT count(*) FROM outbox"), "only the three consistent rows exist");
         insertRaw(target, "SERVICE", null, null, null, "{}");
-        assertEquals(3L, target.longValue("SELECT count(*) FROM outbox"), "an ordinary row needs no timing");
+        assertEquals(4L, target.longValue("SELECT count(*) FROM outbox"), "an ordinary row needs no timing");
     }
 
     /** A fresh schema, an upgraded schema and a mapped placement all take the guarded write and keep old rows. */
@@ -673,7 +678,7 @@ class DeadlineWriteIT {
             assertEquals(
                     (long) legacy,
                     upgraded.longValue("SELECT count(*) FROM outbox WHERE admitted_at IS NULL AND expires_at IS NULL"
-                            + " AND deadline_at IS NULL AND claim_generation IS NULL AND skip_reason IS NULL"),
+                            + " AND deadline_at IS NULL AND claim_token IS NULL AND skip_reason IS NULL"),
                     "rows written before the upgrade carry no deadline columns");
             assertEquals(
                     (long) legacy,
@@ -728,7 +733,7 @@ class DeadlineWriteIT {
                         "SELECT column_name, data_type, character_maximum_length, is_nullable"
                                 + " FROM information_schema.columns WHERE table_schema = ? AND table_name = 'outbox'"
                                 + " AND column_name IN ('admitted_at', 'deadline_at', 'expires_at',"
-                                + " 'claim_generation', 'skip_reason')")) {
+                                + " 'claim_token', 'skip_reason')")) {
             statement.setString(1, schema);
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
@@ -744,7 +749,7 @@ class DeadlineWriteIT {
         assertEquals(
                 Map.of(
                         "admitted_at", "timestamp with time zone nullable=YES",
-                        "claim_generation", "uuid nullable=YES",
+                        "claim_token", "uuid nullable=YES",
                         "deadline_at", "timestamp with time zone nullable=YES",
                         "expires_at", "timestamp with time zone nullable=YES",
                         "skip_reason", "character varying(24) nullable=YES"),
@@ -763,8 +768,8 @@ class DeadlineWriteIT {
             Instant cutoff = databaseNow().plus(CROSSING);
             Future<Crossing> pending = inTransaction(fixture.pool(), tx -> deadlines
                     .publishBefore(tx, entry(RESERVED, newHandle()), cutoff, Duration.ofSeconds(30))
-                    .compose(write ->
-                            service.publish(tx, controlEntry()).map(control -> new Crossing(write, List.of(control)))));
+                    .compose(write -> service.publish(tx, controlEntry())
+                            .map(control -> new Crossing(write, List.of(control.entryId())))));
             fixture.awaitLockWaiters(1);
             assertTrue(databaseNow().isBefore(cutoff), "the write must be parked before the cutoff");
             awaitDatabaseClockPast(cutoff);
@@ -785,7 +790,7 @@ class DeadlineWriteIT {
                     fixture.pool(), tx -> service.publish(tx, controlEntry()).compose(first -> deadlines
                             .publishBefore(tx, entry(RESERVED, newHandle()), cutoff, Duration.ofSeconds(30))
                             .compose(write -> service.publish(tx, controlEntry())
-                                    .map(second -> new Crossing(write, List.of(first, second))))));
+                                    .map(second -> new Crossing(write, List.of(first.entryId(), second.entryId()))))));
             fixture.awaitLockWaiters(1);
             assertTrue(databaseNow().isBefore(cutoff), "the insert must be parked before the cutoff");
             awaitDatabaseClockPast(cutoff);
@@ -1137,7 +1142,7 @@ class DeadlineWriteIT {
             return write.transform(outcome -> {
                 Optional<DeadlineWrite> written = outcome.succeeded() ? outcome.result() : Optional.empty();
                 return service.publish(tx, controlEntry())
-                        .map(control -> new HandledWrite(written, outcome.cause(), control));
+                        .map(control -> new HandledWrite(written, outcome.cause(), control.entryId()));
             });
         }));
     }
@@ -1202,7 +1207,8 @@ class DeadlineWriteIT {
 
     /** Asserts that no notification precedes the one of a row committed afterwards, which proves none was sent. */
     private static void assertNothingAnnouncedBeforeControl(OutboxFixture.Listener listener) throws Exception {
-        long control = await(inTransaction(fixture.pool(), tx -> service.publish(tx, controlEntry())));
+        long control = await(inTransaction(fixture.pool(), tx -> service.publish(tx, controlEntry())))
+                .entryId();
         assertEquals(List.of(Long.toString(control)), notificationsThrough(listener, control));
     }
 
@@ -1223,7 +1229,7 @@ class DeadlineWriteIT {
         assertEquals(write.expiresAt(), instantOf(row.get("expires_at")));
         assertEquals(cutoff, instantOf(row.get("deadline_at")));
         assertEquals(write.admittedAt(), instantOf(row.get("available_at")), "available from the admission time");
-        assertNull(row.get("claim_generation"));
+        assertNull(row.get("claim_token"));
         assertNull(row.get("skip_reason"));
         assertTrue(write.admittedAt().isBefore(write.expiresAt()));
         assertFalse(write.expiresAt().isAfter(cutoff));

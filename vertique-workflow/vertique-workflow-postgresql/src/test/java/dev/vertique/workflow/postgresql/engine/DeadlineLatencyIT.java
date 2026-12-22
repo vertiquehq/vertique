@@ -287,7 +287,7 @@ public class DeadlineLatencyIT {
                     .as(label + ": another relay holds the claim")
                     .isNotNull()
                     .isNotEqualTo(blocked.getString("claimed_by"));
-            UUID winnerGeneration = claim.getUUID("claim_generation");
+            UUID winnerGeneration = claim.getUUID("claim_token");
             rival.release("l-race");
             ClaimPathNode.until(label + ": the winner to settle the row", () -> "PUBLISHED"
                     .equals(node.state(race.write().entryId())));
@@ -313,7 +313,7 @@ public class DeadlineLatencyIT {
             softly.assertThat(winnerGeneration)
                     .as(label + ": the winner held a claim generation")
                     .isNotNull();
-            softly.assertThat(settled.getUUID("claim_generation"))
+            softly.assertThat(settled.getUUID("claim_token"))
                     .as(label + ": no claim is left")
                     .isNull();
             if (reference.sent != null) {
@@ -378,9 +378,9 @@ public class DeadlineLatencyIT {
             softly.assertThat(after.getOffsetDateTime("claimed_at").toInstant())
                     .as(label + ": the claim and its lease are unchanged")
                     .isEqualTo(stamp);
-            softly.assertThat(after.getUUID("claim_generation"))
+            softly.assertThat(after.getUUID("claim_token"))
                     .as(label + ": the claim generation is unchanged")
-                    .isEqualTo(before.getUUID("claim_generation"));
+                    .isEqualTo(before.getUUID("claim_token"));
             softly.assertThat(node.calls("h-target"))
                     .as(label + ": the hinted relay sent nothing")
                     .isZero();
@@ -517,7 +517,7 @@ public class DeadlineLatencyIT {
             softly.assertThat(waiting.getString("state"))
                     .as(label + ": the row that is not yet due stays pending")
                     .isEqualTo("PENDING");
-            softly.assertThat(waiting.getUUID("claim_generation"))
+            softly.assertThat(waiting.getUUID("claim_token"))
                     .as(label + ": no claim")
                     .isNull();
             softly.assertThat(waiting.getInteger("attempt"))
@@ -967,7 +967,7 @@ public class DeadlineLatencyIT {
                     .isLessThan(PROMPT);
         }
         String stateWhileClaimed = claimed.getString("state");
-        boolean generation = claimed.getUUID("claim_generation") != null;
+        boolean generation = claimed.getUUID("claim_token") != null;
         boolean beforeCutoff = claimed.getOffsetDateTime("claimed_at")
                 .toInstant()
                 .isBefore(claimed.getOffsetDateTime("expires_at").toInstant());
@@ -981,7 +981,7 @@ public class DeadlineLatencyIT {
                 settled.getString("state"),
                 settled.getInteger("attempt"),
                 settled.getString("skip_reason"),
-                settled.getUUID("claim_generation") != null,
+                settled.getUUID("claim_token") != null,
                 node.calls(reference),
                 node.effects(reference));
     }
@@ -998,7 +998,7 @@ public class DeadlineLatencyIT {
                 settled.getString("state"),
                 settled.getInteger("attempt"),
                 settled.getString("skip_reason"),
-                settled.getUUID("claim_generation") != null,
+                settled.getUUID("claim_token") != null,
                 node.calls(reference),
                 node.effects(reference));
     }
@@ -1010,9 +1010,7 @@ public class DeadlineLatencyIT {
         softly.assertThat(row.getString("state"))
                 .as(label + ": the committed row is not claimed before the next poll")
                 .isEqualTo("PENDING");
-        softly.assertThat(row.getUUID("claim_generation"))
-                .as(label + ": no claim")
-                .isNull();
+        softly.assertThat(row.getUUID("claim_token")).as(label + ": no claim").isNull();
         softly.assertThat(node.calls(reference)).as(label + ": no send").isZero();
     }
 

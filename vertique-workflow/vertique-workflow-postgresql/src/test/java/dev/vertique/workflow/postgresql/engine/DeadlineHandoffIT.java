@@ -266,7 +266,7 @@ public class DeadlineHandoffIT {
         assertThat(row.getInteger("attempt")).as("a skip charges no attempt").isEqualTo(chargedAttempts);
         assertThat(row.getString("last_error")).as("a skip records no failure").isNull();
         assertThat(row.getString("claimed_by")).isNull();
-        assertThat(row.getUUID("claim_generation")).as("the claim is cleared").isNull();
+        assertThat(row.getUUID("claim_token")).as("the claim is cleared").isNull();
 
         OutboxPublishCompletedEvent event = rig.events(visit).getLast();
         assertThat(event.outcome()).isEqualTo(OutboxPublishOutcome.SUCCESS);
@@ -586,7 +586,7 @@ public class DeadlineHandoffIT {
         assertThat(row.getInteger("attempt")).isZero();
         assertThat(row.getString("skip_reason")).isNull();
         assertThat(row.getString("claimed_by")).isNull();
-        assertThat(row.getUUID("claim_generation")).isNull();
+        assertThat(row.getUUID("claim_token")).isNull();
     }
 
     // --- Permission per handoff ---

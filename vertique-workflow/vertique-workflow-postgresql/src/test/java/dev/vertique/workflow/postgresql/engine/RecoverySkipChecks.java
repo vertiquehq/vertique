@@ -170,12 +170,12 @@ final class RecoverySkipChecks {
                 } catch (AssertionError timedOut) {
                     throw new AssertionError(timedOut.getMessage() + " " + describe(node, visits), timedOut);
                 }
-                firstClaim = node.outbox(lost).getUUID("claim_generation");
+                firstClaim = node.outbox(lost).getUUID("claim_token");
 
                 // And lease recovery gives the waiting claim away, so that the row is claimed again
                 AdmissionRig.await(node.graph.outboxRepository().reclaimStale(Duration.ZERO));
                 AdmissionRig.until("the row to be claimed again by a new generation", () -> {
-                    UUID generation = node.outbox(lost).getUUID("claim_generation");
+                    UUID generation = node.outbox(lost).getUUID("claim_token");
                     return generation != null && !generation.equals(firstClaim);
                 });
             }

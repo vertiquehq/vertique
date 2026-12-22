@@ -492,12 +492,12 @@ final class DeadlineHandoffRig implements AutoCloseable {
     /** Whether the row is claimed with a generation other than the given one, which is {@code null} for any. */
     boolean claimedOtherThan(Visit visit, UUID previous) {
         Row current = row(visit);
-        UUID generation = current.getUUID("claim_generation");
+        UUID generation = current.getUUID("claim_token");
         return "PROCESSING".equals(current.getString("state")) && generation != null && !generation.equals(previous);
     }
 
     UUID generation(Visit visit) {
-        return row(visit).getUUID("claim_generation");
+        return row(visit).getUUID("claim_token");
     }
 
     UUID carrier(Visit visit) {

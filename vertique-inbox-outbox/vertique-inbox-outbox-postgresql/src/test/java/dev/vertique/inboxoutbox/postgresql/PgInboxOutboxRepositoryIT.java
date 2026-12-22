@@ -16,6 +16,7 @@ import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryState;
@@ -180,16 +181,18 @@ public class PgInboxOutboxRepositoryIT {
      * these tests.
      */
     private Future<Long> insert(OutboxEntry entry, io.vertx.sqlclient.SqlClient tx) {
-        return repository.insert(
-                entry,
-                new OutboxMetadata(
-                        dev.vertique.core.context.DurableMetadata.empty(),
-                        new dev.vertique.inboxoutbox.OutboxDeliveryMetadata(
-                                java.util.Optional.empty(),
-                                java.util.Optional.empty(),
-                                java.util.Optional.ofNullable(entry.reply()))),
-                UUID.randomUUID(),
-                tx);
+        return repository
+                .insert(
+                        entry,
+                        new OutboxMetadata(
+                                dev.vertique.core.context.DurableMetadata.empty(),
+                                new dev.vertique.inboxoutbox.OutboxDeliveryMetadata(
+                                        java.util.Optional.empty(),
+                                        java.util.Optional.empty(),
+                                        java.util.Optional.ofNullable(entry.reply()))),
+                        UUID.randomUUID(),
+                        tx)
+                .map(OutboxAdmission::entryId);
     }
 
     // =========================================================================
@@ -384,7 +387,9 @@ public class PgInboxOutboxRepositoryIT {
                 .payload(new JsonObject().put("x", 1))
                 .build();
 
-        pool.withTransaction(tx -> repository.insert(entry, OutboxMetadata.empty(), carrierId, tx))
+        pool.withTransaction(tx -> repository
+                        .insert(entry, OutboxMetadata.empty(), carrierId, tx)
+                        .map(OutboxAdmission::entryId))
                 .compose(id -> repository
                         .claimBatch(10, "node-carrier", kafkaOnly())
                         .map(records -> records.stream()

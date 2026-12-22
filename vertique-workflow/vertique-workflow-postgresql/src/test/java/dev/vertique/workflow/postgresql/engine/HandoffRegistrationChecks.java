@@ -183,7 +183,7 @@ final class HandoffRegistrationChecks {
                 assertThat(List.of(
                                 row.getString("state"),
                                 String.valueOf(row.getValue("claimed_by")),
-                                String.valueOf(row.getValue("claim_generation")),
+                                String.valueOf(row.getValue("claim_token")),
                                 String.valueOf(row.getInteger("attempt")),
                                 String.valueOf(row.getValue("updated_at"))))
                         .as("the untouched reserved row of %s", target)
@@ -240,7 +240,7 @@ final class HandoffRegistrationChecks {
         assertThat(List.of(
                         row.getString("state"),
                         String.valueOf(row.getValue("claimed_by")),
-                        String.valueOf(row.getValue("claim_generation")),
+                        String.valueOf(row.getValue("claim_token")),
                         String.valueOf(row.getInteger("attempt")),
                         String.valueOf(row.getValue("updated_at"))))
                 .as("the reserved row stays as written")

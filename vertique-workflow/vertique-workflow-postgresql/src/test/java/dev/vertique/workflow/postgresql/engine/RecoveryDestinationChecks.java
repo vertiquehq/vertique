@@ -121,7 +121,7 @@ final class RecoveryDestinationChecks {
                     Row row = detail(app, id);
                     softly.assertThat(List.of(
                                     String.valueOf(row.getValue("skip_reason")),
-                                    String.valueOf(row.getValue("claim_generation")),
+                                    String.valueOf(row.getValue("claim_token")),
                                     String.valueOf(row.getValue("admitted_at")),
                                     String.valueOf(row.getValue("expires_at")),
                                     String.valueOf(row.getValue("deadline_at")),
@@ -154,7 +154,7 @@ final class RecoveryDestinationChecks {
 
     private static Row detail(HandoffRegistrationGraph app, long id) {
         return await(app.pool
-                        .preparedQuery("SELECT state, attempt, skip_reason, claim_generation, admitted_at, expires_at,"
+                        .preparedQuery("SELECT state, attempt, skip_reason, claim_token, admitted_at, expires_at,"
                                 + " deadline_at FROM outbox WHERE id = $1")
                         .execute(Tuple.of(id)))
                 .iterator()
@@ -182,7 +182,8 @@ final class RecoveryDestinationChecks {
                 .headers(Map.of("x-app", "1"))
                 .scopeKey("tenant-a")
                 .build();
-        return await(inTransaction(app, tx -> app.graph.outboxService().publish(tx, entry)));
+        return await(inTransaction(app, tx -> app.graph.outboxService().publish(tx, entry)))
+                .entryId();
     }
 
     private static <T> Future<T> inTransaction(HandoffRegistrationGraph app, Function<SqlConnection, Future<T>> work) {

@@ -12,6 +12,7 @@ import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.InboxRepository;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxMetadata;
 import dev.vertique.inboxoutbox.OutboxQueueProbe;
@@ -85,6 +86,9 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     // Outbox
 
     private final String sqlOutboxInsert;
+
+    /** The guarded write of an entry that expires. */
+    private final ExpiringAdmission expiringAdmission;
 
     /**
      * Table lock taken by a guarded deadline insert before its clock reading: the lock an ordinary insert takes, and
@@ -193,7 +197,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     private static final String EXCLUDE_RESERVED = " AND destination_type <> " + RESERVED_TYPE_SQL;
 
     /** Ends the claim of a reserved row: the owner, the lease time and the generation. */
-    private static final String SQL_RELEASE_CLAIM = "claimed_at = NULL, claimed_by = NULL, claim_generation = NULL";
+    private static final String SQL_RELEASE_CLAIM = "claimed_at = NULL, claimed_by = NULL, claim_token = NULL";
 
     /** The skip reason of a quarantined row. */
     private static final String SKIP_INVALID_CONTROL = "INVALID_CONTROL";
@@ -297,7 +301,9 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " (carrier_id, aggregate_type, aggregate_id, event_type, destination,"
                 + " destination_type, payload, headers, metadata, scheduled_at, available_at, max_attempts, scope_key)"
                 + " VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, GREATEST(COALESCE($11, NOW()), $10), $12, $13)"
-                + " RETURNING id";
+                + " RETURNING id, created_at";
+
+        this.expiringAdmission = new ExpiringAdmission(outbox);
 
         this.sqlLockOutboxForInsert = "LOCK TABLE " + outbox + " IN ROW EXCLUSIVE MODE";
 
@@ -352,7 +358,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " UPDATE " + outbox
                 + " SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = $2, updated_at = NOW(),"
                 // A reserved deadline row gets a fresh generation for every claim; every other row stays without one.
-                + " claim_generation = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
+                + " claim_token = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
                 + " THEN gen_random_uuid() END"
                 + " FROM eligible WHERE outbox.id = eligible.id"
                 + " RETURNING outbox.*";
@@ -374,7 +380,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
                 + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
 
-        String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_generation = $3"
+        String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_token = $3"
                 + " AND destination_type = " + RESERVED_TYPE_SQL;
         this.sqlSettlePublished = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
@@ -403,8 +409,8 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " AND expires_at <= statement_timestamp()";
 
         // The sweep reads the time once per statement, at its start, so a row is retired only when its expiry is behind
-        // a time already seen, and its predicates are those of the partial index on reserved pending rows. SKIP LOCKED
-        // leaves rows another transaction holds, and the update restates every predicate under the lock.
+        // a time already seen, and its predicates imply those of the partial index on pending rows that expire. SKIP
+        // LOCKED leaves rows another transaction holds, and the update restates every predicate under the lock.
         this.sqlExpiredCandidates =
                 "SELECT id, " + DeadlineControl.COLUMNS + " FROM " + outbox + " WHERE state = 'PENDING'"
                         + " AND destination_type = " + RESERVED_TYPE_SQL + " AND expires_at <= statement_timestamp()"
@@ -419,7 +425,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 new DeadlineClaimChecks(outbox, t -> exceptionMapper.translate(t, "outbox deadline check"));
 
         this.sqlReclaimStale = "UPDATE " + outbox
-                + " SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, claim_generation = NULL,"
+                + " SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, claim_token = NULL,"
                 + " updated_at = NOW()"
                 + " WHERE state = 'PROCESSING' AND claimed_at < NOW() - ($1 * interval '1 millisecond')";
 
@@ -569,10 +575,30 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      * and stored in the {@code metadata} JSONB column. {@code carrierId} is persisted into the
      * first-class, {@code NOT NULL UNIQUE} {@code carrier_id} column — never
      * into {@code metadata} — so it cannot be forged via application-writable input. Returns the
-     * surrogate primary key assigned by the database via {@code RETURNING id}.
+     * surrogate primary key and the {@code created_at} time assigned by the database via {@code RETURNING id, created_at}, as an
+     * {@link OutboxAdmission.Admitted} with a null expiry.
+     *
+     * <p>An entry that carries {@code expiresAt} or {@code timeToLive} takes the guarded write instead: inside a
+     * savepoint of its own, a provisional insert, then one conditional update of the same private row from a fresh
+     * database reading A taken after every wait of the insert. The stored expiry is the earlier of the entry's
+     * {@code expiresAt} and A plus its {@code timeToLive}, both cut down to whole microseconds. For A before the
+     * expiry the row stays pending, available at the latest of A, {@code availableAt} and {@code scheduledAt}, and the
+     * result is {@link OutboxAdmission.Admitted}. For A at or after it the same update settles the row as
+     * {@code PUBLISHED} with skip reason {@code EXPIRED} and A as its publication time, with no attempt, and the result
+     * is {@link OutboxAdmission.Expired}. A {@code scheduledAt} at or after the effective expiry fails with an
+     * {@link IllegalArgumentException} and leaves no row. A {@link Pool} runs the write in a transaction of its own;
+     * any other client is the caller's transaction, where a connection with no open transaction makes the savepoint
+     * fail and writes nothing. A database error fails the future and is never reported as expired.
      */
     @Override
-    public Future<Long> insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx) {
+    public Future<OutboxAdmission> insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx) {
+        if (entry.expiresAt() != null || entry.timeToLive() != null) {
+            return expiringAdmission
+                    .insert(entry, metadata, carrierId, tx)
+                    .recover(t -> t instanceof ExpiringAdmission.ScheduleRefused
+                            ? Future.failedFuture(t)
+                            : Future.failedFuture(exceptionMapper.translate(t, "outbox insert")));
+        }
         JsonObject headersJson = headersJson(entry);
         OffsetDateTime scheduledAt = toOffsetDateTime(entry.scheduledAt());
         OffsetDateTime availableAt = toOffsetDateTime(entry.availableAt());
@@ -594,7 +620,10 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                         entry.scopeKey()))
                 .map(rs -> {
                     Row row = rs.iterator().next();
-                    return row.getLong("id");
+                    return (OutboxAdmission) new OutboxAdmission.Admitted(
+                            row.getLong("id"),
+                            row.getOffsetDateTime("created_at").toInstant(),
+                            null);
                 })
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox insert")));
     }
@@ -843,7 +872,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
             Tuple entry = Tuple.of(
                     row.getLong(OutboxRecordMapper.COL_ID),
                     row.getString(OutboxRecordMapper.COL_CLAIMED_BY),
-                    row.getUUID(OutboxRecordMapper.COL_CLAIM_GENERATION));
+                    row.getUUID(OutboxRecordMapper.COL_CLAIM_TOKEN));
             quarantined = quarantined.compose(ignored ->
                     conn.preparedQuery(sqlQuarantineClaimed).execute(entry).mapEmpty());
         }

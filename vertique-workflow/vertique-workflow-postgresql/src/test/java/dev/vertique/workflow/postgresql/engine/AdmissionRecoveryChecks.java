@@ -421,9 +421,7 @@ final class AdmissionRecoveryChecks {
                 .isEqualTo("PENDING");
         assertThat(row.getInteger("attempt")).as("writer: nothing is charged").isZero();
         assertThat(row.getString("claimed_by")).as("writer: no claim").isNull();
-        assertThat(row.getUUID("claim_generation"))
-                .as("writer: no claim generation")
-                .isNull();
+        assertThat(row.getUUID("claim_token")).as("writer: no claim generation").isNull();
         assertThat(row.getString("skip_reason")).as("writer: not skipped").isNull();
 
         nodes.stop(writer);
@@ -470,7 +468,7 @@ final class AdmissionRecoveryChecks {
         assertThat(row.getOffsetDateTime("claimed_at").toInstant())
                 .as("claim: the claim precedes the cutoff, so the claimant must boot within the budget")
                 .isBefore(admitted.expiresAt());
-        UUID generation = row.getUUID("claim_generation");
+        UUID generation = row.getUUID("claim_token");
         assertThat(generation).as("claim: the claim has a generation").isNotNull();
         return generation;
     }
@@ -480,7 +478,7 @@ final class AdmissionRecoveryChecks {
         assertThat(row.getString("state"))
                 .as(label + ": the dead node's claim stands")
                 .isEqualTo("PROCESSING");
-        assertThat(row.getUUID("claim_generation"))
+        assertThat(row.getUUID("claim_token"))
                 .as(label + ": the claim is the one that was made")
                 .isEqualTo(generation);
         assertThat(row.getInteger("attempt")).as(label + ": nothing is charged").isZero();
@@ -502,7 +500,7 @@ final class AdmissionRecoveryChecks {
         assertThat(row.getString("claimed_by"))
                 .as(label + ": the claim is released")
                 .isNull();
-        assertThat(row.getUUID("claim_generation"))
+        assertThat(row.getUUID("claim_token"))
                 .as(label + ": the claim generation is cleared")
                 .isNull();
         assertThat(row.getString("last_error"))

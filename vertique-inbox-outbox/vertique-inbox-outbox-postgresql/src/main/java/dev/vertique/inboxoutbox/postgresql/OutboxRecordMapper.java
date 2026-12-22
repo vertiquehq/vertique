@@ -67,7 +67,7 @@ final class OutboxRecordMapper {
     static final String COL_ADMITTED_AT = "admitted_at";
     static final String COL_DEADLINE_AT = "deadline_at";
     static final String COL_EXPIRES_AT = "expires_at";
-    static final String COL_CLAIM_GENERATION = "claim_generation";
+    static final String COL_CLAIM_TOKEN = "claim_token";
 
     /**
      * Maps a single {@link Row} from the {@code outbox} table to an {@link OutboxRecord}.
@@ -137,7 +137,7 @@ final class OutboxRecordMapper {
         if (!DeadlineOutbox.DESTINATION_TYPE.equals(destinationType)) {
             return null;
         }
-        UUID generation = row.getUUID(COL_CLAIM_GENERATION);
+        UUID generation = row.getUUID(COL_CLAIM_TOKEN);
         if (generation == null) {
             return null;
         }
