@@ -401,6 +401,11 @@ public final class Resilience {
         }
     }
 
+    /** Returns whether any observer receives this runtime's events; callers skip building events otherwise. */
+    boolean observed() {
+        return !observers.isEmpty();
+    }
+
     void emit(ResilienceEvent event) {
         Objects.requireNonNull(event, "event");
         for (ResilienceObserver observer : observers) {
