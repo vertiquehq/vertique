@@ -8,12 +8,44 @@ import java.util.OptionalLong;
 import java.util.Set;
 
 final class EventValidation {
-    private static final String KEY = "[a-z0-9:-]{1,64}:[0-9a-f]{64}";
+    private static final int MAX_PREFIX_LENGTH = 64;
+    private static final int DIGEST_LENGTH = 64;
 
     private EventValidation() {}
 
+    /**
+     * Accepts exactly the keys matching {@code [a-z0-9:-]{1,64}:[0-9a-f]{64}}. The check is written out
+     * because it runs for every event: a regular expression would allocate a matcher each time.
+     */
     static String key(String value) {
-        return value != null && value.matches(KEY) ? value : invalid("key");
+        return isDerivedKey(value) ? value : invalid("key");
+    }
+
+    private static boolean isDerivedKey(String value) {
+        if (value == null) {
+            return false;
+        }
+        int prefixLength = value.length() - DIGEST_LENGTH - 1;
+        if (prefixLength < 1 || prefixLength > MAX_PREFIX_LENGTH || value.charAt(prefixLength) != ':') {
+            return false;
+        }
+        for (int index = 0; index < prefixLength; index++) {
+            char character = value.charAt(index);
+            if (!(isLowerAlphanumeric(character) || character == ':' || character == '-')) {
+                return false;
+            }
+        }
+        for (int index = prefixLength + 1; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isLowerAlphanumeric(char character) {
+        return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9');
     }
 
     static long positive(long value, String name) {
