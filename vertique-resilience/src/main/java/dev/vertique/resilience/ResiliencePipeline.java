@@ -35,6 +35,7 @@ public final class ResiliencePipeline {
     private final CircuitFailureClassifier circuitFailureClassifier;
     private final BooleanSupplier contextOpen;
     private final Function<Runnable, Runnable> executionRegistrar;
+    private final Set<ResilienceConcern> enabledConcerns;
 
     private ResiliencePipeline(
             Resilience resilience,
@@ -55,6 +56,7 @@ public final class ResiliencePipeline {
         this.circuitFailureClassifier = circuitFailureClassifier;
         this.contextOpen = contextOpen;
         this.executionRegistrar = executionRegistrar;
+        this.enabledConcerns = concernsOf();
     }
 
     /**
@@ -227,7 +229,7 @@ public final class ResiliencePipeline {
 
     private <T> Future<T> run(Supplier<Future<T>> operation, ResilienceCancellation cancellation) {
         ResilienceExecutionObservation observation =
-                new ResilienceExecutionObservation(resilience, operationKey, enabledConcerns(), cancellation);
+                new ResilienceExecutionObservation(resilience, operationKey, enabledConcerns, cancellation);
         if (!contextOpen.getAsBoolean()) {
             return finish(observation, resilience.failedOnContext(resilience.executionContext(), operationKey));
         }
@@ -296,7 +298,7 @@ public final class ResiliencePipeline {
                 executionRegistrar);
     }
 
-    private Set<ResilienceConcern> enabledConcerns() {
+    private Set<ResilienceConcern> concernsOf() {
         EnumSet<ResilienceConcern> enabled = EnumSet.noneOf(ResilienceConcern.class);
         if (timeoutConfiguration != null) enabled.add(ResilienceConcern.TIMEOUT);
         if (retryConfiguration != null) enabled.add(ResilienceConcern.RETRY);
