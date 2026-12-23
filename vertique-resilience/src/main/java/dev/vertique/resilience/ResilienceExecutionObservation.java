@@ -43,6 +43,7 @@ final class ResilienceExecutionObservation {
     private final long startedNanos = System.nanoTime();
     private final AtomicInteger nextAttempt = new AtomicInteger();
     private final ResilienceCancellation cancellation;
+    private final boolean observed;
 
     ResilienceExecutionObservation(Resilience resilience, String operationKey, Set<ResilienceConcern> concerns) {
         this(resilience, operationKey, concerns, null);
@@ -58,7 +59,10 @@ final class ResilienceExecutionObservation {
         this.executionId = resilience.nextExecutionId();
         this.concerns = Set.copyOf(Objects.requireNonNull(concerns, "concerns"));
         this.cancellation = cancellation;
-        resilience.emit(new ExecutionStarted(operationKey, executionId, this.concerns));
+        this.observed = resilience.observed();
+        if (observed) {
+            resilience.emit(new ExecutionStarted(operationKey, executionId, this.concerns));
+        }
     }
 
     /** Returns the execution's cancellation, or null when it cannot be cancelled. */
@@ -72,7 +76,9 @@ final class ResilienceExecutionObservation {
 
     int attemptStarted() {
         int ordinal = nextAttempt.incrementAndGet();
-        resilience.emit(new AttemptStarted(operationKey, executionId, ordinal));
+        if (observed) {
+            resilience.emit(new AttemptStarted(operationKey, executionId, ordinal));
+        }
         return ordinal;
     }
 
@@ -104,56 +110,80 @@ final class ResilienceExecutionObservation {
     }
 
     void attemptCompleted(int ordinal, Throwable failure) {
-        resilience.emit(new AttemptCompleted(operationKey, executionId, ordinal, outcome(failure), elapsedMs()));
+        if (observed) {
+            resilience.emit(new AttemptCompleted(operationKey, executionId, ordinal, outcome(failure), elapsedMs()));
+        }
     }
 
     void timeoutTriggered(int ordinal, long timeoutMs) {
-        resilience.emit(new TimeoutTriggered(operationKey, executionId, ordinal, timeoutMs));
+        if (observed) {
+            resilience.emit(new TimeoutTriggered(operationKey, executionId, ordinal, timeoutMs));
+        }
     }
 
     void retryScheduled(int failedOrdinal, int nextOrdinal, long delayMs, Throwable failure) {
-        resilience.emit(new RetryScheduled(
-                operationKey, executionId, failedOrdinal, nextOrdinal, delayMs, failureCategory(failure)));
+        if (observed) {
+            resilience.emit(new RetryScheduled(
+                    operationKey, executionId, failedOrdinal, nextOrdinal, delayMs, failureCategory(failure)));
+        }
     }
 
     void retryExhausted(int attemptsMade, Throwable failure) {
-        resilience.emit(new RetryExhausted(operationKey, executionId, attemptsMade, failureCategory(failure)));
+        if (observed) {
+            resilience.emit(new RetryExhausted(operationKey, executionId, attemptsMade, failureCategory(failure)));
+        }
     }
 
     void policyEvaluationFailed(ResilienceConcern concern, PolicyCallbackKind callbackKind, Throwable failure) {
-        resilience.emit(new PolicyEvaluationFailed(
-                operationKey,
-                executionId,
-                concern,
-                callbackKind,
-                failure.getClass().getName()));
+        if (observed) {
+            resilience.emit(new PolicyEvaluationFailed(
+                    operationKey,
+                    executionId,
+                    concern,
+                    callbackKind,
+                    failure.getClass().getName()));
+        }
     }
 
     void bulkheadQueued(int queueDepth, int queueCapacity) {
-        resilience.emit(new BulkheadQueued(operationKey, executionId, queueDepth, queueCapacity));
+        if (observed) {
+            resilience.emit(new BulkheadQueued(operationKey, executionId, queueDepth, queueCapacity));
+        }
     }
 
     void bulkheadAdmitted(long queueWaitMs, int activeCount) {
-        resilience.emit(new BulkheadAdmitted(operationKey, executionId, queueWaitMs, activeCount));
+        if (observed) {
+            resilience.emit(new BulkheadAdmitted(operationKey, executionId, queueWaitMs, activeCount));
+        }
     }
 
     void bulkheadRejected(BulkheadMode mode, int activeCount, int queueDepth, int queueCapacity) {
-        resilience.emit(new BulkheadRejected(operationKey, executionId, mode, activeCount, queueDepth, queueCapacity));
+        if (observed) {
+            resilience.emit(
+                    new BulkheadRejected(operationKey, executionId, mode, activeCount, queueDepth, queueCapacity));
+        }
     }
 
     void bulkheadQueueTimedOut(long queueWaitMs, long configuredQueueTimeoutMs) {
-        resilience.emit(new BulkheadQueueTimedOut(operationKey, executionId, queueWaitMs, configuredQueueTimeoutMs));
+        if (observed) {
+            resilience.emit(
+                    new BulkheadQueueTimedOut(operationKey, executionId, queueWaitMs, configuredQueueTimeoutMs));
+        }
     }
 
     void circuitRejected(String stateKey, CircuitState currentState) {
-        resilience.emit(new CircuitCallRejected(operationKey, executionId, stateKey, currentState));
+        if (observed) {
+            resilience.emit(new CircuitCallRejected(operationKey, executionId, stateKey, currentState));
+        }
     }
 
     void completed(Throwable failure) {
         boolean cancelled = failure != null && cancellation != null && failure == cancellation.reason();
         ResilienceOutcomeCategory outcome =
                 cancelled ? ResilienceOutcomeCategory.APPLICATION_FAILURE : outcome(failure);
-        resilience.emit(new ExecutionCompleted(operationKey, executionId, outcome, elapsedMs()));
+        if (observed) {
+            resilience.emit(new ExecutionCompleted(operationKey, executionId, outcome, elapsedMs()));
+        }
     }
 
     private long elapsedMs() {
