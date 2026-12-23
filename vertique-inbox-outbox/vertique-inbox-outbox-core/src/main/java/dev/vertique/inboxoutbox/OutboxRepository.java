@@ -22,7 +22,8 @@ import java.util.UUID;
  *
  * <p>Every claim carries a token that every settlement must present, so the settlement of a claim that was
  * lost and taken again changes nothing. Implementations and decorators must adopt the changed {@code insert} return
- * type and override the four tokened settlements; the defaults fail, and untokened settlement no longer exists.
+ * type and override the four tokened settlements, {@link #checkClaim} and the {@link SkipReason} form of
+ * {@link #markSkipped}; the defaults fail, and untokened settlement no longer exists.
  *
  * <p>Implementations are provided by the persistence-specific sub-modules
  * (e.g., {@code vertique-inbox-outbox-postgresql}).
@@ -150,6 +151,44 @@ public interface OutboxRepository {
     }
 
     /**
+     * Settles a claimed entry as published without a delivery attempt, fenced by the token of the claim the caller
+     * holds, and records why.
+     *
+     * <p>Transitions the entry from {@link OutboxEntryState#PROCESSING} to {@link OutboxEntryState#PUBLISHED} with
+     * the given skip reason, charging no attempt and recording no failure, only when the id, the owner and the token
+     * all match the current claim.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does, and writes
+     * nothing.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that holds the claim
+     * @param token      token of the claim the caller holds
+     * @param reason     why the entry is not delivered
+     * @return {@code true} if the entry was updated
+     */
+    default Future<Boolean> markSkipped(long entryId, String claimedBy, UUID token, SkipReason reason) {
+        return unsupportedToken();
+    }
+
+    /**
+     * Checks, in one statement and without locking the entry, whether the claim the caller holds is still current and
+     * whether the entry's expiry is still ahead.
+     *
+     * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does, and writes
+     * nothing.
+     *
+     * @param entryId    surrogate primary key of the outbox entry
+     * @param claimedBy  identity of the relay worker that holds the claim
+     * @param token      token of the claim the caller holds
+     * @return {@link ClaimStatus#CURRENT} when the entry may be delivered, {@link ClaimStatus#EXPIRED} when its expiry
+     *         has passed, {@link ClaimStatus#LOST} when the claim is no longer the caller's
+     */
+    default Future<ClaimStatus> checkClaim(long entryId, String claimedBy, UUID token) {
+        return unsupportedToken();
+    }
+
+    /**
      * Marks the entry for retry, fenced by the token of the claim the caller holds.
      *
      * <p>The default implementation fails closed, as {@link #markPublished(long, String, UUID)} does.
@@ -220,11 +259,12 @@ public interface OutboxRepository {
     Future<Void> reclaimStale(Duration leaseTimeout);
 
     /**
-     * INTERNAL framework seam: settles pending deadline entries whose expiry has passed, without a delivery attempt.
+     * Settles pending entries of any destination type whose expiry has passed, as skipped with
+     * {@link SkipReason#EXPIRED} and without a delivery attempt.
      *
      * <p>At most {@code batchSize} entries are retired per call, earliest expiry first, whatever their availability or
      * their place in an aggregate's order. An entry another transaction holds is left for a later call, and a claimed
-     * entry is never taken. The default implementation retires nothing, as a backend without deadline entries has
+     * entry is never taken. The default implementation retires nothing, as a backend without expiring entries has
      * none to retire.
      *
      * @param batchSize maximum number of pending entries to examine in one call

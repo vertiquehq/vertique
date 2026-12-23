@@ -53,6 +53,8 @@ was reclaimed and claimed again. Every settlement ends the token.
 - `insertBefore(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, Instant deadline, long budgetMillis, SqlClient tx)` — the guarded write of the reserved `WF_DEADLINE_V1` type, in the caller's transaction (see [`DefaultOutboxService`](#defaultoutboxservice)); returns the written row's id and times, or empty when the deadline had passed
 - `claimBatch(int batchSize, String claimedBy, RelayCapabilities capabilities)` — short transaction: selects eligible `PENDING` rows with `FOR UPDATE SKIP LOCKED`, marks them `PROCESSING` and stamps a fresh `claim_token` on each; the token and the row's `expires_at` come back in `OutboxRecord.claimToken()` and `expiresAt()`
 - `markPublished(long entryId, String claimedBy, UUID token)` — transitions the claimed row to `PUBLISHED`
+- `checkClaim(long entryId, String claimedBy, UUID token)` — one statement, no row lock: `LOST` unless the row is `PROCESSING`, owned by `claimedBy` and holds `token`; otherwise `EXPIRED` when the row has an expiry at or before `clock_timestamp()` read in that same statement; otherwise `CURRENT`
+- `markSkipped(long entryId, String claimedBy, UUID token, SkipReason reason)` — settles a claimed row of any destination type as `PUBLISHED` with `skip_reason` (`CLOSED` or `EXPIRED`), keeping the attempt count and clearing `last_error` and `error_type`; the claim is released like an ordinary terminal row (the token ends, `claimed_by` and `claimed_at` stay); `false` means the claim was no longer current
 - `markRetry(long entryId, String claimedBy, UUID token, int newAttempt, Instant availableAt, String lastError, String errorType)` — transitions the claimed row back to `PENDING` with the incremented attempt and backoff
 - `markDeadLetter(long entryId, String claimedBy, UUID token, String lastError, String errorType)` — transitions the claimed row to `DEAD_LETTER`
 - `markUnresolvable(long entryId, String claimedBy, UUID token, Duration delay)` — returns the claimed row to `PENDING` after the delay without incrementing attempt (the `unresolvable` outcome)
@@ -61,7 +63,7 @@ The settlements without a token no longer exist. An ordinary row that reaches `P
 `claimed_by` and `claimed_at`; a retry, a deferral and every settlement of a reserved row clear them. All of them clear
 `claim_token`.
 - `reclaimStale(Duration leaseTimeout)` — returns stale `PROCESSING` rows to `PENDING` without incrementing attempt; deliberately unguarded, because its job is to take rows from nodes that are gone
-- `sweepExpired(int batchSize)` settles a batch of expired pending deadline rows. The returned count excludes malformed rows moved to dead letter.
+- `sweepExpired(int batchSize)` settles a batch of expired pending rows of any destination type as `PUBLISHED` with `skip_reason = EXPIRED`, earliest expiry first. The returned count excludes malformed `WF_DEADLINE_V1` rows moved to dead letter.
 - `cleanupPublished(int retentionDays, int batchSize)` — batch-deletes `PUBLISHED` rows past retention
 - `cleanupDeadLetter(int retentionDays, int batchSize)` — batch-deletes `DEAD_LETTER` rows past retention; candidates are locked with `FOR UPDATE SKIP LOCKED` and the delete re-checks state and age, so a row an operator is retrying is skipped or kept
 - `cleanupDiscarded(int retentionDays, int batchSize)` — the same for `DISCARDED` rows, aged from the moment they were discarded
@@ -87,7 +89,7 @@ The read path uses `DestinationType.of(...)` (lenient factory) when mapping rows
 
 **Aggregate ordering:** A row waits for every earlier `PENDING` or `PROCESSING` row of the same aggregate, except that two rows carrying reply control in delivery metadata do not block each other. Thus reply rows run together, but wait behind earlier rows without a reply handle, and later rows without a reply handle wait for all earlier reply rows. Different aggregates and null aggregates may proceed concurrently. Availability and destination eligibility do not remove a blocker.
 
-**Sharp edge — unregistered destination types:** An ordinary destination type with no registered handler or scope stays `PENDING` indefinitely. Maintenance can settle expired `WF_DEADLINE_V1` rows independently. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
+**Sharp edge — unregistered destination types:** An ordinary destination type with no registered handler or scope stays `PENDING` indefinitely. Maintenance settles an expired pending row of any destination type independently of its handler. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
 
 **Scope:** `insert` writes `OutboxEntry.scopeKey()` to `outbox.scope_key`, and every read maps it to `OutboxRecord.scopeKey()`, including the rows `claimBatch` returns after a retry or a stale-lease reclaim. The claim predicate, the claim ordering, the lease recovery and the retention cleanup do not read it, so a relay claims rows of every scope. The head-of-line ordering above keys on `aggregate_id` alone and is therefore global across scopes: two scopes that reuse an `aggregateId` order against each other. Keep aggregate ids unique across scopes, for example `<scope>:<id>`.
 
@@ -206,6 +208,33 @@ an earlier release, which stamps no token. The relay refuses a claimed record th
 handler, notifies no observer, writes nothing, releases the entry's slot at once and logs one `ERROR` that names only
 the repository class. The row stays `PROCESSING` until stale-lease recovery returns it without an attempt.
 
+**The delivery gate.** An expiring row is never sent without a check. Before it calls a handler or builds an envelope,
+the relay runs one gate for every claimed row that has an expiry or a reply handle (a row of `WF_DEADLINE_V1` keeps its
+own path and bypasses the gate; a row with neither is delivered as before):
+
+1. A row with a reply handle first needs an outcome consumer. With none bound the row is deferred unsent, with the same
+   60-second backoff and the same `UNRESOLVABLE` notice as before (a row with expiry is then retired by the sweep at
+   its expiry). Otherwise the relay calls the consumer's `awaits(handle)`, one unlocked read; `false` skips the row as
+   `CLOSED`.
+2. The relay then calls `checkClaim`. A lost claim writes nothing and notifies nobody; an expired row is skipped as
+   `EXPIRED`; a current claim sends the row through its handler.
+
+A skip is `markSkipped`: `PUBLISHED` with the reason, no attempt charged, no outcome reported, handler never called.
+Observers are told once, after the skip has committed, with outcome `SUCCESS`, disposition `PUBLISHED` and the reason
+in `skipReason`; `dispositionRecorded` is `false` when the skip call failed, and a skip that updates no row (the claim
+was lost) notifies nobody. A published row with a skip reason means the entry is settled, not that it was delivered.
+
+A check that throws, fails its future or answers nothing (from the consumer or the repository) grants no permission:
+nothing is sent and the row is charged one retryable attempt with ordinary backoff, `last_error` the fixed text
+`Delivery permission check failed` and `error_type` the class name of the cause, never the cause's message, a handle, a
+wait id or an operation id. A check that answers nothing is recorded as an `IllegalStateException`. On the last attempt
+the row dead-letters like any exhausted retryable failure, and no outcome is reported to the consumer. The entry's slot
+is held through the gate and released exactly once. The gate's wait (the consumer's read and the claim check) is part
+of the in-flight attempt: a send answered after a stop still calls the handler, as other in-flight attempts are not
+interrupted. The settlement of a gated row is written even if the envelope for the observers cannot be built; in that
+case nobody is notified. The consumer stays optional: a stack without the services module
+binds none, and the relay then defers reply rows.
+
 ### Deadline claims and recovery
 
 The reserved destination `WF_DEADLINE_V1` uses normal notification, polling, capacity
@@ -222,7 +251,7 @@ sets `PUBLISHED` without incrementing the attempt. A failed settlement leaves re
 to the lease mechanism.
 
 Each stale-lease recovery pass also examines up to one relay batch of expired pending
-rows in expiry and id order. It skips locked rows and rechecks expiry under lock.
+rows of any destination type in expiry and id order. It skips locked rows and rechecks expiry under lock.
 This runs even without a matching handler or a free relay slot, including for rows with
 future availability. A live processing row stays with its owner.
 
@@ -254,7 +283,7 @@ and receives the claim separately through `publishClaimed`. A thrown exception, 
 missing result there defers without an attempt charge. The following steps apply to ordinary handlers.
 
 1. `claimBatch()` — short transaction selects and marks `PROCESSING` rows.
-2. For each claimed row, build `OutboxEnvelope` before the handler lookup, so a row whose destination type has no handler has an envelope too — application `headers` (app-only), durable context in `metadata.context`, and relay control projected into `metadata.delivery.outbox` from the row columns (no framework keys merged into `headers`).
+2. A claimed row with an expiry or a reply handle passes the delivery gate (see [Expiring entries](#expiring-entries)) first and is sent only on a current claim. For each row that is sent, build `OutboxEnvelope` before the handler lookup, so a row whose destination type has no handler has an envelope too — application `headers` (app-only), durable context in `metadata.context`, and relay control projected into `metadata.delivery.outbox` from the row columns (no framework keys merged into `headers`).
 3. Call `OutboxDestinationHandler.publish(envelope)` — outside the claim transaction.
 4. On success: `markPublished()`, under the claim token.
 5. On retryable failure: `markRetry()` with incremented attempt and backoff-computed `availableAt`.
@@ -263,7 +292,8 @@ missing result there defers without an attempt charge. The following steps apply
 8. A failed future from `publish()` is treated as retryable.
 9. A handler that throws synchronously from `publish()` — an exception, an `AssertionError` or a `LinkageError` — returns `null` instead of a future, or completes its future with `null` is treated as retryable too: it costs that one entry an attempt, the rest of the claimed batch is still delivered, and polling continues.
 10. When the `mark*` call of steps 4–7 has settled — succeeded, failed, or thrown — every registered `OutboxPublishObserver` (see `dev.vertique:vertique-inbox-outbox-core`) is notified once with the attempt's facts and the envelope from step 2. The callback runs on the relay's context: when the `mark*` call settles on another context or thread, the relay hops back to its own context before it notifies. `dispositionRecorded` is `true` only when the `mark*` call returned `true`.
-11. When a claim has completed, every registered observer is also told through `onClaimCompleted` how long the claim took and how many entries it returned, on the relay's context, after the entries are dispatched. A claim that failed is not reported.
+11. A row the gate skips (step 2) is not an attempt: the observers are notified once with the skip reason when `markSkipped` has settled, as described under the gate.
+12. When a claim has completed, every registered observer is also told through `onClaimCompleted` how long the claim took and how many entries it returned, on the relay's context, after the entries are dispatched. A claim that failed is not reported.
 
 **Draining a backlog.** A claim that returns as many rows as the relay had free slots is followed by another almost at once, and so is a freed slot after a cycle that found more work than it could take: with every slot busy the relay claims nothing and waits, and the next slot to free asks for the pass. A cycle that comes back short or empty keeps the interval pacing and its backoff. A `NOTIFY` that arrives while a claim is in flight does not start a second claim; it makes that claim be followed by a pass. There is one claim in flight per relay instance, so the rate at which one instance drains is bounded by `batchSize` and handler latency, not by `pollingIntervalMs`.
 

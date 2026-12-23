@@ -191,6 +191,14 @@ enclosing work.
   deployment runs a version that gates expiring rows. The PostgreSQL migration adds a database fence that keeps a relay
   without the gate from claiming such a row, so the row stays pending; the fence is a safety net, not a substitute for
   upgrading every node first.
+- **Delivery.** The relay never calls a handler for a claimed entry with an expiry, or with a reply handle, before a
+  gate: it asks the bound `OutboxOutcomeConsumer` whether a reply wait is still open (`awaits`; with none bound a reply
+  entry is deferred unsent), then asks the repository to check the claim. A closed wait or an expired entry is settled
+  as published with the skip reason `CLOSED` or `EXPIRED`, with no attempt, no handler call and no outcome; a lost claim
+  writes nothing. A check that fails charges one retryable attempt with the fixed `last_error` `Delivery permission
+  check failed` and the class of its cause. The relay also retires every pending entry of any destination type whose
+  expiry has passed, a batch at a time, so an expired entry never holds back later entries of its aggregate. Publish
+  observers receive one notice per skip, with its `skipReason` (see [`OutboxPublishObserver`](#outboxpublishobserver)).
 
 #### Deadline-guarded write
 
@@ -290,7 +298,7 @@ Reply control resides in delivery metadata and is never forwarded as a header. S
 - **`aggregateId` ordering is global across scopes.** Entries that share an `aggregateId` order across scopes, except that rows both carrying reply control in delivery metadata may run together. A row without a reply handle blocks later rows, and waits for all earlier live rows. Two scopes that reuse an id therefore share this barrier. Keep aggregate ids unique across scopes, for example `<scope>:<id>`.
 - **A custom `OutboxRepository` must persist `scopeKey`.** `OutboxRepository.insert` receives the entry; an implementation that drops `scopeKey` returns rows that read `default`.
 - **A custom `OutboxRepository` must implement `cleanupDiscarded`.** It deletes `DISCARDED` entries past the retention window, in batches, and must not delete an entry an operator brought back in the meantime; `OutboxMaintenanceService` calls it with the dead-letter and published cleanups.
-- **A custom `OutboxRepository` must stamp and honour a claim token.** `claimBatch` returns every record with a fresh `claimToken()`, and the four settlements `markPublished`, `markRetry`, `markDeadLetter` and `markUnresolvable` take that token and change the row only while its id, `PROCESSING` state, owner and token all match, ending the token. The defaults of the four fail, and the settlements without a token no longer exist. The relay refuses a claimed record that has no token: it makes no call to a handler, notifies no observer and writes nothing, and the row waits for stale-lease recovery.
+- **A custom `OutboxRepository` must stamp and honour a claim token.** `claimBatch` returns every record with a fresh `claimToken()`, and the four settlements `markPublished`, `markRetry`, `markDeadLetter` and `markUnresolvable` take that token and change the row only while its id, `PROCESSING` state, owner and token all match, ending the token. The defaults of the four fail, and the settlements without a token no longer exist. The relay refuses a claimed record that has no token: it makes no call to a handler, notifies no observer and writes nothing, and the row waits for stale-lease recovery. It also calls `checkClaim(entryId, claimedBy, token)`, which answers `CURRENT`, `EXPIRED` or `LOST` in one read without a row lock, and the `SkipReason` form of `markSkipped`, which settles a claimed entry of any destination type as published with a skip reason under the same token fence and returns `false` when the claim is no longer current. Both defaults fail and write nothing, so a store or decorator that does not override them cannot deliver an entry that carries an expiry or a reply handle.
 - **Inbox deduplication is not scoped.** `InboxService` keys on `(messageId, source)` only.
 
 #### Header model
@@ -783,6 +791,7 @@ the destination type.
 | `errorType` | Class name of the failure's cause; `null` when the attempt did not fail or the failure has no cause |
 | `elapsed` | Time from the call to `publish` until its result; zero when no handler is registered for the destination type |
 | `completedAt` | Time the relay notified the observers |
+| `skipReason` | `SkipReason` (`CLOSED` or `EXPIRED`) when the relay settled the entry as skipped without calling its handler, on the one notice that follows the skip; `null` for every other notice. A notice with a skip reason is not an attempt: `outcome` is `SUCCESS`, `disposition` is `PUBLISHED`, and `dispositionRecorded` is `false` when the repository did not confirm the skip. The record's older constructor leaves it `null` |
 
 `outcome` is how the attempt ended; `disposition` is what the relay did with the entry. They differ
 when a retryable failure uses up the last attempt: `RETRYABLE_FAILURE` with `DEAD_LETTERED`. A handler

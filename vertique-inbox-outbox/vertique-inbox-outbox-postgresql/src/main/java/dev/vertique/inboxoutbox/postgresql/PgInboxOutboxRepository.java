@@ -8,6 +8,7 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.inboxoutbox.ClaimScope;
+import dev.vertique.inboxoutbox.ClaimStatus;
 import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
@@ -22,6 +23,7 @@ import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.PayloadCodec;
 import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.inboxoutbox.RelayCapabilities;
+import dev.vertique.inboxoutbox.SkipReason;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.Pool;
@@ -212,14 +214,18 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     // settled entry holds no token.
     private final String sqlSettlePublished;
     private final String sqlSettleSkipped;
+    private final String sqlSettleSkippedByGate;
     private final String sqlSettleRetry;
     private final String sqlSettleDeadLetter;
     private final String sqlSettleUnresolvable;
 
+    /** Reads whether the claim a relay holds is current and whether the entry's expiry has passed, in one statement. */
+    private final String sqlCheckClaim;
+
     /** Quarantines a row claimed with invalid control, in the claim's own transaction. */
     private final String sqlQuarantineClaimed;
 
-    /** Selects and locks the expired pending reserved rows of one sweep pass. */
+    /** Selects and locks the expired pending rows of one sweep pass. */
     private final String sqlExpiredCandidates;
 
     /** Retires locked expired rows without a delivery attempt. */
@@ -371,6 +377,15 @@ public class PgInboxOutboxRepository extends PgSqlRepository
         this.sqlSettleSkipped = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
                 + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fencedReserved;
+        // The skip of the relay's gate settles a row of any destination type like an ordinary terminal row.
+        this.sqlSettleSkippedByGate = "UPDATE " + outbox
+                + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
+                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_TERMINAL + fenced;
+        // One statement and no row lock: the clock is sampled where the expiry is compared, after the claim is read.
+        this.sqlCheckClaim = "SELECT CASE WHEN state = 'PROCESSING' AND claimed_by = $2 AND claim_token = $3"
+                + " THEN CASE WHEN expires_at IS NOT NULL AND expires_at <= clock_timestamp()"
+                + " THEN 'EXPIRED' ELSE 'CURRENT' END ELSE 'LOST' END AS claim_status FROM " + outbox
+                + " WHERE id = $1";
         this.sqlSettleRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = $4, available_at = $5,"
                 + " last_error = $6, error_type = $7, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
         this.sqlSettleDeadLetter = "UPDATE " + outbox
@@ -396,13 +411,12 @@ public class PgInboxOutboxRepository extends PgSqlRepository
         // LOCKED leaves rows another transaction holds, and the update restates every predicate under the lock.
         this.sqlExpiredCandidates =
                 "SELECT id, " + DeadlineControl.COLUMNS + " FROM " + outbox + " WHERE state = 'PENDING'"
-                        + " AND destination_type = " + RESERVED_TYPE_SQL + " AND expires_at <= statement_timestamp()"
+                        + " AND expires_at IS NOT NULL AND expires_at <= statement_timestamp()"
                         + " ORDER BY expires_at ASC, id ASC LIMIT $1 FOR UPDATE SKIP LOCKED";
         this.sqlRetireExpired = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = 'EXPIRED', last_error = NULL,"
                 + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM
-                + " WHERE id = ANY($1) AND state = 'PENDING' AND destination_type = " + RESERVED_TYPE_SQL
-                + " AND expires_at <= statement_timestamp()";
+                + " WHERE id = ANY($1) AND state = 'PENDING' AND expires_at <= statement_timestamp()";
 
         this.deadlineChecks =
                 new DeadlineClaimChecks(outbox, t -> exceptionMapper.translate(t, "outbox deadline check"));
@@ -1020,6 +1034,39 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
+     * <p>One statement reads the entry without locking it: the claim is lost unless the entry is processing, owned by
+     * {@code claimedBy} and holds {@code token}; otherwise the entry is expired when it has an expiry that is at or
+     * before the database clock read in that same statement, and current when it has not.
+     */
+    @Override
+    public Future<ClaimStatus> checkClaim(long entryId, String claimedBy, UUID token) {
+        return pool.preparedQuery(sqlCheckClaim)
+                .execute(Tuple.of(entryId, claimedBy, token))
+                .map(rs -> rs.size() == 0
+                        ? ClaimStatus.LOST
+                        : ClaimStatus.valueOf(rs.iterator().next().getString("claim_status")))
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox checkClaim")));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and applies to
+     * a row of any destination type. It publishes the entry with the skip reason, keeps the attempt count, clears
+     * the diagnostic of an earlier try and releases the claim as an ordinary terminal entry does: the token ends and
+     * the owner and the lease time stay.
+     */
+    @Override
+    public Future<Boolean> markSkipped(long entryId, String claimedBy, UUID token, SkipReason reason) {
+        if (reason == null) {
+            return Future.failedFuture(new IllegalArgumentException("A skip has a reason"));
+        }
+        return settle(sqlSettleSkippedByGate, Tuple.of(entryId, claimedBy, token, reason.name()), "outbox markSkipped");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
      * <p>The update is guarded by the id, the processing state, the owner and the token of the claim. It
      * publishes the entry with the skip reason, keeps the attempt count and releases the claim. A reason other than
      * {@link Permit#CLOSED} or {@link Permit#EXPIRED} fails without a write.
@@ -1120,10 +1167,10 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
-     * <p>One short transaction selects up to {@code batchSize} expired pending reserved rows in expiry order, whatever
-     * their availability or their place in an aggregate, and locks them with {@code SKIP LOCKED}. A row whose control
-     * is valid is published with the skip reason {@code EXPIRED}; a row whose control is invalid is quarantined as a
-     * dead letter. Both statements restate their predicates under the lock, charge no attempt and never touch a row
+     * <p>One short transaction selects up to {@code batchSize} expired pending rows of any destination type in expiry
+     * order, whatever their availability or their place in an aggregate, and locks them with {@code SKIP LOCKED}. A
+     * row is published with the skip reason {@code EXPIRED}, except a reserved row whose control is invalid, which is
+     * quarantined as a dead letter. Both statements restate their predicates under the lock, charge no attempt and never touch a row
      * that is processing. Only the count of expired rows is returned.
      */
     @Override
@@ -1143,14 +1190,15 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      * Settles the locked candidates of one sweep pass.
      *
      * @param conn the connection of the sweep's transaction
-     * @param rows the locked expired pending reserved rows
+     * @param rows the locked expired pending rows
      * @return the number of rows retired as expired
      */
     private Future<Integer> retireExpired(SqlConnection conn, RowSet<Row> rows) {
         List<Long> expired = new ArrayList<>(rows.size());
         List<Long> invalid = new ArrayList<>();
         for (Row row : rows) {
-            (DeadlineControl.valid(row) ? expired : invalid).add(row.getLong(OutboxRecordMapper.COL_ID));
+            boolean quarantine = DeadlineControl.reserved(row) && !DeadlineControl.valid(row);
+            (quarantine ? invalid : expired).add(row.getLong(OutboxRecordMapper.COL_ID));
         }
         Future<Void> quarantined = invalid.isEmpty()
                 ? Future.succeededFuture()

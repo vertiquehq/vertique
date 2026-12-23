@@ -3,6 +3,7 @@
 
 package dev.vertique.inboxoutbox.postgresql;
 
+import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.ElementsIntoSet;
@@ -27,6 +28,7 @@ import dev.vertique.inboxoutbox.InboxOutboxCleanupConfig;
 import dev.vertique.inboxoutbox.InboxRepository;
 import dev.vertique.inboxoutbox.InboxService;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
+import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.inboxoutbox.OutboxPublishObserver;
 import dev.vertique.inboxoutbox.OutboxQueueProbe;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
@@ -113,6 +115,10 @@ public abstract class TransactionalMessagingPostgresqlModule {
     @Multibinds
     @DeadlineConsumer.Framework
     abstract Set<DeadlineHandler> frameworkDeadlineHandlers();
+
+    /** The consumer that says whether a reply wait is still open: absent unless a module or application binds one. */
+    @BindsOptionalOf
+    abstract OutboxOutcomeConsumer outcomeConsumer();
 
     private static final String RESERVED_HANDLER_REFUSAL =
             "Only the framework handler may serve " + DeadlineOutbox.DESTINATION_TYPE.id();
@@ -367,6 +373,8 @@ public abstract class TransactionalMessagingPostgresqlModule {
      *                         adapter can serve the reserved destination type
      * @param observers        the set of publish observers contributed by applications and adapter
      *                         modules; empty when nothing observes publish attempts
+     * @param outcomeConsumer  the consumer that says whether a reply wait is still open; empty when no module or
+     *                         application binds one, in which case the relay defers a reply entry unsent
      * @param connectOptions   PostgreSQL connect options for the LISTEN/NOTIFY connection
      * @param composeValidator compose-time validation guard; its presence as a parameter forces
      *                         Dagger to construct the validator (and the cron bindings it depends
@@ -383,6 +391,7 @@ public abstract class TransactionalMessagingPostgresqlModule {
             Set<OutboxDestinationHandler> handlers,
             @DeadlineConsumer.Framework Set<DeadlineHandler> frameworkDeadlineHandlers,
             Set<OutboxPublishObserver> observers,
+            Optional<OutboxOutcomeConsumer> outcomeConsumer,
             PgConnectOptions connectOptions,
             @SuppressWarnings("unused") InboxOutboxPostgresqlComposeValidator composeValidator) {
         Map<DestinationType, OutboxDestinationHandler> handlerMap = OutboxRelay.buildHandlerMap(handlers);
@@ -402,7 +411,8 @@ public abstract class TransactionalMessagingPostgresqlModule {
                         capabilities,
                         connectOptions,
                         baseNodeId + "-" + instanceCounter.getAndIncrement(),
-                        observerList),
+                        observerList,
+                        outcomeConsumer),
                 new DeploymentOptions().setInstances(relayConfig.instances()),
                 LifecyclePhase.SERVICES,
                 100));
