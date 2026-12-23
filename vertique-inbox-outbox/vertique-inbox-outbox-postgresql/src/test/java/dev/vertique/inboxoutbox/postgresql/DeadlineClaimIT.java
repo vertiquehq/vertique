@@ -499,8 +499,10 @@ class DeadlineClaimIT {
         }
 
         // And: the aggregate is unblocked in order, one ordinary row at a time, and unexpired work is untouched
-        assertEquals(List.of(first), env.claimIds(10, "probe", env.serviceScope(BLOCKED_TARGET)));
-        assertTrue(await(env.repository.markPublished(first, "probe")));
+        List<OutboxRecord> probeClaim = env.claim(10, "probe", env.serviceScope(BLOCKED_TARGET));
+        assertEquals(List.of(first), probeClaim.stream().map(OutboxRecord::id).toList());
+        assertTrue(await(
+                env.repository.markPublished(first, "probe", probeClaim.get(0).claimToken())));
         assertEquals(List.of(second), env.claimIds(10, "probe", env.serviceScope(BLOCKED_TARGET)));
         assertEquals(beforeFirst.get(other), env.row(other));
         assertEquals(
@@ -548,9 +550,6 @@ class DeadlineClaimIT {
         // When/Then: every write of the obsolete generation, with the same owner, is refused and leaves the lease as it
         // was
         assertRefused(env, id, lease, fenced(env, id, NODE_A, obsolete));
-
-        // And: so are the forms without a generation, which may not touch a reserved row at all
-        assertRefused(env, id, lease, unfenced(env, id, NODE_A));
 
         // And: the control of a claim never shows in its text, and a claim projects the row it came from
         DeadlineClaim claim = secondClaim.deadlineClaim();
@@ -694,7 +693,7 @@ class DeadlineClaimIT {
         assertEquals(Permit.LOST, env.permit(claim, true), "a settled claim is lost");
     }
 
-    /** An ordinary row has no deadline claim and keeps its owner-only settlement. */
+    /** An ordinary row has no deadline claim; it settles under its claim token. */
     private static void keepsOrdinaryClaimsUnchanged(Env env) throws Exception {
         env.fixture.reset();
         long reserved = env.publishReserved("agg-c", LONG_BUDGET);
@@ -708,8 +707,9 @@ class DeadlineClaimIT {
         assertEquals(Set.of(reserved, ordinary), claimed.keySet());
         assertNotNull(claimed.get(reserved).deadlineClaim());
         assertNull(claimed.get(ordinary).deadlineClaim());
-        assertNull(env.row(ordinary).get("claim_token"));
-        assertTrue(await(env.repository.markPublished(ordinary, NODE_A)));
+        assertEquals(claimed.get(ordinary).claimToken(), env.row(ordinary).get("claim_token"));
+        assertTrue(await(env.repository.markPublished(
+                ordinary, NODE_A, claimed.get(ordinary).claimToken())));
         Map<String, Object> settled = env.row(ordinary);
         assertEquals("PUBLISHED", settled.get("state"));
         assertNull(settled.get("skip_reason"));
@@ -782,19 +782,6 @@ class DeadlineClaimIT {
                 new Write("stop release", () -> r.markUnresolvable(id, owner, generation, Duration.ZERO)),
                 new Write("markSkipped closed", () -> r.markSkipped(id, owner, generation, Permit.CLOSED)),
                 new Write("markSkipped expired", () -> r.markSkipped(id, owner, generation, Permit.EXPIRED)));
-    }
-
-    /** The owner-only forms, which a reserved row excludes. */
-    private static List<Write> unfenced(Env env, long id, String owner) {
-        PgInboxOutboxRepository r = env.repository;
-        return List.of(
-                new Write("markPublished without generation", () -> r.markPublished(id, owner)),
-                new Write(
-                        "markRetry without generation",
-                        () -> r.markRetry(id, owner, 9, RETRY_AT, "stale", "StaleError")),
-                new Write(
-                        "markDeadLetter without generation", () -> r.markDeadLetter(id, owner, "stale", "StaleError")),
-                new Write("markUnresolvable without generation", () -> r.markUnresolvable(id, owner, Duration.ZERO)));
     }
 
     private static void assertRefused(Env env, long id, Map<String, Object> lease, List<Write> writes)

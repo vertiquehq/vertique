@@ -635,13 +635,15 @@ class ExpiringWriteIT {
         long customDiscarded =
                 publishWithExpiryIn(fixture, service, UUID.randomUUID().toString());
         for (long id : List.of(customDead, customDiscarded)) {
+            UUID token = UUID.randomUUID();
             fixture.exec(
                     "UPDATE outbox SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = ?,"
-                            + " claim_token = gen_random_uuid() WHERE id = ?",
+                            + " claim_token = ? WHERE id = ?",
                     NODE,
+                    token,
                     id);
             assertEquals("PROCESSING", fixture.outboxRow(id).get("state"), "the fence lets a fresh token through");
-            assertTrue(await(repository.markDeadLetter(id, NODE, "boom", "java.io.IOException")));
+            assertTrue(await(repository.markDeadLetter(id, NODE, token, "boom", "java.io.IOException")));
         }
         await(operations.discard(customDiscarded, OutboxEntryState.DEAD_LETTER));
         Map<Long, Map<String, Object>> customBefore = new LinkedHashMap<>();

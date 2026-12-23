@@ -131,6 +131,11 @@ public class OutboxRelay extends AbstractVerticle {
     /** Unresolvable entries are backed off for 60 seconds before re-claiming. */
     private static final Duration UNRESOLVABLE_BACKOFF = Duration.ofSeconds(60);
 
+    /** The constant refusal of a claimed entry that carries no claim token; the argument is the repository class. */
+    private static final String REFUSED_UNTOKENED_CLAIM =
+            "OutboxRelay: refused a claimed entry without a claim token from repository {}; the entry stays claimed"
+                    + " until stale-lease recovery";
+
     // --- Dependencies ---
 
     private final OutboxRelayConfig config;
@@ -572,6 +577,12 @@ public class OutboxRelay extends AbstractVerticle {
      *                       the slot
      */
     private void processRecord(OutboxRecord record, boolean[] slotHandedOver) {
+        if (record.claimToken() == null) {
+            // A claim without a token cannot be settled under a fence; the entry stays claimed until stale-lease
+            // recovery returns it. The caller releases the slot.
+            log.error(REFUSED_UNTOKENED_CLAIM, outboxRepository.getClass().getSimpleName());
+            return;
+        }
         DeadlineClaim claim = record.deadlineClaim();
         if (claim == null && DeadlineOutbox.DESTINATION_TYPE.equals(record.destinationType())) {
             // A reserved entry is delivered only with its claim, never through the ordinary publish. Without the
@@ -929,20 +940,17 @@ public class OutboxRelay extends AbstractVerticle {
      */
     private Future<Boolean> recordTransition(
             OutboxRecord record, Transition transition, @Nullable Instant nextAttemptAt) {
-        UUID generation = generationOf(record);
+        UUID token = record.claimToken();
         if (transition.lost()) {
             // The claim is no longer the relay's: nothing is written and the settlement is reported as not recorded.
             return Future.succeededFuture(false);
         }
         if (transition.skip() != null) {
             return outboxRepository.markSkipped(
-                    record.id(), nodeId, Objects.requireNonNull(generation, "generation"), transition.skip());
+                    record.id(), nodeId, Objects.requireNonNull(token, "token"), transition.skip());
         }
         return switch (transition.disposition()) {
-            case PUBLISHED ->
-                generation == null
-                        ? outboxRepository.markPublished(record.id(), nodeId)
-                        : outboxRepository.markPublished(record.id(), nodeId, generation);
+            case PUBLISHED -> outboxRepository.markPublished(record.id(), nodeId, token);
             case RETRY_SCHEDULED -> {
                 int newAttempt = record.attempt() + 1;
                 log.debug(
@@ -951,33 +959,19 @@ public class OutboxRelay extends AbstractVerticle {
                         newAttempt,
                         record.maxAttempts(),
                         nextAttemptAt);
-                yield generation == null
-                        ? outboxRepository.markRetry(
-                                record.id(),
-                                nodeId,
-                                newAttempt,
-                                nextAttemptAt,
-                                transition.lastError(),
-                                transition.errorType())
-                        : outboxRepository.markRetry(
-                                record.id(),
-                                nodeId,
-                                generation,
-                                newAttempt,
-                                nextAttemptAt,
-                                transition.lastError(),
-                                transition.errorType());
+                yield outboxRepository.markRetry(
+                        record.id(),
+                        nodeId,
+                        token,
+                        newAttempt,
+                        nextAttemptAt,
+                        transition.lastError(),
+                        transition.errorType());
             }
             case DEAD_LETTERED ->
-                generation == null
-                        ? outboxRepository.markDeadLetter(
-                                record.id(), nodeId, transition.lastError(), transition.errorType())
-                        : outboxRepository.markDeadLetter(
-                                record.id(), nodeId, generation, transition.lastError(), transition.errorType());
-            case DEFERRED ->
-                generation == null
-                        ? outboxRepository.markUnresolvable(record.id(), nodeId, UNRESOLVABLE_BACKOFF)
-                        : outboxRepository.markUnresolvable(record.id(), nodeId, generation, UNRESOLVABLE_BACKOFF);
+                outboxRepository.markDeadLetter(
+                        record.id(), nodeId, token, transition.lastError(), transition.errorType());
+            case DEFERRED -> outboxRepository.markUnresolvable(record.id(), nodeId, token, UNRESOLVABLE_BACKOFF);
         };
     }
 
@@ -988,22 +982,12 @@ public class OutboxRelay extends AbstractVerticle {
      * @return the future of the release write
      */
     private Future<Boolean> releaseAfterStop(OutboxRecord record) {
-        UUID generation = generationOf(record);
-        return generation == null
-                ? outboxRepository.markUnresolvable(record.id(), nodeId, Duration.ZERO)
-                : outboxRepository.markUnresolvable(record.id(), nodeId, generation, Duration.ZERO);
-    }
-
-    /**
-     * Returns the generation of the claim the relay holds on a record, or {@code null} for an entry without one.
-     *
-     * @param record the claimed entry
-     * @return the claim generation, or {@code null}
-     */
-    @Nullable
-    private static UUID generationOf(OutboxRecord record) {
-        DeadlineClaim claim = record.deadlineClaim();
-        return claim == null ? null : claim.generation();
+        UUID token = record.claimToken();
+        if (token == null) {
+            // Nothing to settle it under: stale-lease recovery returns the entry.
+            return Future.succeededFuture(false);
+        }
+        return outboxRepository.markUnresolvable(record.id(), nodeId, token, Duration.ZERO);
     }
 
     /**

@@ -62,6 +62,8 @@ import org.mockito.quality.Strictness;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class OutboxRelayErrorIsolationTest {
 
+    private static final UUID TOKEN = UUID.randomUUID();
+
     private static final int BATCH_SIZE = 4;
     private static final long WAIT_MS = 3_000L;
     private static final String NODE = "test-node";
@@ -76,8 +78,9 @@ class OutboxRelayErrorIsolationTest {
         vertx = Vertx.vertx();
         when(outboxRepository.claimBatch(anyInt(), anyString(), any()))
                 .thenReturn(Future.succeededFuture(List.of(record(1L), record(2L))), Future.succeededFuture(List.of()));
-        when(outboxRepository.markPublished(anyLong(), anyString())).thenReturn(Future.succeededFuture(true));
-        when(outboxRepository.markRetry(anyLong(), anyString(), anyInt(), any(), any(), any()))
+        when(outboxRepository.markPublished(anyLong(), anyString(), eq(TOKEN)))
+                .thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markRetry(anyLong(), anyString(), eq(TOKEN), anyInt(), any(), any(), any()))
                 .thenReturn(Future.succeededFuture(true));
     }
 
@@ -100,11 +103,12 @@ class OutboxRelayErrorIsolationTest {
                 .markRetry(
                         eq(1L),
                         eq(NODE),
+                        eq(TOKEN),
                         eq(1),
                         any(Instant.class),
                         contains("handler invariant broken"),
                         eq(AssertionError.class.getName()));
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -122,11 +126,12 @@ class OutboxRelayErrorIsolationTest {
                 .markRetry(
                         eq(1L),
                         eq(NODE),
+                        eq(TOKEN),
                         eq(1),
                         any(Instant.class),
                         anyString(),
                         eq(NoClassDefFoundError.class.getName()));
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -137,8 +142,8 @@ class OutboxRelayErrorIsolationTest {
                 envelope -> envelope.entryId() == 1L ? null : Future.succeededFuture(OutboxPublishResult.success()));
 
         verify(outboxRepository, timeout(WAIT_MS))
-                .markRetry(eq(1L), eq(NODE), eq(1), any(Instant.class), anyString(), any());
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+                .markRetry(eq(1L), eq(NODE), eq(TOKEN), eq(1), any(Instant.class), anyString(), any());
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -149,20 +154,20 @@ class OutboxRelayErrorIsolationTest {
                 ? Future.succeededFuture(null)
                 : Future.succeededFuture(OutboxPublishResult.success()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
     @Test
     @DisplayName("recording an outcome throws: rest of batch delivered, slot released, polling continues")
     void throwWhileRecordingAnOutcomeDoesNotStopTheBatch() throws Exception {
-        when(outboxRepository.markPublished(1L, NODE)).thenThrow(new IllegalStateException("pool closed"));
+        when(outboxRepository.markPublished(1L, NODE, TOKEN)).thenThrow(new IllegalStateException("pool closed"));
         deployRelayWith(envelope -> Future.succeededFuture(OutboxPublishResult.success()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE);
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE, TOKEN);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
-        verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
+        verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
@@ -179,11 +184,12 @@ class OutboxRelayErrorIsolationTest {
                 .markRetry(
                         eq(1L),
                         eq(NODE),
+                        eq(TOKEN),
                         eq(1),
                         any(Instant.class),
                         anyString(),
                         eq(StackOverflowError.class.getName()));
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -196,7 +202,7 @@ class OutboxRelayErrorIsolationTest {
         deployRelayWith(envelope -> Future.succeededFuture(OutboxPublishResult.success()));
 
         // The claim after the throwing one is made, and its entry is delivered.
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(3)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -210,7 +216,7 @@ class OutboxRelayErrorIsolationTest {
                         Future.succeededFuture(List.of()));
         deployRelayWith(envelope -> Future.succeededFuture(OutboxPublishResult.success()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(3)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -222,7 +228,7 @@ class OutboxRelayErrorIsolationTest {
                 .thenReturn(null, Future.succeededFuture(List.of(record(1L))), Future.succeededFuture(List.of()));
         deployRelayWith(envelope -> Future.succeededFuture(OutboxPublishResult.success()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(1L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(3)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
     }
 
@@ -237,10 +243,10 @@ class OutboxRelayErrorIsolationTest {
                         Future.succeededFuture(List.of()));
         deployRelayWith(envelope -> Future.succeededFuture(OutboxPublishResult.success()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE);
+        verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
-        verify(outboxRepository, never()).markPublished(1L, NODE);
-        verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
+        verify(outboxRepository, never()).markPublished(eq(1L), eq(NODE), any());
+        verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
     }
 
     // --- Helpers ---
@@ -308,6 +314,10 @@ class OutboxRelayErrorIsolationTest {
                 null,
                 null,
                 Instant.now(),
-                Instant.now());
+                Instant.now(),
+                null,
+                null,
+                TOKEN,
+                null);
     }
 }

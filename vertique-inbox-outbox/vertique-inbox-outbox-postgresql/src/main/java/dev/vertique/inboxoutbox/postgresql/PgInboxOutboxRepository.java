@@ -193,23 +193,23 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /** The reserved destination type as a SQL literal, so that the partial indexes of the type apply. */
     private static final String RESERVED_TYPE_SQL = "'" + DeadlineOutbox.DESTINATION_TYPE.id() + "'";
 
-    /** Excludes the reserved type from a statement that fences by owner alone. */
-    private static final String EXCLUDE_RESERVED = " AND destination_type <> " + RESERVED_TYPE_SQL;
-
-    /** Ends the claim of a reserved row: the owner, the lease time and the generation. */
+    /** Ends the claim of a row: the owner, the lease time and the token. */
     private static final String SQL_RELEASE_CLAIM = "claimed_at = NULL, claimed_by = NULL, claim_token = NULL";
+
+    /**
+     * Ends the token of the claim of an ordinary row that reaches a terminal state and keeps the owner and the lease
+     * time of the row; a reserved row releases all three.
+     */
+    private static final String SQL_RELEASE_TERMINAL = "claimed_at = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
+            + " THEN NULL ELSE claimed_at END, claimed_by = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
+            + " THEN NULL ELSE claimed_by END, claim_token = NULL";
 
     /** The skip reason of a quarantined row. */
     private static final String SKIP_INVALID_CONTROL = "INVALID_CONTROL";
 
-    private final String sqlMarkPublished;
-    private final String sqlMarkRetry;
-    private final String sqlMarkDeadLetter;
-    private final String sqlMarkUnresolvable;
-
-    // The settlements of a reserved deadline entry. Each is guarded by the id, the processing state, the owner and the
-    // generation of the claim, and each releases the claim, so a write of an obsolete claim of the same owner changes
-    // nothing and a settled entry holds no claim.
+    // The settlements of a claimed entry. Each is guarded by the id, the processing state, the owner and the token of
+    // the claim, and each ends the token, so a write of an obsolete claim of the same owner changes nothing and a
+    // settled entry holds no token.
     private final String sqlSettlePublished;
     private final String sqlSettleSkipped;
     private final String sqlSettleRetry;
@@ -357,42 +357,25 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + ")"
                 + " UPDATE " + outbox
                 + " SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = $2, updated_at = NOW(),"
-                // A reserved deadline row gets a fresh generation for every claim; every other row stays without one.
-                + " claim_token = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
-                + " THEN gen_random_uuid() END"
+                // Every claim stamps a fresh token.
+                + " claim_token = gen_random_uuid()"
                 + " FROM eligible WHERE outbox.id = eligible.id"
                 + " RETURNING outbox.*";
 
-        this.sqlMarkPublished = "UPDATE " + outbox
-                + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
-
-        this.sqlMarkRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = $3, available_at = $4,"
-                + " last_error = $5, error_type = $6, claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
-
-        this.sqlMarkDeadLetter = "UPDATE " + outbox
-                + " SET state = 'DEAD_LETTER', last_error = $3, error_type = $4, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
-
-        this.sqlMarkUnresolvable = "UPDATE " + outbox + " SET state = 'PENDING',"
-                + " available_at = NOW() + ($3 * interval '1 millisecond'),"
-                + " claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
-                + " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2" + EXCLUDE_RESERVED;
-
-        String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_token = $3"
-                + " AND destination_type = " + RESERVED_TYPE_SQL;
+        String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_token = $3";
+        String fencedReserved = fenced + " AND destination_type = " + RESERVED_TYPE_SQL;
         this.sqlSettlePublished = "UPDATE " + outbox
-                + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
+                + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), " + SQL_RELEASE_TERMINAL
+                + fenced;
         // A skip is no attempt and no failure: it keeps the attempt count and leaves no diagnostic of an earlier try.
         this.sqlSettleSkipped = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
-                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
+                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fencedReserved;
         this.sqlSettleRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = $4, available_at = $5,"
                 + " last_error = $6, error_type = $7, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fenced;
         this.sqlSettleDeadLetter = "UPDATE " + outbox
                 + " SET state = 'DEAD_LETTER', last_error = $4, error_type = $5, updated_at = NOW(), "
-                + SQL_RELEASE_CLAIM + fenced;
+                + SQL_RELEASE_TERMINAL + fenced;
         this.sqlSettleUnresolvable = "UPDATE " + outbox + " SET state = 'PENDING',"
                 + " available_at = NOW() + ($4 * interval '1 millisecond'), updated_at = NOW(), "
                 + SQL_RELEASE_CLAIM + fenced;
@@ -403,7 +386,7 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " last_error = '" + DeadlineControl.INVALID_CONTROL_MESSAGE
                 + "', error_type = NULL, updated_at = NOW(), "
                 + SQL_RELEASE_CLAIM;
-        this.sqlQuarantineClaimed = "UPDATE " + outbox + quarantine + fenced;
+        this.sqlQuarantineClaimed = "UPDATE " + outbox + quarantine + fencedReserved;
         this.sqlQuarantineExpired = "UPDATE " + outbox + quarantine
                 + " WHERE id = ANY($1) AND state = 'PENDING' AND destination_type = " + RESERVED_TYPE_SQL
                 + " AND expires_at <= statement_timestamp()";
@@ -1026,146 +1009,81 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by both {@code id} and {@code claimed_by} to ensure that only
-     * the owning relay worker can mark an entry as published.
-     */
-    @Override
-    public Future<Boolean> markPublished(long entryId, String claimedBy) {
-        return pool.preparedQuery(sqlMarkPublished)
-                .execute(Tuple.of(entryId, claimedBy))
-                .map(rs -> rs.rowCount() > 0)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox markPublished")));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>The update is guarded by both {@code id} and {@code claimed_by} to ensure that only
-     * the owning relay worker can schedule a retry.
-     */
-    @Override
-    public Future<Boolean> markRetry(
-            long entryId, String claimedBy, int newAttempt, Instant availableAt, String lastError, String errorType) {
-        return pool.preparedQuery(sqlMarkRetry)
-                .execute(Tuple.of(entryId, claimedBy, newAttempt, toOffsetDateTime(availableAt), lastError, errorType))
-                .map(rs -> rs.rowCount() > 0)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox markRetry")));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>The update is guarded by both {@code id} and {@code claimed_by} to ensure that only
-     * the owning relay worker can dead-letter an entry.
-     */
-    @Override
-    public Future<Boolean> markDeadLetter(long entryId, String claimedBy, String lastError, String errorType) {
-        return pool.preparedQuery(sqlMarkDeadLetter)
-                .execute(Tuple.of(entryId, claimedBy, lastError, errorType))
-                .map(rs -> rs.rowCount() > 0)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox markDeadLetter")));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>The update is guarded by both {@code id} and {@code claimed_by}. The delay is passed
-     * in milliseconds so that the SQL expression {@code NOW() + ($3 * interval '1 millisecond')}
-     * produces the correct backoff time.
-     */
-    @Override
-    public Future<Boolean> markUnresolvable(long entryId, String claimedBy, Duration delay) {
-        return pool.preparedQuery(sqlMarkUnresolvable)
-                .execute(Tuple.of(entryId, claimedBy, delay.toMillis()))
-                .map(rs -> rs.rowCount() > 0)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox markUnresolvable")));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and it
      * releases the claim.
      */
     @Override
-    public Future<Boolean> markPublished(long entryId, String claimedBy, UUID generation) {
-        return settle(sqlSettlePublished, Tuple.of(entryId, claimedBy, generation), "outbox markPublished");
+    public Future<Boolean> markPublished(long entryId, String claimedBy, UUID token) {
+        return settle(sqlSettlePublished, Tuple.of(entryId, claimedBy, token), "outbox markPublished");
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim. It
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim. It
      * publishes the entry with the skip reason, keeps the attempt count and releases the claim. A reason other than
      * {@link Permit#CLOSED} or {@link Permit#EXPIRED} fails without a write.
      */
     @Override
-    public Future<Boolean> markSkipped(long entryId, String claimedBy, UUID generation, Permit reason) {
+    public Future<Boolean> markSkipped(long entryId, String claimedBy, UUID token, Permit reason) {
         if (reason != Permit.CLOSED && reason != Permit.EXPIRED) {
             return Future.failedFuture(new IllegalArgumentException("A skip is closed or expired"));
         }
-        return settle(sqlSettleSkipped, Tuple.of(entryId, claimedBy, generation, reason.name()), "outbox markSkipped");
+        return settle(sqlSettleSkipped, Tuple.of(entryId, claimedBy, token, reason.name()), "outbox markSkipped");
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and it
      * releases the claim.
      */
     @Override
     public Future<Boolean> markRetry(
             long entryId,
             String claimedBy,
-            UUID generation,
+            UUID token,
             int newAttempt,
             Instant availableAt,
             String lastError,
             String errorType) {
         return settle(
                 sqlSettleRetry,
-                Tuple.of(
-                        entryId,
-                        claimedBy,
-                        generation,
-                        newAttempt,
-                        toOffsetDateTime(availableAt),
-                        lastError,
-                        errorType),
+                Tuple.of(entryId, claimedBy, token, newAttempt, toOffsetDateTime(availableAt), lastError, errorType),
                 "outbox markRetry");
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and it
      * releases the claim.
      */
     @Override
     public Future<Boolean> markDeadLetter(
-            long entryId, String claimedBy, UUID generation, String lastError, String errorType) {
+            long entryId, String claimedBy, UUID token, String lastError, String errorType) {
         return settle(
                 sqlSettleDeadLetter,
-                Tuple.of(entryId, claimedBy, generation, lastError, errorType),
+                Tuple.of(entryId, claimedBy, token, lastError, errorType),
                 "outbox markDeadLetter");
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by the id, the processing state, the owner and the generation of the claim, and it
+     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and it
      * releases the claim; with a zero delay it is the release of a stopping relay.
      */
     @Override
-    public Future<Boolean> markUnresolvable(long entryId, String claimedBy, UUID generation, Duration delay) {
+    public Future<Boolean> markUnresolvable(long entryId, String claimedBy, UUID token, Duration delay) {
         return settle(
                 sqlSettleUnresolvable,
-                Tuple.of(entryId, claimedBy, generation, delay.toMillis()),
+                Tuple.of(entryId, claimedBy, token, delay.toMillis()),
                 "outbox markUnresolvable");
     }
 
     /**
-     * Runs one guarded settlement of a reserved entry.
+     * Runs one guarded settlement of a claimed entry.
      *
      * @param sql        the guarded statement
      * @param parameters its bindings

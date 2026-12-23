@@ -640,27 +640,35 @@ public class PgInboxOutboxSchemaIT {
                         .carrierId());
 
         // markPublished is guarded by the claim identity
-        assertFalse(await(repository.markPublished(toPublish, "another-node")), "only the claiming node may publish");
-        assertTrue(await(repository.markPublished(toPublish, nodeId)));
+        assertFalse(
+                await(repository.markPublished(toPublish, "another-node", tokenOf(claimed, toPublish))),
+                "only the claiming node may publish");
+        assertTrue(await(repository.markPublished(toPublish, nodeId, tokenOf(claimed, toPublish))));
         assertEquals("PUBLISHED", mappedOutbox(toPublish, "state"));
         assertEquals("true", mappedOutbox(toPublish, "published_at IS NOT NULL"));
 
         // markRetry releases the claim and schedules the next attempt
         Instant retryAt = Instant.now().plus(Duration.ofHours(1));
-        assertTrue(await(outbox.markRetry(toRetry, nodeId, 1, retryAt, "transient failure", "java.io.IOException")));
+        assertTrue(await(outbox.markRetry(
+                toRetry, nodeId, tokenOf(claimed, toRetry), 1, retryAt, "transient failure", "java.io.IOException")));
         assertEquals("PENDING", mappedOutbox(toRetry, "state"));
         assertEquals("1", mappedOutbox(toRetry, "attempt"));
         assertEquals("transient failure", mappedOutbox(toRetry, "last_error"));
         assertNull(mappedOutbox(toRetry, "claimed_by"));
 
         // markDeadLetter keeps the failure
-        assertTrue(await(
-                outbox.markDeadLetter(toDeadLetter, nodeId, "permanent failure", "java.lang.IllegalStateException")));
+        assertTrue(await(outbox.markDeadLetter(
+                toDeadLetter,
+                nodeId,
+                tokenOf(claimed, toDeadLetter),
+                "permanent failure",
+                "java.lang.IllegalStateException")));
         assertEquals("DEAD_LETTER", mappedOutbox(toDeadLetter, "state"));
         assertEquals("permanent failure", mappedOutbox(toDeadLetter, "last_error"));
 
         // markUnresolvable releases the claim and delays the next claim
-        assertTrue(await(outbox.markUnresolvable(toUnresolvable, nodeId, Duration.ofMinutes(5))));
+        assertTrue(await(outbox.markUnresolvable(
+                toUnresolvable, nodeId, tokenOf(claimed, toUnresolvable), Duration.ofMinutes(5))));
         assertEquals("PENDING", mappedOutbox(toUnresolvable, "state"));
         assertNull(mappedOutbox(toUnresolvable, "claimed_by"));
         assertEquals("true", mappedOutbox(toUnresolvable, "available_at > NOW() + INTERVAL '4 minutes'"));
@@ -807,12 +815,16 @@ public class PgInboxOutboxSchemaIT {
         long expiredPublished = insertServiceEntry(runtime, target);
         long expiredDeadLetter = insertServiceEntry(runtime, target);
         long recentPublished = insertServiceEntry(runtime, target);
-        assertEquals(
-                Set.of(expiredPublished, expiredDeadLetter, recentPublished),
-                ids(await(outbox.claimBatch(10, nodeId, serviceScope(target)))));
-        assertTrue(await(outbox.markPublished(expiredPublished, nodeId)));
-        assertTrue(await(outbox.markDeadLetter(expiredDeadLetter, nodeId, "permanent failure", "java.lang.Error")));
-        assertTrue(await(outbox.markPublished(recentPublished, nodeId)));
+        List<OutboxRecord> claimedForCleanup = await(outbox.claimBatch(10, nodeId, serviceScope(target)));
+        assertEquals(Set.of(expiredPublished, expiredDeadLetter, recentPublished), ids(claimedForCleanup));
+        assertTrue(await(outbox.markPublished(expiredPublished, nodeId, tokenOf(claimedForCleanup, expiredPublished))));
+        assertTrue(await(outbox.markDeadLetter(
+                expiredDeadLetter,
+                nodeId,
+                tokenOf(claimedForCleanup, expiredDeadLetter),
+                "permanent failure",
+                "java.lang.Error")));
+        assertTrue(await(outbox.markPublished(recentPublished, nodeId, tokenOf(claimedForCleanup, recentPublished))));
         String expiredMessage = unique("maintenance-expired");
         String recentMessage = unique("maintenance-recent");
         assertTrue(await(pool.<Boolean>withTransaction(tx -> inbox.tryInsert(expiredMessage, SOURCE, tx))));
@@ -966,8 +978,9 @@ public class PgInboxOutboxSchemaIT {
             long entryId = await(mappedDefault.withTransaction(tx ->
                             legacy.insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)))
                     .entryId();
-            assertEquals(Set.of(entryId), ids(await(legacy.claimBatch(10, legacy.nodeId(), serviceScope(target)))));
-            assertTrue(await(legacy.markPublished(entryId, legacy.nodeId())));
+            List<OutboxRecord> legacyClaimed = await(legacy.claimBatch(10, legacy.nodeId(), serviceScope(target)));
+            assertEquals(Set.of(entryId), ids(legacyClaimed));
+            assertTrue(await(legacy.markPublished(entryId, legacy.nodeId(), tokenOf(legacyClaimed, entryId))));
 
             // Then: they resolved through the connection's default schema to the mapped objects
             assertEquals("PUBLISHED", mappedOutbox(entryId, "state"));
@@ -1283,6 +1296,14 @@ public class PgInboxOutboxSchemaIT {
             }
         }
         return values;
+    }
+
+    private static UUID tokenOf(List<OutboxRecord> claimed, long id) {
+        return claimed.stream()
+                .filter(record -> record.id() == id)
+                .findFirst()
+                .orElseThrow()
+                .claimToken();
     }
 
     private static <T> T await(Future<T> future) throws Exception {

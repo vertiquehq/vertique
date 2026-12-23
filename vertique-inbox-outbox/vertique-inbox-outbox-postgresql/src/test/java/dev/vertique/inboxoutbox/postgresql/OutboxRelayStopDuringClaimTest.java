@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -59,6 +60,8 @@ import org.mockito.quality.Strictness;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class OutboxRelayStopDuringClaimTest {
 
+    private static final UUID TOKEN = UUID.randomUUID();
+
     private static final long WAIT_MS = 3_000L;
     private static final String NODE = "stopped-node";
     private static final long ENTRY_ID = 7L;
@@ -72,7 +75,8 @@ class OutboxRelayStopDuringClaimTest {
     @BeforeEach
     void setUp() {
         vertx = Vertx.vertx();
-        when(outboxRepository.markUnresolvable(anyLong(), anyString(), any())).thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markUnresolvable(anyLong(), anyString(), eq(TOKEN), any()))
+                .thenReturn(Future.succeededFuture(true));
     }
 
     @AfterEach
@@ -92,9 +96,9 @@ class OutboxRelayStopDuringClaimTest {
         vertx.undeploy(deployment).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         heldClaim.complete(List.of(record()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markUnresolvable(ENTRY_ID, NODE, Duration.ZERO);
+        verify(outboxRepository, timeout(WAIT_MS)).markUnresolvable(ENTRY_ID, NODE, TOKEN, Duration.ZERO);
         assertEquals(0, delivered.get(), "a stopped relay must not deliver the entry it claimed after stop");
-        verify(outboxRepository, never()).markPublished(anyLong(), anyString());
+        verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
     }
 
     @Test
@@ -103,7 +107,7 @@ class OutboxRelayStopDuringClaimTest {
         Promise<List<OutboxRecord>> heldClaim = Promise.promise();
         when(outboxRepository.claimBatch(anyInt(), anyString(), any()))
                 .thenReturn(heldClaim.future(), Future.succeededFuture(List.of()));
-        when(outboxRepository.markUnresolvable(anyLong(), anyString(), any()))
+        when(outboxRepository.markUnresolvable(anyLong(), anyString(), eq(TOKEN), any()))
                 .thenReturn(Future.failedFuture(new IllegalStateException("database unavailable")));
         String deployment = deploy();
         verify(outboxRepository, timeout(WAIT_MS)).claimBatch(anyInt(), anyString(), any());
@@ -111,7 +115,7 @@ class OutboxRelayStopDuringClaimTest {
         vertx.undeploy(deployment).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         heldClaim.complete(List.of(record()));
 
-        verify(outboxRepository, timeout(WAIT_MS)).markUnresolvable(ENTRY_ID, NODE, Duration.ZERO);
+        verify(outboxRepository, timeout(WAIT_MS)).markUnresolvable(ENTRY_ID, NODE, TOKEN, Duration.ZERO);
         assertEquals(0, delivered.get());
     }
 
@@ -170,6 +174,10 @@ class OutboxRelayStopDuringClaimTest {
                 null,
                 null,
                 Instant.now(),
-                Instant.now());
+                Instant.now(),
+                null,
+                null,
+                TOKEN,
+                null);
     }
 }

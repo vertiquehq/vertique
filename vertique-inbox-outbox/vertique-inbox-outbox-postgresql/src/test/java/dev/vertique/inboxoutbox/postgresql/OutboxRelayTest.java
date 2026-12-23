@@ -60,6 +60,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 @ExtendWith(MockitoExtension.class)
 class OutboxRelayTest {
 
+    private static final UUID TOKEN = UUID.randomUUID();
+
     @Mock
     OutboxRepository outboxRepository;
 
@@ -114,7 +116,11 @@ class OutboxRelayTest {
                 null,
                 null,
                 Instant.now(),
-                Instant.now());
+                Instant.now(),
+                null,
+                null,
+                TOKEN,
+                null);
     }
 
     private OutboxRecord recordInScope(long id, String scopeKey) {
@@ -141,7 +147,10 @@ class OutboxRelayTest {
                 null,
                 Instant.now(),
                 Instant.now(),
-                scopeKey);
+                scopeKey,
+                null,
+                TOKEN,
+                null);
     }
 
     // --- delivery tests ---
@@ -190,7 +199,7 @@ class OutboxRelayTest {
         when(outboxRepository.claimBatch(anyInt(), anyString(), any()))
                 .thenReturn(
                         Future.succeededFuture(List.of(recordInScope(1L, "acme"))), Future.succeededFuture(List.of()));
-        when(outboxRepository.markPublished(1L, "test-node")).thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markPublished(1L, "test-node", TOKEN)).thenReturn(Future.succeededFuture(true));
         Vertx vertx = Vertx.vertx();
         try {
             vertx.deployVerticle(scopedRelay)
@@ -213,21 +222,22 @@ class OutboxRelayTest {
         @Test
         @DisplayName("Success result marks entry as published")
         void successResultMarksEntryAsPublished() {
-            when(outboxRepository.markPublished(1L, "test-node")).thenReturn(Future.succeededFuture(true));
+            when(outboxRepository.markPublished(1L, "test-node", TOKEN)).thenReturn(Future.succeededFuture(true));
 
             OutboxRecord rec = record(1L, 0, 3, Map.of());
             relay.handleResult(rec, OutboxPublishResult.success());
 
-            verify(outboxRepository).markPublished(1L, "test-node");
+            verify(outboxRepository).markPublished(1L, "test-node", TOKEN);
             verify(outboxRepository, never())
-                    .markRetry(anyLong(), anyString(), any(int.class), any(), anyString(), any());
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), anyString(), any());
+                    .markRetry(anyLong(), anyString(), any(), any(int.class), any(), anyString(), any());
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), anyString(), any());
         }
 
         @Test
         @DisplayName("RetryableFailure with attempts remaining marks retry")
         void retryableFailureWithAttemptsRemainingMarksRetry() {
-            when(outboxRepository.markRetry(anyLong(), anyString(), any(int.class), any(), anyString(), any()))
+            when(outboxRepository.markRetry(
+                            anyLong(), anyString(), eq(TOKEN), any(int.class), any(), anyString(), any()))
                     .thenReturn(Future.succeededFuture(true));
 
             // attempt=0, maxAttempts=3 → newAttempt=1, still < maxAttempts
@@ -235,30 +245,37 @@ class OutboxRelayTest {
             relay.handleResult(rec, OutboxPublishResult.retryable("upstream timeout", null));
 
             verify(outboxRepository)
-                    .markRetry(eq(2L), eq("test-node"), eq(1), any(Instant.class), eq("upstream timeout"), eq(null));
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), anyString(), any());
+                    .markRetry(
+                            eq(2L),
+                            eq("test-node"),
+                            eq(TOKEN),
+                            eq(1),
+                            any(Instant.class),
+                            eq("upstream timeout"),
+                            eq(null));
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), anyString(), any());
         }
 
         @Test
         @DisplayName("RetryableFailure with exhausted attempts dead-letters")
         void retryableFailureWithExhaustedAttemptsDeadLetters() {
-            when(outboxRepository.markDeadLetter(anyLong(), anyString(), anyString(), any()))
+            when(outboxRepository.markDeadLetter(anyLong(), anyString(), eq(TOKEN), anyString(), any()))
                     .thenReturn(Future.succeededFuture(true));
 
             // attempt=2, maxAttempts=3 → newAttempt=3 >= maxAttempts → dead-letter
             OutboxRecord rec = record(3L, 2, 3, Map.of());
             relay.handleResult(rec, OutboxPublishResult.retryable("still failing", null));
 
-            verify(outboxRepository).markDeadLetter(eq(3L), eq("test-node"), eq("still failing"), eq(null));
+            verify(outboxRepository).markDeadLetter(eq(3L), eq("test-node"), eq(TOKEN), eq("still failing"), eq(null));
             verify(outboxRepository, never())
-                    .markRetry(anyLong(), anyString(), any(int.class), any(), anyString(), any());
+                    .markRetry(anyLong(), anyString(), any(), any(int.class), any(), anyString(), any());
         }
 
         @Test
         @DisplayName("PermanentFailure dead-letters immediately")
         void permanentFailureDeadLettersImmediately() {
             RuntimeException cause = new RuntimeException("bad payload");
-            when(outboxRepository.markDeadLetter(anyLong(), anyString(), anyString(), anyString()))
+            when(outboxRepository.markDeadLetter(anyLong(), anyString(), eq(TOKEN), anyString(), anyString()))
                     .thenReturn(Future.succeededFuture(true));
 
             OutboxRecord rec = record(4L, 0, 3, Map.of());
@@ -268,27 +285,28 @@ class OutboxRelayTest {
                     .markDeadLetter(
                             eq(4L),
                             eq("test-node"),
+                            eq(TOKEN),
                             eq("validation failed"),
                             eq(cause.getClass().getName()));
             verify(outboxRepository, never())
-                    .markRetry(anyLong(), anyString(), any(int.class), any(), anyString(), any());
-            verify(outboxRepository, never()).markPublished(anyLong(), anyString());
+                    .markRetry(anyLong(), anyString(), any(), any(int.class), any(), anyString(), any());
+            verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
         }
 
         @Test
         @DisplayName("Unresolvable returns to PENDING without consuming attempt")
         void unresolvableReturnsToPendingWithoutConsumingAttempt() {
-            when(outboxRepository.markUnresolvable(anyLong(), anyString(), any(Duration.class)))
+            when(outboxRepository.markUnresolvable(anyLong(), anyString(), eq(TOKEN), any(Duration.class)))
                     .thenReturn(Future.succeededFuture(true));
 
             OutboxRecord rec = record(5L, 0, 3, Map.of());
             relay.handleResult(rec, OutboxPublishResult.unresolvable("no handler for SERVICE"));
 
-            verify(outboxRepository).markUnresolvable(eq(5L), eq("test-node"), any(Duration.class));
+            verify(outboxRepository).markUnresolvable(eq(5L), eq("test-node"), eq(TOKEN), any(Duration.class));
             verify(outboxRepository, never())
-                    .markRetry(anyLong(), anyString(), any(int.class), any(), anyString(), any());
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), anyString(), any());
-            verify(outboxRepository, never()).markPublished(anyLong(), anyString());
+                    .markRetry(anyLong(), anyString(), any(), any(int.class), any(), anyString(), any());
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), anyString(), any());
+            verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
         }
     }
 

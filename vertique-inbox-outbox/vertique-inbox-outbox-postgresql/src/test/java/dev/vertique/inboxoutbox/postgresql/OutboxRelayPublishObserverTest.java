@@ -86,6 +86,8 @@ import org.slf4j.LoggerFactory;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class OutboxRelayPublishObserverTest {
 
+    private static final UUID TOKEN = UUID.randomUUID();
+
     private static final int BATCH_SIZE = 4;
     private static final long WAIT_MS = 3_000L;
     private static final String NODE = "test-node";
@@ -102,12 +104,14 @@ class OutboxRelayPublishObserverTest {
     void setUp() {
         vertx = Vertx.vertx();
         testStart = Instant.now();
-        when(outboxRepository.markPublished(anyLong(), anyString())).thenReturn(Future.succeededFuture(true));
-        when(outboxRepository.markRetry(anyLong(), anyString(), anyInt(), any(), any(), any()))
+        when(outboxRepository.markPublished(anyLong(), anyString(), eq(TOKEN)))
                 .thenReturn(Future.succeededFuture(true));
-        when(outboxRepository.markDeadLetter(anyLong(), anyString(), any(), any()))
+        when(outboxRepository.markRetry(anyLong(), anyString(), eq(TOKEN), anyInt(), any(), any(), any()))
                 .thenReturn(Future.succeededFuture(true));
-        when(outboxRepository.markUnresolvable(anyLong(), anyString(), any())).thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markDeadLetter(anyLong(), anyString(), eq(TOKEN), any(), any()))
+                .thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markUnresolvable(anyLong(), anyString(), eq(TOKEN), any()))
+                .thenReturn(Future.succeededFuture(true));
     }
 
     @AfterEach
@@ -137,7 +141,7 @@ class OutboxRelayPublishObserverTest {
             assertEquals(DestinationType.SERVICE, n.event().destinationType());
             assertEquals("my-service", n.event().destination());
             assertFalse(n.event().elapsed().isNegative(), "elapsed must not be negative");
-            verify(outboxRepository).markPublished(ENTRY_ID, NODE);
+            verify(outboxRepository).markPublished(ENTRY_ID, NODE, TOKEN);
         }
 
         @Test
@@ -176,8 +180,8 @@ class OutboxRelayPublishObserverTest {
             assertNull(n.event().nextAttemptAt(), "a dead-lettered entry has no next attempt");
             assertEquals(IllegalStateException.class.getName(), n.event().errorType());
             verify(outboxRepository)
-                    .markDeadLetter(ENTRY_ID, NODE, "still failing", IllegalStateException.class.getName());
-            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
+                    .markDeadLetter(ENTRY_ID, NODE, TOKEN, "still failing", IllegalStateException.class.getName());
+            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
         }
 
         @Test
@@ -197,7 +201,7 @@ class OutboxRelayPublishObserverTest {
             assertNull(n.event().nextAttemptAt());
             assertEquals(IllegalArgumentException.class.getName(), n.event().errorType());
             verify(outboxRepository)
-                    .markDeadLetter(ENTRY_ID, NODE, "bad payload", IllegalArgumentException.class.getName());
+                    .markDeadLetter(ENTRY_ID, NODE, TOKEN, "bad payload", IllegalArgumentException.class.getName());
         }
 
         @Test
@@ -215,7 +219,7 @@ class OutboxRelayPublishObserverTest {
             assertTrue(n.event().dispositionRecorded());
             assertDeferredNextAttempt(n);
             assertNull(n.event().errorType());
-            verify(outboxRepository).markUnresolvable(ENTRY_ID, NODE, UNRESOLVABLE_DEFERRAL);
+            verify(outboxRepository).markUnresolvable(ENTRY_ID, NODE, TOKEN, UNRESOLVABLE_DEFERRAL);
         }
 
         @Test
@@ -234,7 +238,7 @@ class OutboxRelayPublishObserverTest {
             assertNull(n.event().errorType());
             assertEquals(DestinationType.KAFKA, n.event().destinationType());
             assertEquals(Duration.ZERO, n.event().elapsed(), "no publish call was made");
-            verify(outboxRepository).markUnresolvable(ENTRY_ID, NODE, UNRESOLVABLE_DEFERRAL);
+            verify(outboxRepository).markUnresolvable(ENTRY_ID, NODE, TOKEN, UNRESOLVABLE_DEFERRAL);
         }
 
         @Test
@@ -337,14 +341,15 @@ class OutboxRelayPublishObserverTest {
             assertTrue(n.event().dispositionRecorded());
             assertEquals(markRetryAvailableAt(), n.event().nextAttemptAt());
             assertNotNull(n.event().errorType(), "a null result is reported with an error type");
-            verify(outboxRepository, never()).markPublished(anyLong(), anyString());
+            verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
         }
 
         @Test
         @DisplayName("repository call throws synchronously: notified with dispositionRecorded false")
         void synchronousThrowFromTheRepositoryCall() throws Exception {
             RecordingObserver observer = new RecordingObserver();
-            when(outboxRepository.markPublished(ENTRY_ID, NODE)).thenThrow(new IllegalStateException("pool closed"));
+            when(outboxRepository.markPublished(ENTRY_ID, NODE, TOKEN))
+                    .thenThrow(new IllegalStateException("pool closed"));
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(envelope -> Future.succeededFuture(OutboxPublishResult.success()), observer);
 
@@ -353,7 +358,7 @@ class OutboxRelayPublishObserverTest {
             assertAttemptFacts(n, OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, 0, 3);
             assertFalse(n.event().dispositionRecorded(), "the state change was attempted and threw");
             assertNull(n.event().nextAttemptAt());
-            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
+            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
         }
     }
 
@@ -374,10 +379,10 @@ class OutboxRelayPublishObserverTest {
             // The slot is free again and polling goes on: claims keep asking for the full batch size.
             verify(outboxRepository, timeout(WAIT_MS).atLeast(4)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
             assertTrue(observer.notifications.isEmpty(), "there is no attempt to report without an envelope");
-            verify(outboxRepository, never()).markPublished(anyLong(), anyString());
-            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any());
-            verify(outboxRepository, never()).markUnresolvable(anyLong(), anyString(), any());
+            verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
+            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any(), any());
+            verify(outboxRepository, never()).markUnresolvable(anyLong(), anyString(), any(), any());
         }
     }
 
@@ -391,7 +396,7 @@ class OutboxRelayPublishObserverTest {
         @DisplayName("repository future fails: dispositionRecorded false")
         void repositoryFutureFails() throws Exception {
             RecordingObserver observer = new RecordingObserver();
-            when(outboxRepository.markPublished(ENTRY_ID, NODE))
+            when(outboxRepository.markPublished(ENTRY_ID, NODE, TOKEN))
                     .thenReturn(Future.failedFuture(new IllegalStateException("connection lost")));
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(envelope -> Future.succeededFuture(OutboxPublishResult.success()), observer);
@@ -406,7 +411,7 @@ class OutboxRelayPublishObserverTest {
         @DisplayName("repository returns null instead of a future: one notification, dispositionRecorded false")
         void repositoryReturnsNullFuture() throws Exception {
             RecordingObserver observer = new RecordingObserver();
-            when(outboxRepository.markPublished(ENTRY_ID, NODE)).thenReturn(null);
+            when(outboxRepository.markPublished(ENTRY_ID, NODE, TOKEN)).thenReturn(null);
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(envelope -> Future.succeededFuture(OutboxPublishResult.success()), observer);
 
@@ -423,7 +428,7 @@ class OutboxRelayPublishObserverTest {
         @DisplayName("repository reports the row as not owned: dispositionRecorded false")
         void repositoryReturnsFalse() throws Exception {
             RecordingObserver observer = new RecordingObserver();
-            when(outboxRepository.markRetry(anyLong(), anyString(), anyInt(), any(), any(), any()))
+            when(outboxRepository.markRetry(anyLong(), anyString(), eq(TOKEN), anyInt(), any(), any(), any()))
                     .thenReturn(Future.succeededFuture(false));
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(
@@ -443,13 +448,13 @@ class OutboxRelayPublishObserverTest {
         void notifiedOnlyAfterTheRepositoryFutureSettles() throws Exception {
             RecordingObserver observer = new RecordingObserver();
             Promise<Boolean> markPublished = Promise.promise();
-            when(outboxRepository.markPublished(ENTRY_ID, NODE)).thenReturn(markPublished.future());
+            when(outboxRepository.markPublished(ENTRY_ID, NODE, TOKEN)).thenReturn(markPublished.future());
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(envelope -> Future.succeededFuture(OutboxPublishResult.success()), observer);
 
             // The repository call was made and has not settled. The slot is free again and polling
             // goes on: three claims asked for the full batch size (the first one, and two after it).
-            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE);
+            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE, TOKEN);
             verify(outboxRepository, timeout(WAIT_MS).atLeast(3)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
             assertTrue(observer.notifications.isEmpty(), "no notification before the repository call settles");
 
@@ -473,7 +478,7 @@ class OutboxRelayPublishObserverTest {
             RecordingObserver observer = new RecordingObserver();
             AtomicReference<Context> relayContext = new AtomicReference<>();
             Promise<Boolean> markPublished = Promise.promise();
-            when(outboxRepository.markPublished(ENTRY_ID, NODE)).thenReturn(markPublished.future());
+            when(outboxRepository.markPublished(ENTRY_ID, NODE, TOKEN)).thenReturn(markPublished.future());
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(
                     envelope -> {
@@ -482,7 +487,7 @@ class OutboxRelayPublishObserverTest {
                         return Future.succeededFuture(OutboxPublishResult.success());
                     },
                     observer);
-            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE);
+            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE, TOKEN);
 
             Thread plain = new Thread(() -> markPublished.complete(true), "plain-repository-thread");
             plain.start();
@@ -499,7 +504,7 @@ class OutboxRelayPublishObserverTest {
         @DisplayName("markRetry throws synchronously: one notification, RETRYABLE_FAILURE, not recorded")
         void synchronousThrowWhileSchedulingARetry() throws Exception {
             RecordingObserver observer = new RecordingObserver();
-            when(outboxRepository.markRetry(anyLong(), anyString(), anyInt(), any(), any(), any()))
+            when(outboxRepository.markRetry(anyLong(), anyString(), eq(TOKEN), anyInt(), any(), any(), any()))
                     .thenThrow(new IllegalStateException("pool closed"));
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(
@@ -513,7 +518,7 @@ class OutboxRelayPublishObserverTest {
             assertFalse(n.event().dispositionRecorded(), "the state change was attempted and threw");
             assertEquals(markRetryAvailableAt(), n.event().nextAttemptAt(), "the computed time is still reported");
             assertEquals(IllegalStateException.class.getName(), n.event().errorType());
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any());
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any(), any());
         }
     }
 
@@ -562,10 +567,10 @@ class OutboxRelayPublishObserverTest {
             assertEquals(1, first.calls.size(), "the throwing observer was called once");
             assertAttemptFacts(n, OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, 0, 3);
             assertTrue(n.event().dispositionRecorded());
-            verify(outboxRepository).markPublished(ENTRY_ID, NODE);
-            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), anyInt(), any(), any(), any());
-            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any());
-            verify(outboxRepository, never()).markUnresolvable(anyLong(), anyString(), any());
+            verify(outboxRepository).markPublished(ENTRY_ID, NODE, TOKEN);
+            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
+            verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any(), any());
+            verify(outboxRepository, never()).markUnresolvable(anyLong(), anyString(), any(), any());
         }
 
         @Test
@@ -690,7 +695,8 @@ class OutboxRelayPublishObserverTest {
 
     private Instant markRetryAvailableAt() {
         ArgumentCaptor<Instant> availableAt = ArgumentCaptor.forClass(Instant.class);
-        verify(outboxRepository).markRetry(eq(ENTRY_ID), eq(NODE), anyInt(), availableAt.capture(), any(), any());
+        verify(outboxRepository)
+                .markRetry(eq(ENTRY_ID), eq(NODE), eq(TOKEN), anyInt(), availableAt.capture(), any(), any());
         return availableAt.getValue();
     }
 
@@ -773,7 +779,7 @@ class OutboxRelayPublishObserverTest {
             Notification n = awaitTheOnlyNotification(second);
 
             assertAttemptFacts(n, OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, 0, 3);
-            verify(outboxRepository).markPublished(ENTRY_ID, NODE);
+            verify(outboxRepository).markPublished(ENTRY_ID, NODE, TOKEN);
         }
 
         @Test
@@ -788,7 +794,7 @@ class OutboxRelayPublishObserverTest {
             claim(record(DestinationType.SERVICE, 0, 3));
             deploy(envelope -> Future.succeededFuture(OutboxPublishResult.success()), fatal);
 
-            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE);
+            verify(outboxRepository, timeout(WAIT_MS)).markPublished(ENTRY_ID, NODE, TOKEN);
             verify(outboxRepository, timeout(WAIT_MS).atLeast(3)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
         }
     }
@@ -868,7 +874,11 @@ class OutboxRelayPublishObserverTest {
                 null,
                 null,
                 Instant.now(),
-                Instant.now());
+                Instant.now(),
+                null,
+                null,
+                TOKEN,
+                null);
     }
 
     /** One call of {@link OutboxPublishObserver#onPublishCompleted}. */

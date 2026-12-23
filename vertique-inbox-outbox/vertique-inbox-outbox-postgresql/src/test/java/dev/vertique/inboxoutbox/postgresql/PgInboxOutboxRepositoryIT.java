@@ -169,6 +169,32 @@ public class PgInboxOutboxRepositoryIT {
         return new RelayCapabilities(Map.of());
     }
 
+    /** Reads the current claim token of an outbox row. */
+    private Future<UUID> claimTokenOf(long id) {
+        return pool.preparedQuery("SELECT claim_token FROM outbox WHERE id = $1")
+                .execute(Tuple.of(id))
+                .map(rs -> rs.iterator().next().getUUID("claim_token"));
+    }
+
+    private Future<Boolean> publishClaimed(long id, String nodeId) {
+        return claimTokenOf(id).compose(token -> repository.markPublished(id, nodeId, token));
+    }
+
+    private Future<Boolean> retryClaimed(
+            long id, String nodeId, int newAttempt, Instant availableAt, String lastError, String errorType) {
+        return claimTokenOf(id)
+                .compose(token ->
+                        repository.markRetry(id, nodeId, token, newAttempt, availableAt, lastError, errorType));
+    }
+
+    private Future<Boolean> deadLetterClaimed(long id, String nodeId, String lastError, String errorType) {
+        return claimTokenOf(id).compose(token -> repository.markDeadLetter(id, nodeId, token, lastError, errorType));
+    }
+
+    private Future<Boolean> unresolvableClaimed(long id, String nodeId, Duration delay) {
+        return claimTokenOf(id).compose(token -> repository.markUnresolvable(id, nodeId, token, delay));
+    }
+
     /** Reads a single outbox row's state, attempt, and claimed_by. */
     private Future<io.vertx.sqlclient.RowSet<io.vertx.sqlclient.Row>> queryOutbox(long id) {
         return pool.preparedQuery("SELECT state, attempt, claimed_by, available_at FROM outbox WHERE id = $1")
@@ -750,11 +776,9 @@ public class PgInboxOutboxRepositoryIT {
                                         .map(plain -> List.of(first, second, plain)))))
                 .compose(ids -> repository.claimBatch(1, "node", kafkaOnly()).compose(first -> repository
                         .claimBatch(10, "node", kafkaOnly())
-                        .compose(second -> repository
-                                .markPublished(ids.get(0), "node")
+                        .compose(second -> publishClaimed(ids.get(0), "node")
                                 .compose(v -> repository.claimBatch(10, "node", kafkaOnly()))
-                                .compose(blocked -> repository
-                                        .markPublished(ids.get(1), "node")
+                                .compose(blocked -> publishClaimed(ids.get(1), "node")
                                         .compose(v -> repository.claimBatch(10, "node", kafkaOnly()))
                                         .map(last -> List.of(
                                                 first.size(),
@@ -811,7 +835,7 @@ public class PgInboxOutboxRepositoryIT {
                                 repository
                                         .claimBatch(1, nodeId, kafkaOnly())
                                         // Mark id1 as PUBLISHED
-                                        .compose(v -> repository.markPublished(id1, nodeId))
+                                        .compose(v -> publishClaimed(id1, nodeId))
                                         // Now claim again — id2 should be available
                                         .compose(v -> repository.claimBatch(1, nodeId, kafkaOnly()))
                                         .map(records -> records.stream().anyMatch(r -> r.id() == id2))))
@@ -833,7 +857,7 @@ public class PgInboxOutboxRepositoryIT {
                 .compose(id1 -> pool.withTransaction(tx -> insert(kafkaEntry(topic, "Order", aggId), tx))
                         .compose(id2 -> repository
                                 .claimBatch(1, nodeId, kafkaOnly())
-                                .compose(v -> repository.markDeadLetter(id1, nodeId, "error", "ERR"))
+                                .compose(v -> deadLetterClaimed(id1, nodeId, "error", "ERR"))
                                 .compose(v -> repository.claimBatch(1, nodeId, kafkaOnly()))
                                 .map(records -> records.stream().anyMatch(r -> r.id() == id2))))
                 .onSuccess(id2Claimed -> ctx.verify(() -> {
@@ -1155,7 +1179,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-pub"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markPublished(id, nodeId))
+                        .compose(v -> publishClaimed(id, nodeId))
                         .compose(ok -> queryOutbox(id).map(rs -> {
                             var row = rs.iterator().next();
                             return Map.of("ok", ok, "state", row.getString("state"));
@@ -1174,7 +1198,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-pub-guard"), tx))
                 .compose(id -> repository
                         .claimBatch(1, "right-node", kafkaOnly())
-                        .compose(v -> repository.markPublished(id, "wrong-node")))
+                        .compose(v -> publishClaimed(id, "wrong-node")))
                 .onSuccess(ok -> ctx.verify(() -> {
                     assertFalse(ok, "markPublished must return false when claimedBy does not match");
                     ctx.completeNow();
@@ -1194,7 +1218,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-retry"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markRetry(id, nodeId, 1, retryAt, "err msg", "ERR_TYPE"))
+                        .compose(v -> retryClaimed(id, nodeId, 1, retryAt, "err msg", "ERR_TYPE"))
                         .compose(ok -> queryOutbox(id).map(rs -> {
                             var row = rs.iterator().next();
                             return Map.of(
@@ -1219,8 +1243,8 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-retry-guard"), tx))
                 .compose(id -> repository
                         .claimBatch(1, "right-node", kafkaOnly())
-                        .compose(v -> repository.markRetry(
-                                id, "wrong-node", 1, Instant.now().plusSeconds(5), "err", "ERR")))
+                        .compose(v ->
+                                retryClaimed(id, "wrong-node", 1, Instant.now().plusSeconds(5), "err", "ERR")))
                 .onSuccess(ok -> ctx.verify(() -> {
                     assertFalse(ok, "markRetry must return false when claimedBy does not match");
                     ctx.completeNow();
@@ -1239,7 +1263,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-dl"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markDeadLetter(id, nodeId, "fatal error", "FATAL"))
+                        .compose(v -> deadLetterClaimed(id, nodeId, "fatal error", "FATAL"))
                         .compose(ok -> queryOutbox(id).map(rs -> {
                             var row = rs.iterator().next();
                             return Map.of("ok", ok, "state", row.getString("state"));
@@ -1258,7 +1282,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-dl-guard"), tx))
                 .compose(id -> repository
                         .claimBatch(1, "right-node", kafkaOnly())
-                        .compose(v -> repository.markDeadLetter(id, "wrong-node", "err", "ERR")))
+                        .compose(v -> deadLetterClaimed(id, "wrong-node", "err", "ERR")))
                 .onSuccess(ok -> ctx.verify(() -> {
                     assertFalse(ok, "markDeadLetter must return false when claimedBy does not match");
                     ctx.completeNow();
@@ -1277,7 +1301,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-unr"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markUnresolvable(id, nodeId, Duration.ofSeconds(60)))
+                        .compose(v -> unresolvableClaimed(id, nodeId, Duration.ofSeconds(60)))
                         .compose(ok -> queryOutbox(id).map(rs -> {
                             var row = rs.iterator().next();
                             return Map.of(
@@ -1302,7 +1326,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-unr-guard"), tx))
                 .compose(id -> repository
                         .claimBatch(1, "right-node", kafkaOnly())
-                        .compose(v -> repository.markUnresolvable(id, "wrong-node", Duration.ofSeconds(5))))
+                        .compose(v -> unresolvableClaimed(id, "wrong-node", Duration.ofSeconds(5))))
                 .onSuccess(ok -> ctx.verify(() -> {
                     assertFalse(ok, "markUnresolvable must return false when claimedBy does not match");
                     ctx.completeNow();
@@ -1367,19 +1391,18 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-late"), tx))
                 .compose(id ->
                         // Step 1: node-old claims the entry
-                        repository
-                                .claimBatch(1, oldNode, kafkaOnly())
-                                // Step 2: age claimed_at so stale reclaim fires
-                                .compose(v -> pool.preparedQuery(
-                                                "UPDATE outbox SET claimed_at = NOW() - INTERVAL '2 minutes'"
-                                                        + " WHERE id = $1")
-                                        .execute(Tuple.of(id)))
+                        repository.claimBatch(1, oldNode, kafkaOnly()).compose(oldClaim -> pool.preparedQuery(
+                                        // Step 2: age claimed_at so stale reclaim fires
+                                        "UPDATE outbox SET claimed_at = NOW() - INTERVAL '2 minutes'"
+                                                + " WHERE id = $1")
+                                .execute(Tuple.of(id))
                                 // Step 3: stale reclaim resets the entry to PENDING
                                 .compose(v -> repository.reclaimStale(Duration.ofMinutes(1)))
                                 // Step 4: node-new claims the entry
                                 .compose(v -> repository.claimBatch(1, newNode, kafkaOnly()))
                                 // Step 5: node-old (late) tries to mark as published
-                                .compose(v -> repository.markPublished(id, oldNode)))
+                                .compose(v -> repository.markPublished(
+                                        id, oldNode, oldClaim.get(0).claimToken()))))
                 .onSuccess(ok -> ctx.verify(() -> {
                     assertFalse(ok, "Late completion by old node must return false after stale reclaim");
                     ctx.completeNow();
@@ -1398,7 +1421,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-cpub"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markPublished(id, nodeId))
+                        .compose(v -> publishClaimed(id, nodeId))
                         // Age the published_at so it's beyond the retention window
                         .compose(v -> pool.preparedQuery(
                                         "UPDATE outbox SET published_at = NOW() - INTERVAL '10 days' WHERE id = $1")
@@ -1488,7 +1511,7 @@ public class PgInboxOutboxRepositoryIT {
                                     assertInstanceOf(OutboxPublishResult.Success.class, result, "publish must succeed");
                                     assertTrue(published[0], "publish() must have been called");
                                 });
-                                return repository.markPublished(id, "node-ac1");
+                                return publishClaimed(id, "node-ac1");
                             })
                             .compose(ok -> {
                                 ctx.verify(() -> assertTrue(ok, "markPublished must return true"));
@@ -1511,7 +1534,7 @@ public class PgInboxOutboxRepositoryIT {
         pool.withTransaction(tx -> insert(kafkaEntry("topic-cdl"), tx))
                 .compose(id -> repository
                         .claimBatch(1, nodeId, kafkaOnly())
-                        .compose(v -> repository.markDeadLetter(id, nodeId, "err", "ERR"))
+                        .compose(v -> deadLetterClaimed(id, nodeId, "err", "ERR"))
                         // Age the updated_at beyond the retention window
                         .compose(v -> pool.preparedQuery(
                                         "UPDATE outbox SET updated_at = NOW() - INTERVAL '40 days' WHERE id = $1")
@@ -1668,8 +1691,7 @@ public class PgInboxOutboxRepositoryIT {
                         // When: it is marked for retry and claimed
                         .compose(claimed -> {
                             scopeAfterEachClaim.add(claimed.get(0).scopeKey());
-                            return repository.markRetry(
-                                    id, nodeId, 1, Instant.now().minusSeconds(1), "err msg", "ERR_TYPE");
+                            return retryClaimed(id, nodeId, 1, Instant.now().minusSeconds(1), "err msg", "ERR_TYPE");
                         })
                         .compose(retried -> repository.claimBatch(1, nodeId, kafkaOnly()))
                         // When: it is left to go stale and reclaimed
@@ -1723,7 +1745,7 @@ public class PgInboxOutboxRepositoryIT {
                 })
                 .compose(third -> claimNext(nodeId, claimOrder))
                 .compose(fourth -> claimNext(nodeId, claimOrder))
-                .compose(blocked -> repository.markPublished(sharedHeadId.get(), nodeId))
+                .compose(blocked -> publishClaimed(sharedHeadId.get(), nodeId))
                 .compose(published -> claimNext(nodeId, claimOrder))
                 .onSuccess(last -> ctx.verify(() -> {
                     // Then: availability then id decide the order, and the older sibling waits for its head

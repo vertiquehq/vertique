@@ -10,6 +10,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -69,6 +70,8 @@ import org.mockito.quality.Strictness;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class OutboxRelayPollPacingTest {
 
+    private static final UUID TOKEN = UUID.randomUUID();
+
     private static final String NODE = "pacing-node";
     private static final long INTERVAL_MS = 2_000L;
 
@@ -83,7 +86,8 @@ class OutboxRelayPollPacingTest {
     @BeforeEach
     void setUp() {
         vertx = Vertx.vertx();
-        when(outboxRepository.markPublished(anyLong(), anyString())).thenReturn(Future.succeededFuture(true));
+        when(outboxRepository.markPublished(anyLong(), anyString(), eq(TOKEN)))
+                .thenReturn(Future.succeededFuture(true));
         when(outboxRepository.claimBatch(anyInt(), anyString(), any()))
                 .thenAnswer(invocation -> claims.next(invocation));
     }
@@ -140,7 +144,7 @@ class OutboxRelayPollPacingTest {
             assertEquals(List.of(2, 2, 2), claims.asked());
             assertTrue(claims.gapMs(0, 1) < INTERVAL_MS / 2, "second claim waited " + claims.gapMs(0, 1) + " ms");
             assertTrue(claims.gapMs(1, 2) < INTERVAL_MS / 2, "third claim waited " + claims.gapMs(1, 2) + " ms");
-            verify(outboxRepository, timeout(5_000L)).markPublished(4L, NODE);
+            verify(outboxRepository, timeout(5_000L)).markPublished(4L, NODE, TOKEN);
         }
 
         @Test
@@ -226,7 +230,7 @@ class OutboxRelayPollPacingTest {
             awaitHeld(held, 1);
             held.get(0).complete(OutboxPublishResult.success());
 
-            verify(outboxRepository, timeout(5_000L)).markPublished(1L, NODE);
+            verify(outboxRepository, timeout(5_000L)).markPublished(1L, NODE, TOKEN);
             Thread.sleep(500L);
             assertEquals(1, claims.count());
         }
@@ -367,7 +371,7 @@ class OutboxRelayPollPacingTest {
             claims.await(2, 15_000L);
             long waitedMs = TimeUnit.NANOSECONDS.toMillis(claims.timeNanos(1) - completedAt);
             assertTrue(waitedMs < INTERVAL_MS / 2, "the follow-up pass waited " + waitedMs + " ms");
-            verify(outboxRepository, timeout(5_000L)).markPublished(7L, NODE);
+            verify(outboxRepository, timeout(5_000L)).markPublished(7L, NODE, TOKEN);
         }
 
         @Test
@@ -387,7 +391,7 @@ class OutboxRelayPollPacingTest {
             claims.await(2, 15_000L);
             long waitedMs = TimeUnit.NANOSECONDS.toMillis(claims.timeNanos(1) - notifiedAt);
             assertTrue(waitedMs < INTERVAL_MS / 2, "the notified pass waited " + waitedMs + " ms");
-            verify(outboxRepository, timeout(5_000L)).markPublished(9L, NODE);
+            verify(outboxRepository, timeout(5_000L)).markPublished(9L, NODE, TOKEN);
         }
     }
 
@@ -542,6 +546,10 @@ class OutboxRelayPollPacingTest {
                 null,
                 null,
                 Instant.now(),
-                Instant.now());
+                Instant.now(),
+                null,
+                null,
+                TOKEN,
+                null);
     }
 }

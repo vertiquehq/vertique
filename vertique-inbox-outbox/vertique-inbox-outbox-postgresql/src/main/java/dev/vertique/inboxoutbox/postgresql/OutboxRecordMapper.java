@@ -115,7 +115,9 @@ final class OutboxRecordMapper {
                 toInstant(row.getOffsetDateTime(COL_CREATED_AT)),
                 toInstant(row.getOffsetDateTime(COL_UPDATED_AT)),
                 row.getString(COL_SCOPE_KEY),
-                checks == null ? null : deadlineClaim(row, id, carrierId, destinationType, checks));
+                checks == null ? null : deadlineClaim(row, id, carrierId, destinationType, checks),
+                row.getUUID(COL_CLAIM_TOKEN),
+                toInstant(row.getOffsetDateTime(COL_EXPIRES_AT)));
     }
 
     /**
