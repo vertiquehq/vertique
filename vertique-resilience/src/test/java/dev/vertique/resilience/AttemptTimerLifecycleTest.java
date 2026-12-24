@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.ResilienceClosedException;
+import dev.vertique.resilience.exception.ResilienceTimeoutException;
 import dev.vertique.resilience.spi.ResilienceObserver;
 import dev.vertique.resilience.spi.event.AttemptCompleted;
 import dev.vertique.resilience.spi.event.AttemptStarted;
@@ -34,6 +35,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -45,10 +48,12 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Proof for the timeout and retry attempt loop's timers and callbacks: close cancels pending timers
- * and a timer that is already due cannot start more work, a fatal error on a later attempt still
- * settles the execution, completions from other threads are handled on the execution context, timers
- * are cancelled once they are no longer needed, and an attempt that ends after the execution settled
- * only reports its end.
+ * and a timer that is already due cannot start more work, including after the owning context closed,
+ * a fatal error from the retry policy on any attempt settles the execution, completions from other
+ * threads are handled on the execution context, timers are cancelled once they are no longer needed,
+ * an attempt that timed out can neither decide the result nor time out again, an operation's own
+ * timeout counts as its attempt's timeout, and an attempt that ends after the execution settled only
+ * reports its end.
  */
 @ExtendWith(VertxExtension.class)
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -158,7 +163,7 @@ class AttemptTimerLifecycleTest {
     @DisplayName("a fatal error from the retry policy on an attempt started by the retry timer settles the execution")
     void fatalErrorOnTimerStartedAttemptSettlesTheExecution(Vertx vertx) throws Exception {
         // When every attempt throws synchronously, the second one started from the retry delay's timer
-        assertFatalPolicyErrorSettlesTheExecution(vertx, 1L, () -> {
+        assertFatalPolicyErrorSettlesTheExecution(vertx, 2, 1L, () -> {
             throw new IllegalStateException("fails");
         });
     }
@@ -167,7 +172,7 @@ class AttemptTimerLifecycleTest {
     @DisplayName("a fatal error from the retry policy after an asynchronous attempt failure settles the execution")
     void fatalErrorAfterAsynchronousFailureSettlesTheExecution(Vertx vertx) throws Exception {
         // When every attempt fails later, from a timer of its own
-        assertFatalPolicyErrorSettlesTheExecution(vertx, 0L, () -> {
+        assertFatalPolicyErrorSettlesTheExecution(vertx, 2, 0L, () -> {
             Promise<String> outcome = Promise.promise();
             vertx.setTimer(1L, ignored -> outcome.fail(new IllegalStateException("fails")));
             return outcome.future();
@@ -276,9 +281,177 @@ class AttemptTimerLifecycleTest {
         assertEquals(0, timers.pendingCount(), "cancellation must cancel the retry delay");
     }
 
+    @Test
+    @DisplayName("a fatal error from the retry policy on the first attempt settles the execution")
+    void fatalErrorOnTheFirstAttemptSettlesTheExecution(Vertx vertx) throws Exception {
+        // When the first attempt throws synchronously while the execution starts
+        assertFatalPolicyErrorSettlesTheExecution(vertx, 1, 0L, () -> {
+            throw new IllegalStateException("fails");
+        });
+    }
+
+    @Test
+    @DisplayName("a timed-out attempt that later succeeds does not end the execution while its retry is pending")
+    void lateSuccessOfATimedOutAttemptDoesNotEndTheExecution(Vertx vertx) throws Exception {
+        // Given a timed retry pipeline whose first attempt timed out and whose retry delay is pending
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of(recorder));
+        Promise<String> first = Promise.promise();
+        Context context = vertx.getOrCreateContext();
+        Future<String> result = executeOn(context, () -> timedRetryPipeline("late-success")
+                .execute(attemptsReturning(first.future(), Future.succeededFuture("second"))));
+        timeOutFirstAttempt(context, timers);
+
+        // When the timed-out attempt succeeds after all
+        runOn(context, () -> first.complete("late"));
+        flush(context);
+
+        // Then the execution keeps waiting for its retry, which decides the result
+        assertFalse(result.isComplete(), "a timed-out attempt must not decide the result");
+        runOn(context, timers::fireAll);
+        assertEquals("second", await(result));
+    }
+
+    @Test
+    @DisplayName("a timed-out attempt that later reports a timeout of its own schedules no second retry")
+    void lateTimeoutOfATimedOutAttemptSchedulesNoSecondRetry(Vertx vertx) throws Exception {
+        // Given a timed retry pipeline whose first attempt timed out and whose retry delay is pending
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of(recorder));
+        Promise<String> first = Promise.promise();
+        Context context = vertx.getOrCreateContext();
+        Future<String> result = executeOn(context, () -> timedRetryPipeline("late-timeout")
+                .execute(attemptsReturning(first.future(), Future.succeededFuture("second"))));
+        timeOutFirstAttempt(context, timers);
+
+        // When the timed-out attempt then fails with a timeout of its own
+        runOn(context, () -> first.fail(new TimeoutException("late")));
+        flush(context);
+
+        // Then the attempt's timeout is reported once and only the one retry delay is pending
+        assertEquals(1, countOf(TimeoutTriggered.class), "the attempt timed out once");
+        assertEquals(1, timers.pendingCount(), "only the first retry delay may be pending");
+        runOn(context, timers::fireAll);
+        assertEquals("second", await(result));
+    }
+
+    @Test
+    @DisplayName("an operation that fails with a timeout under a timeout concern reports its attempt's timeout")
+    void supplierTimeoutIsReportedAsTheAttemptTimeout(Vertx vertx) throws Exception {
+        // Given a timeout pipeline whose own timer the test never fires
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of(recorder));
+        ResiliencePipeline pipeline = resilience
+                .pipeline("supplier-timeout")
+                .timeout(timeout -> timeout.duration(Duration.ofSeconds(1)))
+                .build();
+        Context context = vertx.getOrCreateContext();
+
+        // When the operation fails with a timeout
+        Future<String> result =
+                executeOn(context, () -> pipeline.execute(() -> Future.failedFuture(new TimeoutException("io"))));
+
+        // Then the execution fails with the pipeline's timeout and the attempt reports a timeout
+        assertInstanceOf(ResilienceTimeoutException.class, awaitFailure(result));
+        flush(context);
+        assertEquals(1, countOf(TimeoutTriggered.class), "the attempt must report its timeout");
+    }
+
+    @Test
+    @DisplayName("cancelling an execution cancels the running attempt's timeout")
+    void cancellationCancelsTheRunningAttemptsTimeout(Vertx vertx) throws Exception {
+        // Given a timeout pipeline whose operation never completes
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of(recorder));
+        ResiliencePipeline pipeline = resilience
+                .pipeline("cancel-attempt-timeout")
+                .timeout(timeout -> timeout.duration(Duration.ofSeconds(1)))
+                .build();
+        ResilienceCancellation cancellation = ResilienceCancellation.create();
+        IllegalStateException reason = new IllegalStateException("stop");
+        Context context = vertx.getOrCreateContext();
+        Future<String> result = executeOn(
+                context, () -> pipeline.execute(() -> Promise.<String>promise().future(), cancellation));
+        awaitCondition(() -> timers.pendingCount() == 1);
+
+        // When the caller cancels the execution
+        cancellation.cancel(reason);
+
+        // Then the execution fails with the reason and the attempt's timeout is cancelled
+        assertSame(reason, awaitFailure(result));
+        flush(context);
+        assertEquals(0, timers.pendingCount(), "cancellation must cancel the attempt's timeout");
+    }
+
+    @Test
+    @DisplayName("a retry delay that fires after the owning context closed starts no attempt and fails closed")
+    void retryDelayAfterTheContextClosedFailsClosed(Vertx vertx) throws Exception {
+        // Given an execution bound to an open context and waiting on its retry delay
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of());
+        AtomicBoolean contextOpen = new AtomicBoolean(true);
+        AtomicInteger attempts = new AtomicInteger();
+        RetryConfig retry = RetryConfig.builder()
+                .maxRetries(1)
+                .backoff(RetryBackoff.fixed(1_000L))
+                .build();
+        Context context = vertx.getOrCreateContext();
+        Future<String> result = executeOn(
+                context,
+                () -> resilience.executeTimeoutRetry(
+                        ResilienceIdentity.applicationOperationKey("context-closed"),
+                        null,
+                        retry,
+                        () -> {
+                            attempts.incrementAndGet();
+                            return Future.failedFuture(new IllegalStateException("fails"));
+                        },
+                        null,
+                        contextOpen::get,
+                        null));
+        awaitCondition(() -> timers.pendingCount() == 1);
+
+        // When the context closes and the retry delay fires
+        contextOpen.set(false);
+        runOn(context, timers::fireAll);
+
+        // Then the execution fails closed without another attempt
+        assertInstanceOf(ResilienceClosedException.class, awaitFailure(result));
+        assertEquals(1, attempts.get(), "no attempt may start after the context closed");
+    }
+
+    private ResiliencePipeline timedRetryPipeline(String name) {
+        return resilience
+                .pipeline(name)
+                .timeout(timeout -> timeout.duration(Duration.ofSeconds(1)))
+                .retry(retry -> retry.maxRetries(1).backoff(RetryBackoff.fixed(1_000L)))
+                .build();
+    }
+
+    @SafeVarargs
+    private static Supplier<Future<String>> attemptsReturning(Future<String>... outcomes) {
+        AtomicInteger attempt = new AtomicInteger();
+        return () -> outcomes[attempt.getAndIncrement()];
+    }
+
+    /** Fires the first attempt's timeout and waits until only the retry delay is pending. */
+    private void timeOutFirstAttempt(Context context, ManualTimerScheduler timers) throws Exception {
+        awaitCondition(() -> timers.pendingCount() == 1);
+        runOn(context, timers::fireAll);
+        flush(context);
+        assertEquals(1, countOf(TimeoutTriggered.class), "the first attempt timed out");
+        assertEquals(1, timers.pendingCount(), "the retry delay is pending");
+    }
+
+    private long countOf(Class<? extends ResilienceEvent> type) {
+        return events.stream()
+                .filter(recorded -> type.isInstance(recorded.event()))
+                .count();
+    }
+
     private void assertFatalPolicyErrorSettlesTheExecution(
-            Vertx vertx, long retryDelayMs, Supplier<Future<String>> operation) throws Exception {
-        // Given a pipeline whose retry policy throws a fatal error when asked about the second failure
+            Vertx vertx, int fatalCall, long retryDelayMs, Supplier<Future<String>> operation) throws Exception {
+        // Given a pipeline whose retry policy throws a fatal error when asked about the given failure
         resilience = Resilience.create(vertx, Set.of(recorder));
         FatalFailure fatal = new FatalFailure();
         AtomicInteger policyCalls = new AtomicInteger();
@@ -287,7 +460,7 @@ class AttemptTimerLifecycleTest {
                 .retry(retry -> retry.maxRetries(2)
                         .backoff(RetryBackoff.fixed(retryDelayMs))
                         .fallbackPolicy((error, count) -> {
-                            if (policyCalls.incrementAndGet() == 2) {
+                            if (policyCalls.incrementAndGet() == fatalCall) {
                                 throw fatal;
                             }
                             return true;
