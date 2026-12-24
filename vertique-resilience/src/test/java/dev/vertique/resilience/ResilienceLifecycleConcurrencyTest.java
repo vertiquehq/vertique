@@ -8,6 +8,7 @@ import static dev.vertique.resilience.ResilienceTestSupport.awaitCondition;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.ResilienceClosedException;
@@ -97,8 +98,11 @@ class ResilienceLifecycleConcurrencyTest {
     @Test
     @DisplayName("a registration that close overtakes between its add and its check is refused")
     void registrationOvertakenByCloseIsRefused(Vertx vertx) throws Exception {
-        // Given an execution whose registration closes the runtime while the execution is being added
+        // Given an execution that close must wait for, and a second execution whose registration
+        // closes the runtime while the second execution is being added
         resilience = Resilience.create(vertx);
+        Resilience.RuntimeExecution pending = () -> {};
+        assertTrue(resilience.register(pending));
         AtomicReference<Future<Void>> close = new AtomicReference<>();
         Resilience.RuntimeExecution racing = new Resilience.RuntimeExecution() {
             private boolean hashed;
@@ -119,9 +123,45 @@ class ResilienceLifecycleConcurrencyTest {
         // When it registers
         boolean registered = resilience.register(racing);
 
-        // Then the registration is refused and close completes
+        // Then the registration is refused, and close completes once the pending execution settles
         assertFalse(registered, "a registration that close overtook must be refused");
+        assertFalse(close.get().isComplete(), "close must wait for the pending execution");
+        resilience.remove(pending);
         await(close.get());
+    }
+
+    @Test
+    @DisplayName("a registration after close is refused")
+    void registrationAfterCloseIsRefused(Vertx vertx) throws Exception {
+        // Given a closed runtime
+        resilience = Resilience.create(vertx);
+        await(resilience.close());
+
+        // When an execution registers
+        boolean registered = resilience.register(() -> {});
+
+        // Then the registration is refused
+        assertFalse(registered, "a closed runtime must refuse a registration");
+    }
+
+    @Test
+    @DisplayName("an execution registered before close does not start after close")
+    void registeredExecutionDoesNotStartAfterClose(Vertx vertx) throws Exception {
+        // Given an execution that registered before the runtime closed
+        resilience = Resilience.create(vertx);
+        Resilience.RuntimeExecution execution = () -> {};
+        assertTrue(resilience.register(execution));
+        Future<Void> close = resilience.close();
+        AtomicInteger starts = new AtomicInteger();
+
+        // When it tries to start
+        Object started = resilience.startIfOpen(execution, () -> starts.incrementAndGet());
+
+        // Then it does not start, and close completes once it settles
+        assertNull(started);
+        assertEquals(0, starts.get(), "an execution must not start after close");
+        resilience.remove(execution);
+        await(close);
     }
 
     @Test
