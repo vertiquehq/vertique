@@ -288,7 +288,7 @@ public final class ResiliencePipeline {
         if (timeoutConfiguration == null && effectiveRetry == null) {
             return observation.executeAttempt(operation);
         }
-        return resilience.executeCircuitBreakerPolicy(
+        return resilience.executeTimeoutRetry(
                 operationKey,
                 timeoutConfiguration,
                 effectiveRetry,

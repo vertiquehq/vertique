@@ -3,6 +3,7 @@
 
 package dev.vertique.resilience;
 
+import static dev.vertique.resilience.ResilienceTestSupport.awaitFailure;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -538,11 +539,7 @@ class ResiliencePolicyExecutionTest {
         Future<Void> close = resilience.close();
         await(close);
 
-        try {
-            await(result);
-        } catch (ExecutionException expected) {
-            assertInstanceOf(ResilienceClosedException.class, expected.getCause());
-        }
+        assertInstanceOf(ResilienceClosedException.class, awaitFailure(result));
         assertEquals(1, attempts.get(), "close must prevent the scheduled retry attempt");
         assertSame(close, resilience.close());
     }
