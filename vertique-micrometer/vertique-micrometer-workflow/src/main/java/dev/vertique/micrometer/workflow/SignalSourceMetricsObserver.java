@@ -12,7 +12,9 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -32,6 +34,9 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
     private static final String OUTCOMES_COUNTER = "vertique.workflow.source.outcomes";
     private static final String NONE = "none";
     private static final int MAX_TAG_LENGTH = 64;
+
+    /** Tag value per outcome, computed once instead of on every event. */
+    private static final Map<SignalSourceEvent.Outcome, String> OUTCOME_TAGS = outcomeTags();
 
     private final MeterRegistry registry;
     private final boolean enabled;
@@ -71,7 +76,7 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
                     .tag("contract", tag(event.contractName()))
                     .tag("signal", tag(event.signalName()))
                     .tag("definition", tag(event.definitionId()))
-                    .tag("outcome", tag(event.outcome().name()))
+                    .tag("outcome", OUTCOME_TAGS.get(event.outcome()))
                     .register(registry)
                     .increment();
         } catch (Throwable failure) {
@@ -87,6 +92,14 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
         return failure instanceof VirtualMachineError
                 || failure instanceof ThreadDeath
                 || failure instanceof LinkageError;
+    }
+
+    private static Map<SignalSourceEvent.Outcome, String> outcomeTags() {
+        Map<SignalSourceEvent.Outcome, String> tags = new EnumMap<>(SignalSourceEvent.Outcome.class);
+        for (SignalSourceEvent.Outcome outcome : SignalSourceEvent.Outcome.values()) {
+            tags.put(outcome, tag(outcome.name()));
+        }
+        return tags;
     }
 
     private static String tag(@Nullable String value) {

@@ -10,13 +10,18 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 /** Counts reply outcomes without recording values or identifying tags. */
 @Singleton
 @RegisterIntoSet(ReplyOutcomeObserver.class)
 public final class ReplyOutcomeMetricsObserver implements ReplyOutcomeObserver {
+    /** Tag value per outcome, computed once instead of on every event. */
+    private static final Map<Outcome, String> OUTCOME_TAGS = outcomeTags();
+
     private final MeterRegistry registry;
     private final boolean enabled;
 
@@ -37,7 +42,7 @@ public final class ReplyOutcomeMetricsObserver implements ReplyOutcomeObserver {
         if (!enabled) return;
         try {
             Counter.builder("vertique.workflow.reply.outcomes")
-                    .tag("outcome", outcome.name().toLowerCase(Locale.ROOT))
+                    .tag("outcome", OUTCOME_TAGS.get(outcome))
                     .register(registry)
                     .increment();
         } catch (Throwable failure) {
@@ -46,6 +51,14 @@ public final class ReplyOutcomeMetricsObserver implements ReplyOutcomeObserver {
             }
             // Metrics must not affect delivery.
         }
+    }
+
+    private static Map<Outcome, String> outcomeTags() {
+        Map<Outcome, String> tags = new EnumMap<>(Outcome.class);
+        for (Outcome outcome : Outcome.values()) {
+            tags.put(outcome, outcome.name().toLowerCase(Locale.ROOT));
+        }
+        return tags;
     }
 
     @SuppressWarnings("removal")

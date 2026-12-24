@@ -35,6 +35,19 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
     static final String OUTCOMES = "vertique.outbox.publish.outcomes";
     static final String UNRECORDED = "unrecorded";
 
+    /** Tag value per enum constant, computed once per enum type instead of on every event. */
+    private static final ClassValue<String[]> ENUM_TAG_VALUES = new ClassValue<>() {
+        @Override
+        protected String[] computeValue(Class<?> type) {
+            Object[] constants = type.getEnumConstants();
+            String[] values = new String[constants.length];
+            for (int i = 0; i < constants.length; i++) {
+                values[i] = kebab(((Enum<?>) constants[i]).name());
+            }
+            return values;
+        }
+    };
+
     private final MeterRegistry registry;
     private final boolean enabled;
 
@@ -59,16 +72,10 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
             String destinationType = kebab(event.destinationType().id());
             registry.counter(ATTEMPTS, "destination.type", destinationType).increment();
             if (event.outcome() != OutboxPublishOutcome.SUCCESS) {
-                registry.counter(
-                                FAILURES,
-                                "destination.type",
-                                destinationType,
-                                "outcome",
-                                kebab(event.outcome().name()))
+                registry.counter(FAILURES, "destination.type", destinationType, "outcome", enumValue(event.outcome()))
                         .increment();
             }
-            String disposition =
-                    event.dispositionRecorded() ? kebab(event.disposition().name()) : UNRECORDED;
+            String disposition = event.dispositionRecorded() ? enumValue(event.disposition()) : UNRECORDED;
             registry.counter(OUTCOMES, "destination.type", destinationType, "outcome", disposition)
                     .increment();
         } catch (Throwable failure) {
@@ -84,6 +91,10 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
         return failure instanceof VirtualMachineError
                 || failure instanceof ThreadDeath
                 || failure instanceof LinkageError;
+    }
+
+    private static String enumValue(Enum<?> value) {
+        return ENUM_TAG_VALUES.get(value.getDeclaringClass())[value.ordinal()];
     }
 
     private static String kebab(String value) {

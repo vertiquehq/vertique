@@ -16,6 +16,7 @@ import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
@@ -41,6 +42,17 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
     static final String CODE_TAG = "code";
 
     private static final String UNKNOWN_FAILURE_CODE = "unknown";
+
+    /** Tag value per enum constant, computed once per enum type instead of on every event. */
+    private static final ClassValue<String[]> ENUM_TAG_VALUES = new ClassValue<>() {
+        @Override
+        protected String[] computeValue(Class<?> type) {
+            return Arrays.stream(type.getEnumConstants())
+                    .map(constant ->
+                            ((Enum<?>) constant).name().toLowerCase(Locale.ROOT).replace('_', '-'))
+                    .toArray(String[]::new);
+        }
+    };
 
     private final MeterRegistry registry;
     private final boolean enabled;
@@ -110,6 +122,6 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
     }
 
     private static String enumValue(Enum<?> value) {
-        return value.name().toLowerCase(Locale.ROOT).replace('_', '-');
+        return ENUM_TAG_VALUES.get(value.getDeclaringClass())[value.ordinal()];
     }
 }
