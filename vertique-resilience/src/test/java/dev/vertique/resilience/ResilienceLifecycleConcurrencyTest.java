@@ -165,6 +165,24 @@ class ResilienceLifecycleConcurrencyTest {
     }
 
     @Test
+    @DisplayName("an execution that already settled does not start")
+    void settledExecutionDoesNotStart(Vertx vertx) {
+        // Given an execution that registered and then settled while the runtime stays open
+        resilience = Resilience.create(vertx);
+        Resilience.RuntimeExecution execution = () -> {};
+        assertTrue(resilience.register(execution));
+        resilience.remove(execution);
+        AtomicInteger starts = new AtomicInteger();
+
+        // When it tries to start
+        Object started = resilience.startIfOpen(execution, () -> starts.incrementAndGet());
+
+        // Then it does not start
+        assertNull(started);
+        assertEquals(0, starts.get(), "a settled execution must not start");
+    }
+
+    @Test
     @DisplayName("executions on several event loops that race close all settle, and close completes")
     void executionsRacingCloseAllSettle(Vertx vertx) throws Exception {
         List<Context> contexts = eventLoopContexts(vertx);
