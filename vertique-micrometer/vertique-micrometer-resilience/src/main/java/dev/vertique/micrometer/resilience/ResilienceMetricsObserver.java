@@ -23,6 +23,7 @@ import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
@@ -54,13 +55,10 @@ final class ResilienceMetricsObserver implements ResilienceObserver {
     private static final ClassValue<String[]> ENUM_TAG_VALUES = new ClassValue<>() {
         @Override
         protected String[] computeValue(Class<?> type) {
-            Object[] constants = type.getEnumConstants();
-            String[] values = new String[constants.length];
-            for (int i = 0; i < constants.length; i++) {
-                values[i] =
-                        ((Enum<?>) constants[i]).name().toLowerCase(Locale.ROOT).replace('_', '-');
-            }
-            return values;
+            return Arrays.stream(type.getEnumConstants())
+                    .map(constant ->
+                            ((Enum<?>) constant).name().toLowerCase(Locale.ROOT).replace('_', '-'))
+                    .toArray(String[]::new);
         }
     };
 
