@@ -46,7 +46,7 @@ through `findAnnotation`, while the reflective overloads also resolve type-level
 
 The executable foundation is application-scoped. Create one `Resilience` for the application graph
 and construct timeout/retry/breaker/bulkhead components or pipelines from that owner. Timeout and
-retry execution is backed by isolated Vert.x CircuitBreaker engines; a timeout is a
+retry run on the runtime's Vert.x timers, owned by each execution; a timeout is a
 per-supplier-attempt fence and does not cancel the supplier's underlying future. Retry delays are
 outside the per-attempt timeout, and public retry callbacks receive zero-based ordinals. A pipeline
 is fixed-order typed composition state and must contain at least one concern.
@@ -170,9 +170,9 @@ construction label. `operationKey()` exposes that derived key for correlation.
 `execute(Supplier<Future<T>>)` captures the current Vert.x context. If there is no current context,
 the runtime uses a fallback context created from its supplied `Vertx`. Supplier invocation,
 timeout settlement, and completion callbacks remain on the selected context. Timeout, supplier
-completion, and runtime close race through a settle-once fence: exactly one outcome wins, private
-engine resources are closed on settlement, and a late supplier completion is ignored. Neither
-timeout nor close cancels the supplier's underlying future.
+completion, and runtime close race through a settle-once fence: exactly one outcome wins, pending
+timeout and retry timers are cancelled on settlement, and a late supplier completion is ignored.
+Neither timeout nor close cancels the supplier's underlying future.
 
 Closing a runtime is asynchronous and idempotent: repeated `close()` calls return the same terminal
 future. Close fences active public executions with `ResilienceClosedException`, cancels runtime-owned
@@ -228,9 +228,9 @@ a policy. Runtime integrations that own a validated random source may use
 
 `Retry.builder(resilience, operationName)` creates an independently executable retry component.
 `ResiliencePipeline.Builder.retry(...)` accepts a prebuilt `Retry` or an inline retry builder. Retry
-is opt-in, starts at attempt zero, and performs at most `maxRetries + 1` attempts through the
-Vert.x CircuitBreaker retry engine. `abortOn` wins over `retryOn`; delays are scheduled between
-attempts and do not consume the per-attempt timeout.
+is opt-in, starts at attempt zero, and performs at most `maxRetries + 1` attempts. `abortOn` wins
+over `retryOn`; delays are runtime timers scheduled between attempts, do not consume the
+per-attempt timeout, and are cancelled by close and cancellation.
 
 A failure can ask for a longer wait by implementing `RetryDelayHint` (`Optional<Duration> retryAfter()`),
 for example a server's `Retry-After` answer. The hint is opt-in: it is read only when the retry
@@ -320,7 +320,9 @@ Services and REST use that context path, so explicit `@Bulkhead(mode = REJECT)` 
 `dev.vertique.resilience.spi.event`. Events expose only derived operation/state keys, positive
 runtime-local execution IDs, enums, safe exception class names, and bounded numeric fields. The
 runtime emits `ExecutionStarted` and `ExecutionCompleted` for every pipeline execution, plus
-attempt, retry, timeout, circuit, and bulkhead events for the applicable path. `Resilience.create`
+attempt, retry, timeout, circuit, and bulkhead events for the applicable path. An attempt still
+running when its execution settles reports `AttemptCompleted` when it ends, after
+`ExecutionCompleted`; no retry decision or further attempt follows it. `Resilience.create`
 accepts an optional observer set for standalone use; Dagger applications contribute observers to
 the `@Multibinds Set<ResilienceObserver>` declared by `ResilienceModule`.
 
@@ -429,7 +431,6 @@ also declares the empty-by-default multibound observer set and an optional
 - `dev.vertique:vertique-aop` — the `@Aspect` metadata used by `@Resilient` and the
   `AspectProvider`/`MethodInterceptor` contracts used by the AOP integration.
 - `io.vertx:vertx-core` — runtime contexts, asynchronous futures, promises, and timers.
-- `io.vertx:vertx-circuit-breaker` — the isolated Vert.x CircuitBreaker engines behind timeout, retry,
-  and circuit-breaker execution.
+- `io.vertx:vertx-circuit-breaker` — the Vert.x CircuitBreaker that holds each circuit breaker's state.
 - `com.google.dagger:dagger` and `jakarta.inject:jakarta.inject-api` — the singleton runtime and
   lifecycle bindings exposed by `ResilienceModule`.
