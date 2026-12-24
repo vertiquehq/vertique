@@ -42,6 +42,20 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
 
     private static final String UNKNOWN_FAILURE_CODE = "unknown";
 
+    /** Tag value per enum constant, computed once per enum type instead of on every event. */
+    private static final ClassValue<String[]> ENUM_TAG_VALUES = new ClassValue<>() {
+        @Override
+        protected String[] computeValue(Class<?> type) {
+            Object[] constants = type.getEnumConstants();
+            String[] values = new String[constants.length];
+            for (int i = 0; i < constants.length; i++) {
+                values[i] =
+                        ((Enum<?>) constants[i]).name().toLowerCase(Locale.ROOT).replace('_', '-');
+            }
+            return values;
+        }
+    };
+
     private final MeterRegistry registry;
     private final boolean enabled;
 
@@ -110,6 +124,6 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
     }
 
     private static String enumValue(Enum<?> value) {
-        return value.name().toLowerCase(Locale.ROOT).replace('_', '-');
+        return ENUM_TAG_VALUES.get(value.getDeclaringClass())[value.ordinal()];
     }
 }

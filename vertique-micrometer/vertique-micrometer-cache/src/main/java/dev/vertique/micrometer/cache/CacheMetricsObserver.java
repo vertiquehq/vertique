@@ -7,7 +7,9 @@ import dev.vertique.cache.spi.CacheObserver;
 import dev.vertique.cache.spi.event.CacheCleanupCompleted;
 import dev.vertique.cache.spi.event.CacheEvent;
 import dev.vertique.cache.spi.event.CacheLateCompletion;
+import dev.vertique.cache.spi.event.CacheOperation;
 import dev.vertique.cache.spi.event.CacheOperationCompleted;
+import dev.vertique.cache.spi.event.CacheOutcome;
 import dev.vertique.codegen.RegisterIntoSet;
 import dev.vertique.micrometer.MetricsConfig;
 import io.micrometer.core.instrument.Counter;
@@ -17,7 +19,9 @@ import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 /** Records sealed cache events as bounded Micrometer timers and cleanup counters. */
@@ -28,6 +32,11 @@ public final class CacheMetricsObserver implements CacheObserver {
     private static final String CLEANUP_SCANNED_COUNTER = "cache.cleanup.scanned";
     private static final String CLEANUP_DELETED_COUNTER = "cache.cleanup.deleted";
     private static final String CLEANUP_BACKLOG_COUNTER = "cache.cleanup.backlog";
+
+    // Timer names and outcome tag values, computed once instead of on every event.
+    private static final Map<CacheOperation, String> TIMER_NAMES = timerNames();
+    private static final Map<CacheOutcome, String> OUTCOME_TAGS = outcomeTags("");
+    private static final Map<CacheOutcome, String> LATE_OUTCOME_TAGS = outcomeTags("late_");
 
     private final MeterRegistry registry;
     private final boolean enabled;
@@ -68,17 +77,17 @@ public final class CacheMetricsObserver implements CacheObserver {
             switch (event) {
                 case CacheOperationCompleted completed ->
                     operation(
-                            completed.operation().name(),
+                            TIMER_NAMES.get(completed.operation()),
                             completed.provider(),
                             completed.cacheName(),
-                            completed.outcome().name().toLowerCase(Locale.ROOT),
+                            OUTCOME_TAGS.get(completed.outcome()),
                             completed.elapsed());
                 case CacheLateCompletion late ->
                     operation(
-                            late.operation().name(),
+                            TIMER_NAMES.get(late.operation()),
                             late.provider(),
                             late.cacheName(),
-                            "late_" + late.outcome().name().toLowerCase(Locale.ROOT),
+                            LATE_OUTCOME_TAGS.get(late.outcome()),
                             late.elapsed());
                 case CacheCleanupCompleted cleanup -> cleanup(cleanup);
             }
@@ -97,8 +106,8 @@ public final class CacheMetricsObserver implements CacheObserver {
                 || failure instanceof LinkageError;
     }
 
-    private void operation(String operation, String provider, String cacheName, String outcome, Duration elapsed) {
-        Timer.builder("cache." + operation.toLowerCase(Locale.ROOT))
+    private void operation(String timerName, String provider, String cacheName, String outcome, Duration elapsed) {
+        Timer.builder(timerName)
                 .tag("provider", bounded(provider))
                 .tag("cache", bounded(cacheName))
                 .tag("outcome", bounded(outcome))
@@ -119,6 +128,22 @@ public final class CacheMetricsObserver implements CacheObserver {
 
     private Counter counter(String name, Tags tags) {
         return Counter.builder(name).tags(tags).register(registry);
+    }
+
+    private static Map<CacheOperation, String> timerNames() {
+        Map<CacheOperation, String> names = new EnumMap<>(CacheOperation.class);
+        for (CacheOperation operation : CacheOperation.values()) {
+            names.put(operation, "cache." + operation.name().toLowerCase(Locale.ROOT));
+        }
+        return names;
+    }
+
+    private static Map<CacheOutcome, String> outcomeTags(String prefix) {
+        Map<CacheOutcome, String> tags = new EnumMap<>(CacheOutcome.class);
+        for (CacheOutcome outcome : CacheOutcome.values()) {
+            tags.put(outcome, prefix + outcome.name().toLowerCase(Locale.ROOT));
+        }
+        return tags;
     }
 
     private static String bounded(String value) {

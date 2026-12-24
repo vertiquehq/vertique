@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import dev.vertique.cache.spi.event.CacheCleanupCompleted;
+import dev.vertique.cache.spi.event.CacheLateCompletion;
 import dev.vertique.cache.spi.event.CacheOperation;
 import dev.vertique.cache.spi.event.CacheOperationCompleted;
 import dev.vertique.cache.spi.event.CacheOutcome;
@@ -39,6 +40,42 @@ class CacheObserverTest {
         assertFalse(tags.contains("raw-selector"));
         assertFalse(tags.contains("payload"));
         assertFalse(tags.contains("principal"));
+    }
+
+    @Test
+    void recordsEachOperationOnItsLowercasedTimer() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        CacheMetricsObserver observer =
+                new CacheMetricsObserver(registry, MetricsConfig.builder().build());
+
+        for (CacheOperation operation : CacheOperation.values()) {
+            observer.onEvent(new CacheOperationCompleted(
+                    operation, "redis", "profiles", CacheOutcome.SUCCESS, Duration.ofMillis(1)));
+        }
+
+        assertNotNull(registry.find("cache.get").tag("outcome", "success").timer());
+        assertNotNull(registry.find("cache.put").tag("outcome", "success").timer());
+        assertNotNull(registry.find("cache.evict").tag("outcome", "success").timer());
+        assertNotNull(registry.find("cache.clear").tag("outcome", "success").timer());
+    }
+
+    @Test
+    void recordsALateCompletionWithTheLatePrefixOnTheOperationTimer() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        CacheMetricsObserver observer =
+                new CacheMetricsObserver(registry, MetricsConfig.builder().build());
+
+        observer.onEvent(new CacheLateCompletion(
+                CacheOperation.PUT, "redis", "profiles", CacheOutcome.ERROR, Duration.ofMillis(7)));
+
+        assertEquals(
+                1,
+                registry.get("cache.put")
+                        .tag("provider", "redis")
+                        .tag("cache", "profiles")
+                        .tag("outcome", "late_error")
+                        .timer()
+                        .count());
     }
 
     @Test
