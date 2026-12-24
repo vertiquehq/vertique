@@ -339,6 +339,60 @@ class ResiliencePolicyExecutionTest {
     }
 
     @Test
+    @DisplayName("a failure outside retryOn, one the fallback policy refuses, or a failing policy is not retried")
+    void ineligibleFailuresAreNotRetried(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        IllegalArgumentException failure = new IllegalArgumentException("not retryable");
+
+        // Given a retry that retries only IllegalStateException
+        ResiliencePipeline retryOn = resilience
+                .pipeline("outside-retry-on")
+                .retry(retry -> retry.maxRetries(2)
+                        .backoff(RetryBackoff.fixed(0L))
+                        .retryOn(Set.of(IllegalStateException.class)))
+                .build();
+        AtomicInteger retryOnAttempts = new AtomicInteger();
+        // When the operation fails with another type, then it is not retried
+        assertSame(failure, awaitFailure(retryOn.execute(failingWith(retryOnAttempts, failure))));
+        assertEquals(1, retryOnAttempts.get());
+
+        // Given a retry whose fallback policy refuses every failure
+        ResiliencePipeline refusing = resilience
+                .pipeline("policy-refuses")
+                .retry(retry -> retry.maxRetries(2)
+                        .backoff(RetryBackoff.fixed(0L))
+                        .fallbackPolicy((error, retryCount) -> false))
+                .build();
+        AtomicInteger refusedAttempts = new AtomicInteger();
+        // When the operation fails, then it is not retried
+        assertSame(failure, awaitFailure(refusing.execute(failingWith(refusedAttempts, failure))));
+        assertEquals(1, refusedAttempts.get());
+
+        // Given a retry whose fallback policy throws
+        ResiliencePipeline throwing = resilience
+                .pipeline("policy-throws")
+                .retry(retry -> retry.maxRetries(2)
+                        .backoff(RetryBackoff.fixed(0L))
+                        .fallbackPolicy((error, retryCount) -> {
+                            throw new IllegalStateException("policy fails");
+                        }))
+                .build();
+        AtomicInteger throwingAttempts = new AtomicInteger();
+        // When the operation fails, then the execution fails with a policy failure and is not retried
+        assertInstanceOf(
+                ResiliencePolicyException.class,
+                awaitFailure(throwing.execute(failingWith(throwingAttempts, failure))));
+        assertEquals(1, throwingAttempts.get());
+    }
+
+    private static Supplier<Future<String>> failingWith(AtomicInteger attempts, Throwable failure) {
+        return () -> {
+            attempts.incrementAndGet();
+            return Future.failedFuture(failure);
+        };
+    }
+
+    @Test
     @DisplayName("concurrent logical executions keep independent Vert.x retry state")
     void concurrentExecutionsDoNotShareRetryState(Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
