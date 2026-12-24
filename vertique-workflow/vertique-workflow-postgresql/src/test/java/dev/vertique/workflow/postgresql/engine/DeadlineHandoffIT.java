@@ -126,13 +126,11 @@ public class DeadlineHandoffIT {
         assertThat(rig.recordedReplies(visit)).isEqualTo(1);
     }
 
-    /** The row is an ordinary SERVICE row with an expiry and none of the reserved admission columns. */
+    /** The row is an ordinary SERVICE row with an expiry. */
     private static void assertGenericRow(Row row, Visit visit) {
         assertThat(row.getString("destination_type"))
                 .as("an expiring call is an ordinary SERVICE row")
                 .isEqualTo("SERVICE");
-        assertThat(row.getValue("admitted_at")).as("no reserved admission time").isNull();
-        assertThat(row.getValue("deadline_at")).as("no reserved cutoff").isNull();
         assertThat(row.getOffsetDateTime("expires_at").toInstant())
                 .as("the expiry of the row is the cutoff of the wait")
                 .isEqualTo(visit.expiresAt());
@@ -711,22 +709,11 @@ public class DeadlineHandoffIT {
 
     @Test
     void authorizeFailedPreparation(Vertx vertx) throws Exception {
-        HandoffPreparationChecks.authorizeFailedPreparation(vertx, db);
         HandoffTransportChecks.authorizeFailedPreparation(vertx, db);
-    }
-
-    @Test
-    void rejectCarrierMismatch(Vertx vertx) throws Exception {
-        HandoffPreparationChecks.rejectCarrierMismatch(vertx, db);
     }
 
     @Test
     void loseAuthorizationConnection(Vertx vertx) throws Exception {
         HandoffTransportChecks.loseAuthorizationConnection(vertx, db);
-    }
-
-    @Test
-    void refuseApplicationDeadlineHandler(Vertx vertx) throws Exception {
-        HandoffRegistrationChecks.refuseApplicationDeadlineHandler(vertx, db);
     }
 }

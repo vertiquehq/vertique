@@ -878,7 +878,6 @@ class OutboxRelayPublishObserverTest {
                 Instant.now(),
                 Instant.now(),
                 null,
-                null,
                 TOKEN,
                 null);
     }

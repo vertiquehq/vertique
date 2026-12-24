@@ -9,7 +9,6 @@ import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineHandler;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
@@ -31,14 +30,14 @@ import java.util.function.Function;
 import org.assertj.core.api.SoftAssertions;
 
 /**
- * An application's own destination, with its own contributed claim scope, beside the framework's reserved handler.
+ * An application's own destination, with its own contributed claim scope, beside the ordinary service handler.
  *
- * <p>The relay claims a row of the custom destination and an ordinary service row while the reserved handler is
- * installed. The custom row is delivered by its scoped handler and the service row by the ordinary service handler,
- * and neither row is touched by the permission path of the reserved type. The proof sees that on the database: both
- * rows are delivered while every lock the permission path needs, on the workflow instances and on the reply waits, is
- * held by the test, and neither row ever carried a claim generation or a skip reason. A reserved row written under the
- * same lock, as a control, is the one that waits for it, which shows the lock bites.
+ * <p>The relay claims a row of the custom destination and an ordinary service row. The custom row is delivered by its
+ * scoped handler and the service row by the ordinary service handler, and neither row is touched by the delivery gate
+ * of an expiring call. The proof sees that on the database: both rows are delivered while the lock the gate needs, on
+ * the reply waits, is held by the test, and neither row ever carried a claim token, an expiry or a skip reason. An
+ * expiring call with a reply handle written under the same lock, as a control, is the one that waits for it, which
+ * shows the lock bites.
  */
 final class RecoveryDestinationChecks {
 
@@ -80,33 +79,30 @@ final class RecoveryDestinationChecks {
         SoftAssertions softly = new SoftAssertions();
         CustomDestination custom = new CustomDestination();
         try (HandoffRegistrationGraph app = new HandoffRegistrationGraph(vertx, db, true, Set.of(custom))) {
-            // Given the framework's reserved handler is installed beside the custom and the ordinary service handlers
+            // Given the custom handler is installed beside the ordinary service handler
             Throwable failure = app.start();
             softly.assertThat(failure)
                     .as("custom destination: the application starts")
                     .isNull();
             Set<OutboxDestinationHandler> handlers = app.graph.destinationHandlers();
-            softly.assertThat(handlers.stream().filter(DeadlineHandler.class::isInstance))
-                    .as("custom destination: the framework's reserved handler is installed")
-                    .hasSize(1);
             softly.assertThat(ParcelFixture.describe(handlers))
                     .as("custom destination: the custom scope is the one it contributed")
                     .contains("RECOVERY_CUSTOM -> destinations [" + CUSTOM_TARGET + "]");
 
-            // And the locks the permission path needs are held, so that only a row on that path can wait
+            // And the lock the gate of an expiring call needs is held, so that only a row on that path can wait
             try (Lock lock = new Lock(db)) {
-                // When a custom row, an ordinary service row, one out of the custom scope and a reserved control are
-                // eligible
+                // When a custom row, an ordinary service row, one out of the custom scope and an expiring control
+                // are eligible
                 long customRow = seedCustom(app, CUSTOM_TARGET, "custom");
                 long serviceRow = app.seedOrdinary("service");
                 long elsewhere = seedCustom(app, OUT_OF_SCOPE_TARGET, "elsewhere");
-                long reservedControl = app.seedReserved("ready.direct", "reserved-control");
+                long expiringControl = app.seedExpiring("ready.direct", "expiring-control");
                 app.until(
                         "both deliverable rows to be delivered",
                         () -> "PUBLISHED".equals(state(app, customRow)) && "PUBLISHED".equals(state(app, serviceRow)));
-                app.until("the reserved control to wait for the lock", () -> waitingForLock(app, lock) > 0);
+                app.until("the expiring control to wait for the lock", () -> waitingForLock(app, lock) > 0);
 
-                // Then each row was delivered by its own handler, with no permission transaction and no skip
+                // Then each row was delivered by its own handler, with no gate and no skip
                 softly.assertThat(custom.delivered)
                         .as("custom destination: the scoped handler delivered the custom row once")
                         .containsExactly(customRow);
@@ -115,25 +111,23 @@ final class RecoveryDestinationChecks {
                         .isEqualTo(1);
                 softly.assertThat(app.graph.guardService().calls.get())
                         .as(
-                                "custom destination: only the ordinary row reached a service, the reserved control reached none")
+                                "custom destination: only the ordinary row reached a service, the expiring control reached none")
                         .isEqualTo(1);
                 for (long id : List.of(customRow, serviceRow)) {
                     Row row = detail(app, id);
                     softly.assertThat(List.of(
                                     String.valueOf(row.getValue("skip_reason")),
                                     String.valueOf(row.getValue("claim_token")),
-                                    String.valueOf(row.getValue("admitted_at")),
                                     String.valueOf(row.getValue("expires_at")),
-                                    String.valueOf(row.getValue("deadline_at")),
                                     String.valueOf(row.getInteger("attempt"))))
-                            .as("custom destination: row %d never took the reserved path", id)
-                            .containsExactly("null", "null", "null", "null", "null", "0");
+                            .as("custom destination: row %d never took the gate of an expiring call", id)
+                            .containsExactly("null", "null", "null", "0");
                 }
                 softly.assertThat(waitingForLock(app, lock))
-                        .as("custom destination: only the reserved control waits for the lock of the test")
+                        .as("custom destination: only the expiring control waits for the lock of the test")
                         .isEqualTo(1);
-                softly.assertThat(state(app, reservedControl))
-                        .as("custom destination: the reserved control has not been settled")
+                softly.assertThat(state(app, expiringControl))
+                        .as("custom destination: the expiring control has not been settled")
                         .isIn("PROCESSING", "PENDING");
                 softly.assertThat(state(app, elsewhere))
                         .as("custom destination: a row outside the contributed scope is not claimed")
@@ -154,14 +148,14 @@ final class RecoveryDestinationChecks {
 
     private static Row detail(HandoffRegistrationGraph app, long id) {
         return await(app.pool
-                        .preparedQuery("SELECT state, attempt, skip_reason, claim_token, admitted_at, expires_at,"
-                                + " deadline_at FROM outbox WHERE id = $1")
+                        .preparedQuery("SELECT state, attempt, skip_reason, claim_token, expires_at"
+                                + " FROM outbox WHERE id = $1")
                         .execute(Tuple.of(id)))
                 .iterator()
                 .next();
     }
 
-    /** Backends of this database that wait for a lock the test holds on the tables of the permission path. */
+    /** Backends of this database that wait for a lock the test holds on the tables of the delivery gate. */
     private static long waitingForLock(HandoffRegistrationGraph app, Lock lock) {
         return app.longValue("SELECT count(DISTINCT a.pid) FROM pg_stat_activity a"
                 + " JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted AND l.locktype = 'relation'"
@@ -218,7 +212,7 @@ final class RecoveryDestinationChecks {
         return result.future();
     }
 
-    /** Both tables the permission path locks, held exclusively in a transaction of the test until it is closed. */
+    /** Both tables the delivery gate and the reply path read, held exclusively in a transaction of the test. */
     private static final class Lock implements AutoCloseable {
         private final java.sql.Connection connection;
         private final int pid;

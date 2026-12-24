@@ -384,17 +384,6 @@ class DeadlineWaitIT {
                         .as(label + ": nothing leaked at the cutoff")
                         .isEqualTo(before);
 
-                // The entry is open, unanswered and its stored cutoff is the control the gate checks
-                assertThat(lock(f, node, id, wait.waitId(), cutoff).unanswered())
-                        .as(label + ": an open unanswered entry")
-                        .isTrue();
-                assertThat(lock(f, node, id, wait.waitId(), cutoff).advisoryLocks())
-                        .as(label + ": the check holds the instance lock")
-                        .isPositive();
-                assertThat(catchThrowable(() -> lock(f, node, id, wait.waitId(), cutoff.plusMillis(1))))
-                        .as(label + ": a mismatched cutoff is refused")
-                        .isNotNull();
-
                 // Later, by the real clock, before the timeout took the wait
                 assertThat(await(tryRecord(f, node, id, wait.waitId(), answer, null)))
                         .as(label + ": a late first reply is no match")
@@ -429,7 +418,7 @@ class DeadlineWaitIT {
                 assertThat(after.dedup()).as(label + ": no dedup claim").isZero();
                 assertThat(after.open()).as(label + ": no open count").isEqualTo(before.open());
 
-                // And after the timeout, the same reply, the opposite reply and the check all see a closed wait
+                // And after the timeout, the same reply and the opposite reply see a closed wait
                 for (Answer other : Answer.values()) {
                     assertThat(await(tryRecord(f, node, id, wait.waitId(), other, null)))
                             .as(label + ": " + other + " after the timeout is no match")
@@ -438,9 +427,6 @@ class DeadlineWaitIT {
                 assertThat(footprint(f, id))
                         .as(label + ": nothing leaked after the timeout")
                         .isEqualTo(after);
-                assertThat(lock(f, node, id, wait.waitId(), cutoff).unanswered())
-                        .as(label + ": a closed entry is not unanswered")
-                        .isFalse();
             } finally {
                 dropClock(f);
             }
@@ -581,19 +567,6 @@ class DeadlineWaitIT {
                 .next();
         await(observer.preparedQuery("UPDATE workflow_timers SET fire_at = $2 WHERE command_id = $1")
                 .execute(Tuple.of(command.getLong("id"), cutoff.atOffset(ZoneOffset.UTC))));
-    }
-
-    private record Checked(boolean unanswered, long advisoryLocks) {}
-
-    /** Asks the reply gate whether the entry is open and unanswered, and how many advisory locks the check holds. */
-    private static Checked lock(ReplyStepFixture f, Node node, WorkflowInstanceId id, UUID waitId, Instant cutoff) {
-        RelayedSignals<SqlClient> relayed = ReplySignalsTestBridge.relayedSignals(node.engine);
-        return await(f.caller(() -> node.pool.withTransaction(tx -> relayed.lockUnanswered(id, waitId, cutoff, tx)
-                .compose(unanswered -> tx.query("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
-                                + "AND pid = pg_backend_pid() AND granted")
-                        .execute()
-                        .map(rows ->
-                                new Checked(unanswered, rows.iterator().next().getLong(0)))))));
     }
 
     private record TimerRow(
@@ -987,14 +960,8 @@ class DeadlineWaitIT {
                     .plus(Duration.ofMinutes(10));
             bind(f, id, later.waitId(), cutoff);
             Footprint before = footprint(f, id);
-            assertThat(lock(f, node, id, later.waitId(), cutoff).unanswered())
-                    .as("the open visit is unanswered")
-                    .isTrue();
 
             // When the earlier handle answers, with the cutoff of the open visit still ahead
-            assertThat(lock(f, node, id, earlier.waitId(), cutoff).unanswered())
-                    .as("the earlier handle does not address the open visit")
-                    .isFalse();
             for (Answer answer : Answer.values()) {
                 assertThat(await(tryRecord(f, node, id, earlier.waitId(), answer, null)))
                         .as("earlier handle " + answer + " is no match")

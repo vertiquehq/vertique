@@ -54,11 +54,6 @@ import org.slf4j.LoggerFactory;
  * update that names the state again. The relay's claim skips a locked row, and a row the command has changed no
  * longer matches the claim, so a command and a claim never both succeed on the same entry.
  *
- * <p>A retry of an entry of the reserved deadline destination type decodes the delivery control of the locked row,
- * after the checks of the expected state, and refuses with a {@link ValidationException} when it is invalid, for a
- * dead-lettered and a discarded entry alike. Nothing is written and nobody is notified. A retry never renews or
- * extends the timing of such an entry.
- *
  * <p>Database failures leave this class as an {@link InboxOutboxPersistenceException} whose message carries no
  * SQL, driver text or payload. The semantic exceptions pass through unchanged.
  *
@@ -188,15 +183,12 @@ public class PgOutboxOperations implements OutboxOperations {
 
         String outbox = PgTableNames.qualify(schemas, InboxOutboxMigrationsModule.INSTANCE_NAME, "outbox");
 
-        // The columns after the state are the ones the reserved delivery control is decoded from, never the payload.
-        this.sqlLockEntry =
-                "SELECT state, " + DeadlineControl.COLUMNS + " FROM " + outbox + " WHERE id = $1 FOR UPDATE";
+        this.sqlLockEntry = "SELECT state FROM " + outbox + " WHERE id = $1 FOR UPDATE";
 
-        // Everything the relay owns on a requeue is reset, including the claim generation and the reason of a
-        // quarantine; the row id, carrier, destination, payload, headers, metadata, identity, scheduling, deadline
-        // timing, created_at and max_attempts are left as they are, so a requeue never renews a deadline. The entry
-        // becomes available at its scheduled time when that is still ahead, so the claim order by availability stays
-        // meaningful.
+        // Everything the relay owns on a requeue is reset, including the claim token and the skip reason; the row id,
+        // carrier, destination, payload, headers, metadata, identity, scheduling, expiry, created_at and max_attempts
+        // are left as they are, so a requeue never renews an expiry. The entry becomes available at its scheduled time
+        // when that is still ahead, so the claim order by availability stays meaningful.
         this.sqlRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = 0,"
                 + " claimed_at = NULL, claimed_by = NULL, claim_token = NULL, last_error = NULL,"
                 + " error_type = NULL, skip_reason = NULL,"
@@ -222,11 +214,6 @@ public class PgOutboxOperations implements OutboxOperations {
                     OutboxEntryState current = OutboxEntryState.valueOf(locked.getString(OutboxRecordMapper.COL_STATE));
                     if (current != expectedState) {
                         return Future.failedFuture(new OutboxEntryStateException(entryId, expectedState, current));
-                    }
-                    // Only after the entry exists and is in the expected state: a reserved entry whose control is no
-                    // longer valid is never requeued, whatever its state or diagnostics. The refusal names no value.
-                    if (DeadlineControl.reserved(locked) && !DeadlineControl.valid(locked)) {
-                        return Future.failedFuture(new ValidationException(DeadlineControl.INVALID_CONTROL_MESSAGE));
                     }
                     return conn.preparedQuery(sqlRetry)
                             .execute(Tuple.of(entryId, current.name()))

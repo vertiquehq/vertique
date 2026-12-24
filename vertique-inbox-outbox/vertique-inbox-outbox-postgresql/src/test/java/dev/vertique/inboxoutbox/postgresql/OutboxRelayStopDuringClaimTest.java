@@ -176,7 +176,6 @@ class OutboxRelayStopDuringClaimTest {
                 Instant.now(),
                 Instant.now(),
                 null,
-                null,
                 TOKEN,
                 null);
     }

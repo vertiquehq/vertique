@@ -122,7 +122,6 @@ class OutboxRelayTest {
                 Instant.now(),
                 Instant.now(),
                 null,
-                null,
                 TOKEN,
                 expiresAt);
     }
@@ -152,7 +151,6 @@ class OutboxRelayTest {
                 Instant.now(),
                 Instant.now(),
                 scopeKey,
-                null,
                 TOKEN,
                 null);
     }

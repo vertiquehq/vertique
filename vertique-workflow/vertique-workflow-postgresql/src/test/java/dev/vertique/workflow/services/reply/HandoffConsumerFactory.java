@@ -5,7 +5,7 @@ package dev.vertique.workflow.services.reply;
 
 import dev.vertique.context.InboundExecutionContextScope;
 import dev.vertique.core.context.ContextHolder;
-import dev.vertique.inboxoutbox.DeadlineConsumer;
+import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.workflow.config.WorkflowRecordingConfig;
 import dev.vertique.workflow.ops.RelayedSignals;
 import dev.vertique.workflow.ops.ReplyOutcomeObserver;
@@ -36,9 +36,9 @@ public final class HandoffConsumerFactory {
      * @param observers the reply outcome observers
      * @param holder    the context holder
      * @param recording the recording configuration
-     * @return the consumer, typed as the capability the relay's reserved handler looks for
+     * @return the consumer, typed as the outcome consumer the relay and the service handler are built with
      */
-    public static DeadlineConsumer create(
+    public static OutboxOutcomeConsumer create(
             Provider<RelayedSignals<SqlClient>> signals,
             Pool pool,
             Vertx vertx,

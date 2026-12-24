@@ -41,6 +41,7 @@ import dev.vertique.inboxoutbox.OutboxRelayConfig;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.RelayStrategy;
+import dev.vertique.inboxoutbox.SkipReason;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -241,10 +242,30 @@ class ClaimTokenIT {
         assertEquals(current, env.row(id));
         assertFalse(await(repository.markUnresolvable(id, NODE, stale, Duration.ofSeconds(60))));
         assertEquals(current, env.row(id));
+        assertFalse(await(repository.markSkipped(id, NODE, stale, SkipReason.EXPIRED)));
+        assertEquals(current, env.row(id));
+        assertFalse(await(repository.markSkipped(id, NODE, stale, SkipReason.CLOSED)));
+        assertEquals(current, env.row(id));
+
+        // And: the token of the later claim presented under another owner's name settles nothing
+        UUID live = claim2.claimToken();
+        assertFalse(await(repository.markPublished(id, "n2", live)));
+        assertFalse(await(repository.markRetry(id, "n2", live, 1, RETRY_AT, "boom", "java.io.IOException")));
+        assertFalse(await(repository.markDeadLetter(id, "n2", live, "boom", "java.io.IOException")));
+        assertFalse(await(repository.markUnresolvable(id, "n2", live, Duration.ofSeconds(60))));
+        assertFalse(await(repository.markSkipped(id, "n2", live, SkipReason.EXPIRED)));
+        assertEquals(current, env.row(id));
 
         // And: the token of the later claim settles it
         assertTrue(await(repository.markPublished(id, NODE, claim2.claimToken())));
         assertEquals("PUBLISHED", env.row(id).get("state"));
+
+        // And: the token of a settled claim, replayed, settles nothing more
+        Map<String, Object> published = env.row(id);
+        assertFalse(await(repository.markPublished(id, NODE, claim2.claimToken())));
+        assertFalse(await(repository.markDeadLetter(id, NODE, claim2.claimToken(), "boom", "java.io.IOException")));
+        assertFalse(await(repository.markSkipped(id, NODE, claim2.claimToken(), SkipReason.EXPIRED)));
+        assertEquals(published, env.row(id));
 
         // And: the ordinary row settled PUBLISHED keeps its owner and lease time and ends its token
         assertTerminalRelease(env.row(id), current);
@@ -277,6 +298,17 @@ class ClaimTokenIT {
         // And: the retried row and the unresolvable row release owner, lease time and token
         assertFullRelease(env.row(retryId), "PENDING");
         assertFullRelease(env.row(unresolvableId), "PENDING");
+
+        // And: the token of a released claim, replayed, changes neither row
+        Map<String, Object> retried = env.row(retryId);
+        Map<String, Object> unresolvable = env.row(unresolvableId);
+        assertFalse(await(repository.markPublished(retryId, NODE, retryClaim.claimToken())));
+        assertFalse(await(
+                repository.markDeadLetter(retryId, NODE, retryClaim.claimToken(), "boom", "java.io.IOException")));
+        assertFalse(await(repository.markUnresolvable(
+                unresolvableId, NODE, unresolvableClaim.claimToken(), Duration.ofSeconds(60))));
+        assertEquals(retried, env.row(retryId));
+        assertEquals(unresolvable, env.row(unresolvableId));
     }
 
     /** A row at a terminal state keeps the owner and lease time of its claim and has no token. */
@@ -418,10 +450,7 @@ class ClaimTokenIT {
                     r.errorType(),
                     r.createdAt(),
                     r.updatedAt(),
-                    r.scopeKey(),
-                    r.deadlineClaim(),
-                    null,
-                    r.expiresAt());
+                    r.scopeKey());
         }
 
         /** Deploys a polling relay over the given store that serves the handler and reports to the observer. */

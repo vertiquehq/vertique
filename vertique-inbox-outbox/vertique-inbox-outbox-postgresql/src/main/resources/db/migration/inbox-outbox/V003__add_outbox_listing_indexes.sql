@@ -3,8 +3,8 @@
 
 -- Adds the partial indexes that serve the outbox entry listing for the two states an operator works with, and the
 -- purge of discarded entries. Also adds the nullable identifier that inbox processing can record for a message, and the
--- timing columns, integrity constraints and expiry index of outbox entries that expire, and the trigger that keeps a
--- claim without a fresh token from taking such an entry.
+-- expiry and claim columns, integrity constraints and expiry index of outbox entries that expire, and the trigger that
+-- keeps a claim without a fresh token from taking such an entry.
 --
 -- The listing orders by updated_at or created_at, then id. Entries enter DEAD_LETTER and DISCARDED rarely, so
 -- indexing only those two states costs the relay's insert, claim and publish path nothing. PENDING and PROCESSING
@@ -39,15 +39,11 @@ CREATE INDEX IF NOT EXISTS idx_outbox_discarded
     ON outbox (updated_at ASC)
     WHERE state = 'DISCARDED';
 
--- Timing columns. Every column is nullable and has no default, so adding them is a catalog-only change: no row is
--- rewritten and none is scanned. An ordinary row leaves all five NULL.
---   admitted_at   database time at which the guarded write admitted an entry of the reserved destination type
---   deadline_at   the cutoff an entry of the reserved destination type was admitted against
+-- Expiry and claim columns. Every column is nullable and has no default, so adding them is a catalog-only change: no
+-- row is rewritten and none is scanned. An ordinary row leaves all three NULL.
 --   expires_at    the time after which the entry is no longer delivered; any destination type may carry it
 --   claim_token   token of the claim that last took the entry, stamped by a relay that knows the token
---   skip_reason   fixed reason an entry settled or was quarantined without a delivery
-ALTER TABLE outbox ADD COLUMN IF NOT EXISTS admitted_at TIMESTAMPTZ;
-ALTER TABLE outbox ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
+--   skip_reason   fixed reason an entry settled without a delivery
 ALTER TABLE outbox ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE outbox ADD COLUMN IF NOT EXISTS claim_token UUID;
 ALTER TABLE outbox ADD COLUMN IF NOT EXISTS skip_reason VARCHAR(24);
@@ -58,41 +54,26 @@ CREATE INDEX IF NOT EXISTS idx_outbox_expiring_pending
     ON outbox (expires_at ASC, id ASC)
     WHERE state = 'PENDING' AND expires_at IS NOT NULL;
 
--- Integrity of the reserved type, enforced by the table so that no writer can store a row of the wrong shape. The
--- constraints check shape and timing consistency only; they cannot tell whether the guarded write admitted the row:
---   * a WF_DEADLINE_V1 row has finite admitted_at < expires_at <= deadline_at, all three set, and a reply control whose
---     handle is a non-blank string and whose completion is immediate (absent or false);
---   * every other row has no admitted_at and no deadline_at, a finite expires_at or none, and a skip_reason that is
---     NULL, CLOSED or EXPIRED; its claim_token is not constrained.
--- Each expression is tested IS TRUE, so a NULL result from a missing or mistyped JSON path refuses the row instead of
--- passing the constraint. A plain INSERT of the reserved type that carries no timing is therefore refused.
+-- Integrity of expiring entries, enforced by the table so that no writer can store a row of the wrong shape. The
+-- constraints check shape only: an entry has a finite expires_at or none, and a skip_reason that is NULL, CLOSED or
+-- EXPIRED; its claim_token is not constrained. Each expression is tested IS TRUE, so a NULL result refuses the row
+-- instead of passing the constraint.
 -- ADD CONSTRAINT validates the existing rows under a lock that blocks every read and write of outbox until the
--- transaction ends, and the script fails if a row of the reserved type already exists. The guards resolve the table
--- the way the ALTER does, through the search path, so a rerun finds exactly the constraint it added. A very large
--- installation can add either constraint with NOT VALID and validate it afterwards before it applies this script, under
--- the same names; the checks below then find them and do nothing.
+-- transaction ends. The guards resolve the table the way the ALTER does, through the search path, so a rerun finds
+-- exactly the constraint it added. A very large installation can add either constraint with NOT VALID and validate it
+-- afterwards before it applies this script, under the same names; the checks below then find them and do nothing.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                    WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_deadline_timing_ck') THEN
-        ALTER TABLE outbox ADD CONSTRAINT outbox_deadline_timing_ck CHECK ((
-            CASE WHEN destination_type = 'WF_DEADLINE_V1' THEN
-                admitted_at IS NOT NULL AND expires_at IS NOT NULL AND deadline_at IS NOT NULL
-                AND isfinite(admitted_at) AND isfinite(expires_at) AND isfinite(deadline_at)
-                AND admitted_at < expires_at AND expires_at <= deadline_at
-                AND jsonb_typeof(metadata #> '{delivery,reply,handle}') = 'string'
-                AND (metadata #>> '{delivery,reply,handle}') ~ '\S'
-                AND COALESCE(metadata #> '{delivery,reply,completesLater}', 'false'::jsonb) = 'false'::jsonb
-            ELSE
-                admitted_at IS NULL AND deadline_at IS NULL
-                AND (expires_at IS NULL OR isfinite(expires_at))
-                AND (skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'))
-            END) IS TRUE);
+                    WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_expiry_shape_ck') THEN
+        ALTER TABLE outbox ADD CONSTRAINT outbox_expiry_shape_ck CHECK ((
+            (expires_at IS NULL OR isfinite(expires_at))
+            AND (skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'))) IS TRUE);
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint
                     WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_skip_reason_ck') THEN
         ALTER TABLE outbox ADD CONSTRAINT outbox_skip_reason_ck CHECK (
-            skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED', 'INVALID_CONTROL'));
+            skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'));
     END IF;
 END
 $$;

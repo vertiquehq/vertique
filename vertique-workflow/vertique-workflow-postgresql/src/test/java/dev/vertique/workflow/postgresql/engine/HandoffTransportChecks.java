@@ -23,8 +23,6 @@ import dev.vertique.db.DbPoolConfig;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.deploy.DeployerModule;
-import dev.vertique.inboxoutbox.DeadlineClaim;
-import dev.vertique.inboxoutbox.DeadlineConsumer;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxAdmission;
@@ -38,7 +36,6 @@ import dev.vertique.inboxoutbox.OutboxPublishObserver;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
 import dev.vertique.inboxoutbox.OutboxReplyControl;
 import dev.vertique.inboxoutbox.OutboxService;
-import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.inboxoutbox.postgresql.TransactionalMessagingPostgresqlModule;
 import dev.vertique.inboxoutbox.services.TransactionalMessagingServiceModule;
 import dev.vertique.job.cron.dagger.CronPersistenceModule;
@@ -1303,9 +1300,9 @@ final class HandoffTransportChecks {
      * a transport fault. It breaks the awaits of chosen handles, arms the transport fault of a chosen handle just before
      * its wait is read, and records every read with the claim token of the row it was made for.
      */
-    static final class Controls implements DeadlineConsumer {
-        private final DeadlineConsumer proxied;
-        private final DeadlineConsumer outcomes;
+    static final class Controls implements OutboxOutcomeConsumer {
+        private final OutboxOutcomeConsumer proxied;
+        private final OutboxOutcomeConsumer outcomes;
         private final Pool pool;
         private final HandoffPgProxy proxy;
         private final ConcurrentMap<String, AwaitsFault> awaitsFaults = new ConcurrentHashMap<>();
@@ -1345,7 +1342,7 @@ final class HandoffTransportChecks {
             }
         }
 
-        Controls(DeadlineConsumer proxied, DeadlineConsumer outcomes, Pool pool, HandoffPgProxy proxy) {
+        Controls(OutboxOutcomeConsumer proxied, OutboxOutcomeConsumer outcomes, Pool pool, HandoffPgProxy proxy) {
             this.proxied = proxied;
             this.outcomes = outcomes;
             this.pool = pool;
@@ -1434,7 +1431,7 @@ final class HandoffTransportChecks {
                     turn = gate.released.future();
                 }
                 return turn.compose(ignored -> {
-                    DeadlineConsumer reader = outcomes;
+                    OutboxOutcomeConsumer reader = outcomes;
                     if (armed != null) {
                         proxy.arm(armed);
                         reader = proxied;
@@ -1459,11 +1456,6 @@ final class HandoffTransportChecks {
                             ? (UUID) null
                             : rows.iterator().next().getUUID("claim_token"))
                     .recover(failure -> Future.succeededFuture((UUID) null));
-        }
-
-        @Override
-        public Future<Permit> authorize(String handle, DeadlineClaim claim) {
-            return proxied.authorize(handle, claim);
         }
 
         @Override
@@ -1637,8 +1629,8 @@ final class HandoffTransportChecks {
     // --- The application graph ---
 
     /**
-     * What a relay, an executor and the service layer need, with the actual service handler and its reserved companion
-     * from the service module, and with the consumer supplied by {@link Wiring}.
+     * What a relay, an executor and the service layer need, with the actual service handler from the service module,
+     * and with the consumer supplied by {@link Wiring}.
      */
     @Module(
             includes = {
@@ -1796,9 +1788,9 @@ final class HandoffTransportChecks {
                 ContextHolder holder,
                 Optional<WorkflowRecordingConfig> recording) {
             WorkflowRecordingConfig config = recording.orElseGet(WorkflowRecordingConfig::defaults);
-            DeadlineConsumer proxied =
+            OutboxOutcomeConsumer proxied =
                     HandoffConsumerFactory.create(signals, permissionPool, vertx, scope, observers, holder, config);
-            DeadlineConsumer direct =
+            OutboxOutcomeConsumer direct =
                     HandoffConsumerFactory.create(signals, pool, vertx, scope, observers, holder, config);
             return new Controls(proxied, direct, pool, proxy);
         }

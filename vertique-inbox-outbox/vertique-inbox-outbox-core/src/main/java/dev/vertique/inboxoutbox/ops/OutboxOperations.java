@@ -31,12 +31,6 @@ public interface OutboxOperations {
      * accepted: a second retry after a first one succeeded finds the entry {@code PENDING} and fails with an
      * {@link OutboxEntryStateException}, which the caller can read as "already requeued".
      *
-     * <p>An entry of the reserved deadline destination type is requeued only while its delivery control is valid, and
-     * only the same row with its original timing: a retry never renews or extends a deadline. A retry of such an
-     * entry whose control is no longer valid, in either retryable state and whatever its diagnostics say, is refused
-     * without a change and without a wake-up. Only a trusted operator who restores the original values from
-     * authoritative evidence makes it retryable again; otherwise {@link #discard} drops it.
-     *
      * <p>A retried entry is delivered after later entries of the same aggregate that were delivered while it was
      * parked, so a consumer that needs the original order has to restore it.
      *
@@ -46,10 +40,7 @@ public interface OutboxOperations {
      * @return the transition that was made; fails with a {@link dev.vertique.core.exception.ValidationException}
      *         for a non-positive id or an {@code expectedState} that cannot be retried, with an
      *         {@link OutboxEntryNotFoundException} when there is no such entry, with an
-     *         {@link OutboxEntryStateException} when the entry is not in {@code expectedState}, and, after those
-     *         checks, with a {@link dev.vertique.core.exception.ValidationException} whose message is
-     *         {@code Invalid outbox delivery control} and which carries no cause when the entry is of the reserved
-     *         deadline destination type and its delivery control is invalid
+     *         {@link OutboxEntryStateException} when the entry is not in {@code expectedState}
      */
     Future<OutboxTransition> retry(long entryId, OutboxEntryState expectedState);
 

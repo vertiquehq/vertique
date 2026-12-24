@@ -13,9 +13,9 @@ import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
@@ -36,7 +36,6 @@ import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.lang.reflect.Method;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -57,9 +56,6 @@ import java.util.function.Function;
  * handlers, and decides whether the stack carries the operations that can take a deadline.
  */
 final class HandoffRegistrationGraph implements AutoCloseable {
-
-    /** The reserved destination type of the guarded route. */
-    static final DestinationType RESERVED = DeadlineOutbox.DESTINATION_TYPE;
 
     /** Request payload of every operation. */
     record Req(String reference) {}
@@ -355,23 +351,23 @@ final class HandoffRegistrationGraph implements AutoCloseable {
     // --- Seeding ---
 
     /**
-     * Writes one reserved entry through the actual outbox service, as the producer will, in its own transaction.
+     * Writes one expiring service entry with a reply handle through the actual outbox service, as the engine writes a
+     * bounded call, in its own transaction.
      *
      * @param target the target of the entry
      * @param label  distinguishes the entry
      * @return the entry id
      */
-    long seedReserved(String target, String label) {
+    long seedExpiring(String target, String label) {
         String handle = UUID.randomUUID() + ":" + UUID.randomUUID();
-        OutboxEntry entry = draft(RESERVED, target, label)
+        OutboxEntry entry = draft(DestinationType.SERVICE, target, label)
                 .reply(new OutboxReplyControl(handle, false))
+                .timeToLive(Duration.ofMinutes(30))
                 .build();
-        Instant cutoff =
-                Instant.ofEpochSecond(longValue("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint") + 3600);
-        DeadlineOutbox service = (DeadlineOutbox) graph.outboxService();
-        return await(inTransaction(tx -> service.publishBefore(tx, entry, cutoff, Duration.ofMinutes(30))))
-                .orElseThrow(() -> new AssertionError("The reserved entry " + label + " was not admitted"))
-                .entryId();
+        OutboxAdmission admission =
+                await(inTransaction(tx -> graph.outboxService().publish(tx, entry)));
+        if (admission instanceof OutboxAdmission.Admitted admitted) return admitted.entryId();
+        throw new AssertionError("The expiring entry " + label + " was not admitted");
     }
 
     /**

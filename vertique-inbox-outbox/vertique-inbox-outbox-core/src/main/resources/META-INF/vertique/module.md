@@ -138,11 +138,9 @@ public interface OutboxService {
 
 The insert participates in the caller's transaction. If the transaction rolls back, the outbox row rolls back with it. The relay engine only sees committed rows.
 
-`publish` fails the returned future with an `IllegalArgumentException`, before anything is written, for an entry whose destination type is `WF_DEADLINE_V1`. That id is reserved for the framework's deadline-guarded write (see [Deadline-guarded write](#deadline-guarded-write)); a row of that type cannot be created through `publish`. The PostgreSQL store's table constraints also refuse a row of that type whose timing or reply control is missing or inconsistent, but they check the shape of the row and not how it was admitted.
-
 #### Expiring entries
 
-An entry of any destination type other than `WF_DEADLINE_V1` can carry an expiry: `expiresAt` (an absolute
+An entry of any destination type can carry an expiry: `expiresAt` (an absolute
 cutoff), `timeToLive` (a positive lifetime counted from admission) or both. There is one write method for every entry,
 `OutboxService.publish(tx, entry)`. The effective expiry is the earlier of `expiresAt` and the admission time plus
 `timeToLive`. An entry with an expiry is never delivered after it.
@@ -168,8 +166,8 @@ enclosing work.
   entry is inserted with autocommit as before, while an entry with expiry fails with a database error
   (`InboxOutboxPersistenceException`) and nothing is written.
 - **Refusals.** Each fails the future with an `IllegalArgumentException` and writes nothing: a `timeToLive` that is not
-  positive, an `expiresAt` outside the years 0001 to 9999 UTC, a `scheduledAt` at or after `expiresAt`, the reserved
-  type `WF_DEADLINE_V1` and anything else `publish` refuses (headers, scope). A `scheduledAt` at or after the end of the
+  positive, an `expiresAt` outside the years 0001 to 9999 UTC, a `scheduledAt` at or after `expiresAt` and anything
+  else `publish` refuses (headers, scope). A `scheduledAt` at or after the end of the
   `timeToLive` is refused after the write is attempted and leaves no row; it is a caller error, not an expiry.
 - **Availability.** The row becomes available at the latest of the admission time, `availableAt` and `scheduledAt`, as
   for an ordinary entry. An `availableAt` at or after the expiry is not refused; the row is swept at the expiry.
@@ -187,10 +185,13 @@ enclosing work.
 - **Storage.** A custom `OutboxRepository.insert` must implement the same rule for an entry with expiry: check the
   expiry against fresh database time after every wait of the insert, keep the row private until then, settle a late row
   as expired in that same step, and return the exact persisted values.
-- **Rollout.** Do not write an entry with expiry until every relay, maintenance and administration node of the
-  deployment runs a version that gates expiring rows. The PostgreSQL migration adds a database fence that keeps a relay
-  without the gate from claiming such a row, so the row stays pending; the fence is a safety net, not a substitute for
-  upgrading every node first.
+- **Rollout.** Do not write an entry with expiry until every relay of the deployment runs a version that stamps claim
+  tokens and gates expiring rows, and every maintenance and administration node runs a version that sweeps and settles
+  them. Deploy those nodes first. The PostgreSQL migration adds a database fence that stops a relay that does not stamp a
+  token from claiming an expiring row: the claim of such a relay is skipped, the row stays pending, and a relay that
+  has taken it from the same claim attempt is reaped by lease recovery before a current relay claims the row again. An
+  old maintenance worker does not sweep expiring rows, so a row left behind is retired only once a current worker runs.
+  The fence is a safety net, not a substitute for upgrading every node first.
 - **Delivery.** The relay never calls a handler for a claimed entry with an expiry, or with a reply handle, before a
   gate: it asks the bound `OutboxOutcomeConsumer` whether a reply wait is still open (`awaits`; with none bound a reply
   entry is deferred unsent), then asks the repository to check the claim. A closed wait or an expired entry is settled
@@ -199,58 +200,6 @@ enclosing work.
   check failed` and the class of its cause. The relay also retires every pending entry of any destination type whose
   expiry has passed, a batch at a time, so an expired entry never holds back later entries of its aggregate. Publish
   observers receive one notice per skip, with its `skipReason` (see [`OutboxPublishObserver`](#outboxpublishobserver)).
-
-#### Deadline-guarded write
-
-Applications use `OutboxService`. The internal `DeadlineOutbox` capability extends that service with
-`Future<Optional<DeadlineWrite>> publishBefore(SqlClient tx, OutboxEntry entry, Instant deadline, Duration budget)`.
-It is outside the module's compatibility promise. Read the stored row id, admission time and expiry
-through the accessors on `DeadlineWrite`. Later releases may add record components.
-
-- **Inputs.** Use `DeadlineOutbox.DESTINATION_TYPE` (`WF_DEADLINE_V1`) with an immediate reply
-  handle of the form `instanceId:waitId`. Both UUIDs must use canonical lowercase text.
-  The wait UUID must be version 4 with the RFC variant. Omit `scheduledAt`, `availableAt`
-  and delayed-job control. The cutoff must
-  be representable in whole microseconds in UTC years 0001–9999. The budget must be positive
-  and fit a signed `long` in whole milliseconds. Invalid arguments fail the future before database
-  work. Headers, scope, attempt limit, carrier allocation and context capture follow `publish`.
-- **Admission.** Use the caller's transaction. The database checks the cutoff before inserting
-  and again after any insert waits. If either reading reaches the cutoff, the result is empty.
-  The caller's other work survives, with no new row or notification. A failed future requires
-  rollback. Only an empty result means elapsed.
-- **Expiry.** The reply budget starts at the final database reading. Expiry is the earlier of
-  that reading plus the budget and the absolute cutoff. Use the stored expiry for the reply wait.
-  A commit can finish later. Delivery still requires a separate check.
-- **Storage.** The default `OutboxRepository.insertBefore` fails. Existing stores keep working
-  for ordinary publication. A supporting store must enforce both checks, preserve microseconds
-  even for a budget of `Long.MAX_VALUE` milliseconds and return the exact persisted values.
-
-#### Deadline delivery
-
-Only a framework `DeadlineHandler` can handle `WF_DEADLINE_V1`. Its ordinary `publish`
-method fails. The relay passes a fresh `DeadlineClaim` separately to `publishClaimed` for
-each claim. Keep the claim out of persisted metadata, envelopes, logs and observer events.
-The ordinary `SERVICE` capability cannot claim these rows.
-
-- **Registration** requires a `DeadlineConsumer` and at least one operation
-  that accepts a deadline. The PostgreSQL relay refuses an application handler
-  for this type at startup, even if it is the only handler for the type.
-  Other destination types retain their usual handlers and scopes.
-- **Authorization** uses `DeadlineConsumer.authorize(handle, claim)`. A failed
-  or null future, a null answer or an uncertain commit defers the row without
-  charge. A committed `Permit.SEND` allows one send or one chargeable
-  preparation failure. Each retry needs fresh permission.
-- **Attempt** uses the existing publish result and retry rules. A broken handler that throws,
-  fails its future or returns a null future or result causes an uncharged deferral.
-- **Skip** settles a closed or expired entry without an attempt, service call or reply.
-  Observers see success with a proposed disposition of `PUBLISHED`. Check `recorded` to
-  tell whether the write succeeded.
-- **Lost** leaves storage alone and reports the same proposed disposition with
-  `recorded=false`. A later claim must obtain its own permission.
-
-A committed permission only authorizes the immediate handoff. A pause or a slow network
-can delay the request beyond expiry. Targets with an irreversible effect must enforce the
-cutoff themselves and deduplicate retries.
 
 ### `OutboxEntry`
 
@@ -340,11 +289,12 @@ Domain record representing a persisted outbox row. Carries all relay state field
 | `createdAt` | `Instant` | When the row was inserted |
 | `updatedAt` | `Instant` | When the row last changed state |
 | `scopeKey` | `String` | Scope label chosen when the entry was published; never `null` — a `null` component reads `default`. See [Scope](#scope) |
-| `deadlineClaim` | `DeadlineClaim` | Internal permission check for a claimed `WF_DEADLINE_V1` row, otherwise null |
+| `claimToken` | `UUID` | Internal token of the claim the relay holds on a `PROCESSING` row, otherwise null; every settlement is fenced by it |
+| `expiresAt` | `Instant` | The row's expiry cutoff, or null when it has none |
 
-The canonical record now has 24 components. The 22- and 23-argument constructors still work
-and supply no claim. The shorter one also supplies the default scope. Update record patterns
-to include the trailing component or use accessors.
+The canonical record has 25 components. The 22- and 23-argument constructors still work
+and supply no claim token and no expiry. The shorter one also supplies the default scope. Update record patterns
+to include the trailing components or use accessors.
 
 ### `OutboxEntryState`
 
@@ -354,8 +304,8 @@ Relay state machine for outbox rows.
 |-------|-------------|
 | `PENDING` | Waiting for relay to claim |
 | `PROCESSING` | Claimed by relay; publication in progress |
-| `PUBLISHED` | The handler settled successfully. A closed wait or expired deadline can settle without delivery. |
-| `DEAD_LETTER` | Exhausted attempts, permanent failure or invalid deadline control |
+| `PUBLISHED` | The handler settled successfully. A closed wait or an expired entry can settle without delivery. |
+| `DEAD_LETTER` | Exhausted attempts or permanent failure |
 | `DISCARDED` | Dropped by an operator through `OutboxOperations.discard`; never claimed by the relay and removed after the discarded retention period |
 
 `DISCARDED` is new: a `switch` over `OutboxEntryState` that has no default branch stops compiling until it handles it, and code that parses a stored state must accept it.
@@ -429,7 +379,6 @@ The three built-in constants keep the same string ids as their former enum names
 - There is no `name()`, `valueOf()`, `values()`, or `ordinal()` — those were enum APIs. Use `id()` and `of(...)`.
 - `of()` does not intern arbitrary ids. The three built-in constants are canonical; any other valid id returns a fresh instance each call. Use `equals()`, never `==`, when comparing `DestinationType` values that may have come from `of()`.
 - The error message on a malformed id does not echo more than 32 characters of the input — the factory is called from the JSON/DB read path where the input is untrusted.
-- `WF_DEADLINE_V1` is reserved for the framework's deadline-guarded write. `OutboxService.publish` refuses it. The PostgreSQL store's table constraints refuse a row of that type without consistent timing and a valid reply control; they do not stop SQL that supplies consistent values.
 
 ### `ClaimScope`
 
@@ -539,7 +488,7 @@ public interface OutboxOperations {
 | `discard` | `PENDING`, `DEAD_LETTER`, `DISCARDED` | Entry becomes `DISCARDED`: attempt count and last error kept, lease cleared. An already `DISCARDED` entry succeeds with `changed = false`, whatever state the caller expected. |
 
 - **Failures.** An id that is not positive or an expected state a command cannot act on fails with `ValidationException`; an unknown id with `OutboxEntryNotFoundException`; an entry that is not in the expected state with `OutboxEntryStateException`, whose `current()` says where it is. `PROCESSING` and `PUBLISHED` entries are never touched.
-- **Deadline entries.** After checking the expected state, retry rejects malformed delivery control with `ValidationException("Invalid outbox delivery control")`, including after discard. The refusal changes nothing and sends no notification. A valid retry preserves the carrier and expiry. Elapsed entries settle without delivery.
+- **Expiring entries.** A retry preserves the carrier and the expiry, so it never renews one. An entry whose expiry has passed settles without delivery.
 - **A second retry** finds the entry `PENDING` and fails with `OutboxEntryStateException`; a caller can read that as "already requeued".
 - **Discarding `PENDING` drops a promise.** The row was recorded by a committed business transaction and nothing tells the code that recorded it, so for example a workflow still waits for the result of a discarded side effect. Discarding the oldest `PENDING` entry of an aggregate also releases the later entries of that aggregate to the relay.
 - **Retry can reorder an aggregate.** A retried entry is delivered after later entries of the same aggregate that were delivered while it was parked.
@@ -604,8 +553,7 @@ A service may implement `OutboxPermanentFailure` on an exception to stop retries
 
 `OutboxBackoff`, `RelayStrategy`, `OutboxDeliveryMetadata`,
 `DelayedJobControl`, `OutboxRelayControl`, `OutboxReplyControl`, `OutboxOutcome`,
-`OutboxOutcomeConsumer`, `DeadlineConsumer` (with its `Framework` qualifier), `DeadlineHandler`, `DeadlineClaim`,
-`Permit`, `DeadlineOutbox`, `DeadlineWrite`, and `TransactionalMessagingModule` are public for the
+`OutboxOutcomeConsumer` and `TransactionalMessagingModule` are public for the
 inbox-outbox adapters and sibling framework modules; their Javadoc marks them INTERNAL and they are
 outside this module's compatibility promise. Applications install the store adapter module
 (`TransactionalMessagingPostgresqlModule`, which includes the core wiring, or `InboxPostgresqlModule`

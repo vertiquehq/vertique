@@ -515,12 +515,6 @@ final class AdmissionRig implements AutoCloseable {
         Instant admittedAt = instant(entry, "available_at");
         Instant expiresAt = instant(entry, "expires_at");
         assertThat(entry.getString("destination_type")).isEqualTo(DestinationType.SERVICE.id());
-        assertThat(instant(entry, "admitted_at"))
-                .as("an ordinary row has no admission time column")
-                .isNull();
-        assertThat(instant(entry, "deadline_at"))
-                .as("an ordinary row has no cutoff column")
-                .isNull();
         assertThat(entry.getString("destination")).isEqualTo(AdmissionGraph.TARGET);
         assertThat(entry.getString("event_type")).isEqualTo(DeadlineHandoffGraph.TRACK_OPERATION);
         assertThat(entry.getUUID("carrier_id")).as("the carrier of the row").isNotNull();
@@ -760,12 +754,6 @@ final class AdmissionRig implements AutoCloseable {
                 .as("no claim token was stamped")
                 .isNull();
         assertThat(entry.getString("last_error")).as("no failure is recorded").isNull();
-        assertThat(instant(entry, "admitted_at"))
-                .as("an ordinary row has no admission time column")
-                .isNull();
-        assertThat(instant(entry, "deadline_at"))
-                .as("an ordinary row has no cutoff column")
-                .isNull();
         return entry;
     }
 

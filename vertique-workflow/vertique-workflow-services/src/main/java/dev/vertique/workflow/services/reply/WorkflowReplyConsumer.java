@@ -6,11 +6,9 @@ package dev.vertique.workflow.services.reply;
 import dev.vertique.context.InboundExecutionContextScope;
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.correlation.CorrelationContext;
-import dev.vertique.inboxoutbox.DeadlineClaim;
-import dev.vertique.inboxoutbox.DeadlineConsumer;
 import dev.vertique.inboxoutbox.OutboxOutcome;
+import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.inboxoutbox.OutboxReplies;
-import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityContexts;
@@ -33,27 +31,15 @@ import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.SqlClient;
-import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Provider;
-import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
-    /** The largest value PostgreSQL accepts for {@code lock_timeout}, in milliseconds. */
-    private static final long MAX_LOCK_TIMEOUT_MS = Integer.MAX_VALUE;
-
-    private static final String LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', $1, true)";
-
-    /** The constant failure of an authorization that could not give a decision; it never carries a cause. */
-    private static final String AUTHORIZATION_FAILED = "Deadline authorization failed";
-
+final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplies {
     private final Provider<RelayedSignals<SqlClient>> signals;
     private final Pool pool;
     private final Vertx vertx;
@@ -61,7 +47,6 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
     private final Set<ReplyOutcomeObserver> observers;
     private final ContextHolder contextHolder;
     private final int maxPayloadBytes;
-    private final String lockTimeoutSetting;
 
     WorkflowReplyConsumer(
             Provider<RelayedSignals<SqlClient>> signals,
@@ -78,7 +63,6 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
         this.observers = observers;
         this.contextHolder = contextHolder;
         this.maxPayloadBytes = recording.maxPayloadBytes();
-        this.lockTimeoutSetting = Math.min(recording.lockTimeoutMs(), MAX_LOCK_TIMEOUT_MS) + "ms";
     }
 
     @Override
@@ -97,57 +81,6 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
                     if (!open) report(ReplyOutcomeObserver.Outcome.STALE);
                     return open;
                 });
-    }
-
-    /**
-     * Decides in one short transaction whether the claimed entry may deliver one attempt now.
-     *
-     * <p>The transaction runs under the usual internal identity. It takes the instance lock and checks the wait with
-     * {@code lockUnanswered}, bounds the wait for the row lock with the configured lock timeout, and then lets the
-     * claim check the row on the same connection. The permission is returned only after the transaction committed and
-     * the identity was released again. Any failure, including an uncertain commit or a failed release, gives no
-     * permission and one constant failure that carries neither the handle nor the claim nor a cause.
-     */
-    @Override
-    public Future<Permit> authorize(String text, DeadlineClaim claim) {
-        ReplyHandle handle;
-        Instant expiresAt;
-        try {
-            handle = ReplyHandle.parse(text);
-            if (!handle.encode().equals(text)) throw new IllegalArgumentException("Invalid reply handle");
-            expiresAt = Objects.requireNonNull(
-                    Objects.requireNonNull(claim, "claim").expiresAt(), "expiresAt");
-        } catch (RuntimeException e) {
-            return authorizationFailed();
-        }
-        WorkflowInstanceId id = new WorkflowInstanceId(handle.instanceId());
-        UUID waitId = handle.waitId();
-        Future<Permit> decision;
-        try {
-            decision = bound(
-                    Map.of(), () -> pool.withTransaction(tx -> checkClaim(id, waitId, expiresAt, claim, tx)), true);
-        } catch (RuntimeException e) {
-            return authorizationFailed();
-        }
-        return decision.recover(error -> authorizationFailed());
-    }
-
-    private Future<Permit> checkClaim(
-            WorkflowInstanceId id, UUID waitId, Instant expiresAt, DeadlineClaim claim, SqlClient tx) {
-        try {
-            return signals.get()
-                    .lockUnanswered(id, waitId, expiresAt, tx)
-                    .compose(unanswered -> tx.preparedQuery(LOCK_TIMEOUT_SQL)
-                            .execute(Tuple.of(lockTimeoutSetting))
-                            .compose(ignored -> claim.check(tx, unanswered)))
-                    .map(permit -> Objects.requireNonNull(permit, "permit"));
-        } catch (RuntimeException e) {
-            return Future.failedFuture(e);
-        }
-    }
-
-    private static <T> Future<T> authorizationFailed() {
-        return Future.failedFuture(new IllegalStateException(AUTHORIZATION_FAILED));
     }
 
     @Override
@@ -302,16 +235,8 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
                 : ReplyOutcomeObserver.Outcome.RECORDED;
     }
 
+    /** Runs the action with the dispatch context installed. A cleanup failure of the binding is ignored. */
     private <T> Future<T> bound(Map<String, Object> input, Supplier<Future<T>> action) {
-        return bound(input, action, false);
-    }
-
-    /**
-     * Runs the action with the dispatch context installed. A cleanup failure of the binding is ignored by an ordinary
-     * action. A strict action fails with it, so that nothing it decided is released while the binding is still
-     * installed.
-     */
-    private <T> Future<T> bound(Map<String, Object> input, Supplier<Future<T>> action, boolean strict) {
         ContextInternal captured = (ContextInternal) vertx.getOrCreateContext();
         Promise<T> result = captured.promise();
         ContextInternal duplicate = captured.unwrap().duplicate();
@@ -334,10 +259,6 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
             } catch (Exception | LinkageError | AssertionError e) {
                 work = Future.failedFuture(e);
             }
-            if (strict) {
-                finishStrict(work, binding, result);
-                return;
-            }
             work.eventually(() -> {
                         binding.close();
                         return Future.succeededFuture();
@@ -345,21 +266,6 @@ final class WorkflowReplyConsumer implements DeadlineConsumer, OutboxReplies {
                     .onComplete(result);
         });
         return result.future();
-    }
-
-    private static <T> void finishStrict(Future<T> work, ContextHolder.Scope binding, Promise<T> result) {
-        work.onComplete(outcome -> {
-            try {
-                binding.close();
-            } catch (Exception | LinkageError | AssertionError e) {
-                if (outcome.succeeded()) {
-                    result.fail(e);
-                    return;
-                }
-                // Preserve the original failure when cleanup fails too.
-            }
-            result.handle(outcome);
-        });
     }
 
     private void report(ReplyOutcomeObserver.Outcome outcome) {

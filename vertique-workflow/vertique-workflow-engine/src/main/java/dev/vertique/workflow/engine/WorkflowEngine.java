@@ -367,32 +367,6 @@ final class WorkflowEngine implements WorkflowEngineHandle {
         }
 
         @Override
-        public Future<Boolean> lockUnanswered(
-                WorkflowInstanceId id, java.util.UUID waitId, Instant expiresAt, SqlClient tx) {
-            if (id == null || waitId == null || expiresAt == null)
-                return Future.failedFuture(new NullPointerException("id, waitId and expiresAt are required"));
-            Future<Boolean> invalid = WorkflowTransactionClientGuard.reject("lockUnanswered", tx);
-            if (invalid != null) return invalid;
-            return commands.lockInstance(id, tx)
-                    .compose(locked -> signalWaits.findById(waitId, tx))
-                    .compose(found -> {
-                        if (found.isEmpty() || !found.get().instanceId().equals(id))
-                            return Future.succeededFuture(false);
-                        SignalWaitRecord wait = found.get();
-                        if (!waitId.equals(wait.waitId())
-                                || !waitId.toString().equals(wait.correlationKey())
-                                || !expiresAt.equals(wait.replyExpiresAt()))
-                            return Future.<Boolean>failedFuture(
-                                    new IllegalStateException("The reply wait does not carry the requested cutoff"));
-                        return dedup.findCorrelated(
-                                        WorkflowDedupScopes.REPLY_NAMESPACE,
-                                        WorkflowDedupScopes.correlatedKey(waitId.toString()),
-                                        tx)
-                                .map(answered -> answered.isEmpty());
-                    });
-        }
-
-        @Override
         public Future<Void> signal(
                 WorkflowInstanceId id,
                 String signalName,

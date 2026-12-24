@@ -57,6 +57,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -318,6 +319,50 @@ class ExpiryGateIT {
             assertFalse(env.fixture.outboxExists(oldPublished), "cleanup removes the old published row");
             assertTrue(env.fixture.outboxExists(head));
             assertTrue(env.fixture.outboxExists(live));
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "a sweep retires the earliest expiring rows first, whatever their id order, and leaves rows another transaction holds")
+    void sweepInExpiryOrder() throws Exception {
+        try (Env env = new Env(false)) {
+            // Given: 40 expired rows whose expiry order is the reverse of their id order
+            List<Long> byId = new ArrayList<>();
+            for (int k = 0; k < 40; k++) {
+                byId.add(env.row("reverse-" + k)
+                        .type(ORDERS)
+                        .expiresIn(-100_000 + 10L * (39 - k))
+                        .insert());
+            }
+            List<Long> byExpiry = new ArrayList<>(byId);
+            Collections.reverse(byExpiry);
+
+            // And: another transaction holds the two rows that expire first
+            try (Connection holder = env.fixture.begin()) {
+                env.fixture.exec(
+                        holder,
+                        "SELECT id FROM outbox WHERE id IN (?, ?) FOR UPDATE",
+                        byExpiry.get(0),
+                        byExpiry.get(1));
+
+                // When: a pass retires at most one batch
+                int retired = await(env.repository.sweepExpired(32));
+                holder.rollback();
+
+                // Then: it retired the 32 earliest expiring rows it could take, skipping the two that were held
+                assertEquals(32, retired);
+                List<Long> expected = new ArrayList<>(byExpiry.subList(2, 34));
+                Collections.sort(expected);
+                assertEquals(expected, env.expiredIds());
+                assertNothingChargedOnExpired(env);
+            }
+
+            // When: the next pass runs
+            assertEquals(8, await(env.repository.sweepExpired(32)));
+
+            // Then: the rows that were held and the rest are retired, and no row expired twice
+            assertEquals(byId, env.expiredIds());
         }
     }
 

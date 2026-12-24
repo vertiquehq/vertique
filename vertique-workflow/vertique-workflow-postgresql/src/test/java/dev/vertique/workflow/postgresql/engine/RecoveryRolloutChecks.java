@@ -9,16 +9,11 @@ import dev.vertique.application.VertiqueApplicationHandle;
 import dev.vertique.core.VertxModule;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineClaim;
-import dev.vertique.inboxoutbox.DeadlineHandler;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineResult;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryState;
-import dev.vertique.inboxoutbox.OutboxEnvelope;
-import dev.vertique.inboxoutbox.OutboxPublishResult;
 import dev.vertique.services.ServiceTargetResolver;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.plan.WorkflowPlan;
@@ -29,7 +24,6 @@ import dev.vertique.workflow.registry.store.WorkflowScopes;
 import dev.vertique.workflow.services.compose.WorkflowOutboxComposeValidator;
 import dev.vertique.workflow.types.DefaultWorkflowTypeNames;
 import dev.vertique.workflow.types.WorkflowTypeNames;
-import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
@@ -44,37 +38,33 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import org.assertj.core.api.SoftAssertions;
 
 /**
  * The upgrade and the rollback of a fleet that delivers bounded calls: what an older relay can and cannot do against the
- * new schema, what a rollout guards before a bounded definition is active, and what a rollback is refused while work
- * remains.
+ * new schema, and what a rollback is refused while work remains.
  *
- * <p>The older relay is the one the product released before deadline delivery. Its claim statement is run here
- * word for word, from a database session of a role of its own, against the migrated schema, with the claim scope that
- * relay registered: the type {@code SERVICE} and the targets of the node. The cases are
+ * <p>The older relay is the one the product released before rows could expire. Its claim and lease-recovery statements
+ * are run here word for word, from a database session of a role of its own, against the migrated schema, with the
+ * claim scope that relay registered: the type {@code SERVICE} and the targets of the node. The cases are
  *
  * <ul>
- *   <li>the older relay claims the ordinary rows it always did and never a guarded row, an incompatible writer cannot
- *       store a guarded row or turn one into another, ordinary rows written by the older writer and settled by the older
- *       relay come out unchanged, and after the cutover a writer role without grants and without sessions cannot write
- *       while the upgraded writer role does;
- *   <li>a redriven guarded row keeps its times: redriven in time it is delivered once, redriven after its cutoff it is
- *       skipped and never sent;
- *   <li>an application's deadline handler is refused at startup, alone or beside the framework's, as is any other
- *       handler of the reserved type;
- *   <li>a stack whose handlers lack the framework's reserved handler refuses a bounded definition and keeps ordinary
- *       ones;
+ *   <li>the older relay claims the ordinary rows it always did and never an expiring row, ordinary rows written by the
+ *       older writer and settled by the older relay come out unchanged, and after the cutover a writer role without
+ *       grants and without sessions cannot write while the upgraded writer role does;
+ *   <li>in one aggregate holding an ordinary row, an expiring row and another ordinary row, the older relay delivers the
+ *       first and leaves the other two unsent, also after a current relay claimed the expiring row, its lease lapsed
+ *       and the older lease recovery requeued it with its token; a current relay then delivers both, in order;
+ *   <li>a redriven expiring row keeps its expiry: redriven in time it is delivered once, redriven after its expiry it
+ *       is skipped and never sent;
+ *   <li>an ordinary definition stays active on the framework's stack;
  *   <li>a rollback is refused while pinned visits, actionable rows, timers and reply commands remain: the older stack
- *       does not start, rows cannot be replayed as ordinary rows, and nothing the work holds is changed.
+ *       does not start and nothing the work holds is changed.
  * </ul>
  */
 final class RecoveryRolloutChecks {
@@ -140,9 +130,14 @@ final class RecoveryRolloutChecks {
                     + " destination_type, payload::text, headers::text, metadata::text, max_attempts::text, scope_key"
                     + " FROM outbox WHERE id = $1";
 
-    /** The columns of the deadline timing and its settlement, all null on a row that never took the reserved path. */
-    private static final String RESERVED_COLUMNS =
-            "SELECT admitted_at, deadline_at, expires_at, claim_token, skip_reason FROM outbox WHERE id = $1";
+    /** The lease recovery of the same release: it requeues a stale claim and leaves its token as it was. */
+    private static final String LEGACY_RECLAIM =
+            "UPDATE outbox SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
+                    + " WHERE state = 'PROCESSING' AND claimed_at < NOW() - ($1 * interval '1 millisecond')";
+
+    /** The expiry and the settlement columns, all null on a row that never expired and never took a claim. */
+    private static final String EXPIRY_COLUMNS =
+            "SELECT expires_at, claim_token, skip_reason FROM outbox WHERE id = $1";
 
     private RecoveryRolloutChecks() {}
 
@@ -158,10 +153,11 @@ final class RecoveryRolloutChecks {
         try {
             refuseLegacyClaims(vertx, db, softly);
             AdmissionRig.reset(db);
+            holdAggregateBehindExpiringRow(vertx, db, softly);
+            AdmissionRig.reset(db);
             keepExpiryOnRedrive(vertx, db, softly);
             AdmissionRig.reset(db);
-            refuseReservedCollisions(vertx, db, softly);
-            blockActivationWithoutCapability(vertx, db, softly);
+            activateOrdinaryDefinition(vertx, db, softly);
             AdmissionRig.reset(db);
             refuseRollbackWhileWorkRemains(vertx, db, softly);
         } finally {
@@ -186,24 +182,8 @@ final class RecoveryRolloutChecks {
             long ordinaryRow = node.entryId(ordinary);
             String scopeKey = node.outbox(ordinary).getString("scope_key");
             List<String> ordinaryBefore = content(node, ordinaryRow);
-            Row guardedBefore = node.outbox(bounded);
+            Row expiringBefore = node.outbox(bounded);
             Set<String> targets = serviceTargets(node);
-
-            // And an incompatible writer: it cannot store a row of the reserved type or an ordinary row with reserved
-            // timing
-            softly.assertThat(legacy.refusal("INSERT INTO outbox (carrier_id, aggregate_type, aggregate_id, event_type,"
-                            + " destination, destination_type, payload, headers, metadata, max_attempts, scope_key)"
-                            + " VALUES (gen_random_uuid(), 'Parcel', 'plain-reserved', 'track', 'parcel.track',"
-                            + " 'WF_DEADLINE_V1', '{}', '{}', '{}', 5, '" + scopeKey + "')"))
-                    .as("incompatible writer: a plain insert of the reserved type")
-                    .isEqualTo("23514");
-            softly.assertThat(legacy.refusal("INSERT INTO outbox (carrier_id, aggregate_type, aggregate_id, event_type,"
-                            + " destination, destination_type, payload, headers, metadata, max_attempts, scope_key,"
-                            + " admitted_at, expires_at, deadline_at) VALUES (gen_random_uuid(), 'Parcel',"
-                            + " 'timed-service', 'track', 'parcel.track', 'SERVICE', '{}', '{}', '{}', 5, '" + scopeKey
-                            + "', NOW(), NOW() + interval '1 minute', NOW() + interval '2 minutes')"))
-                    .as("incompatible writer: an ordinary row that carries guarded timing")
-                    .isEqualTo("23514");
 
             // When the older writer writes an ordinary row and the older relay claims what it may
             long writtenByLegacy = legacy.insertOrdinary("legacy-written-a", scopeKey);
@@ -213,18 +193,18 @@ final class RecoveryRolloutChecks {
             softly.assertThat(claimed)
                     .as("older relay: the rows it claims")
                     .containsExactlyInAnyOrder(ordinaryRow, writtenByLegacy);
-            Row guardedAfter = node.outbox(bounded);
+            Row expiringAfter = node.outbox(bounded);
             softly.assertThat(List.of(
-                            guardedAfter.getString("state"),
-                            String.valueOf(guardedAfter.getValue("claimed_by")),
-                            String.valueOf(guardedAfter.getValue("claim_token")),
-                            String.valueOf(guardedAfter.getInteger("attempt")),
-                            String.valueOf(guardedAfter.getValue("updated_at"))))
+                            expiringAfter.getString("state"),
+                            String.valueOf(expiringAfter.getValue("claimed_by")),
+                            String.valueOf(expiringAfter.getValue("claim_token")),
+                            String.valueOf(expiringAfter.getInteger("attempt")),
+                            String.valueOf(expiringAfter.getValue("updated_at"))))
                     .as("older relay: the expiring row is untouched")
                     .containsExactly(
-                            "PENDING", "null", "null", "0", String.valueOf(guardedBefore.getValue("updated_at")));
+                            "PENDING", "null", "null", "0", String.valueOf(expiringBefore.getValue("updated_at")));
 
-            // And ordinary rows round-trip: settled by the older relay, they hold what they held, and nothing reserved
+            // And ordinary rows round-trip: settled by the older relay, they hold what they held, and no expiry
             softly.assertThat(legacy.markPublished(ordinaryRow, "legacy-relay"))
                     .as("older relay: settles the ordinary row it claimed")
                     .isEqualTo(1);
@@ -235,9 +215,9 @@ final class RecoveryRolloutChecks {
                     .as("older relay: the ordinary row's content is unchanged by its claim and settlement")
                     .isEqualTo(ordinaryBefore);
             for (long id : List.of(ordinaryRow, writtenByLegacy)) {
-                softly.assertThat(reserved(node, id))
-                        .as("older relay: row %d holds no reserved timing, generation or skip", id)
-                        .containsExactly("null", "null", "null", "null", "null");
+                softly.assertThat(expiryColumns(node, id))
+                        .as("older relay: row %d holds no expiry, claim token or skip", id)
+                        .containsExactly("null", "null", "null");
                 softly.assertThat(node.rows("SELECT state FROM outbox WHERE id = $1", id)
                                 .getFirst()
                                 .getString("state"))
@@ -287,7 +267,7 @@ final class RecoveryRolloutChecks {
                                             .getString("state"))
                             && "COMPLETED".equals(node.status(bounded)));
 
-            // Then the rows the older writer wrote are delivered once by this release, the guarded call too
+            // Then the rows the older writer wrote are delivered once by this release, the bounded call too
             softly.assertThat(node.service().calls("legacy-written-b"))
                     .as("this release: the row written before the cutover is delivered once")
                     .hasSize(1);
@@ -295,15 +275,15 @@ final class RecoveryRolloutChecks {
                     .as("this release: the row of the upgraded writer is delivered once")
                     .hasSize(1);
             softly.assertThat(node.service().calls("legacy-bounded"))
-                    .as("this release: the guarded call is delivered once")
+                    .as("this release: the bounded call is delivered once")
                     .hasSize(1);
             softly.assertThat(node.result(bounded))
-                    .as("this release: the guarded call's reply is applied")
+                    .as("this release: the bounded call's reply is applied")
                     .isEqualTo(RecoveryGraph.RECEIVED);
             for (long id : List.of(writtenBeforeCutover, writtenAfterCutover)) {
-                softly.assertThat(reserved(node, id))
-                        .as("this release: row %d holds no reserved timing, generation or skip", id)
-                        .containsExactly("null", "null", "null", "null", "null");
+                softly.assertThat(expiryColumns(node, id))
+                        .as("this release: row %d holds no expiry, claim token or skip", id)
+                        .containsExactly("null", "null", "null");
             }
         }
     }
@@ -326,8 +306,8 @@ final class RecoveryRolloutChecks {
         return values;
     }
 
-    private static List<String> reserved(RecoveryNode node, long id) {
-        Row row = node.rows(RESERVED_COLUMNS, id).getFirst();
+    private static List<String> expiryColumns(RecoveryNode node, long id) {
+        Row row = node.rows(EXPIRY_COLUMNS, id).getFirst();
         List<String> values = new ArrayList<>();
         for (int index = 0; index < row.size(); index++) values.add(String.valueOf(row.getValue(index)));
         return values;
@@ -336,21 +316,10 @@ final class RecoveryRolloutChecks {
     /** An older deployment's database session, over JDBC, as a role of its own. */
     private static final class Legacy implements AutoCloseable {
         private final Connection connection;
-        private boolean prepared;
 
         Legacy(PostgresContainer db, String role) throws SQLException {
             connection = DriverManager.getConnection(db.jdbcUrl(), role, PASSWORD);
             connection.setAutoCommit(true);
-        }
-
-        /** The SQL state of the refusal of a statement, or {@code "accepted"} when the database accepts it. */
-        String refusal(String sql) {
-            try (Statement statement = connection.createStatement()) {
-                statement.execute(sql);
-                return "accepted";
-            } catch (SQLException e) {
-                return e.getSQLState();
-            }
         }
 
         long insertOrdinary(String label, String scopeKey) throws SQLException {
@@ -371,13 +340,29 @@ final class RecoveryRolloutChecks {
         List<Long> claim(Set<String> targets, String node) throws SQLException {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("PREPARE legacy_claim (int, text, text, text[]) AS " + LEGACY_CLAIM);
-                prepared = true;
-                List<Long> ids = new ArrayList<>();
-                try (ResultSet rows = statement.executeQuery(
-                        "EXECUTE legacy_claim (10, '" + node + "', 'SERVICE', " + array(targets) + ")")) {
-                    while (rows.next()) ids.add(rows.getLong("id"));
+                try {
+                    List<Long> ids = new ArrayList<>();
+                    try (ResultSet rows = statement.executeQuery(
+                            "EXECUTE legacy_claim (10, '" + node + "', 'SERVICE', " + array(targets) + ")")) {
+                        while (rows.next()) ids.add(rows.getLong("id"));
+                    }
+                    return ids;
+                } finally {
+                    statement.execute("DEALLOCATE legacy_claim");
                 }
-                return ids;
+            }
+        }
+
+        /** Runs the lease recovery of the older release over claims older than the lease; returns the rows requeued. */
+        int reclaim(long leaseMillis) throws SQLException {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("PREPARE legacy_reclaim (bigint) AS " + LEGACY_RECLAIM);
+                try {
+                    statement.execute("EXECUTE legacy_reclaim (" + leaseMillis + ")");
+                    return statement.getUpdateCount();
+                } finally {
+                    statement.execute("DEALLOCATE legacy_reclaim");
+                }
             }
         }
 
@@ -501,11 +486,146 @@ final class RecoveryRolloutChecks {
         }
     }
 
+    // --- An aggregate behind an expiring row ---
+
+    private static void holdAggregateBehindExpiringRow(Vertx vertx, PostgresContainer db, SoftAssertions softly)
+            throws Exception {
+        dropRoles(db);
+        createRoles(db);
+        try (RecoveryNode node = new RecoveryNode(vertx, db, 10, 25_000L);
+                Legacy legacy = new Legacy(db, LEGACY_ROLE)) {
+            // Given one aggregate holding an ordinary row, an expiring row and another ordinary row in that order,
+            // and a relay of this release that is not running
+            node.pauseRelay();
+            long first = publishTrack(vertx, node, "order-first", null);
+            long expiring = publishTrack(vertx, node, "order-expiring", AMPLE);
+            long third = publishTrack(vertx, node, "order-third", null);
+            Set<String> targets = serviceTargets(node);
+
+            // When the older relay claims, settles the row it took and claims again
+            List<Long> firstClaim = legacy.claim(targets, "legacy-relay");
+            legacy.markPublished(first, "legacy-relay");
+            List<Long> secondClaim = legacy.claim(targets, "legacy-relay");
+
+            // Then it took the first row only, and the expiring row and the row behind it stay pending and unsent
+            softly.assertThat(firstClaim)
+                    .as("older relay: the first claim takes the head of the aggregate")
+                    .containsExactly(first);
+            softly.assertThat(secondClaim)
+                    .as("older relay: the expiring row is skipped by the database and the row behind it waits")
+                    .isEmpty();
+            softly.assertThat(List.of(state(node, expiring), state(node, third)))
+                    .as("older relay: the expiring row and the row behind it stay pending")
+                    .containsExactly("PENDING", "PENDING");
+            softly.assertThat(expiryColumns(node, expiring).get(1))
+                    .as("older relay: the expiring row holds no claim token")
+                    .isEqualTo("null");
+            softly.assertThat(List.of(
+                            node.service().calls("order-expiring").size(),
+                            node.service().calls("order-third").size()))
+                    .as("older relay: nothing behind the settled row is sent")
+                    .containsExactly(0, 0);
+
+            // When a current relay's claim holds the expiring row under a token, its lease lapses, and the older
+            // lease recovery requeues the row, which keeps its token
+            node.exec(
+                    "UPDATE outbox SET state = 'PROCESSING', claimed_at = NOW() - interval '1 hour',"
+                            + " claimed_by = 'current-relay', claim_token = gen_random_uuid() WHERE id = $1",
+                    expiring);
+            String token = expiryColumns(node, expiring).get(1);
+            softly.assertThat(token)
+                    .as("current relay: a claim that stamps a fresh token takes the expiring row")
+                    .isNotEqualTo("null");
+            int requeued = legacy.reclaim(60_000L);
+            softly.assertThat(List.of(
+                            requeued,
+                            state(node, expiring),
+                            expiryColumns(node, expiring).get(1)))
+                    .as("older lease recovery: the row is pending again and keeps its token")
+                    .containsExactly(1, "PENDING", token);
+
+            // And the older relay claims again
+            List<Long> thirdClaim = legacy.claim(targets, "legacy-relay");
+
+            // Then the database skips the claim again: the row stays pending under the same token and nothing is sent
+            softly.assertThat(thirdClaim)
+                    .as("older relay: a claim that leaves the token as it was is skipped")
+                    .isEmpty();
+            softly.assertThat(List.of(
+                            state(node, expiring), expiryColumns(node, expiring).get(1), state(node, third)))
+                    .as("older relay: the expiring row stays pending under its token and the row behind it waits")
+                    .containsExactly("PENDING", token, "PENDING");
+            softly.assertThat(List.of(
+                            node.service().calls("order-expiring").size(),
+                            node.service().calls("order-third").size()))
+                    .as("older relay: nothing is sent unguarded")
+                    .containsExactly(0, 0);
+
+            // When the relay of this release runs
+            node.resumeRelay();
+            AdmissionRig.until(
+                    "the expiring row and the row behind it to be delivered",
+                    () -> "PUBLISHED".equals(state(node, expiring)) && "PUBLISHED".equals(state(node, third)));
+
+            // Then it claimed the expiring row under a new token and delivered both rows once, in aggregate order
+            softly.assertThat(List.of(
+                            node.service().calls("order-expiring").size(),
+                            node.service().calls("order-third").size(),
+                            node.service().calls("order-first").size()))
+                    .as("this release: each row is delivered once, and the row the older relay settled is not resent")
+                    .containsExactly(1, 1, 0);
+            softly.assertThat(node.rows(
+                                    "SELECT (SELECT published_at FROM outbox WHERE id = $1)"
+                                            + " <= (SELECT published_at FROM outbox WHERE id = $2) AS ordered",
+                                    expiring,
+                                    third)
+                            .getFirst()
+                            .getBoolean("ordered"))
+                    .as("this release: the row behind the expiring row is delivered after it")
+                    .isTrue();
+            softly.assertThat(List.of(
+                            node.rows("SELECT attempt FROM outbox WHERE id = $1", expiring)
+                                    .getFirst()
+                                    .getInteger("attempt"),
+                            node.rows("SELECT attempt FROM outbox WHERE id = $1", third)
+                                    .getFirst()
+                                    .getInteger("attempt")))
+                    .as("this release: neither delivery is charged")
+                    .containsExactly(0, 0);
+        } finally {
+            dropRoles(db);
+        }
+    }
+
+    private static long publishTrack(Vertx vertx, RecoveryNode node, String reference, Duration lifetime)
+            throws Exception {
+        OutboxEntry.OutboxEntryBuilder entry = OutboxEntry.builder()
+                .aggregateType("Parcel")
+                .aggregateId("legacy-order")
+                .eventType(DeadlineHandoffGraph.TRACK_OPERATION)
+                .destinationType(DestinationType.SERVICE)
+                .destination(DeadlineHandoffGraph.TRACK)
+                .payload(new DeadlineHandoffGraph.Probe(reference));
+        if (lifetime != null) entry.timeToLive(lifetime);
+        OutboxAdmission admission = await(
+                RecoveryDestinationChecks.inTransaction(vertx, node.graph.contextHolder(), node.pool, tx -> node.graph
+                        .outboxService()
+                        .publish(tx, entry.build())));
+        if (admission instanceof OutboxAdmission.Admitted admitted) return admitted.entryId();
+        throw new AssertionError("The row " + reference + " was not admitted");
+    }
+
+    private static String state(RecoveryNode node, long id) {
+        return node.rows("SELECT state FROM outbox WHERE id = $1", id)
+                .getFirst()
+                .getString("state");
+    }
+
     // --- A redriven row ---
 
     private static void keepExpiryOnRedrive(Vertx vertx, PostgresContainer db, SoftAssertions softly) {
         try (RecoveryNode node = new RecoveryNode(vertx, db, 10, 25_000L)) {
-            // Given two guarded rows an operator parked as dead letters, one with time left and one past its expiry
+            // Given two expiring rows an operator parked as dead letters, one with time left and one past its expiry
             node.pauseRelay();
             WorkflowInstanceId inTime = node.start(RecoveryGraph.BOUNDED_LONG, "redrive-in-time", node.ahead(AMPLE));
             WorkflowInstanceId late = node.start(RecoveryGraph.BOUNDED_SHORT, "redrive-late", node.ahead(AMPLE));
@@ -596,121 +716,7 @@ final class RecoveryRolloutChecks {
         return values;
     }
 
-    // --- A handler of the reserved type ---
-
-    /** A deadline handler an application supplies itself; it records every claim it is handed. */
-    private static final class ApplicationDeadlineHandler implements DeadlineHandler {
-        final List<Long> claims = new CopyOnWriteArrayList<>();
-
-        @Override
-        public ClaimScope claimScope() {
-            return ClaimScope.all();
-        }
-
-        @Override
-        public Future<DeadlineResult> publishClaimed(OutboxEnvelope envelope, DeadlineClaim claim) {
-            claims.add(claim.entryId());
-            return Future.succeededFuture(new DeadlineResult.Lost());
-        }
-    }
-
-    /** A handler of the reserved type that is not a deadline handler at all. */
-    private static final class ApplicationReservedHandler implements OutboxDestinationHandler {
-        final List<Long> claims = new CopyOnWriteArrayList<>();
-
-        @Override
-        public DestinationType destinationType() {
-            return DeadlineOutbox.DESTINATION_TYPE;
-        }
-
-        @Override
-        public ClaimScope claimScope() {
-            return ClaimScope.all();
-        }
-
-        @Override
-        public Future<OutboxPublishResult> publish(OutboxEnvelope envelope) {
-            claims.add(envelope.entryId());
-            return Future.succeededFuture(OutboxPublishResult.success());
-        }
-    }
-
-    private record Collision(
-            String name, boolean ready, String target, OutboxDestinationHandler handler, List<Long> claims) {}
-
-    private static void refuseReservedCollisions(Vertx vertx, PostgresContainer db, SoftAssertions softly)
-            throws Exception {
-        ApplicationDeadlineHandler alone = new ApplicationDeadlineHandler();
-        ApplicationDeadlineHandler beside = new ApplicationDeadlineHandler();
-        ApplicationReservedHandler plain = new ApplicationReservedHandler();
-        List<Collision> collisions = List.of(
-                new Collision(
-                        "an application deadline handler registered alone", false, "guard.plain", alone, alone.claims),
-                new Collision(
-                        "an application deadline handler beside the framework's",
-                        true,
-                        "ready.split",
-                        beside,
-                        beside.claims),
-                new Collision(
-                        "a handler of the reserved type that is no deadline handler",
-                        false,
-                        "guard.plain",
-                        plain,
-                        plain.claims));
-        for (Collision collision : collisions) {
-            AdmissionRig.reset(db);
-            try (HandoffRegistrationGraph app =
-                    new HandoffRegistrationGraph(vertx, db, collision.ready(), Set.of(collision.handler()))) {
-                long entry = app.seedReserved(collision.target(), "collision");
-                Row seeded = app.row(entry);
-
-                Throwable failure = app.start();
-
-                softly.assertThat(failure)
-                        .as("reserved collision: %s is refused at startup", collision.name())
-                        .isNotNull();
-                if (failure != null) {
-                    softly.assertThat(messages(failure).stream()
-                                    .anyMatch(message -> message.contains("WF_DEADLINE_V1")
-                                            && message.toLowerCase(Locale.ROOT).contains("handler")))
-                            .as(
-                                    "reserved collision: %s is refused for the reserved handler, not for another reason",
-                                    collision.name())
-                            .isTrue();
-                }
-                softly.assertThat(app.started())
-                        .as("reserved collision: %s does not run", collision.name())
-                        .isFalse();
-                softly.assertThat(collision.claims())
-                        .as("reserved collision: %s is handed no claim", collision.name())
-                        .isEmpty();
-                softly.assertThat(app.graph.guardService().calls.get())
-                        .as("reserved collision: %s reaches no service", collision.name())
-                        .isZero();
-                Row row = app.row(entry);
-                softly.assertThat(List.of(
-                                row.getString("state"),
-                                String.valueOf(row.getValue("claimed_by")),
-                                String.valueOf(row.getValue("claim_token")),
-                                String.valueOf(row.getInteger("attempt")),
-                                String.valueOf(row.getValue("updated_at"))))
-                        .as("reserved collision: the reserved row stays as written with %s", collision.name())
-                        .containsExactly("PENDING", "null", "null", "0", String.valueOf(seeded.getValue("updated_at")));
-            }
-        }
-    }
-
-    private static List<String> messages(Throwable failure) {
-        List<String> messages = new ArrayList<>();
-        for (Throwable next = failure; next != null; next = next.getCause()) {
-            if (next.getMessage() != null) messages.add(next.getMessage());
-            for (Throwable suppressed : next.getSuppressed()) messages.addAll(messages(suppressed));
-        }
-        return messages;
-    }
-
-    // --- Activation without the capability ---
+    // --- Activation ---
 
     /** The framework's stack with a plan whose only step makes a bounded call to a target that is ready for it. */
     @Singleton
@@ -748,7 +754,7 @@ final class RecoveryRolloutChecks {
         }
     }
 
-    private static void blockActivationWithoutCapability(Vertx vertx, PostgresContainer db, SoftAssertions softly) {
+    private static void activateOrdinaryDefinition(Vertx vertx, PostgresContainer db, SoftAssertions softly) {
         PgConnectOptions options = RelayGraph.options(db);
         Pool pool = RelayGraph.pool(vertx, db.toPoolConfig(), options);
         VertiqueApplicationHandle<?> application = null;
@@ -761,42 +767,18 @@ final class RecoveryRolloutChecks {
                     .build();
             application = await(RelayGraph.start(vertx, graph));
 
-            // Given the handlers of a stack that can deliver a bounded call, and the same handlers without the
-            // framework's reserved one, which is what a stack with no deadline-capable outcome consumer registers
-            Set<OutboxDestinationHandler> capable = graph.destinationHandlers();
-            Set<OutboxDestinationHandler> older = capable.stream()
-                    .filter(handler -> !DeadlineOutbox.DESTINATION_TYPE.equals(handler.destinationType()))
-                    .collect(Collectors.toSet());
-            softly.assertThat(capable.size() - older.size())
-                    .as("capability: the capable stack registers one reserved handler")
-                    .isEqualTo(1);
-            softly.assertThat(ParcelFixture.describe(older))
-                    .as("capability: the older stack registers the ordinary service scope only")
-                    .hasSize(1)
-                    .allSatisfy(line -> softly.assertThat(line).startsWith("SERVICE -> destinations ["));
-
+            // Given the handlers of the framework's stack and an ordinary definition
             DefaultWorkflowRegistry registry = new DefaultWorkflowRegistry(null, Set.of(), graph.defaultTypeNames());
-            registry.register(new AdmissionCompositionChecks.Bounded("ready.direct"));
             registry.register(new RelayGraph.ChargeFirst());
-            RegisteredWorkflowDefinition bounded = new RegisteredWorkflowDefinition(
-                    plan(registry, "compose-bounded"), AdmissionCompositionChecks.Start.class);
             RegisteredWorkflowDefinition ordinary = new RegisteredWorkflowDefinition(
                     plan(registry, RelayGraph.CHARGE_DEFINITION_ID), RelayGraph.Start.class);
 
-            // When each stack is asked to activate a bounded definition, and the older one an ordinary definition
-            Throwable capableBounded = validate(capable, graph, bounded);
-            Throwable olderBounded = validate(older, graph, bounded);
-            Throwable olderOrdinary = validate(older, graph, ordinary);
+            // When the stack is asked to activate it
+            Throwable activation = validate(graph.destinationHandlers(), graph, ordinary);
 
-            // Then both stacks activate the bounded definition, since it is delivered as an ordinary service row
-            softly.assertThat(capableBounded)
-                    .as("capability: the capable stack activates the bounded definition")
-                    .isNull();
-            softly.assertThat(olderBounded)
-                    .as("capability: the stack without the reserved handler activates the bounded definition")
-                    .isNull();
-            softly.assertThat(olderOrdinary)
-                    .as("capability: the stack without the reserved handler keeps an ordinary definition active")
+            // Then it stays active
+            softly.assertThat(activation)
+                    .as("activation: the stack keeps an ordinary definition active")
                     .isNull();
         } finally {
             try {
@@ -867,37 +849,6 @@ final class RecoveryRolloutChecks {
                     .containsEntry("timers", 2L)
                     .containsEntry("reply_commands", 1L);
             held = snapshot(node);
-
-            // When the rollback is attempted by replaying as a row of the reserved type
-            OutboxEntry replay = OutboxEntry.builder()
-                    .aggregateType("Parcel")
-                    .aggregateId("replay")
-                    .eventType("track")
-                    .destinationType(DeadlineOutbox.DESTINATION_TYPE)
-                    .destination(DeadlineHandoffGraph.TRACK)
-                    .payload(new DeadlineHandoffGraph.Probe("replay"))
-                    .build();
-            Throwable replayed = null;
-            try {
-                await(RecoveryDestinationChecks.inTransaction(
-                        vertx, node.graph.contextHolder(), node.pool, tx -> node.graph
-                                .outboxService()
-                                .publish(tx, replay)));
-            } catch (AssertionError failure) {
-                replayed = failure;
-            }
-
-            // Then it is refused and nothing the work holds changed
-            softly.assertThat(replayed)
-                    .as("rollback: replaying a row of the reserved type as an ordinary publish")
-                    .isNotNull();
-            softly.assertThat(replayed)
-                    .as("rollback: the refusal of the ordinary publish names the reserved type")
-                    .hasStackTraceContaining("Destination type " + DeadlineOutbox.DESTINATION_TYPE
-                            + " is reserved and cannot be published");
-            softly.assertThat(snapshot(node))
-                    .as("rollback: the work is exactly as it was after the refused attempts")
-                    .isEqualTo(held);
         }
 
         // When the stack of the previous release, which has no bounded definition, is started over the same database
@@ -954,8 +905,8 @@ final class RecoveryRolloutChecks {
     private static List<String> snapshot(RecoveryNode node) {
         List<String> values = new ArrayList<>();
         for (String sql : List.of(
-                "SELECT id, state, destination_type, claimed_by, claim_token, attempt, skip_reason, admitted_at,"
-                        + " deadline_at, expires_at, available_at, updated_at FROM outbox ORDER BY id",
+                "SELECT id, state, destination_type, claimed_by, claim_token, attempt, skip_reason, expires_at,"
+                        + " available_at, updated_at FROM outbox ORDER BY id",
                 "SELECT id, status, plan_hash, definition_version, current_step_id, wait_aux_id FROM workflow_instances"
                         + " ORDER BY created_at, id",
                 "SELECT timer_id, status, fire_at FROM workflow_timers ORDER BY timer_id",

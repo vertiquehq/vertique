@@ -5,6 +5,7 @@ package dev.vertique.workflow.postgresql.engine;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.inboxoutbox.OutboxPermanentFailure;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.postgresql.engine.DeadlineHandoffGraph.Tracking;
 import io.vertx.core.Future;
@@ -39,6 +40,9 @@ final class RecoveryReplyChecks {
     /** The oversized reply the service API refuses to carry, in characters. */
     private static final int OVERSIZED = 300_000;
 
+    /** A service failure the target marks as permanent. */
+    private static final class PermanentProblem extends RuntimeException implements OutboxPermanentFailure {}
+
     private static final String ONE_ATTEMPT_TRIGGER = "zz_recovery_one_attempt";
 
     private RecoveryReplyChecks() {}
@@ -68,7 +72,7 @@ final class RecoveryReplyChecks {
                 new FailureCase(
                         "permanent",
                         "failure-permanent",
-                        call -> Future.failedFuture(new HandoffBusChecks.PermanentProblem()),
+                        call -> Future.failedFuture(new PermanentProblem()),
                         "failed:PERMANENT:1"),
                 new FailureCase(
                         "exhausted",

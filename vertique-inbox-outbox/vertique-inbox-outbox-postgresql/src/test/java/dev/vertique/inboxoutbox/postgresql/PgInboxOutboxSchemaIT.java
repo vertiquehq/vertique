@@ -144,8 +144,7 @@ public class PgInboxOutboxSchemaIT {
             "idx_outbox_discarded",
             "idx_outbox_expiring_pending",
             "idx_inbox_processed_at");
-    private static final List<String> DEADLINE_COLUMNS =
-            List.of("admitted_at", "deadline_at", "expires_at", "claim_token", "skip_reason");
+    private static final List<String> DEADLINE_COLUMNS = List.of("expires_at", "claim_token", "skip_reason");
     private static final String OUTBOX_SEQUENCE = "outbox_id_seq";
     private static final String SCOPE_COLUMN = "scope_key";
     private static final String NOTIFY_FUNCTION = "notify_transactional_outbox";

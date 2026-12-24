@@ -12,7 +12,6 @@ import dagger.multibindings.IntoSet;
 import dev.vertique.application.VertiqueApplicationHandle;
 import dev.vertique.core.VertxModule;
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.inboxoutbox.DeadlineConsumer;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.workflow.dsl.WorkflowBuilder;
@@ -47,7 +46,7 @@ import java.util.concurrent.TimeoutException;
  * Proves, on the application's actual Dagger composition and startup, that a bounded plan is composed only with a
  * target whose actual handler takes exactly one deadline. The application is the registration fixture's stack, with
  * its {@code guard.*} operations that never take a deadline, its {@code ready.*} operations that do, and the
- * framework's own deadline-capable wiring, plus one definition whose only step is a bounded call to the target under
+ * framework's own outcome-consumer wiring, plus one definition whose only step is a bounded call to the target under
  * test.
  *
  * <p>A ready target starts. For an unready target the refusal identifies the definition, the step and the
@@ -59,10 +58,6 @@ final class AdmissionCompositionChecks {
 
     /** The definition of the plan, whose step makes one bounded call. */
     private static final String DEFINITION = "compose-bounded";
-
-    /** What the reserved scope lists on a stack that carries the ready operations. */
-    private static final String RESERVED_SCOPE =
-            "WF_DEADLINE_V1 -> destinations [ready.both, ready.direct, ready.split]";
 
     /**
      * One composition.
@@ -125,8 +120,8 @@ final class AdmissionCompositionChecks {
     private static void run(Vertx vertx, PostgresContainer db, Case scenario) {
         try (Composition app = new Composition(vertx, db, scenario)) {
             assertThat(app.graph.outcomeConsumer())
-                    .as("the stack can authorize a deadline, so only the target can be the reason for a refusal")
-                    .containsInstanceOf(DeadlineConsumer.class);
+                    .as("the stack has an outcome consumer, so only the target can be the reason for a refusal")
+                    .isPresent();
 
             Throwable failure = app.start();
 
@@ -151,9 +146,6 @@ final class AdmissionCompositionChecks {
         assertThat(failure)
                 .as("a bounded plan for the ready target %s starts", scenario.target())
                 .isNull();
-        assertThat(ParcelFixture.describe(app.graph.destinationHandlers()))
-                .as("the reserved scope lists the ready operations, so the target is among its claims")
-                .contains(RESERVED_SCOPE);
         assertThat(app.count("SELECT count(*) FROM workflow_definitions WHERE definition_id = '" + DEFINITION + "'"))
                 .as("the stored plan")
                 .isOne();

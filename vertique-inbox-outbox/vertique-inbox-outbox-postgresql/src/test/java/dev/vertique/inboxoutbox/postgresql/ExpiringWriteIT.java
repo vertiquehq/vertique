@@ -24,15 +24,12 @@ import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryState;
 import dev.vertique.inboxoutbox.OutboxRecord;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
-import dev.vertique.inboxoutbox.OutboxReplyControl;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.exception.InboxOutboxPersistenceException;
 import io.vertx.core.Future;
@@ -57,7 +54,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -90,7 +86,6 @@ class ExpiringWriteIT {
             .withDatabaseName("outbox_expiring_write")
             .withMigration("classpath:db/migration/inbox-outbox");
 
-    private static final DestinationType RESERVED = DestinationType.of("WF_DEADLINE_V1");
     private static final DestinationType ORDERS = DestinationType.of("ORDERS_V1");
     private static final String CHANNEL = "transactional_outbox_channel";
     private static final String SCOPE = "tenant-a";
@@ -450,8 +445,6 @@ class ExpiringWriteIT {
                     "last_error",
                     "error_type",
                     "expires_at",
-                    "admitted_at",
-                    "deadline_at",
                     "claim_token",
                     "skip_reason")) {
                 assertEquals(expected.get(column), stored.get(column), column);
@@ -591,45 +584,39 @@ class ExpiringWriteIT {
     }
 
     @Test
-    @DisplayName("an administrative retry of a dead-lettered or discarded reserved row keeps its carrier and expiry")
+    @DisplayName("the table refuses a row whose expiry is not finite or whose skip reason is not one a relay writes")
+    void refuseInconsistentRow() throws Exception {
+        fixture.reset();
+        String insert = "INSERT INTO outbox (carrier_id, event_type, destination, destination_type, payload,"
+                + " expires_at, skip_reason) VALUES (gen_random_uuid(), 'probe', 'probe', 'ORDERS_V1', '{}'::jsonb, ";
+
+        // Given/When: rows with a finite expiry, no expiry, and each skip reason a relay writes
+        fixture.exec(insert + "NOW() + interval '1 hour', NULL)");
+        fixture.exec(insert + "NULL, NULL)");
+        fixture.exec(insert + "NULL, 'CLOSED')");
+        fixture.exec(insert + "NOW(), 'EXPIRED')");
+
+        // Then: the table accepted them
+        assertEquals(4L, fixture.longValue("SELECT count(*) FROM outbox"));
+
+        // And: it refuses an expiry that is not finite, and a skip reason no relay writes
+        for (String refused : List.of(
+                "'infinity'::timestamptz, NULL)", "'-infinity'::timestamptz, NULL)", "NULL, 'UNKNOWN_REASON')")) {
+            try {
+                fixture.exec(insert + refused);
+                throw new AssertionError("The table accepted a row with " + refused);
+            } catch (SQLException expected) {
+                assertEquals("23514", expected.getSQLState(), refused);
+            }
+        }
+        assertEquals(4L, fixture.longValue("SELECT count(*) FROM outbox"), "no refused row was stored");
+    }
+
+    @Test
+    @DisplayName("an administrative retry of a dead-lettered or discarded expiring row keeps its carrier and expiry")
     void retryKeepsExpiry() throws Exception {
-        // Given: two reserved rows admitted with an expiry, claimed and dead-lettered, one of them then discarded
-        long dead = publishReserved(fixture, service, UUID.randomUUID().toString());
-        long discarded = publishReserved(fixture, service, UUID.randomUUID().toString());
-        RelayCapabilities reserved = new RelayCapabilities(Map.of(RESERVED, ClaimScope.all()));
-        List<OutboxRecord> claimed = await(repository.claimBatch(10, NODE, reserved));
-        assertEquals(2, claimed.size());
-        for (OutboxRecord record : claimed) {
-            assertTrue(await(repository.markDeadLetter(
-                    record.id(), NODE, record.deadlineClaim().generation(), "boom", "java.io.IOException")));
-        }
-        await(operations.discard(discarded, OutboxEntryState.DEAD_LETTER));
-        Map<Long, Map<String, Object>> before = new LinkedHashMap<>();
-        before.put(dead, fixture.outboxRow(dead));
-        before.put(discarded, fixture.outboxRow(discarded));
-        assertEquals("DEAD_LETTER", before.get(dead).get("state"));
-        assertEquals("DISCARDED", before.get(discarded).get("state"));
-
-        // When: an operator retries each with the state it is in
-        await(operations.retry(dead, OutboxEntryState.DEAD_LETTER));
-        await(operations.retry(discarded, OutboxEntryState.DISCARDED));
-
-        // Then: each is pending again with its carrier and exactly the expiry it had, neither removed nor extended
-        for (Map.Entry<Long, Map<String, Object>> entry : before.entrySet()) {
-            Map<String, Object> was = entry.getValue();
-            Map<String, Object> now = fixture.outboxRow(entry.getKey());
-            assertEquals("PENDING", now.get("state"));
-            assertEquals(was.get("carrier_id"), now.get("carrier_id"));
-            assertNotNull(was.get("expires_at"));
-            assertEquals(instantOf(was.get("expires_at")), instantOf(now.get("expires_at")));
-            assertEquals(instantOf(was.get("admitted_at")), instantOf(now.get("admitted_at")));
-            assertEquals(instantOf(was.get("deadline_at")), instantOf(now.get("deadline_at")));
-            assertNull(now.get("claim_token"));
-            assertNull(now.get("claimed_by"));
-        }
-
-        // Given: two custom rows written by the expiring write, taken under a fresh token the way a gated relay would
-        // (the in-tree relay cannot claim them yet), then dead-lettered, one of them then discarded
+        // Given: two custom rows written by the expiring write, taken under a fresh token the way a gated relay would,
+        // then dead-lettered, one of them then discarded
         long customDead =
                 publishWithExpiryIn(fixture, service, UUID.randomUUID().toString());
         long customDiscarded =
@@ -664,8 +651,6 @@ class ExpiringWriteIT {
             assertEquals(was.get("carrier_id"), now.get("carrier_id"));
             assertNotNull(was.get("expires_at"));
             assertEquals(instantOf(was.get("expires_at")), instantOf(now.get("expires_at")));
-            assertNull(now.get("admitted_at"));
-            assertNull(now.get("deadline_at"));
             assertNull(now.get("claim_token"));
             assertNull(now.get("claimed_by"));
         }
@@ -691,13 +676,6 @@ class ExpiringWriteIT {
     private static void assertFencedIn(Place place) throws Exception {
         String label = place.schema();
         DefaultOutboxService placed = place.service();
-        // Cases a and b: a reserved row; case e: a custom row written by the expiring write, last, so the cases that
-        // need no new write stand on their own.
-        assertOldClaimSkips(
-                label + ": a reserved row admitted by the guarded write",
-                place,
-                List.of(ORDERS, RESERVED),
-                aggregate -> publishReserved(place.target(), placed, aggregate));
         assertOldClaimSkipsAfterRequeue(label, place);
         assertOldClaimSkips(
                 label + ": a custom row admitted by the expiring write",
@@ -737,16 +715,16 @@ class ExpiringWriteIT {
         clear(place);
         DefaultOutboxService placed = place.service();
         String aggregate = UUID.randomUUID().toString();
-        List<DestinationType> types = List.of(ORDERS, RESERVED);
+        List<DestinationType> types = List.of(ORDERS);
         long first = publishOrdinary(place, aggregate);
-        long expiring = publishReserved(place.target(), placed, aggregate);
+        long expiring = publishWithExpiryIn(place.target(), placed, aggregate);
         long third = publishOrdinary(place, aggregate);
         assertEquals(List.of(first), oldClaim(place, types));
         place.target().exec("UPDATE outbox SET state = 'PUBLISHED', published_at = NOW() WHERE id = ?", first);
-        RelayCapabilities caps = new RelayCapabilities(Map.of(ORDERS, ClaimScope.all(), RESERVED, ClaimScope.all()));
+        RelayCapabilities caps = new RelayCapabilities(Map.of(ORDERS, ClaimScope.all()));
         PgInboxOutboxRepository current = place.repository();
         List<OutboxRecord> gated = await(current.claimBatch(10, NEW_RELAY, caps));
-        assertEquals(List.of(expiring), ids(gated), label + ": the current claim takes the reserved row");
+        assertEquals(List.of(expiring), ids(gated), label + ": the current claim takes the expiring row");
         UUID firstToken = (UUID) place.target().outboxRow(expiring).get("claim_token");
         assertNotNull(firstToken, label + ": the current claim stamps a token");
         place.target().exec("UPDATE outbox SET claimed_at = NOW() - interval '1 hour' WHERE id = ?", expiring);
@@ -768,7 +746,7 @@ class ExpiringWriteIT {
         List<OutboxRecord> again = await(current.claimBatch(10, NEW_RELAY, caps));
 
         // Then: it takes the row under a token distinct from the one before
-        assertEquals(List.of(expiring), ids(again), label + ": the current claim still takes the reserved row");
+        assertEquals(List.of(expiring), ids(again), label + ": the current claim still takes the expiring row");
         Map<String, Object> reclaimed = place.target().outboxRow(expiring);
         assertEquals("PROCESSING", reclaimed.get("state"));
         assertEquals(NEW_RELAY, reclaimed.get("claimed_by"));
@@ -841,7 +819,7 @@ class ExpiringWriteIT {
     }
 
     private static void clear(Place place) throws SQLException {
-        place.target().exec("DELETE FROM outbox WHERE destination_type IN ('ORDERS_V1', 'WF_DEADLINE_V1')");
+        place.target().exec("DELETE FROM outbox WHERE destination_type = 'ORDERS_V1'");
     }
 
     private static long publishOrdinary(Place place, String aggregate) throws Exception {
@@ -855,20 +833,6 @@ class ExpiringWriteIT {
     @FunctionalInterface
     private interface Writer {
         long write(String aggregate) throws Exception;
-    }
-
-    private static long publishReserved(OutboxFixture target, DefaultOutboxService placed, String aggregate)
-            throws Exception {
-        Instant cutoff = databaseNow().plus(FAR);
-        OutboxEntry entry = draft(RESERVED, "reserved")
-                .aggregateId(aggregate)
-                .reply(new OutboxReplyControl(UUID.randomUUID() + ":" + UUID.randomUUID(), false))
-                .build();
-        DeadlineOutbox deadlines = placed;
-        Optional<DeadlineWrite> write = await(
-                inTransaction(target.pool(), tx -> deadlines.publishBefore(tx, entry, cutoff, Duration.ofMinutes(5))));
-        return write.orElseThrow(() -> new AssertionError("the reserved row elapsed"))
-                .entryId();
     }
 
     private static long publishWithExpiryIn(OutboxFixture target, DefaultOutboxService placed, String aggregate)
@@ -956,7 +920,7 @@ class ExpiringWriteIT {
         return expired;
     }
 
-    /** The row is the admitted one, expires when expected, is available from admission and is no reserved row. */
+    /** The row is the admitted one, expires when expected, is available from admission. */
     private static void assertStoredExpiring(OutboxAdmission.Admitted admission, Instant expected) throws SQLException {
         assertEquals(expected, admission.expiresAt(), "the returned expiry");
         Map<String, Object> row = fixture.outboxRow(admission.entryId());
@@ -965,8 +929,6 @@ class ExpiringWriteIT {
         assertEquals(admission.admittedAt(), instantOf(row.get("available_at")), "available from the admission time");
         assertEquals("ORDERS_V1", row.get("destination_type"));
         assertEquals("PENDING", row.get("state"));
-        assertNull(row.get("admitted_at"));
-        assertNull(row.get("deadline_at"));
         assertNull(row.get("claim_token"));
         assertNull(row.get("skip_reason"));
         assertTrue(admission.admittedAt().isBefore(admission.expiresAt()));
@@ -987,8 +949,6 @@ class ExpiringWriteIT {
         assertNull(row.get("claimed_at"));
         assertNull(row.get("claimed_by"));
         assertNull(row.get("claim_token"));
-        assertNull(row.get("admitted_at"));
-        assertNull(row.get("deadline_at"));
     }
 
     /** A row with the values of {@code entry}, inserted by plain SQL, as the path that ignores expiry would store it. */

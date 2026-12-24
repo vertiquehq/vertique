@@ -31,8 +31,8 @@ import org.slf4j.LoggerFactory;
  *
  * <ol>
  *   <li>{@link #recoverStaleLeases()} — resets entries stuck in {@code PROCESSING} state beyond
- *       the configured lease timeout, then retires up to one relay batch of expired pending reserved
- *       deadline entries. Idempotent; safe under any cron cadence.</li>
+ *       the configured lease timeout, then retires up to one relay batch of expired pending entries
+ *       of any destination type. Idempotent; safe under any cron cadence.</li>
  *   <li>{@link #cleanup()} — deletes old published, dead-letter, discarded and inbox rows in batches
  *       according to the configured retention windows.</li>
  * </ol>
@@ -99,7 +99,7 @@ public final class OutboxMaintenanceService {
 
     /**
      * Resets outbox entries stuck in {@code PROCESSING} beyond the configured lease timeout, then retires
-     * expired pending entries of the reserved deadline destination type.
+     * expired pending entries of any destination type.
      *
      * <p>Every pass runs the retirement after the reclaim, whether or not the reclaim succeeded, for at most one
      * configured relay batch ({@link OutboxRelayConfig#batchSize()}). It does not depend on a relay, a handler, free

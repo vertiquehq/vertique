@@ -680,15 +680,14 @@ This module implements the workflow-side durable context propagation surfaces fo
 
 ## Deadline delivery rollout and operations
 
-A bounded definition sends its call under a deadline through the outbox, using the reserved destination type `WF_DEADLINE_V1`. Roll it out in this order, and read the limits at the end before relying on it.
+A bounded definition sends its call through the outbox as a `SERVICE` row that carries an expiry. Roll it out in this order, and read the limits at the end before relying on it.
 
 ### Before activating bounded definitions
 
-1. **Check the reserved type is free.** No application may use `WF_DEADLINE_V1`, neither in stored outbox rows nor in a destination handler set. A stored row of that type fails the inbox-outbox `V003` migration. A handler of that type refuses startup.
-2. **Apply migrations before upgraded binaries.** See [Flyway Configuration](#flyway-configuration). `V003` adds the deadline constraints, which validate existing rows under a lock that blocks every read and write of `outbox` until it commits. On a very large outbox, add them `NOT VALID` and validate them first, as the script's header describes.
-3. **Confirm readiness.** Check the schema, the capability wiring, the health of the outbox database's clock and destination readiness. A stack whose handlers lack the reserved handler refuses a bounded definition and keeps ordinary ones.
+1. **Deploy the nodes that handle expiring rows first.** Roll out relays that stamp claim tokens, and maintenance and administration nodes that sweep and settle expiring rows, before any writer sets an expiry. The claim-fence trigger stalls an old relay's claim of an expiring row until lease recovery reaps it, and a current relay then delivers or skips the row. Old maintenance workers do not sweep expiring rows, so a row they leave behind is retired only once a current worker runs.
+2. **Apply migrations before upgraded binaries.** See [Flyway Configuration](#flyway-configuration). `V003` adds the expiry and claim columns, the constraints and the claim fence; the constraints validate existing rows under a lock that blocks every read and write of `outbox` until it commits. On a very large outbox, add them `NOT VALID` and validate them first, as the script's header describes.
+3. **Confirm readiness.** Check the schema, the outcome consumer wiring, the health of the outbox database's clock and that each target handler declares exactly one `DispatchDeadline`. A row with an expiry and a reply handle whose target lacks the parameter is held as unresolvable and retired by the expiry sweep.
 4. **Keep ordinary definitions active.** They are unaffected.
-5. **Know the older relays.** A relay that only claims `SERVICE` rows cannot claim the new type. It still claims and settles ordinary rows as before.
 
 ### Fleet cutover
 
@@ -717,11 +716,11 @@ The product has no rollback command. To go back to an older stack:
 2. Keep compatible readers and recovery running until every pin, actionable row, timer, reply command and redrivable record is resolved or retired.
 3. Keep the additive schema and capable workers while any of these remain.
 
-Startup refuses the previous stack while a non-terminal instance is pinned to a version that stack lacks. The schema refuses a type-only downgrade or stripping the timing. Nothing else stops an early rollback, so check the remaining work yourself. Never downgrade by editing the control columns or by replaying a row as `SERVICE`. A privileged writer can still rewrite a whole row, which is why separate credentials matter.
+Startup refuses the previous stack while a non-terminal instance is pinned to a version that stack lacks. Nothing stops an early rollback, so check the remaining work yourself. Never downgrade by editing the expiry or claim columns of a row. A privileged writer can still rewrite a whole row, which is why separate credentials matter.
 
 ### Redrive
 
-A redriven deadline row keeps its expiry and carrier. A row redriven after its expiry is skipped as `EXPIRED`, with no send and no attempt charge.
+A redriven row with an expiry keeps its expiry and carrier. A row redriven after its expiry is skipped as `EXPIRED`, with no send and no attempt charge.
 
 ### Clocks
 
@@ -742,7 +741,7 @@ The relay's own counters cannot tell you how many bounded rows were skipped with
 ```sql
 SELECT skip_reason, count(*) AS settled
   FROM outbox
- WHERE destination_type = 'WF_DEADLINE_V1'
+ WHERE expires_at IS NOT NULL
    AND state = 'PUBLISHED'
    AND skip_reason IN ('CLOSED', 'EXPIRED')
    AND published_at >= GREATEST($1, now() - make_interval(days => $3::int))

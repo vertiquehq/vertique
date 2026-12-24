@@ -9,16 +9,14 @@ import dev.vertique.core.context.DurableMetadata;
 import dev.vertique.core.context.DurableMetadataHeaderCodec;
 import dev.vertique.core.context.DurableTarget;
 import dev.vertique.core.scope.ScopeKey;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DelayedJobControl;
 import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxMetadata;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
-import dev.vertique.inboxoutbox.OutboxReplyControl;
 import dev.vertique.inboxoutbox.OutboxRepository;
+import dev.vertique.inboxoutbox.OutboxService;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.SqlClient;
@@ -28,12 +26,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Default implementation of {@link DeadlineOutbox} backed by an {@link OutboxRepository}.
+ * Default implementation of {@link OutboxService} backed by an {@link OutboxRepository}.
  *
  * <p>Delegates outbox row insertion to {@link OutboxRepository#insert}, preserving the caller's
  * transaction context so the outbox write and business state change are atomic.
@@ -66,12 +63,9 @@ import java.util.UUID;
  * <p>Registered as a singleton by {@code TransactionalMessagingPostgresqlModule}.
  */
 @Singleton
-class DefaultOutboxService implements DeadlineOutbox {
+class DefaultOutboxService implements OutboxService {
 
     private static final String BOUNDARY = dev.vertique.core.context.DispatchBoundary.OUTBOX;
-
-    private static final long NANOS_PER_MICRO = 1_000L;
-    private static final long NANOS_PER_MILLI = 1_000_000L;
 
     /** First instant of the years the database stores exactly: 0001-01-01T00:00:00Z. */
     private static final Instant EARLIEST_CUTOFF = Instant.parse("0001-01-01T00:00:00Z");
@@ -133,11 +127,6 @@ class DefaultOutboxService implements DeadlineOutbox {
      * snapshot, it is persisted in {@code metadata.delivery.delayedJob}; all other entries receive
      * an empty delivery section.
      *
-     * <p><b>Reserved type:</b> an entry of {@link DeadlineOutbox#DESTINATION_TYPE} fails the returned future with an
-     * {@link IllegalArgumentException} and nothing is inserted; this service writes such a row only through
-     * {@link #publishBefore}. The table constraint refuses a row of that type whose timing or reply control is
-     * inconsistent; it does not check how the row was admitted.
-     *
      * <p><b>Expiry:</b> an entry that carries {@code expiresAt}, {@code timeToLive} or both is written by the guarded
      * write of {@link OutboxRepository#insert}: {@link OutboxAdmission.Admitted} when the effective expiry has not
      * passed at the write, {@link OutboxAdmission.Expired} when it has, in which case the row is stored already
@@ -175,12 +164,6 @@ class DefaultOutboxService implements DeadlineOutbox {
      */
     @Override
     public Future<OutboxAdmission> publish(SqlClient tx, OutboxEntry entry) {
-        // This service writes the reserved type only through publishBefore. The table constraint refuses a row without
-        // consistent timing, but it cannot tell how a row was admitted, so this check refuses the type before any work.
-        if (DeadlineOutbox.DESTINATION_TYPE.equals(entry.destinationType())) {
-            return Future.failedFuture(new IllegalArgumentException(
-                    "Destination type " + DeadlineOutbox.DESTINATION_TYPE + " is reserved and cannot be published"));
-        }
         IllegalArgumentException invalid = invalidEntry(entry);
         if (invalid == null) {
             invalid = invalidExpiry(entry);
@@ -193,48 +176,6 @@ class DefaultOutboxService implements DeadlineOutbox {
                 .insert(prepared.stored(), prepared.metadata(), prepared.carrierId(), tx)
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox publish")))
                 .compose(admission -> checkExpiry(entry, admission));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Validates the entry as {@link #publish} does and requires {@link DeadlineOutbox#DESTINATION_TYPE}
-     * and an immediate {@link OutboxReplyControl} with a canonical handle. It refuses entries with
-     * {@code scheduledAt}, {@code availableAt} or delayed-job control. The
-     * cutoff must be a whole number of microseconds in the years 0001 to 9999 UTC, and the budget a positive
-     * whole number of milliseconds that fits a {@code long}. Each refusal fails the returned future with an
-     * {@link IllegalArgumentException} (a {@link NullPointerException} for a missing argument) before the
-     * database is touched.
-     *
-     * <p>The row's carrier, durable context, scope, headers and attempt limit are produced exactly as for
-     * {@link #publish}; then {@link OutboxRepository#insertBefore} runs the guarded write on the caller's
-     * transaction: a provisional insert, then a conditional rewrite of the admission time and expiry from a second
-     * clock reading taken after every wait of the insert. An elapsed cutoff at either reading rolls the write back
-     * and returns empty. A failure of the write, including a database error, fails the returned future and is never
-     * reported as an elapsed cutoff.
-     */
-    @Override
-    public Future<Optional<DeadlineWrite>> publishBefore(
-            SqlClient tx, OutboxEntry entry, Instant deadline, Duration budget) {
-        long budgetMillis;
-        PreparedEntry prepared;
-        try {
-            Objects.requireNonNull(tx, "tx");
-            Objects.requireNonNull(entry, "entry");
-            requireCutoff(deadline);
-            budgetMillis = requireBudgetMillis(budget);
-            requireGuardable(entry);
-            IllegalArgumentException invalid = invalidEntry(entry);
-            if (invalid != null) {
-                throw invalid;
-            }
-            prepared = prepare(entry);
-        } catch (RuntimeException refused) {
-            return Future.failedFuture(refused);
-        }
-        return repository
-                .insertBefore(prepared.stored(), prepared.metadata(), prepared.carrierId(), deadline, budgetMillis, tx)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox publishBefore")));
     }
 
     /** What a prepared row needs besides its entry: the entry with its attempt limit, its metadata and its carrier. */
@@ -261,7 +202,7 @@ class DefaultOutboxService implements DeadlineOutbox {
     }
 
     /**
-     * Builds what both write paths store with a validated entry. Row binding: the carrier id is allocated up front
+     * Builds what is stored with a validated entry. Row binding: the carrier id is allocated up front
      * so the durable snapshot this call captures is signed for THIS row, and the same id is persisted into the
      * first-class column by the repository.
      */
@@ -277,33 +218,6 @@ class DefaultOutboxService implements DeadlineOutbox {
                 entry.withDefaultMaxAttempts(relayConfig.maxAttempts()),
                 new OutboxMetadata(context, delivery),
                 carrierId);
-    }
-
-    /** Refuses a cutoff the database cannot store exactly: a sub-microsecond instant or a year outside 0001 to 9999. */
-    private static void requireCutoff(Instant deadline) {
-        Objects.requireNonNull(deadline, "deadline");
-        if (deadline.getNano() % NANOS_PER_MICRO != 0) {
-            throw new IllegalArgumentException("Deadline must be a whole number of microseconds");
-        }
-        if (deadline.isBefore(EARLIEST_CUTOFF) || !deadline.isBefore(LATEST_CUTOFF_EXCLUSIVE)) {
-            throw new IllegalArgumentException("Deadline must be in the years 0001 to 9999 UTC");
-        }
-    }
-
-    /** Returns the budget in whole milliseconds, refusing zero, a negative value, a fraction and an overflow. */
-    private static long requireBudgetMillis(Duration budget) {
-        Objects.requireNonNull(budget, "budget");
-        if (budget.isZero() || budget.isNegative()) {
-            throw new IllegalArgumentException("Budget must be positive");
-        }
-        if (budget.getNano() % NANOS_PER_MILLI != 0) {
-            throw new IllegalArgumentException("Budget must be a whole number of milliseconds");
-        }
-        try {
-            return budget.toMillis();
-        } catch (ArithmeticException overflow) {
-            throw new IllegalArgumentException("Budget is too large", overflow);
-        }
     }
 
     /**
@@ -346,24 +260,6 @@ class DefaultOutboxService implements DeadlineOutbox {
         return ignored
                 ? Future.failedFuture(new IllegalStateException("The outbox store ignored the expiry of the entry"))
                 : Future.succeededFuture(admission);
-    }
-
-    /** Refuses an entry a deadline row cannot be built from, naming the rule and never a value. */
-    private static void requireGuardable(OutboxEntry entry) {
-        if (!DeadlineOutbox.DESTINATION_TYPE.equals(entry.destinationType())) {
-            throw new IllegalArgumentException(
-                    "A deadline entry must have destination type " + DeadlineOutbox.DESTINATION_TYPE);
-        }
-        OutboxReplyControl reply = entry.reply();
-        if (reply == null || reply.completesLater() || reply.handle().isBlank()) {
-            throw new IllegalArgumentException("A deadline entry needs an immediate reply control with a handle");
-        }
-        if (!DeadlineControl.canonicalHandle(reply.handle())) {
-            throw new IllegalArgumentException("A deadline entry needs a canonical reply handle");
-        }
-        if (entry.scheduledAt() != null || entry.availableAt() != null || entry.delayedJob() != null) {
-            throw new IllegalArgumentException("A deadline entry cannot be scheduled, delayed or deferred");
-        }
     }
 
     /**

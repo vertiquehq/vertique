@@ -9,8 +9,6 @@ import dev.vertique.db.postgresql.PgSqlRepository;
 import dev.vertique.db.postgresql.PgTableNames;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.ClaimStatus;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.InboxRepository;
 import dev.vertique.inboxoutbox.OutboxAdmission;
@@ -21,7 +19,6 @@ import dev.vertique.inboxoutbox.OutboxQueueSample;
 import dev.vertique.inboxoutbox.OutboxRecord;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.PayloadCodec;
-import dev.vertique.inboxoutbox.Permit;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.SkipReason;
 import io.vertx.core.Future;
@@ -39,7 +36,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -91,36 +87,6 @@ public class PgInboxOutboxRepository extends PgSqlRepository
 
     /** The guarded write of an entry that expires. */
     private final ExpiringAdmission expiringAdmission;
-
-    /**
-     * Table lock taken by a guarded deadline insert before its clock reading: the lock an ordinary insert takes, and
-     * nothing stronger, so unrelated writers are not serialized.
-     */
-    private final String sqlLockOutboxForInsert;
-
-    /**
-     * The provisional insert of a deadline entry, one statement that reads {@code clock_timestamp()} once. The row is
-     * written only for a reading before the cutoff, with that reading as its admission and availability time and the
-     * exact expiry of {@link #deadlineExpirySql}. Another statement, {@link #sqlOutboxAdmitFinal}, then replaces those
-     * times, because the insert can wait after its first reading (a unique-index or trigger wait) for any length.
-     * Parameters: {@code $1} carrier, {@code $2} aggregate type, {@code $3} aggregate id, {@code $4} event type,
-     * {@code $5} destination, {@code $6} payload, {@code $7} headers, {@code $8} metadata, {@code $9} attempt limit,
-     * {@code $10} scope, {@code $11} cutoff, {@code $12} budget in milliseconds. The result has the shape of
-     * {@link #deadlineResultSql}.
-     */
-    private final String sqlOutboxInsertBefore;
-
-    /**
-     * The finalization of the provisional row, one conditional statement that reads {@code clock_timestamp()} once,
-     * after every wait of the insert. It rewrites the admission time, the availability time and the expiry of the one
-     * row that still has the expected id, carrier, reserved type, pending state and cutoff, and only for a reading
-     * before the cutoff. The result has the shape of {@link #deadlineResultSql}, with the count of rows that match
-     * the expectation, whatever the reading, as {@code present}, so a cutoff that passed is told apart from a row
-     * that is gone or changed. Parameters: {@code $1} row id, {@code $2} carrier, {@code $3} cutoff, {@code $4}
-     * budget in milliseconds. The row is private to the transaction and the insert trigger does not fire on an
-     * update, so the rewrite sends no second notification.
-     */
-    private final String sqlOutboxAdmitFinal;
 
     /**
      * Prefix of the dynamic claim query, up to and including the {@code AND (} that opens the
@@ -186,34 +152,16 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     private static final int MAX_TARGET_LENGTH = 255;
 
-    /** Savepoint that scopes one guarded deadline insert inside the caller's transaction. */
-    private static final String SQL_DEADLINE_SAVEPOINT = "SAVEPOINT vertique_deadline_write";
-
-    private static final String SQL_DEADLINE_ROLLBACK = "ROLLBACK TO SAVEPOINT vertique_deadline_write";
-    private static final String SQL_DEADLINE_RELEASE = "RELEASE SAVEPOINT vertique_deadline_write";
-
-    /** The reserved destination type as a SQL literal, so that the partial indexes of the type apply. */
-    private static final String RESERVED_TYPE_SQL = "'" + DeadlineOutbox.DESTINATION_TYPE.id() + "'";
-
     /** Ends the claim of a row: the owner, the lease time and the token. */
     private static final String SQL_RELEASE_CLAIM = "claimed_at = NULL, claimed_by = NULL, claim_token = NULL";
 
-    /**
-     * Ends the token of the claim of an ordinary row that reaches a terminal state and keeps the owner and the lease
-     * time of the row; a reserved row releases all three.
-     */
-    private static final String SQL_RELEASE_TERMINAL = "claimed_at = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
-            + " THEN NULL ELSE claimed_at END, claimed_by = CASE WHEN destination_type = " + RESERVED_TYPE_SQL
-            + " THEN NULL ELSE claimed_by END, claim_token = NULL";
-
-    /** The skip reason of a quarantined row. */
-    private static final String SKIP_INVALID_CONTROL = "INVALID_CONTROL";
+    /** Ends the token of the claim of a row that reaches a terminal state and keeps the owner and the lease time. */
+    private static final String SQL_RELEASE_TERMINAL = "claim_token = NULL";
 
     // The settlements of a claimed entry. Each is guarded by the id, the processing state, the owner and the token of
     // the claim, and each ends the token, so a write of an obsolete claim of the same owner changes nothing and a
     // settled entry holds no token.
     private final String sqlSettlePublished;
-    private final String sqlSettleSkipped;
     private final String sqlSettleSkippedByGate;
     private final String sqlSettleRetry;
     private final String sqlSettleDeadLetter;
@@ -222,20 +170,11 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /** Reads whether the claim a relay holds is current and whether the entry's expiry has passed, in one statement. */
     private final String sqlCheckClaim;
 
-    /** Quarantines a row claimed with invalid control, in the claim's own transaction. */
-    private final String sqlQuarantineClaimed;
-
     /** Selects and locks the expired pending rows of one sweep pass. */
     private final String sqlExpiredCandidates;
 
     /** Retires locked expired rows without a delivery attempt. */
     private final String sqlRetireExpired;
-
-    /** Quarantines locked expired rows whose control is invalid. */
-    private final String sqlQuarantineExpired;
-
-    /** The checks a reserved claim runs, bound to this repository's table and failure mapping. */
-    private final DeadlineClaimChecks deadlineChecks;
 
     private final String sqlReclaimStale;
     private final String sqlCleanupPublished;
@@ -311,30 +250,6 @@ public class PgInboxOutboxRepository extends PgSqlRepository
 
         this.expiringAdmission = new ExpiringAdmission(outbox);
 
-        this.sqlLockOutboxForInsert = "LOCK TABLE " + outbox + " IN ROW EXCLUSIVE MODE";
-
-        this.sqlOutboxInsertBefore = deadlineSpanSql("$11", "$12")
-                + ", w AS (INSERT INTO " + outbox
-                + " (carrier_id, aggregate_type, aggregate_id, event_type, destination, destination_type, payload,"
-                + " headers, metadata, available_at, max_attempts, scope_key, admitted_at, expires_at, deadline_at)"
-                + " SELECT CAST($1 AS uuid), CAST($2 AS varchar), CAST($3 AS varchar), CAST($4 AS varchar),"
-                + " CAST($5 AS varchar), '" + DeadlineOutbox.DESTINATION_TYPE.id() + "', CAST($6 AS jsonb),"
-                + " CAST($7 AS jsonb), CAST($8 AS jsonb), p.read_at, CAST($9 AS integer), CAST($10 AS varchar),"
-                + " p.read_at, " + deadlineExpirySql("$11") + ", CAST($11 AS timestamptz)"
-                + " FROM span p WHERE p.read_at < CAST($11 AS timestamptz)"
-                + " RETURNING id, admitted_at, expires_at)"
-                + deadlineResultSql("CAST(NULL AS bigint)");
-
-        String provisionalRow = "o.id = CAST($1 AS bigint) AND o.carrier_id = CAST($2 AS uuid)"
-                + " AND o.destination_type = '" + DeadlineOutbox.DESTINATION_TYPE.id() + "'"
-                + " AND o.state = 'PENDING' AND o.deadline_at = CAST($3 AS timestamptz)";
-        this.sqlOutboxAdmitFinal = deadlineSpanSql("$3", "$4")
-                + ", w AS (UPDATE " + outbox + " o SET admitted_at = p.read_at, available_at = p.read_at,"
-                + " expires_at = " + deadlineExpirySql("$3")
-                + " FROM span p WHERE " + provisionalRow + " AND p.read_at < CAST($3 AS timestamptz)"
-                + " RETURNING o.id, o.admitted_at, o.expires_at)"
-                + deadlineResultSql("(SELECT count(*) FROM " + outbox + " o WHERE " + provisionalRow + ")");
-
         this.sqlOutboxClaimPrefix = "WITH eligible AS ("
                 + "SELECT o.id FROM " + outbox + " o"
                 + " WHERE o.state = 'PENDING'"
@@ -369,15 +284,11 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " RETURNING outbox.*";
 
         String fenced = " WHERE id = $1 AND state = 'PROCESSING' AND claimed_by = $2 AND claim_token = $3";
-        String fencedReserved = fenced + " AND destination_type = " + RESERVED_TYPE_SQL;
         this.sqlSettlePublished = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), " + SQL_RELEASE_TERMINAL
                 + fenced;
-        // A skip is no attempt and no failure: it keeps the attempt count and leaves no diagnostic of an earlier try.
-        this.sqlSettleSkipped = "UPDATE " + outbox
-                + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
-                + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM + fencedReserved;
-        // The skip of the relay's gate settles a row of any destination type like an ordinary terminal row.
+        // A skip is no attempt and no failure: it keeps the attempt count, leaves no diagnostic of an earlier try and
+        // settles a row of any destination type like an ordinary terminal row.
         this.sqlSettleSkippedByGate = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = $4, last_error = NULL,"
                 + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_TERMINAL + fenced;
@@ -395,31 +306,16 @@ public class PgInboxOutboxRepository extends PgSqlRepository
                 + " available_at = NOW() + ($4 * interval '1 millisecond'), updated_at = NOW(), "
                 + SQL_RELEASE_CLAIM + fenced;
 
-        // A quarantine charges no attempt, takes no part in the order of the aggregate (a dead letter is not pending)
-        // and records a constant diagnostic: no value of the row it quarantines reaches a column, log or exception.
-        String quarantine = " SET state = 'DEAD_LETTER', skip_reason = '" + SKIP_INVALID_CONTROL + "',"
-                + " last_error = '" + DeadlineControl.INVALID_CONTROL_MESSAGE
-                + "', error_type = NULL, updated_at = NOW(), "
-                + SQL_RELEASE_CLAIM;
-        this.sqlQuarantineClaimed = "UPDATE " + outbox + quarantine + fencedReserved;
-        this.sqlQuarantineExpired = "UPDATE " + outbox + quarantine
-                + " WHERE id = ANY($1) AND state = 'PENDING' AND destination_type = " + RESERVED_TYPE_SQL
-                + " AND expires_at <= statement_timestamp()";
-
         // The sweep reads the time once per statement, at its start, so a row is retired only when its expiry is behind
         // a time already seen, and its predicates imply those of the partial index on pending rows that expire. SKIP
         // LOCKED leaves rows another transaction holds, and the update restates every predicate under the lock.
-        this.sqlExpiredCandidates =
-                "SELECT id, " + DeadlineControl.COLUMNS + " FROM " + outbox + " WHERE state = 'PENDING'"
-                        + " AND expires_at IS NOT NULL AND expires_at <= statement_timestamp()"
-                        + " ORDER BY expires_at ASC, id ASC LIMIT $1 FOR UPDATE SKIP LOCKED";
+        this.sqlExpiredCandidates = "SELECT id FROM " + outbox + " WHERE state = 'PENDING'"
+                + " AND expires_at IS NOT NULL AND expires_at <= statement_timestamp()"
+                + " ORDER BY expires_at ASC, id ASC LIMIT $1 FOR UPDATE SKIP LOCKED";
         this.sqlRetireExpired = "UPDATE " + outbox
                 + " SET state = 'PUBLISHED', published_at = NOW(), skip_reason = 'EXPIRED', last_error = NULL,"
                 + " error_type = NULL, updated_at = NOW(), " + SQL_RELEASE_CLAIM
                 + " WHERE id = ANY($1) AND state = 'PENDING' AND expires_at <= statement_timestamp()";
-
-        this.deadlineChecks =
-                new DeadlineClaimChecks(outbox, t -> exceptionMapper.translate(t, "outbox deadline check"));
 
         this.sqlReclaimStale = "UPDATE " + outbox
                 + " SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, claim_token = NULL,"
@@ -628,189 +524,6 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
-     * <p>Runs on the caller's transaction connection, inside a savepoint of its own, in three statements. It takes
-     * {@code ROW EXCLUSIVE} on the outbox table, the lock of an ordinary insert. A provisional insert then reads the
-     * database clock once and writes the row only for a reading before {@code deadline}. The insert can wait after
-     * that reading, so a conditional update of the same row then reads the clock again, after every wait, and
-     * rewrites the admission time and the expiry only for a reading still before {@code deadline}. The stored
-     * admission time is that last reading, and the stored expiry is the cutoff or the reading plus
-     * {@code budgetMillis}, whichever is earlier, computed in exact microseconds and checked again here in exact
-     * arithmetic. Each result carries the reading and the count of written rows, so a cutoff that has passed is told
-     * apart from a failure, and every other combination fails closed: a missing, changed or extra row, a missing or
-     * backwards reading, and a stored time that is not the exact one.
-     *
-     * <p>The savepoint is released when a row was admitted and rolled back, then released, when the cutoff had
-     * passed or the write failed, so no row and no notification survive either, and the caller's other work in the
-     * transaction is untouched. A failure is never reported as an elapsed cutoff.
-     */
-    @Override
-    public Future<Optional<DeadlineWrite>> insertBefore(
-            OutboxEntry entry,
-            OutboxMetadata metadata,
-            UUID carrierId,
-            Instant deadline,
-            long budgetMillis,
-            SqlClient tx) {
-        JsonObject headersJson = headersJson(entry);
-        Tuple params = Tuple.of(
-                carrierId,
-                entry.aggregateType(),
-                entry.aggregateId(),
-                entry.eventType(),
-                entry.destination(),
-                PayloadCodec.encode(entry.payload()),
-                headersJson,
-                metadata.toJson(),
-                entry.maxAttempts(),
-                entry.scopeKey(),
-                toOffsetDateTime(deadline),
-                budgetMillis);
-        return tx.query(SQL_DEADLINE_SAVEPOINT)
-                .execute()
-                .compose(ignored -> tx.query(sqlLockOutboxForInsert).execute())
-                .compose(ignored -> tx.preparedQuery(sqlOutboxInsertBefore).execute(params))
-                .compose(rows -> decideAdmission(rows, deadline, budgetMillis, null, null))
-                .compose(provisional -> provisional.isEmpty()
-                        ? Future.succeededFuture(Optional.<DeadlineWrite>empty())
-                        : finalizeAdmission(tx, carrierId, provisional.get(), deadline, budgetMillis))
-                .compose(
-                        write -> closeDeadlineSavepoint(tx, write.isEmpty()).map(write),
-                        failure -> abandonDeadlineSavepoint(tx, failure))
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox insertBefore")));
-    }
-
-    /** Re-reads the clock after every wait of the insert and settles the provisional row against the cutoff. */
-    private Future<Optional<DeadlineWrite>> finalizeAdmission(
-            SqlClient tx, UUID carrierId, DeadlineWrite provisional, Instant deadline, long budgetMillis) {
-        Tuple params = Tuple.of(provisional.entryId(), carrierId, toOffsetDateTime(deadline), budgetMillis);
-        return tx.preparedQuery(sqlOutboxAdmitFinal)
-                .execute(params)
-                .compose(rows ->
-                        decideAdmission(rows, deadline, budgetMillis, provisional.entryId(), provisional.admittedAt()));
-    }
-
-    /**
-     * The clock reading and exact budget arithmetic that both deadline statements share. {@code sample} reads
-     * {@code clock_timestamp()} once, unqualified and materialized; {@code span} derives from it the time left to the
-     * cutoff and the budget as exact microsecond numerics, so no budget, however large, can overflow.
-     */
-    private static String deadlineSpanSql(String cutoff, String budget) {
-        return "WITH sample AS MATERIALIZED (SELECT clock_timestamp() AS read_at),"
-                + " span AS MATERIALIZED (SELECT s.read_at,"
-                + " (EXTRACT(EPOCH FROM CAST(" + cutoff + " AS timestamptz)) - EXTRACT(EPOCH FROM s.read_at))"
-                + " * 1000000 AS remaining_us,"
-                + " CAST(CAST(" + budget + " AS bigint) AS numeric) * 1000 AS budget_us FROM sample s)";
-    }
-
-    /**
-     * The expiry: the cutoff when the budget reaches it, compared as numerics, otherwise the reading plus the budget
-     * as an interval of hours, minutes and seconds only. It has no day or month component, so the sum does not depend
-     * on the session time zone, and no interval is scaled by a float. The one float is the seconds part, below 60 s
-     * and rounded to the microsecond by {@code make_interval}; the caller checks the stored expiry against exact
-     * integer arithmetic.
-     */
-    private static String deadlineExpirySql(String cutoff) {
-        return "CASE WHEN p.budget_us >= p.remaining_us THEN CAST(" + cutoff + " AS timestamptz)"
-                + " ELSE p.read_at + make_interval("
-                + "hours => CAST(div(p.budget_us, 3600000000) AS integer),"
-                + " mins => CAST(div(mod(p.budget_us, 3600000000), 60000000) AS integer),"
-                + " secs => CAST(mod(p.budget_us, 60000000) AS double precision) / 1000000) END";
-    }
-
-    /**
-     * The result of both deadline statements, always one row: the reading, the id and times of the row the CTE
-     * {@code w} wrote (null when it wrote none), the count of rows it wrote and the {@code present} count.
-     */
-    private static String deadlineResultSql(String present) {
-        return " SELECT s.read_at AS sampled_at, w.id, w.admitted_at, w.expires_at,"
-                + " (SELECT count(*) FROM w) AS written, " + present + " AS present"
-                + " FROM sample s LEFT JOIN w ON true";
-    }
-
-    /**
-     * Reads the one result row of a deadline statement and decides between admission and an elapsed cutoff; an empty
-     * result is the elapsed cutoff and nothing else. Anything that is neither fails: a row count other than one, a
-     * missing reading, a reading earlier than {@code notBefore}, a row written at or after the cutoff, no row before
-     * it, a row that is not the expected one, or stored times that differ from the reading or from the exact expiry.
-     * {@code expectedId} is null for the insert, which has no row to compare with; with an id the elapsed outcome also
-     * requires that exactly that row is still in place.
-     */
-    private static Future<Optional<DeadlineWrite>> decideAdmission(
-            RowSet<Row> rows, Instant deadline, long budgetMillis, Long expectedId, Instant notBefore) {
-        if (rows.size() != 1) {
-            return unexpectedDeadlineWrite();
-        }
-        Row row = rows.iterator().next();
-        OffsetDateTime sampledAt = row.getOffsetDateTime("sampled_at");
-        Long written = row.getLong("written");
-        if (sampledAt == null || written == null) {
-            return unexpectedDeadlineWrite();
-        }
-        Instant sampled = sampledAt.toInstant();
-        if (notBefore != null && sampled.isBefore(notBefore)) {
-            return unexpectedDeadlineWrite();
-        }
-        Long id = row.getLong("id");
-        if (written == 0L) {
-            boolean placed = expectedId == null || Long.valueOf(1L).equals(row.getLong("present"));
-            return id == null && placed && !sampled.isBefore(deadline)
-                    ? Future.succeededFuture(Optional.empty())
-                    : unexpectedDeadlineWrite();
-        }
-        OffsetDateTime admittedAt = row.getOffsetDateTime("admitted_at");
-        OffsetDateTime expiresAt = row.getOffsetDateTime("expires_at");
-        if (written != 1L
-                || id == null
-                || (expectedId != null && !expectedId.equals(id))
-                || admittedAt == null
-                || expiresAt == null
-                || !sampled.isBefore(deadline)) {
-            return unexpectedDeadlineWrite();
-        }
-        Instant admitted = admittedAt.toInstant();
-        Instant expires = expiresAt.toInstant();
-        if (!admitted.equals(sampled)
-                || !admitted.isBefore(expires)
-                || !expires.equals(exactExpiry(admitted, deadline, budgetMillis))) {
-            return unexpectedDeadlineWrite();
-        }
-        return Future.succeededFuture(Optional.of(new DeadlineWrite(id, admitted, expires)));
-    }
-
-    /**
-     * The earlier of the cutoff and the admission time plus the budget, in exact arithmetic that cannot overflow: the
-     * budget reaches the cutoff when it is at least the whole milliseconds, rounded up, left until it, and only a
-     * smaller budget is added. The admission time must be before the cutoff.
-     */
-    private static Instant exactExpiry(Instant admitted, Instant deadline, long budgetMillis) {
-        long remainingMicros = ChronoUnit.MICROS.between(admitted, deadline);
-        long remainingMillisCeil = Math.floorDiv(remainingMicros + 999L, 1_000L);
-        return budgetMillis >= remainingMillisCeil ? deadline : admitted.plusMillis(budgetMillis);
-    }
-
-    private static Future<Optional<DeadlineWrite>> unexpectedDeadlineWrite() {
-        return Future.failedFuture(new IllegalStateException("Guarded outbox insert returned an unexpected result"));
-    }
-
-    /** Keeps the row of an admission, or undoes the savepoint of an elapsed cutoff; the savepoint is gone after. */
-    private static Future<Void> closeDeadlineSavepoint(SqlClient tx, boolean elapsed) {
-        Future<Void> undone =
-                elapsed ? tx.query(SQL_DEADLINE_ROLLBACK).execute().mapEmpty() : Future.succeededFuture();
-        return undone.compose(ignored -> tx.query(SQL_DEADLINE_RELEASE).execute())
-                .mapEmpty();
-    }
-
-    /**
-     * Undoes the savepoint after a failure so the failed statement leaves nothing, then reports the original failure.
-     * A failure of the undo itself, such as a savepoint that was never created, does not replace it.
-     */
-    private static Future<Optional<DeadlineWrite>> abandonDeadlineSavepoint(SqlClient tx, Throwable failure) {
-        return closeDeadlineSavepoint(tx, true).transform(ignored -> Future.failedFuture(failure));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
      * <p>Runs in a short transaction with {@code FOR UPDATE SKIP LOCKED} to prevent competing
      * relay workers from claiming the same entries. Only entries whose destination type and
      * target identity match the relay's {@link RelayCapabilities} are eligible. An entry waits for earlier pending or processing entries of the same aggregate, except
@@ -839,44 +552,17 @@ public class PgInboxOutboxRepository extends PgSqlRepository
         String sql = sqlOutboxClaimPrefix + disjunction + sqlOutboxClaimSuffix;
 
         return pool.withTransaction(
-                        conn -> conn.preparedQuery(sql).execute(params).compose(rs -> admitClaimed(conn, rs)))
+                        conn -> conn.preparedQuery(sql).execute(params).map(PgInboxOutboxRepository::mapClaimed))
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox claimBatch")));
     }
 
-    /**
-     * Maps the rows a claim returned. A reserved row is mapped only after its control was decoded and found valid; a
-     * reserved row with invalid control is quarantined in the claim's own transaction and left out of the result, so
-     * it never reaches a handler and never interrupts the rest of the batch.
-     *
-     * @param conn the connection of the claim's transaction
-     * @param rs   the claimed rows
-     * @return the records of the rows that may be delivered, in claim order
-     */
-    private Future<List<OutboxRecord>> admitClaimed(SqlConnection conn, RowSet<Row> rs) {
+    /** Maps the rows a claim returned, in claim order. */
+    private static List<OutboxRecord> mapClaimed(RowSet<Row> rs) {
         List<OutboxRecord> records = new ArrayList<>(rs.size());
-        List<Row> invalid = new ArrayList<>();
         for (Row row : rs) {
-            if (!DeadlineControl.reserved(row)) {
-                records.add(OutboxRecordMapper.fromRow(row));
-            } else if (DeadlineControl.valid(row)) {
-                records.add(OutboxRecordMapper.fromRow(row, deadlineChecks));
-            } else {
-                invalid.add(row);
-            }
+            records.add(OutboxRecordMapper.fromRow(row));
         }
-        Future<Void> quarantined = Future.succeededFuture();
-        for (Row row : invalid) {
-            Tuple entry = Tuple.of(
-                    row.getLong(OutboxRecordMapper.COL_ID),
-                    row.getString(OutboxRecordMapper.COL_CLAIMED_BY),
-                    row.getUUID(OutboxRecordMapper.COL_CLAIM_TOKEN));
-            quarantined = quarantined.compose(ignored ->
-                    conn.preparedQuery(sqlQuarantineClaimed).execute(entry).mapEmpty());
-        }
-        if (!invalid.isEmpty()) {
-            log.warn("Quarantined {} claimed outbox entries with invalid delivery control", invalid.size());
-        }
-        return quarantined.map(records);
+        return records;
     }
 
     /**
@@ -1067,21 +753,6 @@ public class PgInboxOutboxRepository extends PgSqlRepository
     /**
      * {@inheritDoc}
      *
-     * <p>The update is guarded by the id, the processing state, the owner and the token of the claim. It
-     * publishes the entry with the skip reason, keeps the attempt count and releases the claim. A reason other than
-     * {@link Permit#CLOSED} or {@link Permit#EXPIRED} fails without a write.
-     */
-    @Override
-    public Future<Boolean> markSkipped(long entryId, String claimedBy, UUID token, Permit reason) {
-        if (reason != Permit.CLOSED && reason != Permit.EXPIRED) {
-            return Future.failedFuture(new IllegalArgumentException("A skip is closed or expired"));
-        }
-        return settle(sqlSettleSkipped, Tuple.of(entryId, claimedBy, token, reason.name()), "outbox markSkipped");
-    }
-
-    /**
-     * {@inheritDoc}
-     *
      * <p>The update is guarded by the id, the processing state, the owner and the token of the claim, and it
      * releases the claim.
      */
@@ -1169,9 +840,8 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      *
      * <p>One short transaction selects up to {@code batchSize} expired pending rows of any destination type in expiry
      * order, whatever their availability or their place in an aggregate, and locks them with {@code SKIP LOCKED}. A
-     * row is published with the skip reason {@code EXPIRED}, except a reserved row whose control is invalid, which is
-     * quarantined as a dead letter. Both statements restate their predicates under the lock, charge no attempt and never touch a row
-     * that is processing. Only the count of expired rows is returned.
+     * row is published with the skip reason {@code EXPIRED}. The update restates its predicates under the lock, charges no
+     * attempt and never touches a row that is processing. Only the count of expired rows is returned.
      */
     @Override
     public Future<Integer> sweepExpired(int batchSize) {
@@ -1195,24 +865,14 @@ public class PgInboxOutboxRepository extends PgSqlRepository
      */
     private Future<Integer> retireExpired(SqlConnection conn, RowSet<Row> rows) {
         List<Long> expired = new ArrayList<>(rows.size());
-        List<Long> invalid = new ArrayList<>();
         for (Row row : rows) {
-            boolean quarantine = DeadlineControl.reserved(row) && !DeadlineControl.valid(row);
-            (quarantine ? invalid : expired).add(row.getLong(OutboxRecordMapper.COL_ID));
+            expired.add(row.getLong(OutboxRecordMapper.COL_ID));
         }
-        Future<Void> quarantined = invalid.isEmpty()
-                ? Future.succeededFuture()
-                : conn.preparedQuery(sqlQuarantineExpired)
-                        .execute(Tuple.tuple().addArrayOfLong(invalid.toArray(new Long[0])))
-                        .mapEmpty();
-        if (!invalid.isEmpty()) {
-            log.warn("Quarantined {} expired outbox entries with invalid delivery control", invalid.size());
-        }
-        return quarantined.compose(ignored -> expired.isEmpty()
+        return expired.isEmpty()
                 ? Future.succeededFuture(0)
                 : conn.preparedQuery(sqlRetireExpired)
                         .execute(Tuple.tuple().addArrayOfLong(expired.toArray(new Long[0])))
-                        .map(RowSet::rowCount));
+                        .map(RowSet::rowCount);
     }
 
     /**

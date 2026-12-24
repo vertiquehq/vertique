@@ -558,7 +558,8 @@ final class ClaimLatencyArm {
         private List<RowOutcome> outcomes() {
             Map<Long, Row> byId = new HashMap<>();
             node.rows(
-                            "SELECT id, state, skip_reason, claimed_at FROM outbox WHERE destination_type = $1",
+                            "SELECT id, state, skip_reason, claimed_at FROM outbox WHERE destination_type = $1"
+                                    + " AND expires_at IS NOT NULL",
                             ClaimPathNode.BOUNDED_TYPE)
                     .forEach(row -> byId.put(row.getLong("id"), row));
             List<RowOutcome> result = new ArrayList<>();
@@ -651,7 +652,7 @@ final class ClaimLatencyArm {
             int committed = outcomes.size();
             if (plan.rolledBack()) {
                 long leaked = node.rows(
-                                "SELECT count(*) AS n FROM outbox WHERE destination_type = $1",
+                                "SELECT count(*) AS n FROM outbox WHERE destination_type = $1 AND expires_at IS NOT NULL",
                                 ClaimPathNode.BOUNDED_TYPE)
                         .getFirst()
                         .getLong("n");

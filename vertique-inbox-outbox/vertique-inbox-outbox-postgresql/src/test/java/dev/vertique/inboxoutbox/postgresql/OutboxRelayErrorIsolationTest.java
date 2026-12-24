@@ -316,7 +316,6 @@ class OutboxRelayErrorIsolationTest {
                 Instant.now(),
                 Instant.now(),
                 null,
-                null,
                 TOKEN,
                 null);
     }

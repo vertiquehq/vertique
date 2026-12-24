@@ -53,9 +53,6 @@ import java.util.UUID;
  *                        published; {@code null} is read as {@link ScopeKey#DEFAULT}, so the accessor
  *                        never returns {@code null}. The text is stored exactly as supplied and is not
  *                        validated here; publish validates it as a {@link ScopeKey}
- * @param deadlineClaim   INTERNAL framework seam: the ephemeral control of the claim the relay holds on a
- *                        reserved deadline entry, or {@code null} for every other entry and for any entry read
- *                        outside a claim; it is part of neither the stored row nor any delivery document
  * @param claimToken      INTERNAL framework seam: the token of the claim the relay holds on this entry,
  *                        set while the entry is {@code PROCESSING} and {@code null} otherwise; every
  *                        settlement is fenced by it
@@ -85,96 +82,11 @@ public record OutboxRecord(
         Instant createdAt,
         Instant updatedAt,
         @Nullable String scopeKey,
-        @Nullable DeadlineClaim deadlineClaim,
         @Nullable UUID claimToken,
         @Nullable Instant expiresAt) {
 
     /**
-     * Creates a record without a claim token or expiry cutoff.
-     *
-     * <p>This is the constructor shape that predates {@code claimToken} and {@code expiresAt}.
-     *
-     * @param id              surrogate primary key assigned by the database on insert
-     * @param carrierId       framework-generated durable row-carrier identity
-     * @param aggregateType   optional domain aggregate type that produced the event
-     * @param aggregateId     optional identifier of the specific aggregate instance
-     * @param eventType       logical event type name
-     * @param destination     specific destination address within the destination type
-     * @param destinationType category of the destination system
-     * @param payload         event payload as read from JSONB storage
-     * @param headers         application/transport headers; {@code null} means none
-     * @param metadata        structured metadata document
-     * @param scheduledAt     optional earliest wall-clock time at which the entry may be delivered
-     * @param availableAt     earliest time at which the entry may be claimed
-     * @param state           current lifecycle state of the entry
-     * @param attempt         number of delivery attempts made so far
-     * @param maxAttempts     maximum number of delivery attempts allowed
-     * @param claimedAt       time at which the current worker claimed this entry, or {@code null}
-     * @param claimedBy       identity of the relay worker currently holding the entry, or {@code null}
-     * @param publishedAt     time at which the entry was delivered, or {@code null}
-     * @param lastError       message from the most recent failed attempt, or {@code null}
-     * @param errorType       exception class name from the most recent failed attempt, or {@code null}
-     * @param createdAt       time at which the entry was inserted
-     * @param updatedAt       time at which the entry was last modified
-     * @param scopeKey        the scope this entry belongs to; {@code null} is read as {@link ScopeKey#DEFAULT}
-     * @param deadlineClaim   the ephemeral control of the claim the relay holds, or {@code null}
-     */
-    public OutboxRecord(
-            long id,
-            UUID carrierId,
-            String aggregateType,
-            String aggregateId,
-            String eventType,
-            String destination,
-            DestinationType destinationType,
-            Object payload,
-            Map<String, String> headers,
-            OutboxMetadata metadata,
-            Instant scheduledAt,
-            Instant availableAt,
-            OutboxEntryState state,
-            int attempt,
-            int maxAttempts,
-            Instant claimedAt,
-            String claimedBy,
-            Instant publishedAt,
-            String lastError,
-            String errorType,
-            Instant createdAt,
-            Instant updatedAt,
-            @Nullable String scopeKey,
-            @Nullable DeadlineClaim deadlineClaim) {
-        this(
-                id,
-                carrierId,
-                aggregateType,
-                aggregateId,
-                eventType,
-                destination,
-                destinationType,
-                payload,
-                headers,
-                metadata,
-                scheduledAt,
-                availableAt,
-                state,
-                attempt,
-                maxAttempts,
-                claimedAt,
-                claimedBy,
-                publishedAt,
-                lastError,
-                errorType,
-                createdAt,
-                updatedAt,
-                scopeKey,
-                deadlineClaim,
-                null,
-                null);
-    }
-
-    /**
-     * Creates a record in the default scope, without a deadline claim.
+     * Creates a record in the default scope, without a claim token or expiry cutoff.
      *
      * <p>This is the constructor shape that predates {@code scopeKey}; it passes {@code null}, which
      * the canonical constructor reads as {@link ScopeKey#DEFAULT}.
@@ -248,14 +160,13 @@ public record OutboxRecord(
                 errorType,
                 createdAt,
                 updatedAt,
-                null,
                 null);
     }
 
     /**
-     * Creates a record without a deadline claim.
+     * Creates a record without a claim token or expiry cutoff.
      *
-     * <p>This is the constructor shape that predates {@code deadlineClaim}.
+     * <p>This is the constructor shape that predates {@code claimToken} and {@code expiresAt}.
      *
      * @param id              surrogate primary key assigned by the database on insert
      * @param carrierId       framework-generated durable row-carrier identity
@@ -329,6 +240,7 @@ public record OutboxRecord(
                 createdAt,
                 updatedAt,
                 scopeKey,
+                null,
                 null);
     }
 

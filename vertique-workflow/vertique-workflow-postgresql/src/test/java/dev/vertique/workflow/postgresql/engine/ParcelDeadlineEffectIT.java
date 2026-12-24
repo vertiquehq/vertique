@@ -352,12 +352,6 @@ public class ParcelDeadlineEffectIT {
         SoftAssertions soft = new SoftAssertions();
         Protected protectedValues = new Protected();
 
-        // A guard the composition already gives; it comes first so that no other graph is alive.
-        soft.assertThatCode(() -> HandoffRegistrationChecks.refuseApplicationDeadlineHandler(vertx, db))
-                .as("a bounded target whose handler lacks the typed control is refused at composition")
-                .doesNotThrowAnyException();
-        AdmissionRig.clean(db);
-
         try (LogCapture log = new LogCapture();
                 Node node = new Node(vertx, false, db, true, true, 30_000)) {
             Instant deadline = node.now().plus(AMPLE);

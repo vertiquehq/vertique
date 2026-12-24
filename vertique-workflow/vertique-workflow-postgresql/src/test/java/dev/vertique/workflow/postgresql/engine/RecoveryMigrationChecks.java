@@ -228,9 +228,6 @@ final class RecoveryMigrationChecks {
         softly.assertThat(AdmissionRig.instant(fresh, "expires_at"))
                 .as(name + ": the fresh row carries its expiry")
                 .isNotNull();
-        softly.assertThat(AdmissionRig.instant(fresh, "admitted_at"))
-                .as(name + ": the fresh row has no reserved admission time")
-                .isNull();
         softly.assertThat(rows.getFirst().getString("state"))
                 .as(name + ": the old row is untouched while the relay is paused")
                 .isEqualTo("PENDING");

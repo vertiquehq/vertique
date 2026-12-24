@@ -13,8 +13,8 @@ import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.deploy.VerticleDeployment;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
+import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxReplyControl;
 import dev.vertique.inboxoutbox.postgresql.CommitHintFixture;
@@ -52,8 +52,8 @@ import java.util.function.Supplier;
  * <p>The relay is deployed again once the graph has started, through a wrapper that lets the test wake it by the same
  * entry point a notification uses, on the relay's own context. Its notifications are suspended by ending the database
  * session of its listener, as a lost network connection would. Nothing here sends, claims or updates a row: a row is
- * written by the guarded write of the outbox in an outer transaction of the test, and the relay claims it the way it
- * claims every row.
+ * written by the outbox's ordinary write, with an expiry, in an outer transaction of the test, and the relay claims it
+ * the way it claims every row.
  *
  * <p>Two nodes that run at the same time need separate Vert.x instances, because each node's parcel service listens on
  * its Vert.x instance's event bus. Nothing sleeps for a fixed time: a test waits on a database predicate.
@@ -63,8 +63,8 @@ final class ClaimPathNode implements AutoCloseable {
     /** The channel the relay listens on for announcements of new outbox rows. */
     static final String CHANNEL = "transactional_outbox_channel";
 
-    /** The destination type of the bounded rows. */
-    static final String BOUNDED_TYPE = DeadlineOutbox.DESTINATION_TYPE.id();
+    /** The destination type of the bounded rows, which are ordinary service rows with an expiry. */
+    static final String BOUNDED_TYPE = DestinationType.SERVICE.id();
 
     private static final String PARK_TRIGGER = "zz_claim_path_park";
 
@@ -112,12 +112,20 @@ final class ClaimPathNode implements AutoCloseable {
     record Seed(String reference, WorkflowInstanceId instance, UUID waitId) {}
 
     /**
+     * What the outbox stored for a bounded row.
+     *
+     * @param entryId   the id of the row
+     * @param expiresAt the expiry of the row
+     */
+    record Stored(long entryId, Instant expiresAt) {}
+
+    /**
      * A bounded row an outer transaction wrote.
      *
      * @param seed  the visit the row belongs to
-     * @param write the guarded write's outcome
+     * @param write what the outbox stored for it
      */
-    record Written(Seed seed, DeadlineWrite write) {}
+    record Written(Seed seed, Stored write) {}
 
     final Pool pool;
     final ComponentGraph graph;
@@ -127,7 +135,6 @@ final class ClaimPathNode implements AutoCloseable {
     private final VertiqueApplicationHandle<?> application;
     private final PgWorkflowCommandRepository commands;
     private final PgWorkflowSignalWaitRepository waits;
-    private final DeadlineOutbox deadlines;
     private final Vertx vertx;
     private final boolean parkStaging;
     private final ConcurrentMap<String, Instant> entered = new ConcurrentHashMap<>();
@@ -180,7 +187,6 @@ final class ClaimPathNode implements AutoCloseable {
         }
         this.graph = built;
         this.application = started;
-        this.deadlines = (DeadlineOutbox) built.outboxService();
         this.commands = new PgWorkflowCommandRepository(pool, new PgDbExceptionMapper());
         this.waits = new PgWorkflowSignalWaitRepository(pool, new PgDbExceptionMapper());
     }
@@ -327,28 +333,28 @@ final class ClaimPathNode implements AutoCloseable {
     }
 
     /**
-     * Writes the bounded row of a visit in an open outer transaction, with its wait's cutoff, and records the row in
-     * the transaction. The commit is the caller's.
+     * Writes the bounded row of a visit in an open outer transaction, as an expiring service row with the reply handle
+     * of its wait, and records the row in the transaction. The commit is the caller's.
      *
      * @param write  the open outer transaction
      * @param seed   the visit
-     * @param budget the reply budget; the cutoff of the row is the earlier of this and one hour
+     * @param budget the reply budget; the expiry of the row is the earlier of this and one hour
      */
     Written writeBounded(CommitHintFixture.Write write, Seed seed, Duration budget) {
         OutboxEntry entry = OutboxEntry.builder()
                 .aggregateType("Parcel")
                 .aggregateId(seed.reference())
                 .eventType(DeadlineHandoffGraph.TRACK_OPERATION)
-                .destinationType(DeadlineOutbox.DESTINATION_TYPE)
+                .destinationType(DestinationType.SERVICE)
                 .destination(DeadlineHandoffGraph.TRACK)
                 .payload(new DeadlineHandoffGraph.Probe(seed.reference()))
                 .reply(new OutboxReplyControl(seed.instance().value() + ":" + seed.waitId(), false))
+                .expiresAt(databaseNow().plus(Duration.ofHours(1)))
+                .timeToLive(budget)
                 .build();
-        Instant deadline = databaseNow().plus(Duration.ofHours(1));
-        DeadlineWrite written = await(inAmbientScope(() -> commands.lockInstance(seed.instance(), write.connection())
-                .compose(locked -> deadlines.publishBefore(write.connection(), entry, deadline, budget))
-                .map(admitted -> admitted.orElseThrow(
-                        () -> new IllegalStateException("The visit reached its cutoff before it was admitted")))
+        Stored written = await(inAmbientScope(() -> commands.lockInstance(seed.instance(), write.connection())
+                .compose(locked -> graph.outboxService().publish(write.connection(), entry))
+                .map(ClaimPathNode::stored)
                 .compose(admitted -> waits.findById(seed.waitId(), write.connection())
                         .compose(found -> {
                             SignalWaitRecord wait = found.orElseThrow();
@@ -371,6 +377,14 @@ final class ClaimPathNode implements AutoCloseable {
                         }))));
         write.record(written.entryId());
         return new Written(seed, written);
+    }
+
+    /** The id and the expiry of the row an admission names, whether the row was stored open or already expired. */
+    private static Stored stored(OutboxAdmission admission) {
+        return switch (admission) {
+            case OutboxAdmission.Admitted admitted -> new Stored(admitted.entryId(), admitted.expiresAt());
+            case OutboxAdmission.Expired expired -> new Stored(expired.entryId(), expired.expiresAt());
+        };
     }
 
     private <T> Future<T> inAmbientScope(Supplier<Future<T>> work) {
@@ -437,7 +451,7 @@ final class ClaimPathNode implements AutoCloseable {
     /** The bounded rows that are neither settled nor deliberately not due: what a drain still owes. */
     long unclassified() {
         return rows(
-                        "SELECT count(*) AS n FROM outbox WHERE destination_type = $1"
+                        "SELECT count(*) AS n FROM outbox WHERE destination_type = $1 AND expires_at IS NOT NULL"
                                 + " AND NOT (state = 'PUBLISHED' OR (state = 'PENDING' AND available_at > now()))",
                         BOUNDED_TYPE)
                 .getFirst()

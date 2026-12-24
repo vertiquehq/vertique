@@ -166,39 +166,14 @@ sweep retires it. A propagated `DispatchDeadline` copy is removed, and a copy
 that contradicts the row's expiry makes the row unresolvable. A row without an
 expiry never gets the parameter.
 
-The remainder of this section describes the reserved handler that older rows
-may still use.
-
-The service adapter contributes the reserved handler only when the outcome
-consumer can authorize attempts and at least one local operation accepts a
-deadline. The actual handler method must accept exactly one injected
-`DispatchDeadline`. For split services, declaring the parameter on the
-contract alone is insufficient. Ordinary service claims keep their scope.
-
-1. The handler matches the entry, carrier, target, operation and scope to the
-   relay control and resolved target. It requires an immediate reply handle
-   and an expiry at or before the deadline. Inconsistent control defers the row.
-2. It checks the wait. An already closed wait settles with skip reason
-   `CLOSED`. A failed or missing answer defers the row without charge.
-3. It decodes the payload and durable context and builds the request.
-   A propagated deadline that conflicts with the claim defers the row.
-4. It asks for fresh permission, including when preparation failed.
-   A broken check defers the row. A closed or expired answer records a
-   skip. A lost claim leaves the row untouched.
-5. A committed send permit allows one sender call. If preparation failed,
-   the handler instead consumes the permit to classify that failure.
-   Permanent and exhausted failures are reported before settlement.
-   Retries and recovered claims require fresh permission.
-
 The target receives `DispatchDeadline` alongside `TransactionalMessageContext`.
-The deadline comes from the claimed row. Headers cannot supply it. Ordinary
-sends strip any deadline decoded from durable context. The handler omits
+The deadline comes from the row's expiry. Headers cannot supply it. A send
+strips any deadline decoded from durable context. The handler omits
 the deadline from reply outcomes.
 
 The target still authenticates and authorizes the caller. A request can
 arrive after expiry, so the target must guard its own effect and deduplicate
-retries using the stable operation id. The relay uses fixed failure messages
-for reserved rows.
+retries using the stable operation id.
 
 #### Guarding a bounded target
 
@@ -268,12 +243,6 @@ public abstract class TransactionalMessagingServiceModule {
     }
 }
 ```
-
-The module also contributes the reserved bounded-call companion of the service handler (see Bounded-call
-delivery). It contributes it only when the bound outcome consumer can authorize a delivery attempt and this node
-hosts at least one deadline-ready operation; with any other consumer, or none, the set of handlers is exactly the
-ordinary one. An application cannot supply its own handler for the reserved destination type: the relay refuses
-that at startup.
 
 Include alongside `TransactionalMessagingPostgresqlModule` and `DispatchModule`:
 

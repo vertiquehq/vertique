@@ -267,18 +267,11 @@ When a service intent names a reply wait, the outbox recorder accepts a value-re
 
 A reply call is recorded by the in-process reply consumer in a separate transaction under the internal system identity, with the outbox correlation and provenance. A closed wait settles its row without another service call; a duplicate also settles without recording again. A reply that cannot be recorded as a payload takes the failure route with `REPLY_REFUSED`.
 
-For bounded delivery the framework calls the reply consumer's internal
-`DeadlineConsumer.authorize` capability with the canonical reply handle.
-Under the internal system identity, a single transaction locks the instance,
-checks the wait and its expiry, then checks the outbox claim. The row lock
-gets its own `workflow.recording.lockTimeoutMs` budget. A send requires a
-current claim, an open unanswered wait and an unexpired cutoff.
-
-The caller receives permission only after commit and identity release.
-A failed check, uncertain commit or failed identity release gives no
-permission. The handler defers the row without a service call, outcome or
-attempt charge. The failure contains no handle, claim or underlying cause.
-Ordinary replies and completions keep their existing behavior.
+For a row with an expiry, the outbox relay's delivery gate asks the reply consumer whether the wait is still open
+(`awaits`, one unlocked read in a short transaction under the internal system identity) and then checks the claim in
+the outbox. A closed wait settles the row as skipped without a service call; an expired row settles the same way. A
+failed check sends nothing and charges one retryable attempt. Ordinary replies and completions keep their existing
+behavior.
 
 A call marked `completesLater()` must target a `Future<Void>` service and declare a timeout; its reply type is independent of the service return type. The service stores the latest `TransactionalMessageContext.replyHandle()` and completes it through `OutboxReplies`. Completions run in their own transaction on a fresh context, under the caller's non-anonymous identity or the internal system identity when none is present, and return to the caller's context. A caller's degraded identity marker is retained. They require no outbox row and can run after restart. The handle is a bearer value and must be protected.
 

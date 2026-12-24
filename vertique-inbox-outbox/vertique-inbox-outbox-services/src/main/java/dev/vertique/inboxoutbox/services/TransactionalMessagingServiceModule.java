@@ -6,17 +6,10 @@ package dev.vertique.inboxoutbox.services;
 import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
-import dagger.multibindings.ElementsIntoSet;
 import dagger.multibindings.IntoSet;
-import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineConsumer;
-import dev.vertique.inboxoutbox.DeadlineHandler;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.logging.LoggingContextModule;
-import jakarta.inject.Singleton;
-import java.util.Optional;
-import java.util.Set;
 
 /**
  * Dagger module that registers the {@link ServiceOutboxDestinationHandler} as an
@@ -59,43 +52,5 @@ public abstract class TransactionalMessagingServiceModule {
     @IntoSet
     static OutboxDestinationHandler serviceHandler(ServiceOutboxDestinationHandler handler) {
         return handler;
-    }
-
-    /**
-     * Supplies the framework's own handler for the reserved deadline destination type, once, when the outcome
-     * consumer is a {@link DeadlineConsumer} and at least one registered operation is ready for it; otherwise the
-     * set is empty.
-     *
-     * <p>The relay deployment accepts a handler for the reserved type only when it is a member of this set, so an
-     * application's own deadline handler is refused at startup.
-     *
-     * @param handler  the ordinary service handler
-     * @param consumer the optional outcome consumer
-     * @return the framework's reserved handler, or nothing
-     */
-    @Provides
-    @Singleton
-    @ElementsIntoSet
-    @DeadlineConsumer.Framework
-    static Set<DeadlineHandler> frameworkDeadlineHandlers(
-            ServiceOutboxDestinationHandler handler, Optional<OutboxOutcomeConsumer> consumer) {
-        if (!(consumer.orElse(null) instanceof DeadlineConsumer)) return Set.of();
-        DeadlineHandler companion = handler.deadlineHandler();
-        if (companion.claimScope() instanceof ClaimScope.Destinations scope
-                && !scope.claimableTargets().get().isEmpty()) return Set.of(companion);
-        return Set.of();
-    }
-
-    /**
-     * Registers the framework's reserved handler, when there is one, beside the ordinary service handler.
-     *
-     * @param frameworkHandlers the framework's reserved handlers
-     * @return the same instances, contributed into the destination handler set
-     */
-    @Provides
-    @ElementsIntoSet
-    static Set<OutboxDestinationHandler> deadlineHandler(
-            @DeadlineConsumer.Framework Set<DeadlineHandler> frameworkHandlers) {
-        return Set.copyOf(frameworkHandlers);
     }
 }
