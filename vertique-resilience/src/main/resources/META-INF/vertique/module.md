@@ -176,10 +176,12 @@ timeout nor close cancels the supplier's underlying future.
 
 Closing a runtime is asynchronous and idempotent: repeated `close()` calls return the same terminal
 future. Close fences active public executions with `ResilienceClosedException`, cancels runtime-owned
-timers, and does not wait for uncancelled supplier futures. New pipeline construction and execution
-are rejected after close: pipeline creation and component `build()` fail, while an existing pipeline's
-`execute` returns a failed future. The closed state is also observed by the Dagger lifecycle shutdown
-step.
+timers, and does not wait for uncancelled supplier futures. An execution already admitted when
+close is called may still invoke its supplier after `close()` returns; its result is fenced with
+`ResilienceClosedException`.
+New pipeline construction and execution are rejected after close: pipeline creation and component
+`build()` fail, while an existing pipeline's `execute` returns a failed future. The closed state is
+also observed by the Dagger lifecycle shutdown step.
 
 ### Cancelling an execution
 
