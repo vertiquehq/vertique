@@ -57,6 +57,7 @@ class CacheObserverTest {
         assertNotNull(registry.find("cache.put").tag("outcome", "success").timer());
         assertNotNull(registry.find("cache.evict").tag("outcome", "success").timer());
         assertNotNull(registry.find("cache.clear").tag("outcome", "success").timer());
+        assertNotNull(registry.find("cache.load").tag("outcome", "success").timer());
     }
 
     @Test
