@@ -284,7 +284,7 @@ public final class Resilience {
         Objects.requireNonNull(configuration, "configuration");
         Objects.requireNonNull(operation, "operation");
 
-        return executeCircuitBreakerPolicy(operationKey, configuration, null, operation, observation, () -> true, null);
+        return executeTimeoutRetry(operationKey, configuration, null, operation, observation, () -> true, null);
     }
 
     <T> Future<T> executeRetry(
@@ -305,11 +305,11 @@ public final class Resilience {
         Objects.requireNonNull(retryConfiguration, "retryConfiguration");
         Objects.requireNonNull(operation, "operation");
 
-        return executeCircuitBreakerPolicy(
+        return executeTimeoutRetry(
                 operationKey, timeoutConfiguration, retryConfiguration, operation, observation, () -> true, null);
     }
 
-    <T> Future<T> executeCircuitBreakerPolicy(
+    <T> Future<T> executeTimeoutRetry(
             String operationKey,
             TimeoutConfig timeoutConfiguration,
             RetryConfig retryConfiguration,
@@ -321,7 +321,7 @@ public final class Resilience {
         if (timeoutConfiguration == null && retryConfiguration == null) {
             throw new IllegalArgumentException("timeout or retry configuration is required");
         }
-        return CircuitBreakerPolicyExecution.execute(
+        return TimeoutRetryExecution.execute(
                 this,
                 operationKey,
                 timeoutConfiguration,
