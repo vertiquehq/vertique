@@ -9,14 +9,12 @@ import dev.vertique.core.scope.ScopeContext;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineHandler;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
-import dev.vertique.inboxoutbox.OutboxDestinationHandler;
+import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxReplyControl;
+import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.workflow.engine.spi.SignalWaitRecord;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.postgresql.executor.PgWorkflowCommandRepository;
@@ -31,19 +29,21 @@ import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * Drives {@link DeadlineHandoffGraph} the way the handoff proofs need: it writes a bounded row and the cutoff of its
+ * Drives {@link DeadlineHandoffGraph} the way the handoff proofs need: it writes an expiring row and the cutoff of its
  * wait in one transaction, holds that transaction at its commit while a lock is queued ahead of the relay, and reads
  * back the rows, the events and the locks the relay holds or waits for.
  *
@@ -63,17 +63,19 @@ final class DeadlineHandoffRig implements AutoCloseable {
 
     final DeadlineHandoffGraph graph;
     final Pool pool;
+    private final PostgresContainer db;
     private final PgWorkflowCommandRepository commands;
     private final PgWorkflowSignalWaitRepository waits;
-    private final DeadlineOutbox deadlines;
+    private final OutboxService outbox;
     private final List<AutoCloseable> open = new ArrayList<>();
 
     DeadlineHandoffRig(Vertx vertx, PostgresContainer db, DeadlineHandoffGraph.Settings settings) {
+        this.db = db;
         this.graph = new DeadlineHandoffGraph(vertx, db, settings);
         Pool created = null;
         try {
             created = RelayGraph.pool(vertx, db.toPoolConfig(), RelayGraph.options(db));
-            this.deadlines = (DeadlineOutbox) graph.graph.outboxService();
+            this.outbox = graph.graph.outboxService();
         } catch (RuntimeException | Error failure) {
             if (created != null) await(created.close());
             graph.close();
@@ -94,9 +96,8 @@ final class DeadlineHandoffRig implements AutoCloseable {
      * @param reference the label of the visit
      * @param instance  the workflow instance that waits
      * @param waitId    the id of its wait
-     * @param entryId   the id of the bounded outbox row
-     * @param admitted  the database time the guarded write admitted the row
-     * @param deadline  the cutoff D the row was written with
+     * @param entryId   the id of the expiring outbox row
+     * @param admitted  the database time the write admitted the row
      * @param expiresAt the cutoff E the row and the wait carry
      */
     record Visit(
@@ -105,36 +106,24 @@ final class DeadlineHandoffRig implements AutoCloseable {
             UUID waitId,
             long entryId,
             Instant admitted,
-            Instant deadline,
             Instant expiresAt) {}
-
-    // --- Composition ---
-
-    /** The targets the reserved handler of the relay's handler set may claim; its presence is the setup control. */
-    Set<String> reservedTargets() {
-        List<OutboxDestinationHandler> reserved = graph.graph.destinationHandlers().stream()
-                .filter(handler -> DeadlineOutbox.DESTINATION_TYPE.equals(handler.destinationType()))
-                .toList();
-        if (reserved.size() != 1 || !(reserved.getFirst() instanceof DeadlineHandler)) {
-            throw new AssertionError("Expected exactly one deadline handler for the reserved type, found " + reserved);
-        }
-        if (!(reserved.getFirst().claimScope() instanceof ClaimScope.Destinations destinations)) {
-            throw new AssertionError("The reserved handler must claim named destinations");
-        }
-        return Set.copyOf(destinations.claimableTargets().get());
-    }
 
     // --- Seeding ---
 
     /** Writes a visit that the relay may claim as soon as the call returns. */
     Visit seed(String reference, Duration budget) {
-        try (Seeding seeding = beginSeed(reference, budget, false)) {
+        return seed(reference, DeadlineHandoffGraph.TRACK, budget);
+    }
+
+    /** Writes a visit for the given target that the relay may claim as soon as the call returns. */
+    Visit seed(String reference, String target, Duration budget) {
+        try (Seeding seeding = beginSeed(reference, target, budget, false)) {
             return seeding.commit();
         }
     }
 
     /**
-     * Starts a visit and writes its bounded row and the cutoff of its wait in one transaction that then waits at its
+     * Starts a visit and writes its expiring row and the cutoff of its wait in one transaction that then waits at its
      * commit. The returned seeding is held there, so that a lock can be queued behind it and be granted before the
      * relay can see the row.
      *
@@ -144,16 +133,21 @@ final class DeadlineHandoffRig implements AutoCloseable {
      *                  cannot decode
      */
     Seeding beginSeed(String reference, Duration budget, boolean undecodable) {
+        return beginSeed(reference, DeadlineHandoffGraph.TRACK, budget, undecodable);
+    }
+
+    /** As {@link #beginSeed(String, Duration, boolean)}, for the given target. */
+    Seeding beginSeed(String reference, String target, Duration budget, boolean undecodable) {
         WorkflowInstanceId instance = graph.start(reference);
         until("the wait of " + reference, () -> waitId(instance) != null);
-        return new Seeding(reference, instance, waitId(instance), budget, undecodable);
+        return new Seeding(reference, target, instance, waitId(instance), budget, undecodable);
     }
 
     /** A seed transaction held at its commit. */
     final class Seeding implements AutoCloseable {
         private final SqlConnection barrier;
-        private final Promise<DeadlineWrite> written = Promise.promise();
-        private final Future<DeadlineWrite> committed;
+        private final Promise<OutboxAdmission.Admitted> written = Promise.promise();
+        private final Future<OutboxAdmission.Admitted> committed;
         private final String reference;
         private final WorkflowInstanceId instance;
         private final UUID waitId;
@@ -162,7 +156,12 @@ final class DeadlineHandoffRig implements AutoCloseable {
         private boolean closed;
 
         private Seeding(
-                String reference, WorkflowInstanceId instance, UUID waitId, Duration budget, boolean undecodable) {
+                String reference,
+                String target,
+                WorkflowInstanceId instance,
+                UUID waitId,
+                Duration budget,
+                boolean undecodable) {
             this.reference = reference;
             this.instance = instance;
             this.waitId = waitId;
@@ -180,13 +179,18 @@ final class DeadlineHandoffRig implements AutoCloseable {
             OutboxEntry entry = OutboxEntry.builder()
                     .aggregateType("Parcel")
                     .aggregateId(reference)
-                    .eventType(DeadlineHandoffGraph.TRACK_OPERATION)
-                    .destinationType(DeadlineOutbox.DESTINATION_TYPE)
-                    .destination(DeadlineHandoffGraph.TRACK)
+                    .eventType(
+                            DeadlineHandoffGraph.TRACK.equals(target)
+                                    ? DeadlineHandoffGraph.TRACK_OPERATION
+                                    : DeadlineHandoffGraph.UNTRACKED_OPERATION)
+                    .destinationType(DestinationType.SERVICE)
+                    .destination(target)
                     .payload(new DeadlineHandoffGraph.Probe(reference))
                     .reply(new OutboxReplyControl(instance.value() + ":" + waitId, false))
+                    .expiresAt(deadline)
+                    .timeToLive(budget)
                     .build();
-            this.committed = inAmbientScope(() -> pool.<DeadlineWrite>withTransaction(tx -> {
+            this.committed = inAmbientScope(() -> pool.<OutboxAdmission.Admitted>withTransaction(tx -> {
                 try {
                     return seedTransaction(tx, instance, waitId, entry, budget, undecodable);
                 } catch (RuntimeException failure) {
@@ -199,7 +203,7 @@ final class DeadlineHandoffRig implements AutoCloseable {
             });
         }
 
-        private Future<DeadlineWrite> seedTransaction(
+        private Future<OutboxAdmission.Admitted> seedTransaction(
                 SqlConnection tx,
                 WorkflowInstanceId instance,
                 UUID waitId,
@@ -207,9 +211,11 @@ final class DeadlineHandoffRig implements AutoCloseable {
                 Duration budget,
                 boolean undecodable) {
             return commands.lockInstance(instance, tx)
-                    .compose(locked -> deadlines.publishBefore(tx, entry, deadline, budget))
-                    .map(admitted -> admitted.orElseThrow(
-                            () -> new IllegalStateException("The visit reached its cutoff before it was admitted")))
+                    .compose(locked -> outbox.publish(tx, entry))
+                    .map(admission -> {
+                        if (admission instanceof OutboxAdmission.Admitted admitted) return admitted;
+                        throw new IllegalStateException("The visit reached its cutoff before it was admitted");
+                    })
                     .compose(write -> undecodable ? corruptPayload(tx, write) : Future.succeededFuture(write))
                     .compose(write -> waits.findById(waitId, tx).compose(found -> {
                         SignalWaitRecord wait = found.orElseThrow();
@@ -238,7 +244,7 @@ final class DeadlineHandoffRig implements AutoCloseable {
                     });
         }
 
-        private Future<DeadlineWrite> corruptPayload(SqlConnection tx, DeadlineWrite write) {
+        private Future<OutboxAdmission.Admitted> corruptPayload(SqlConnection tx, OutboxAdmission.Admitted write) {
             JsonObject undecodable = new JsonObject().put("reference", new JsonObject().put("secret", "x"));
             return tx.preparedQuery("UPDATE outbox SET payload = $2 WHERE id = $1")
                     .execute(Tuple.of(write.entryId(), undecodable))
@@ -253,10 +259,9 @@ final class DeadlineHandoffRig implements AutoCloseable {
         Visit commit() {
             await(barrier.preparedQuery("SELECT pg_advisory_unlock($1) AS released")
                     .execute(Tuple.of(SEED_KEY)));
-            DeadlineWrite write = await(committed);
+            OutboxAdmission.Admitted write = await(committed);
             finished = true;
-            return new Visit(
-                    reference, instance, waitId, write.entryId(), write.admittedAt(), deadline, write.expiresAt());
+            return new Visit(reference, instance, waitId, write.entryId(), write.admittedAt(), write.expiresAt());
         }
 
         @Override
@@ -349,6 +354,21 @@ final class DeadlineHandoffRig implements AutoCloseable {
         /** Waits until the lock is held. */
         void awaitGranted() {
             await(request);
+        }
+
+        /**
+         * Runs one statement in the transaction the gate holds and commits it, which gives the lock up. A statement
+         * that needs the row the relay waits for runs ahead of the relay's own.
+         */
+        void commitWith(String sql, Object... arguments) {
+            if (released) throw new IllegalStateException("The gate was released");
+            released = true;
+            try {
+                await(connection.preparedQuery(sql).execute(Tuple.tuple(List.of(arguments))));
+                await(transaction.commit());
+            } finally {
+                await(connection.close());
+            }
         }
 
         /** Gives the lock up. */
@@ -524,6 +544,34 @@ final class DeadlineHandoffRig implements AutoCloseable {
                 .execute(Tuple.of(visit.entryId())));
     }
 
+    /**
+     * Ends the claim of one processing row exactly as lease recovery does, in the transaction a row gate holds, so that
+     * the recovery commits ahead of a settlement that waits for the row.
+     */
+    void recoverClaimUnder(Gate row, Visit visit) {
+        row.commitWith(
+                "UPDATE outbox SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, claim_token = NULL,"
+                        + " updated_at = NOW() WHERE id = $1 AND state = 'PROCESSING'",
+                visit.entryId());
+    }
+
+    /** Retires the expired pending rows of any destination type, as the maintenance sweep does. */
+    int sweepExpired() {
+        return await(graph.graph.outboxRepository().sweepExpired(100));
+    }
+
+    /** Moves the cutoff of the row and of its wait two hours back together, so that both agree it has passed. */
+    void expire(Visit visit) {
+        await(pool.withTransaction(tx -> tx.preparedQuery(
+                        "UPDATE workflow_signal_waits SET reply_expires_at = reply_expires_at - interval '2 hours'"
+                                + " WHERE wait_id = $1")
+                .execute(Tuple.of(visit.waitId()))
+                .compose(ignored -> tx.preparedQuery(
+                                "UPDATE outbox SET expires_at = expires_at - interval '2 hours' WHERE id = $1")
+                        .execute(Tuple.of(visit.entryId())))
+                .<Void>mapEmpty()));
+    }
+
     /** Ends the claims of every processing row, as lease recovery does once the lease has run out. */
     void recoverLeases() {
         await(graph.graph.outboxRepository().reclaimStale(Duration.ZERO));
@@ -563,6 +611,51 @@ final class DeadlineHandoffRig implements AutoCloseable {
                 .getValue("state_json");
         JsonObject json = state instanceof JsonObject object ? object : new JsonObject(String.valueOf(state));
         return json.getString("result");
+    }
+
+    /**
+     * Keeps every signal command the instance of the visit records from becoming claimable for a day, so that the
+     * engine cannot apply an answer that is recorded while the hold is open and the wait stays open.
+     */
+    SignalHold holdSignals(Visit visit) {
+        return new SignalHold(visit);
+    }
+
+    /** The hold of the signal commands of one instance; closing it removes the trigger that keeps them back. */
+    final class SignalHold implements AutoCloseable {
+        private static final String TRIGGER = "deadline_handoff_hold_signal";
+
+        private SignalHold(Visit visit) {
+            try (Connection connection = ParcelFixture.connect(db);
+                    Statement statement = connection.createStatement()) {
+                statement.execute("""
+                        CREATE OR REPLACE FUNCTION deadline_handoff_hold_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            NEW.available_at := clock_timestamp() + interval '1 day';
+                            RETURN NEW;
+                        END $$
+                        """);
+                statement.execute("DROP TRIGGER IF EXISTS " + TRIGGER + " ON workflow_commands");
+                statement.execute("CREATE TRIGGER " + TRIGGER + " BEFORE INSERT ON workflow_commands FOR EACH ROW"
+                        + " WHEN (NEW.kind = 'SIGNAL' AND NEW.workflow_id = '"
+                        + visit.instance().value() + "')"
+                        + " EXECUTE FUNCTION deadline_handoff_hold_signal()");
+            } catch (SQLException failure) {
+                throw new AssertionError("The signal hold could not be installed", failure);
+            }
+            open.add(this);
+        }
+
+        @Override
+        public void close() {
+            try (Connection connection = ParcelFixture.connect(db);
+                    Statement statement = connection.createStatement()) {
+                statement.execute("DROP TRIGGER IF EXISTS " + TRIGGER + " ON workflow_commands");
+                statement.execute("DROP FUNCTION IF EXISTS deadline_handoff_hold_signal()");
+            } catch (SQLException failure) {
+                throw new AssertionError("The signal hold could not be removed", failure);
+            }
+        }
     }
 
     /** Makes the ordinary timeout of the wait due, so that the engine takes it as it would one hour later. */

@@ -13,38 +13,32 @@ import java.util.UUID;
  * The bounded-call timing of one delivery attempt, injectable into a service handler like
  * {@link TransactionalMessageContext}.
  *
- * <p>The relay builds it from the validated control of a reserved deadline entry and its durable carrier. It is never
+ * <p>The handler builds it from the row's expiry and its durable carrier. It is never
  * read from an application header, never set by an application and never propagated onward. It conveys no identity
  * and no permission: a target still authenticates and authorizes its caller and guards its own effect.
  *
  * <p>The operation id is for the target's own deduplication. {@link #toString()} masks it, so logging the whole
  * value never prints it.
  *
- * @param deadline    the cutoff of the call
- * @param expiresAt   the exclusive cutoff for authorizing an attempt, at or before {@code deadline}
+ * @param expiresAt   the row's effective expiry, the exclusive cutoff for authorizing an attempt
  * @param operationId the durable carrier identifier of the entry, stable for every attempt of the row
  */
 @DispatchContextValue
-public record DispatchDeadline(Instant deadline, Instant expiresAt, UUID operationId) implements ContextValue {
+public record DispatchDeadline(Instant expiresAt, UUID operationId) implements ContextValue {
 
     /**
-     * Requires every field and an expiry that is not after the deadline.
+     * Requires every field.
      *
-     * @throws NullPointerException     if a field is {@code null}
-     * @throws IllegalArgumentException if {@code expiresAt} is after {@code deadline}
+     * @throws NullPointerException if a field is {@code null}
      */
     public DispatchDeadline {
-        Objects.requireNonNull(deadline, "deadline");
         Objects.requireNonNull(expiresAt, "expiresAt");
         Objects.requireNonNull(operationId, "operationId");
-        if (expiresAt.isAfter(deadline)) {
-            throw new IllegalArgumentException("The expiry must not be after the deadline");
-        }
     }
 
     /** Masks the operation id so that logging the whole record never prints it. */
     @Override
     public String toString() {
-        return "DispatchDeadline[deadline=" + deadline + ", expiresAt=" + expiresAt + ", operationId=***]";
+        return "DispatchDeadline[expiresAt=" + expiresAt + ", operationId=***]";
     }
 }

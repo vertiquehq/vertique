@@ -3,12 +3,18 @@
 package dev.vertique.workflow.postgresql.engine;
 
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
+import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryDisposition;
 import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import io.vertx.core.Vertx;
 import io.vertx.sqlclient.Row;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -20,13 +26,14 @@ import java.util.UUID;
 import org.assertj.core.api.SoftAssertions;
 
 /**
- * How an operator counts the bounded rows the outbox settled without sending, and why only the stored reason can say
+ * How an operator counts the expiring rows the outbox settled without sending, and why only the stored reason can say
  * so.
  *
  * <p>One node holds bounded rows of every settlement kind: one delivered, one skipped as closed because its call was
  * cancelled, one skipped as expired by the relay, one skipped as expired by the expiry sweep, one whose skip could not
- * be written, one whose claim was lost to a recovery while its check waited, and one whose terminal preparation
- * failure was authorized and so has a failure answer but no skip reason and no send. The statement
+ * be written, one whose claim was lost to a recovery while its check waited, one whose terminal preparation failure
+ * was authorized and so has a failure answer but no skip reason and no send, and one of a custom destination type
+ * that was written after its expiry and so was stored already settled as expired. The statement
  * {@link #SETTLED_SKIPS_BY_REASON} is run against the database and compared, row by row and in total, with the calls
  * that reached the target and with what the relay's observers were told.
  */
@@ -56,11 +63,13 @@ final class RecoverySkipChecks {
      * <p>Parameters: {@code $1} the start of the window, {@code $2} its end (exclusive), {@code $3} the number of days
      * published rows are kept. A row whose skip is not committed, because its write failed or its claim was lost, has
      * no reason and is not counted; a row settled by the relay and a row settled by the sweep are each counted once.
+     * The query filters on the expiry and the reason, not on a destination type, so it counts the rows of every type.
+     * The PostgreSQL module reference documents this exact text.
      */
     static final String SETTLED_SKIPS_BY_REASON = """
             SELECT skip_reason, count(*) AS settled
               FROM outbox
-             WHERE destination_type = 'WF_DEADLINE_V1'
+             WHERE expires_at IS NOT NULL
                AND state = 'PUBLISHED'
                AND skip_reason IN ('CLOSED', 'EXPIRED')
                AND published_at >= GREATEST($1, now() - make_interval(days => $3::int))
@@ -69,8 +78,16 @@ final class RecoverySkipChecks {
              ORDER BY skip_reason
             """;
 
+    /** The module reference of the PostgreSQL outbox, from the directory of this module. */
+    private static final Path MODULE_REFERENCE = Path.of("..", "..")
+            .resolve("vertique-inbox-outbox/vertique-inbox-outbox-postgresql")
+            .resolve("src/main/resources/META-INF/vertique/module.md");
+
     /** The days published rows are kept, as the statement's retention argument. */
     private static final int RETENTION_DAYS = 30;
+
+    /** A destination type of no handler: the statement counts rows of every type, not the service type alone. */
+    private static final DestinationType CUSTOM = DestinationType.of("SKIP_CUSTOM");
 
     private static final String FAILED_WRITE_TRIGGER = "zz_recovery_refuse_skip";
 
@@ -98,6 +115,9 @@ final class RecoverySkipChecks {
      */
     static void countSettledSkips(Vertx vertx, PostgresContainer db) throws Exception {
         SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(documented())
+                .as("the PostgreSQL module reference documents the operator query byte for byte")
+                .contains(SETTLED_SKIPS_BY_REASON);
         try (RecoveryNode node = new RecoveryNode(vertx, db, 10, 25_000L)) {
             node.pauseRelay();
             Instant windowStart = node.now();
@@ -157,19 +177,22 @@ final class RecoverySkipChecks {
                     .as("the swept row carries its fixed reason")
                     .isEqualTo("EXPIRED");
 
-            // And the relay settles the rest while the claim of one row waits for a lock
+            // And the relay settles the rest, while the row of the lost claim is not yet available to it
             WorkflowInstanceId lost = visits.get("skips-lost");
             long lostEntry = node.entryId(lost);
+            node.exec("UPDATE outbox SET available_at = NOW() + interval '1 hour' WHERE id = $1", lostEntry);
+            node.resumeRelay();
+            try {
+                AdmissionRig.until("the relay to settle what it can", () -> settledByRelay(node, visits));
+            } catch (AssertionError timedOut) {
+                throw new AssertionError(timedOut.getMessage() + " " + describe(node, visits), timedOut);
+            }
+
+            // And the claim of the last row waits for the wait it reads while a recovery gives the claim away
             UUID firstClaim;
-            try (RecoveryNode.Gate gate = node.instanceGate(lost)) {
-                node.resumeRelay();
-                try {
-                    AdmissionRig.until(
-                            "the relay to settle what it can and to claim the row behind the lock",
-                            () -> settledByRelay(node, visits) && claimed(node, lostEntry));
-                } catch (AssertionError timedOut) {
-                    throw new AssertionError(timedOut.getMessage() + " " + describe(node, visits), timedOut);
-                }
+            try (RecoveryNode.Gate gate = node.waitTableGate()) {
+                node.exec("UPDATE outbox SET available_at = NOW() WHERE id = $1", lostEntry);
+                AdmissionRig.until("the relay to claim the row behind the lock", () -> claimed(node, lostEntry));
                 firstClaim = node.outbox(lost).getUUID("claim_token");
 
                 // And lease recovery gives the waiting claim away, so that the row is claimed again
@@ -182,15 +205,32 @@ final class RecoverySkipChecks {
             AdmissionRig.until(
                     "the row of the lost claim to be settled once", () -> "PUBLISHED".equals(node.rowState(lost)));
             AdmissionRig.until(
-                    "both claims of that row to be reported",
-                    () -> node.graph.observed().forEntry(lostEntry).size() == 2);
+                    "the settlement of that row to be reported",
+                    () -> !node.graph.observed().forEntry(lostEntry).isEmpty());
+
+            // And a row of a custom destination type is written after its expiry, so it is stored settled as expired
+            OutboxEntry late = OutboxEntry.builder()
+                    .aggregateType("Custom")
+                    .aggregateId("skips-custom")
+                    .eventType("custom.event")
+                    .destinationType(CUSTOM)
+                    .destination("custom.target")
+                    .payload(Map.of("reference", "skips-custom"))
+                    .expiresAt(node.now().minusSeconds(60))
+                    .build();
+            OutboxAdmission written = AdmissionRig.await(
+                    node.pool.withTransaction(tx -> node.graph.outboxService().publish(tx, late)));
+            softly.assertThat(written)
+                    .as("the entry written after its expiry is stored settled")
+                    .isInstanceOf(OutboxAdmission.Expired.class);
             Instant windowEnd = node.now().plusSeconds(1);
 
             // Then the stored reasons are what the statement counts
             Map<String, Long> counts = skips(node, windowStart, windowEnd, RETENTION_DAYS);
             softly.assertThat(counts)
-                    .as("the settled skips by reason: one closed, and the swept, the relay's and the recovered expired")
-                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 3L));
+                    .as("the settled skips by reason: one closed, and the swept, the relay's, the recovered and the"
+                            + " custom-type expired")
+                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 4L));
 
             // And the window bounds the count: the sweep alone settled inside its own bracket
             softly.assertThat(skips(node, beforeSweep, afterSweep, RETENTION_DAYS))
@@ -249,8 +289,9 @@ final class RecoverySkipChecks {
                     .containsEntry("skips-failed-write", 0)
                     .containsEntry("skips-lost", 0);
             long sent = sends.values().stream().mapToInt(Integer::intValue).sum();
-            long counted = counts.values().stream().mapToLong(Long::longValue).sum();
-            softly.assertThat(node.count("SELECT count(*) FROM outbox WHERE destination_type = 'WF_DEADLINE_V1'"
+            // the custom-type row is not one of the visits' rows
+            long counted = counts.values().stream().mapToLong(Long::longValue).sum() - 1;
+            softly.assertThat(node.count("SELECT count(*) FROM outbox WHERE expires_at IS NOT NULL"
                             + " AND state = 'PUBLISHED' AND skip_reason IS NULL"))
                     .as("the rows published with no reason are the rows the target saw")
                     .isEqualTo(sent);
@@ -273,10 +314,10 @@ final class RecoverySkipChecks {
             softly.assertThat(node.graph.observed().forEntry(node.entryId(sweptVisit)))
                     .as("the sweep reports to no observer")
                     .isEmpty();
-            softly.assertThat(node.graph.observed().forEntry(lostEntry).stream()
-                            .filter(event -> !event.dispositionRecorded()))
-                    .as("the lost claim is reported as not recorded, and writes nothing")
-                    .hasSize(1);
+            softly.assertThat(node.graph.observed().forEntry(lostEntry))
+                    .as("the lost claim writes and reports nothing: only the recovering claim's skip is reported")
+                    .hasSize(1)
+                    .allMatch(OutboxPublishCompletedEvent::dispositionRecorded);
             softly.assertThat(node.graph.observed().forEntry(node.entryId(visits.get("skips-failed-write"))).stream()
                             .filter(event -> !event.dispositionRecorded()))
                     .as("the failed skip write is reported as not recorded")
@@ -288,12 +329,12 @@ final class RecoverySkipChecks {
                     node.entryId(sweptVisit));
             softly.assertThat(skips(node, windowStart.minus(Duration.ofDays(60)), windowEnd, RETENTION_DAYS))
                     .as("a settlement older than the retention is not counted")
-                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 2L));
+                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 3L));
             Integer removed = AdmissionRig.await(node.graph.outboxRepository().cleanupPublished(RETENTION_DAYS, 100));
             softly.assertThat(removed).as("the cleanup removes only that row").isEqualTo(1);
             softly.assertThat(skips(node, windowStart.minus(Duration.ofDays(60)), windowEnd, RETENTION_DAYS))
                     .as("the count is the same once the row is gone")
-                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 2L));
+                    .containsExactly(Map.entry("CLOSED", 1L), Map.entry("EXPIRED", 3L));
 
             // And the answers are applied by the engine once the executor runs: the prepared failure took its route
             node.resumeExecutor();
@@ -303,6 +344,10 @@ final class RecoverySkipChecks {
                     .isEqualTo("failed:RETRIES_EXHAUSTED:1");
         }
         softly.assertAll();
+    }
+
+    private static String documented() throws IOException {
+        return Files.readString(MODULE_REFERENCE);
     }
 
     private static boolean publishedAndRecorded(OutboxPublishCompletedEvent event) {

@@ -3,10 +3,9 @@
 
 package dev.vertique.workflow.services.recorder;
 
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxReplyControl;
 import dev.vertique.inboxoutbox.OutboxService;
@@ -30,7 +29,6 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * {@link WorkflowSideEffectRecorder} for {@link IntentKind#SERVICE} intents.
@@ -54,10 +52,9 @@ import java.util.Optional;
  * downstream calls, ensuring the workflow transaction stays bounded and roll-backable.
  *
  * <p>The recorder also implements {@link DeadlineRecorder}, so a call bounded by a deadline is admitted atomically
- * in the same transaction. {@link #recordBefore} writes the same row as {@link #record} but with the reserved
- * {@link DeadlineOutbox#DESTINATION_TYPE destination type}, through a {@link DeadlineOutbox}. It requires a target
- * whose handler takes exactly one {@link DispatchDeadline}, an immediate reply and a writer that can admit by deadline. A
- * request that does not meet them fails, and nothing falls back to an ordinary entry.
+ * in the same transaction. {@link #recordBefore} writes the same row as {@link #record} with an expiry, through
+ * {@link OutboxService#publish}; the relay's delivery gate enforces the expiry. It requires a target whose handler
+ * takes exactly one {@link DispatchDeadline} and an immediate reply. A request that does not meet them fails.
  */
 @Singleton
 public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClient> {
@@ -134,7 +131,7 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
             return Future.failedFuture(headerFailure);
         }
 
-        OutboxEntry entry = entry(DestinationType.SERVICE, target, intent);
+        OutboxEntry entry = entry(DestinationType.SERVICE, target, intent, null, null);
         return outboxService.publish(tx, entry).map(v -> RecorderResult.empty());
     }
 
@@ -142,28 +139,27 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
      * Records a {@link WorkflowSideEffectIntent} as a transactional outbox entry that is admitted only while
      * {@code deadline} has not passed.
      *
-     * <p>The entry carries the same content as the one {@link #record} writes, with the reserved
-     * {@link DeadlineOutbox#DESTINATION_TYPE destination type}. It is written inside {@code tx} by
-     * {@link DeadlineOutbox#publishBefore}, and the admission and expiry it returns are reported exactly as the outbox
-     * gave them: this recorder reads no clock and calls no service.
+     * <p>The entry carries the same content as the one {@link #record} writes, with {@code expiresAt = deadline} and
+     * {@code timeToLive = budget}. It is written inside {@code tx} by {@link OutboxService#publish}, and the admission
+     * and expiry it returns are reported exactly as the outbox gave them: this recorder reads no clock and calls no
+     * service.
      *
      * <p>The call is refused, and nothing is written, when the target is unknown, is {@code @OneWay}, does not have
      * exactly one payload parameter, does not take exactly one {@link DispatchDeadline} on its actual handler, or when
-     * the intent has no immediate reply wait. It is refused too when the outbox this recorder writes through cannot
-     * admit by deadline; it is never recorded as an ordinary entry. A header rule is the one of {@link #record}.
+     * the intent has no immediate reply wait. A header rule is the one of {@link #record}.
      *
      * @param intent the side-effect intent to record; must have {@code kind=SERVICE} and an immediate reply
      * @param deadline the instant before which the entry must be admitted
      * @param budget the time after admission to await the reply
      * @param tx the open database transaction to use for the outbox insert
-     * @return a {@link Future} that completes with the {@link Admission}, or with an empty {@link Optional} only when
-     *     the outbox found the deadline already reached and wrote nothing; it fails with an
+     * @return a {@link Future} that completes with {@link Admission.Admitted}, or with {@link Admission.Elapsed} only
+     *     when the outbox found the deadline already reached; it fails with an
      *     {@link IllegalArgumentException} (unknown target, {@code null} header key or value), an
-     *     {@link IllegalStateException} (target not ready, no immediate reply, outbox without bounded writes), or the
+     *     {@link IllegalStateException} (target not ready, no immediate reply), or the
      *     outbox's own failure, which is never reported as an elapsed deadline
      */
     @Override
-    public Future<Optional<Admission>> recordBefore(
+    public Future<Admission> recordBefore(
             WorkflowSideEffectIntent intent, Instant deadline, Duration budget, SqlClient tx) {
         if (deadline == null || budget == null) {
             return Future.failedFuture(new NullPointerException("A bounded call needs a deadline and a budget"));
@@ -183,13 +179,10 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
         if (headerFailure != null) {
             return Future.failedFuture(headerFailure);
         }
-        if (!(outboxService instanceof DeadlineOutbox writer)) {
-            return Future.failedFuture(new IllegalStateException("The outbox cannot admit a call by deadline"));
-        }
 
-        OutboxEntry entry = entry(DeadlineOutbox.DESTINATION_TYPE, target, intent);
         try {
-            return writer.publishBefore(tx, entry, deadline, budget).map(OutboxSideEffectRecorder::admission);
+            OutboxEntry entry = entry(DestinationType.SERVICE, target, intent, deadline, budget);
+            return outboxService.publish(tx, entry).map(OutboxSideEffectRecorder::admission);
         } catch (RuntimeException ex) {
             return Future.failedFuture(ex);
         }
@@ -293,10 +286,16 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
      * @param type the destination type of the entry
      * @param target the resolved target
      * @param intent the intent, with headers already validated
+     * @param expiresAt the absolute expiry of a bounded call, or {@code null}
+     * @param timeToLive the lifetime from admission of a bounded call, or {@code null}
      * @return the entry to write
      */
     private static OutboxEntry entry(
-            DestinationType type, ResolvedServiceTarget target, WorkflowSideEffectIntent intent) {
+            DestinationType type,
+            ResolvedServiceTarget target,
+            WorkflowSideEffectIntent intent,
+            Instant expiresAt,
+            Duration timeToLive) {
         Map<String, String> intentHeaders = headersOf(intent);
         return OutboxEntry.builder()
                 .destinationType(type)
@@ -308,6 +307,8 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
                 .headers(mergeHeaders(intentHeaders, intent.correlation()))
                 .reply(replyControl(intent.correlation()))
                 .scopeKey(intent.correlation().scopeKey())
+                .expiresAt(expiresAt)
+                .timeToLive(timeToLive)
                 .build();
     }
 
@@ -327,11 +328,14 @@ public final class OutboxSideEffectRecorder implements DeadlineRecorder<SqlClien
      * Maps the outbox's answer to an admission without reading a clock or rounding a time.
      *
      * @param written the outbox's answer
-     * @return the admission, or empty exactly when the outbox wrote nothing
+     * @return an admitted result for an admitted row, an elapsed result for a row stored already settled
      */
-    private static Optional<Admission> admission(Optional<DeadlineWrite> written) {
+    private static Admission admission(OutboxAdmission written) {
         Objects.requireNonNull(written, "The outbox answered a bounded write with no result");
-        return written.map(write -> new Admission(write.entryId(), write.admittedAt(), write.expiresAt()));
+        return switch (written) {
+            case OutboxAdmission.Admitted a -> new Admission.Admitted(a.entryId(), a.admittedAt(), a.expiresAt());
+            case OutboxAdmission.Expired e -> new Admission.Elapsed(e.entryId(), e.checkedAt(), e.expiresAt());
+        };
     }
 
     /**

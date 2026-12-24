@@ -489,18 +489,17 @@ The record is the canonical seven-component form with `scopeKey` and `replyHandl
 ### `DispatchDeadline`
 
 Declare one `DispatchDeadline` parameter on the service handler to receive
-the timing of a bounded call. The relay builds the value from the reserved
-row and its durable carrier. Headers cannot supply it. The framework does
-not propagate it onward. The target still authenticates and authorizes its caller.
+the timing of a bounded call. The service adapter builds the value from the
+row's expiry and its durable carrier, as the relay projects them. Headers
+cannot supply it. The framework does not propagate it onward. The target still
+authenticates and authorizes its caller.
 
 | Field | Description |
 |-------|-------------|
-| `deadline` | Absolute cutoff of the call |
-| `expiresAt` | Exclusive cutoff for authorizing an attempt, at or before `deadline` |
+| `expiresAt` | The row's effective expiry, the exclusive cutoff for authorizing an attempt |
 | `operationId` | Durable carrier UUID shared by every attempt of the row. Use it to deduplicate retries. |
 
-The constructor throws `NullPointerException` for a missing field and
-`IllegalArgumentException` for an expiry after the deadline. `toString()`
+The constructor throws `NullPointerException` for a missing field. `toString()`
 masks the operation id. A permitted request can still arrive after expiry.
 The target must enforce its own cutoff before applying an effect.
 

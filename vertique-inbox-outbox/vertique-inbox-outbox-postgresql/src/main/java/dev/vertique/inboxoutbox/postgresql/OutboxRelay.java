@@ -773,7 +773,8 @@ public class OutboxRelay extends AbstractVerticle {
     }
 
     /**
-     * Whether a claimed entry passes the delivery gate: it has an expiry or a reply handle.
+     * Whether a claimed entry passes the delivery gate: it has an expiry or a reply handle. A record that cannot be
+     * read passes the gate too, so that the failure is reported there.
      *
      * @param record the claimed, non-reserved entry
      * @return {@code true} when the gate runs before the handler
@@ -782,8 +783,8 @@ public class OutboxRelay extends AbstractVerticle {
         try {
             return record.expiresAt() != null || replyHandle(record) != null;
         } catch (RuntimeException unreadable) {
-            // The envelope cannot be built either, which the delivery path reports.
-            return false;
+            // Fail closed: the gate reads the record again, and its failure takes the charged gate-failure path.
+            return true;
         }
     }
 
@@ -946,7 +947,8 @@ public class OutboxRelay extends AbstractVerticle {
                 record.eventType(),
                 record.aggregateType(),
                 record.aggregateId(),
-                record.maxAttempts());
+                record.maxAttempts(),
+                record.expiresAt());
         OutboxDeliveryMetadata delivery = new OutboxDeliveryMetadata(
                 java.util.Optional.of(relayControl),
                 record.metadata().delivery().delayedJob(),

@@ -94,6 +94,10 @@ class OutboxRelayTest {
     // --- Helper: build a minimal OutboxRecord ---
 
     private OutboxRecord record(long id, int attempt, int maxAttempts, Map<String, String> headers) {
+        return record(id, attempt, maxAttempts, headers, null);
+    }
+
+    private OutboxRecord record(long id, int attempt, int maxAttempts, Map<String, String> headers, Instant expiresAt) {
         return new OutboxRecord(
                 id,
                 UUID.randomUUID(),
@@ -120,7 +124,7 @@ class OutboxRelayTest {
                 null,
                 null,
                 TOKEN,
-                null);
+                expiresAt);
     }
 
     private OutboxRecord recordInScope(long id, String scopeKey) {
@@ -412,7 +416,8 @@ class OutboxRelayTest {
         @Test
         @DisplayName("projects relay control into delivery.outbox and keeps headers app-only")
         void projectsRelayControlIntoDeliveryOutbox() {
-            OutboxRecord rec = record(10L, 0, 3, Map.of("x-tenant", "acme"));
+            Instant expiresAt = Instant.parse("2030-01-01T00:00:00Z");
+            OutboxRecord rec = record(10L, 0, 3, Map.of("x-tenant", "acme"), expiresAt);
 
             OutboxEnvelope envelope = relay.buildEnvelope(rec);
 
@@ -437,6 +442,7 @@ class OutboxRelayTest {
             assertEquals("order.placed", control.eventType());
             assertEquals("Order", control.aggregateType());
             assertEquals("order-99", control.aggregateId());
+            assertEquals(expiresAt, control.expiresAt(), "expiresAt must be projected from the record");
 
             // durable context round-trips from record metadata into the envelope
             assertEquals(

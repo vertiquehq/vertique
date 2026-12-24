@@ -103,7 +103,10 @@ final class AdmissionTimingChecks {
                     assertThat(clock.reads())
                             .as("the guarded write read the controlled clock")
                             .isPositive();
-                    assertNothingDurable(worker);
+                    assertOnlyExpiredRow(worker);
+                    assertThat(AdmissionRig.instant(worker.outbox(id), "published_at"))
+                            .as("the row is settled at the sample that equals the cutoff")
+                            .isEqualTo(deadline);
                     assertThat(worker.service().calls(reference)).as("no send").isEmpty();
                 }
             }
@@ -120,7 +123,7 @@ final class AdmissionTimingChecks {
             awaitReached(submitter, deadline.plusSeconds(1));
             try (AdmissionRig worker = new AdmissionRig(vertx, db, true, true)) {
                 elapsed(worker, id);
-                assertNothingDurable(worker);
+                assertOnlyExpiredRow(worker);
                 assertThat(worker.service().calls(reference)).as("no send").isEmpty();
             }
         }
@@ -209,8 +212,8 @@ final class AdmissionTimingChecks {
                 lock.release();
             }
             elapsed(rig, id);
-            assertNothingDurable(rig);
-            notifications.assertQuiet(rig);
+            assertOnlyExpiredRow(rig);
+            notifications.assertAnnounced(rig, rig.outbox(id).getLong("id"));
         }
     }
 
@@ -231,8 +234,8 @@ final class AdmissionTimingChecks {
 
             elapsed(rig, id);
             assertThat(stall.reached()).as("the insert did reach the stall").isEqualTo(1);
-            assertNothingDurable(rig);
-            notifications.assertQuiet(rig);
+            assertOnlyExpiredRow(rig);
+            notifications.assertAnnounced(rig, rig.outbox(id).getLong("id"));
         }
     }
 
@@ -275,8 +278,11 @@ final class AdmissionTimingChecks {
             assertThat(rig.rows("SELECT count(*) AS n FROM outbox WHERE payload->>'reference' = $1", reference)
                             .getFirst()
                             .getLong("n"))
-                    .as("no row of the visit survives")
-                    .isZero();
+                    .as("the one row of the visit is stored settled")
+                    .isOne();
+            assertThat(AdmissionRig.instant(rig.outbox(id), "published_at"))
+                    .as("the row is settled at the final reading")
+                    .isEqualTo(finalReading);
             return null;
         } finally {
             clock.unpin();
@@ -318,7 +324,7 @@ final class AdmissionTimingChecks {
                 assertNothingDurable(rig);
             }
             elapsed(rig, id);
-            assertNothingDurable(rig);
+            assertOnlyExpiredRow(rig);
         }
     }
 
@@ -581,6 +587,25 @@ final class AdmissionTimingChecks {
         assertThat(List.of(counts.getLong("outbox_rows"), counts.getLong("timers"), counts.getLong("waits")))
                 .as("outbox rows, timers and waits")
                 .containsExactly(0L, 0L, 0L);
+    }
+
+    /**
+     * The visit elapsed at the write: its one outbox row is stored settled as expired and no timer or wait of the
+     * whole database exists.
+     */
+    private static void assertOnlyExpiredRow(AdmissionRig rig) {
+        Row counts = rig.rows("SELECT (SELECT count(*) FROM outbox) AS outbox_rows, (SELECT count(*) FROM outbox"
+                        + " WHERE state = 'PUBLISHED' AND skip_reason = 'EXPIRED') AS expired_rows,"
+                        + " (SELECT count(*) FROM workflow_timers) AS timers,"
+                        + " (SELECT count(*) FROM workflow_signal_waits) AS waits")
+                .getFirst();
+        assertThat(List.of(
+                        counts.getLong("outbox_rows"),
+                        counts.getLong("expired_rows"),
+                        counts.getLong("timers"),
+                        counts.getLong("waits")))
+                .as("outbox rows, rows settled as expired, timers and waits")
+                .containsExactly(1L, 1L, 0L, 0L);
     }
 
     /** The timeout is due by the database clock and still not taken: the lock of the test holds the executor back. */

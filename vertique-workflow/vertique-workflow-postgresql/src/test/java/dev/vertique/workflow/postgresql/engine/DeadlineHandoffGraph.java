@@ -48,8 +48,8 @@ import java.util.function.Function;
  *
  * <p>The graph registers no handler of its own: the relay delivers through the handler set the framework composes. The
  * workflow's ordinary call goes to a staging operation whose row is parked by a database trigger, so that it never
- * answers the wait. Tests write the bounded row themselves, through the guarded write of the outbox, and store its
- * cutoff on the wait, as a bounded call would leave them.
+ * answers the wait. Tests write the expiring row themselves, an ordinary SERVICE entry with an expiry published
+ * through the outbox service, and store its cutoff on the wait, as a bounded call would leave them.
  */
 final class DeadlineHandoffGraph implements AutoCloseable {
 
@@ -64,6 +64,12 @@ final class DeadlineHandoffGraph implements AutoCloseable {
 
     /** The operation name of {@link #TRACK}, the event type of the ordinary rows that target it. */
     static final String TRACK_OPERATION = "track";
+
+    /** The operation that cannot take a delivery deadline; an expiring row with a reply handle must never reach it. */
+    static final String UNTRACKED = "parcel.untracked";
+
+    /** The operation name of {@link #UNTRACKED}. */
+    static final String UNTRACKED_OPERATION = "untracked";
 
     private static final String PARK_TRIGGER = "deadline_handoff_park";
 
@@ -97,6 +103,8 @@ final class DeadlineHandoffGraph implements AutoCloseable {
         Future<Tracking> stage(Probe request);
 
         Future<Tracking> track(Probe request, TransactionalMessageContext context, DispatchDeadline deadline);
+
+        Future<Tracking> untracked(Probe request, TransactionalMessageContext context);
     }
 
     /**
@@ -203,6 +211,14 @@ final class DeadlineHandoffGraph implements AutoCloseable {
             Function<Integer, Future<Tracking>> script = scripts.get(request.reference());
             return script == null ? Future.succeededFuture(new Tracking(request.reference())) : script.apply(number);
         }
+
+        @Override
+        public Future<Tracking> untracked(Probe request, TransactionalMessageContext context) {
+            synchronized (this) {
+                calls.add(new Call(request.reference(), context.messageId(), null));
+            }
+            return Future.succeededFuture(new Tracking(request.reference()));
+        }
     }
 
     /** Records every completed attempt the relay reports, as an application's observer would. */
@@ -300,6 +316,13 @@ final class DeadlineHandoffGraph implements AutoCloseable {
                     .param("payload", ParamSource.PAYLOAD, Probe.class)
                     .param("context", ParamSource.DISPATCH_CONTEXT, TransactionalMessageContext.class)
                     .param("deadline", ParamSource.DISPATCH_CONTEXT, DispatchDeadline.class)
+                    .done()
+                    .operation("untracked")
+                    .method(method("untracked", Probe.class, TransactionalMessageContext.class))
+                    .payloadType(Probe.class)
+                    .returnType(Tracking.class)
+                    .param("payload", ParamSource.PAYLOAD, Probe.class)
+                    .param("context", ParamSource.DISPATCH_CONTEXT, TransactionalMessageContext.class)
                     .done()
                     .deploymentOptions(config, "services", "parcel")
                     .build());

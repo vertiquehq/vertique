@@ -566,11 +566,10 @@ final class WorkflowTransitionDriver {
                     return Future.failedFuture(new IllegalStateException(
                             "The recorder returned no admission decision for step '" + sdn.stepId() + "'"));
                 }
-                if (admission.isEmpty()) {
+                if (!(admission instanceof Admission.Admitted admitted)) {
                     return advanceAfterDispatch(inst, sdn, sdn.deadline().elapsedStepId(), "elapsed", tx)
                             .compose(advanced -> driveTransitionsStep(advanced, rw, tx));
                 }
-                Admission admitted = admission.get();
                 if (admitted.expiresAt().isAfter(deadline)) {
                     return Future.failedFuture(new IllegalStateException(
                             "The admission of step '" + sdn.stepId() + "' expires after its cutoff"));

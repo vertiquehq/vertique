@@ -47,7 +47,8 @@ The recorder must never make a live downstream call. The outbox row is the durab
 ### Bounded calls
 
 For a bounded call the engine uses `DeadlineRecorder.recordBefore`. The service
-recorder writes a `WF_DEADLINE_V1` entry through `DeadlineOutbox.publishBefore`
+recorder writes an ordinary `SERVICE` entry with `expiresAt` set to the
+deadline and `timeToLive` set to the reply budget, through `OutboxService.publish`
 on the caller's transaction. It keeps the same target, correlation, scope, actor
 headers and reply handle as ordinary delivery. A header cannot select this route.
 
@@ -57,9 +58,10 @@ injected `DispatchDeadline` in `handlerParams()`. For a split implementation,
 declaring it only on the contract is insufficient.
 
 The recorder forwards the precise admission time and expiry supplied by the
-outbox. An empty result means the cutoff was reached before admission. Missing
-support or a failed write fails the segment. There is no fallback to ordinary
-publication. Ordinary `record` continues to work with a plain `OutboxService`.
+outbox. An `Admission.Elapsed` result means the cutoff was reached at the write:
+the row is stored already settled as expired and is never sent. A failed write
+fails the segment. The target receives `DispatchDeadline(expiresAt, operationId)`
+only when its actual handler declares it. Ordinary `record` continues to work with a plain `OutboxService`.
 
 ---
 
@@ -218,11 +220,10 @@ public interface AppComponent {
 
 `WorkflowOutboxComposeValidator` is a per-plan `WorkflowDefinitionValidator` that `WorkflowServicesModule` contributes into the registry's validator set, so the registry runs it once for every plan it builds, at startup and for a definition loaded or published later. A plan that dispatches to a service (a service-dispatch or compensation step) is refused when no `SERVICE` outbox handler is bound, or when a target id does not resolve or has the wrong shape (`@OneWay`, a return type other than `Future<Void>` for an ordinary dispatch or a return type that differs from a reply wait, other than one payload parameter).
 
-For a bounded call the validator also checks the immediate reply, the actual
-handler's deadline parameter and a single reserved handler whose claim scope
-includes this target. Other ready targets cannot satisfy that check. The
-framework supplies the handler only with an outcome consumer that can
-authorize delivery.
+For a bounded call the validator also checks the immediate reply and the actual
+handler's deadline parameter. Other ready targets cannot satisfy that check. A
+bounded call is an ordinary expiring `SERVICE` row, so it needs the same `SERVICE`
+handler as any other dispatch.
 
 A graph whose plans dispatch to no service starts without a `SERVICE` handler.
 A failed check aborts startup for a code plan or refuses publication for a document.

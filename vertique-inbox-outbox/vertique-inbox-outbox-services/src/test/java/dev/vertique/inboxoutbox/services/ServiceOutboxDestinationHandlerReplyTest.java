@@ -19,6 +19,7 @@ import static org.mockito.Mockito.when;
 import dev.vertique.context.DispatchEnvelopeBuilder;
 import dev.vertique.context.DurableContextPropagator;
 import dev.vertique.core.eventbus.Result;
+import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
 import dev.vertique.inboxoutbox.OutboxMetadata;
@@ -33,11 +34,14 @@ import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceRequestSender;
 import dev.vertique.services.ServiceTargetResolver;
 import dev.vertique.services.dispatch.ServiceMethodMeta;
+import dev.vertique.services.dispatch.ServiceMethodMeta.ParamMeta;
+import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.json.JsonObject;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -61,9 +65,12 @@ class ServiceOutboxDestinationHandlerReplyTest {
     }
 
     OutboxEnvelope row(int attempt, boolean handle, boolean later) {
+        return row(attempt, handle, later, new OutboxRelayControl(42, UUID.randomUUID(), "event", "Order", "id", 3));
+    }
+
+    OutboxEnvelope row(int attempt, boolean handle, boolean later, OutboxRelayControl control) {
         Map<String, String> headers = new HashMap<>();
 
-        var control = new OutboxRelayControl(42, UUID.randomUUID(), "event", "Order", "id", 3);
         var metadata = new OutboxMetadata(
                 dev.vertique.core.context.DurableMetadata.empty(),
                 new OutboxDeliveryMetadata(
@@ -85,7 +92,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
     }
 
     void ready() {
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(propagator.decodeToDispatchContext(any(), any(), any())).thenReturn(Map.of("context", "value"));
         when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.success("reply")));
     }
@@ -126,7 +132,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
                 OutboxPublishResult.RetryableFailure.class,
                 h.publish(row(0, true, false)).result());
         reset(consumer);
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         assertInstanceOf(
                 OutboxPublishResult.Success.class, h.publish(row(0, true, true)).result());
         verify(consumer, never()).onOutcome(any());
@@ -134,7 +139,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
 
     @Test
     void finalFailureIsForwardedAndItsResultStands() {
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture(), Future.failedFuture("failed"));
         when(propagator.decodeToDispatchContext(any(), any(), any())).thenReturn(Map.of());
         when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.failure(new RuntimeException("bad"))));
@@ -157,7 +161,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
             assertEquals(3, failure.attempts());
         }
         reset(consumer);
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture());
         when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.failure(new PermanentProblem())));
         assertInstanceOf(
@@ -167,7 +170,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
         assertEquals(OutboxOutcome.Failure.Kind.PERMANENT, ((OutboxOutcome.Failure) capture.getValue()).kind());
         assertEquals(1, capture.getValue().attempts());
         reset(consumer);
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture());
         when(meta.payloadType()).thenAnswer(ignored -> UUID.class);
         assertInstanceOf(
@@ -178,7 +180,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
         assertEquals(OutboxOutcome.Failure.Kind.RETRIES_EXHAUSTED, ((OutboxOutcome.Failure) capture.getValue()).kind());
         assertEquals(3, capture.getValue().attempts());
         reset(consumer);
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture());
         when(meta.payloadType()).thenReturn(null);
         when(propagator.decodeToDispatchContext(any(), any(), any()))
@@ -191,7 +192,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
         assertEquals(OutboxOutcome.Failure.Kind.RETRIES_EXHAUSTED, ((OutboxOutcome.Failure) capture.getValue()).kind());
         assertEquals(3, capture.getValue().attempts());
         reset(consumer);
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture());
         when(meta.oneWay()).thenReturn(true);
         assertInstanceOf(
@@ -244,7 +244,6 @@ class ServiceOutboxDestinationHandlerReplyTest {
 
     @Test
     void decodeFailureBeforeLastAttemptDoesNotForward() {
-        when(consumer.awaits("handle")).thenReturn(Future.succeededFuture(true));
         when(meta.payloadType()).thenAnswer(ignored -> UUID.class);
         assertInstanceOf(
                 OutboxPublishResult.RetryableFailure.class,
@@ -254,28 +253,15 @@ class ServiceOutboxDestinationHandlerReplyTest {
     }
 
     @Test
-    void closedOrFailedCheckMakesNoCall() {
-        when(consumer.awaits("handle"))
-                .thenReturn(
-                        Future.succeededFuture(false),
-                        Future.failedFuture("unavailable"),
-                        Future.succeededFuture(true));
-        var h = handler(Optional.of(consumer));
-        assertInstanceOf(
-                OutboxPublishResult.Success.class,
-                h.publish(row(0, true, false)).result());
-        assertInstanceOf(
-                OutboxPublishResult.RetryableFailure.class,
-                h.publish(row(2, true, false)).result());
-        verifyNoInteractions(sender);
-        verify(consumer, never()).onOutcome(any());
+    void handlerNeverReadsTheWait() {
         when(propagator.decodeToDispatchContext(any(), any(), any())).thenReturn(Map.of());
         when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.success(null)));
         when(consumer.onOutcome(any())).thenReturn(Future.succeededFuture());
         assertInstanceOf(
                 OutboxPublishResult.Success.class,
-                h.publish(row(0, true, false)).result());
+                handler(Optional.of(consumer)).publish(row(0, true, false)).result());
         verify(sender).send(any(), any());
+        verify(consumer, never()).awaits(any());
     }
 
     @Test
@@ -356,5 +342,79 @@ class ServiceOutboxDestinationHandlerReplyTest {
                 OutboxPublishResult.Unresolvable.class,
                 h.publish(row(0, false, false)).result());
         verifyNoInteractions(consumer);
+    }
+
+    static final Instant EXPIRY = Instant.parse("2030-01-01T00:00:00Z");
+
+    OutboxRelayControl expiring(UUID carrierId) {
+        return new OutboxRelayControl(42, carrierId, "event", "Order", "id", 3, EXPIRY);
+    }
+
+    void declaresDeadline() {
+        when(meta.handlerParams())
+                .thenReturn(List.of(new ParamMeta(
+                        "deadline",
+                        ParamSource.DISPATCH_CONTEXT,
+                        DispatchDeadline.class,
+                        DispatchDeadline.class.getName())));
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> sentContext() {
+        var capture = org.mockito.ArgumentCaptor.forClass(Map.class);
+        verify(builder).build(any(), capture.capture(), any());
+        return capture.getValue();
+    }
+
+    @Test
+    void expiringReplyRowWhoseTargetDoesNotDeclareTheDeadlineIsUnresolvable() {
+        var h = handler(Optional.of(consumer));
+        var result = h.publish(row(0, true, false, expiring(UUID.randomUUID())));
+        assertInstanceOf(OutboxPublishResult.Unresolvable.class, result.result());
+        verifyNoInteractions(sender);
+    }
+
+    @Test
+    void conflictingPropagatedDeadlineIsUnresolvableAndNeverSent() {
+        declaresDeadline();
+        UUID carrier = UUID.randomUUID();
+        when(propagator.decodeToDispatchContext(any(), any(), any()))
+                .thenReturn(
+                        Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(EXPIRY.plusSeconds(1), carrier)));
+        var result = handler(Optional.of(consumer)).publish(row(0, false, false, expiring(carrier)));
+        assertInstanceOf(OutboxPublishResult.Unresolvable.class, result.result());
+        verifyNoInteractions(sender);
+    }
+
+    @Test
+    void expiringRowWithoutACarrierIsUnresolvable() {
+        declaresDeadline();
+        var control = new OutboxRelayControl(42, null, "event", "Order", "id", 3, EXPIRY);
+        var result = handler(Optional.of(consumer)).publish(row(0, false, false, control));
+        assertInstanceOf(OutboxPublishResult.Unresolvable.class, result.result());
+        verifyNoInteractions(sender);
+    }
+
+    @Test
+    void propagatedDeadlineOnARowWithoutExpiryIsRemoved() {
+        declaresDeadline();
+        UUID carrier = UUID.randomUUID();
+        when(propagator.decodeToDispatchContext(any(), any(), any()))
+                .thenReturn(Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(EXPIRY, carrier)));
+        when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.success(null)));
+        var result = handler(Optional.of(consumer)).publish(row(0, false, false));
+        assertInstanceOf(OutboxPublishResult.Success.class, result.result());
+        assertFalse(sentContext().containsKey(DispatchDeadline.class.getName()));
+    }
+
+    @Test
+    void declaringTargetReceivesTheDeadlineOfTheRelayControl() {
+        declaresDeadline();
+        UUID carrier = UUID.randomUUID();
+        when(propagator.decodeToDispatchContext(any(), any(), any())).thenReturn(Map.of());
+        when(sender.send(any(), any())).thenReturn(Future.succeededFuture(Result.success(null)));
+        var result = handler(Optional.of(consumer)).publish(row(0, false, false, expiring(carrier)));
+        assertInstanceOf(OutboxPublishResult.Success.class, result.result());
+        assertEquals(new DispatchDeadline(EXPIRY, carrier), sentContext().get(DispatchDeadline.class.getName()));
     }
 }

@@ -233,8 +233,7 @@ class OutboxRelayErrorIsolationTest {
     }
 
     @Test
-    @DisplayName(
-            "envelope cannot be built: slot released, rest of batch delivered, polling continues, nothing recorded")
+    @DisplayName("envelope cannot be built: slot released, rest of batch delivered, polling continues, a charged retry")
     void throwWhileBuildingTheEnvelopeDoesNotStopTheBatch() throws Exception {
         // A record without metadata makes the relay's envelope construction throw.
         when(outboxRepository.claimBatch(anyInt(), anyString(), any()))
@@ -246,7 +245,8 @@ class OutboxRelayErrorIsolationTest {
         verify(outboxRepository, timeout(WAIT_MS)).markPublished(2L, NODE, TOKEN);
         verify(outboxRepository, timeout(WAIT_MS).atLeast(2)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
         verify(outboxRepository, never()).markPublished(eq(1L), eq(NODE), any());
-        verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
+        // An unreadable record fails closed: the gate runs and its failure is charged as a retry.
+        verify(outboxRepository, timeout(WAIT_MS)).markRetry(eq(1L), eq(NODE), any(), anyInt(), any(), any(), any());
     }
 
     // --- Helpers ---

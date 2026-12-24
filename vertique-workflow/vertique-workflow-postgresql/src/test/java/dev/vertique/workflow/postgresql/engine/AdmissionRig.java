@@ -9,7 +9,7 @@ import dev.vertique.core.VertxModule;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.deploy.VerticleDeployer;
 import dev.vertique.deploy.VerticleDeployment;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
+import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.workflow.engine.executor.WorkflowExecutor;
@@ -488,9 +488,10 @@ final class AdmissionRig implements AutoCloseable {
 
     /**
      * Asserts the committed tuple of an admitted visit, read while the instance waits, and returns its identity. Call
-     * {@link #progress} first. The checks: one outbox row of the reserved type with the immediate reply handle of the
-     * wait (the instance id, a colon and a version 4 UUID), A before D, E equal to the shorter of D and A plus the
-     * budget as computed here without overflow, the row available from A; exactly one wait entry with that id and key
+     * {@link #progress} first. The checks: one ordinary service row with an expiry and the immediate reply handle of
+     * the wait (the instance id, a colon and a version 4 UUID), no reserved admission or cutoff column, A, the time the
+     * row first becomes available, before D, E equal to the shorter of D and A plus the budget as computed here without
+     * overflow; exactly one wait entry with that id and key
      * and E stored as its cutoff; exactly one timeout timer and one timer command, both due at E, with the true
      * recording time kept; the instance waiting at the reply step with that timer; the native history in order; and
      * every history entry attributed.
@@ -511,9 +512,15 @@ final class AdmissionRig implements AutoCloseable {
         Row entry = outbox(id);
         assertThat(entry).as("the outbox row of the visit").isNotNull();
         long entryId = entry.getLong("id");
-        Instant admittedAt = instant(entry, "admitted_at");
+        Instant admittedAt = instant(entry, "available_at");
         Instant expiresAt = instant(entry, "expires_at");
-        assertThat(entry.getString("destination_type")).isEqualTo(DeadlineOutbox.DESTINATION_TYPE.id());
+        assertThat(entry.getString("destination_type")).isEqualTo(DestinationType.SERVICE.id());
+        assertThat(instant(entry, "admitted_at"))
+                .as("an ordinary row has no admission time column")
+                .isNull();
+        assertThat(instant(entry, "deadline_at"))
+                .as("an ordinary row has no cutoff column")
+                .isNull();
         assertThat(entry.getString("destination")).isEqualTo(AdmissionGraph.TARGET);
         assertThat(entry.getString("event_type")).isEqualTo(DeadlineHandoffGraph.TRACK_OPERATION);
         assertThat(entry.getUUID("carrier_id")).as("the carrier of the row").isNotNull();
@@ -525,14 +532,10 @@ final class AdmissionRig implements AutoCloseable {
         assertThat(headers.getString("x-workflow-definition-scope"))
                 .isEqualTo(instance.getString("definition_scope_key"));
         assertThat(headers.getString("x-workflow-scope")).isEqualTo(instance.getString("scope_key"));
-        assertThat(admittedAt).as("the admission time A").isNotNull();
+        assertThat(admittedAt)
+                .as("the admission time A, from which the row is available")
+                .isNotNull();
         assertThat(admittedAt).as("A is before the cutoff D").isBefore(deadline);
-        assertThat(instant(entry, "deadline_at"))
-                .as("the cutoff stored with the row")
-                .isEqualTo(deadline);
-        assertThat(instant(entry, "available_at"))
-                .as("the row is available from A")
-                .isEqualTo(admittedAt);
         Duration remaining = Duration.between(admittedAt, deadline);
         Instant expected = budget.compareTo(remaining) >= 0 ? deadline : admittedAt.plus(budget);
         assertThat(expiresAt).as("E is the shorter of D and A plus the budget").isEqualTo(expected);
@@ -641,8 +644,8 @@ final class AdmissionRig implements AutoCloseable {
 
     /**
      * Asserts that an elapsed visit completed at the elapsed step with its result still unset and left nothing of a
-     * dispatch: no dispatch or timer history, no timer or timer command, no outbox row, no wait and no call of the
-     * service. It does not compare the state with the start payload; compare {@link #state} where that matters. Call
+     * dispatch but its one settled row: no dispatch or timer history, no timer or timer command, no wait and no call
+     * of the service, and a row stored as already expired that no relay claimed. It does not compare the state with the start payload; compare {@link #state} where that matters. Call
      * {@link #progress} first.
      */
     void assertElapsed(WorkflowInstanceId id) {
@@ -675,8 +678,9 @@ final class AdmissionRig implements AutoCloseable {
                 .isOne();
 
         assertThat(rows("SELECT id FROM outbox WHERE headers->>'x-workflow-id' = $1", key))
-                .as("no outbox row")
-                .isEmpty();
+                .as("one outbox row")
+                .hasSize(1);
+        assertExpiredRow(id);
         assertThat(rows("SELECT 1 FROM workflow_signal_waits WHERE instance_id = $1", id.value()))
                 .as("no wait")
                 .isEmpty();
@@ -731,6 +735,38 @@ final class AdmissionRig implements AutoCloseable {
         assertThat(json(logged.getFirst(), "payload_json").getJsonObject("state"))
                 .as("the state the start logged is the state the instance keeps")
                 .isEqualTo(state);
+    }
+
+    /**
+     * Asserts that the one outbox row of the visit was stored already settled by the write: published with the reason
+     * {@code EXPIRED} at a time that is not before its expiry, never claimed and never charged, an ordinary service row
+     * with no reserved column, and returns it.
+     */
+    Row assertExpiredRow(WorkflowInstanceId id) {
+        Row entry = outbox(id);
+        assertThat(entry).as("the settled row of the elapsed visit").isNotNull();
+        assertThat(entry.getString("destination_type")).isEqualTo(DestinationType.SERVICE.id());
+        assertThat(entry.getString("state")).as("the row is settled").isEqualTo("PUBLISHED");
+        assertThat(entry.getString("skip_reason")).as("the row is expired").isEqualTo("EXPIRED");
+        Instant expiresAt = instant(entry, "expires_at");
+        assertThat(expiresAt).as("the row keeps its expiry").isNotNull();
+        assertThat(instant(entry, "published_at"))
+                .as("the row is settled at A, which is not before its expiry")
+                .isNotNull()
+                .isAfterOrEqualTo(expiresAt);
+        assertThat(entry.getInteger("attempt")).as("no attempt is charged").isZero();
+        assertThat(entry.getString("claimed_by")).as("no relay claimed it").isNull();
+        assertThat(entry.getUUID("claim_token"))
+                .as("no claim token was stamped")
+                .isNull();
+        assertThat(entry.getString("last_error")).as("no failure is recorded").isNull();
+        assertThat(instant(entry, "admitted_at"))
+                .as("an ordinary row has no admission time column")
+                .isNull();
+        assertThat(instant(entry, "deadline_at"))
+                .as("an ordinary row has no cutoff column")
+                .isNull();
+        return entry;
     }
 
     private static JsonObject member(JsonObject parent, String name) {

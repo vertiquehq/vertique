@@ -210,7 +210,8 @@ the repository class. The row stays `PROCESSING` until stale-lease recovery retu
 
 **The delivery gate.** An expiring row is never sent without a check. Before it calls a handler or builds an envelope,
 the relay runs one gate for every claimed row that has an expiry or a reply handle (a row of `WF_DEADLINE_V1` keeps its
-own path and bypasses the gate; a row with neither is delivered as before):
+own path and bypasses the gate; a row with neither is delivered as before). The relay also projects the row's expiry into
+the `expiresAt` component of the relay control handed to the handler. The gate:
 
 1. A row with a reply handle first needs an outcome consumer. With none bound the row is deferred unsent, with the same
    60-second backoff and the same `UNRESOLVABLE` notice as before (a row with expiry is then retired by the sweep at
@@ -224,7 +225,8 @@ Observers are told once, after the skip has committed, with outcome `SUCCESS`, d
 in `skipReason`; `dispositionRecorded` is `false` when the skip call failed, and a skip that updates no row (the claim
 was lost) notifies nobody. A published row with a skip reason means the entry is settled, not that it was delivered.
 
-A check that throws, fails its future or answers nothing (from the consumer or the repository) grants no permission:
+A check that throws, fails its future or answers nothing (from the consumer or the repository) grants no permission, and
+a claimed record that cannot be read at all runs the gate too, so it fails the same way:
 nothing is sent and the row is charged one retryable attempt with ordinary backoff, `last_error` the fixed text
 `Delivery permission check failed` and `error_type` the class name of the cause, never the cause's message, a handle, a
 wait id or an operation id. A check that answers nothing is recorded as an `IllegalStateException`. On the last attempt
@@ -234,6 +236,23 @@ of the in-flight attempt: a send answered after a stop still calls the handler, 
 interrupted. The settlement of a gated row is written even if the envelope for the observers cannot be built; in that
 case nobody is notified. The consumer stays optional: a stack without the services module
 binds none, and the relay then defers reply rows.
+
+**Counting skips.** The relay's counters cannot show how many rows were skipped without a send, because a skip is
+reported as one successful published attempt. To count them, read the committed rows: the query below counts settled
+expiring rows by their skip reason for a half-open window of the settlement time (`$1` start, `$2` end, exclusive) and
+within the retention of published rows (`$3` days), whatever their destination type.
+
+```sql
+SELECT skip_reason, count(*) AS settled
+  FROM outbox
+ WHERE expires_at IS NOT NULL
+   AND state = 'PUBLISHED'
+   AND skip_reason IN ('CLOSED', 'EXPIRED')
+   AND published_at >= GREATEST($1, now() - make_interval(days => $3::int))
+   AND published_at < $2
+ GROUP BY skip_reason
+ ORDER BY skip_reason
+```
 
 ### Deadline claims and recovery
 

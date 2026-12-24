@@ -29,9 +29,10 @@ import org.assertj.core.api.SoftAssertions;
  *
  * <ul>
  *   <li>Before the cutoff the old handle is invalidated, a late reply on it is refused, and a fresh visit entry is
- *       admitted: a new outbox row, wait and timer. The old row, delivered later, is skipped without a send.
- *   <li>After the cutoff the visit takes the elapsed edge: no row, wait or timer is written, and the old row is
- *       skipped.
+ *       admitted: a new ordinary service row with an expiry, a wait and a timer. The old row, delivered later, is
+ *       skipped without a send.
+ *   <li>After the cutoff the visit takes the elapsed edge: no wait or timer is written, the new row is stored
+ *       already settled as expired and never sent, and the old row is skipped.
  *   <li>A retry of a visit that failed at its wait keeps the original wait, timer and due time E, and writes no row.
  *   <li>An ordinary call that waits for its reply still calls its service again on a migration.
  * </ul>
@@ -153,8 +154,8 @@ final class RecoveryMigrationChecks {
                     .containsExactly(RecoveryGraph.RAN_REPLY);
             softly.assertThat(node.outboxRows(after.id()).stream()
                             .map(row -> String.valueOf(row.getValue("skip_reason"))))
-                    .as("after the cutoff: the old row is skipped")
-                    .containsExactly("CLOSED");
+                    .as("after the cutoff: the old row is skipped, the new row was stored as expired")
+                    .containsExactly("CLOSED", "EXPIRED");
             softly.assertThat(node.service().calls("after-d"))
                     .as("after the cutoff: the service is never called")
                     .isEmpty();
@@ -222,8 +223,14 @@ final class RecoveryMigrationChecks {
         Row fresh = rows.getLast();
         softly.assertThat(fresh.getLong("id")).as(name + ": a fresh row").isNotEqualTo(oldRow.getLong("id"));
         softly.assertThat(fresh.getString("destination_type"))
-                .as(name + ": the fresh row is guarded")
-                .isEqualTo("WF_DEADLINE_V1");
+                .as(name + ": the fresh row is an ordinary service row with an expiry")
+                .isEqualTo("SERVICE");
+        softly.assertThat(AdmissionRig.instant(fresh, "expires_at"))
+                .as(name + ": the fresh row carries its expiry")
+                .isNotNull();
+        softly.assertThat(AdmissionRig.instant(fresh, "admitted_at"))
+                .as(name + ": the fresh row has no reserved admission time")
+                .isNull();
         softly.assertThat(rows.getFirst().getString("state"))
                 .as(name + ": the old row is untouched while the relay is paused")
                 .isEqualTo("PENDING");
@@ -275,7 +282,7 @@ final class RecoveryMigrationChecks {
         node.migrate(id, 2L);
         AdmissionRig.until(name + ": the visit to take the elapsed edge", () -> "COMPLETED".equals(node.status(id)));
 
-        // Then it took the closed edge, wrote nothing, and its old wait and timer are gone
+        // Then it took the closed edge, wrote only a row stored as expired, and its old wait and timer are gone
         Row instance = node.instance(id);
         softly.assertThat(instance.getLong("definition_version"))
                 .as(name + ": migrated")
@@ -284,9 +291,29 @@ final class RecoveryMigrationChecks {
                 .as(name + ": the elapsed step")
                 .isEqualTo("closed");
         softly.assertThat(node.result(id)).as(name + ": the state is unchanged").isNull();
-        softly.assertThat(node.outboxRows(id).stream().map(row -> row.getLong("id")))
-                .as(name + ": no new row, only the old one")
-                .containsExactly(oldRow);
+        List<Row> rows = node.outboxRows(id);
+        softly.assertThat(rows.getFirst().getLong("id"))
+                .as(name + ": the old row first")
+                .isEqualTo(oldRow);
+        softly.assertThat(rows)
+                .as(name + ": the old row and one row stored at the elapsed edge")
+                .hasSize(2);
+        Row settled = rows.getLast();
+        softly.assertThat(settled.getString("destination_type"))
+                .as(name + ": the new row is an ordinary service row")
+                .isEqualTo("SERVICE");
+        softly.assertThat(settled.getString("state"))
+                .as(name + ": the new row is stored settled")
+                .isEqualTo("PUBLISHED");
+        softly.assertThat(settled.getString("skip_reason"))
+                .as(name + ": the new row is stored as expired")
+                .isEqualTo("EXPIRED");
+        softly.assertThat(AdmissionRig.instant(settled, "published_at"))
+                .as(name + ": the new row is settled at a time not before its expiry")
+                .isAfterOrEqualTo(AdmissionRig.instant(settled, "expires_at"));
+        softly.assertThat(settled.getString("claimed_by"))
+                .as(name + ": no relay claimed the new row")
+                .isNull();
         softly.assertThat(node.waits(id)).as(name + ": no wait").isEmpty();
         softly.assertThat(node.timers(id).stream().map(row -> row.getString("status")))
                 .as(name + ": the old timer is cancelled and none is scheduled")

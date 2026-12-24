@@ -27,7 +27,6 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Supplier;
@@ -142,10 +141,9 @@ final class RecorderRouter {
      * @param deadline the instant before which the intent must be admitted
      * @param budget   the time allowed after admission for the intent to be delivered and answered
      * @param tx       the active SQL transaction; passed through to the recorder
-     * @return the admission, or an empty result when the deadline had already been reached
+     * @return the admitted or elapsed result of the write
      */
-    Future<Optional<Admission>> routeBefore(
-            WorkflowSideEffectIntent intent, Instant deadline, Duration budget, SqlClient tx) {
+    Future<Admission> routeBefore(WorkflowSideEffectIntent intent, Instant deadline, Duration budget, SqlClient tx) {
         WorkflowSideEffectIntent attributed = attributed(intent, executing.get(tx));
         DeadlineRecorder<SqlClient> recorder = deadlineRecorder(attributed.kind());
         if (recorder != null) {

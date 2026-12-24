@@ -3,7 +3,7 @@
 package dev.vertique.workflow.postgresql.engine;
 
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
+import dev.vertique.inboxoutbox.DestinationType;
 import io.vertx.pgclient.PgConnectOptions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -54,9 +54,9 @@ final class AdmissionWriteFaults implements AutoCloseable {
      */
     enum Point {
         /** The guarded insert of the outbox row has run; its notification is queued. */
-        OUTBOX_INSERT("outbox", "INSERT", reserved(), "", "", RAISE),
+        OUTBOX_INSERT("outbox", "INSERT", serviceRow(), "", "", RAISE),
         /** The row is finalized with the time read after the insert's own waits. */
-        OUTBOX_ADMIT("outbox", "UPDATE", reserved(), "", "", RAISE),
+        OUTBOX_ADMIT("outbox", "UPDATE", serviceRow(), "", "", RAISE),
         /** The reply wait is open. */
         WAIT_OPEN("workflow_signal_waits", "INSERT", "", "", "", RAISE),
         /** The recorded side effect is in the history. */
@@ -84,11 +84,11 @@ final class AdmissionWriteFaults implements AutoCloseable {
         /** The time read inside the guarded insert fails. */
         CLOCK_PROVISIONAL("workflow_instances", "UPDATE", "NEW.state_json IS NOT NULL", "", "", RAISE_ON_INSERT),
         /** The time read that finalizes the row fails. */
-        CLOCK_FINAL_FAILS("outbox", "INSERT", reserved(), "", "", RAISE_ON_UPDATE),
+        CLOCK_FINAL_FAILS("outbox", "INSERT", serviceRow(), "", "", RAISE_ON_UPDATE),
         /** The time read that finalizes the row returns no time. */
-        CLOCK_FINAL_NULL("outbox", "INSERT", reserved(), "", "", NULL_ON_UPDATE),
+        CLOCK_FINAL_NULL("outbox", "INSERT", serviceRow(), "", "", NULL_ON_UPDATE),
         /** The time read that finalizes the row returns a time before the one read for the insert. */
-        CLOCK_FINAL_BACKWARDS("outbox", "INSERT", reserved(), "", "", BACKWARDS_ON_UPDATE);
+        CLOCK_FINAL_BACKWARDS("outbox", "INSERT", serviceRow(), "", "", BACKWARDS_ON_UPDATE);
 
         private final String table;
         private final String event;
@@ -125,8 +125,8 @@ final class AdmissionWriteFaults implements AutoCloseable {
         }
     }
 
-    private static String reserved() {
-        return "NEW.destination_type = '" + DeadlineOutbox.DESTINATION_TYPE.id() + "'";
+    private static String serviceRow() {
+        return "NEW.destination_type = '" + DestinationType.SERVICE.id() + "'";
     }
 
     private final Connection connection;

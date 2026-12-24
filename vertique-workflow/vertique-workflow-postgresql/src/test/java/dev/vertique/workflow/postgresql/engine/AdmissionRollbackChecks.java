@@ -87,6 +87,9 @@ final class AdmissionRollbackChecks {
             new Defect("latest-instant", Instant.MAX.toString()),
             new Defect("earliest-instant", Instant.MIN.toString()));
 
+    /** The visits a retry takes to the elapsed route: one per unresolvable deadline and one per failed write. */
+    private static final int EXPIRED_ROWS = DEFECTS.size() + Point.values().length;
+
     private AdmissionRollbackChecks() {}
 
     /** One state whose deadline cannot be used: the raw text the start carries, {@code null} for none. */
@@ -129,9 +132,19 @@ final class AdmissionRollbackChecks {
 
             // Then the node still admits and nothing of the failed visits was announced or kept
             Visit after = admitHealthy(rig, "after");
-            assertThat(notifications.next(1, "the announcement of the last admitted row"))
-                    .as("only the two healthy rows were announced, the failed segments announced nothing")
-                    .containsExactly(Long.toString(after.entryId()));
+            List<String> settled =
+                    rig.rows("SELECT id FROM outbox WHERE state = 'PUBLISHED' AND skip_reason = 'EXPIRED'").stream()
+                            .map(row -> Long.toString(row.getLong("id")))
+                            .toList();
+            assertThat(settled)
+                    .as("each retried visit stored one row settled as expired")
+                    .hasSize(EXPIRED_ROWS);
+            List<String> expected = new ArrayList<>(settled);
+            expected.add(Long.toString(after.entryId()));
+            assertThat(notifications.next(expected.size(), "the announcements of the committed rows"))
+                    .as("only the healthy row and the rows stored as expired were announced, the failed segments"
+                            + " announced nothing")
+                    .containsExactlyInAnyOrderElementsOf(expected);
             assertThat(notifications.pending()).as("nothing else was announced").isEmpty();
             assertOnlyHealthyAdmissionsRemain(rig);
             assertElapsedOnFreshVisit(rig);
@@ -302,18 +315,28 @@ final class AdmissionRollbackChecks {
 
     /**
      * No row, announcement, wait, timer, command, recorded side effect or decision of an admission, and no progress to
-     * a wait. A decision is allowed once the instance has been decided: the elapsed one.
+     * a wait. A decision is allowed once the instance has been decided: the elapsed one, which also leaves its one
+     * row, stored settled as expired.
      */
     private static void assertNothingOfAdmission(
             AdmissionRig rig, WorkflowInstanceId id, String reference, String label, boolean decided) {
-        assertThat(count(
-                        rig,
-                        "SELECT count(*) AS n FROM outbox WHERE headers->>'x-workflow-id' = $1"
-                                + " OR payload->>'reference' = $2",
-                        id.value().toString(),
-                        reference))
-                .as(label + ": no outbox row, and so no announcement, survives")
-                .isZero();
+        String ofVisit = "FROM outbox WHERE (headers->>'x-workflow-id' = $1 OR payload->>'reference' = $2)";
+        assertThat(count(rig, "SELECT count(*) AS n " + ofVisit, id.value().toString(), reference))
+                .as(
+                        decided
+                                ? label + ": the elapsed visit stored one row"
+                                : label + ": no outbox row, and so no announcement, survives")
+                .isEqualTo(decided ? 1 : 0);
+        if (decided) {
+            assertThat(count(
+                            rig,
+                            "SELECT count(*) AS n " + ofVisit + " AND state = 'PUBLISHED' AND skip_reason = 'EXPIRED'"
+                                    + " AND attempt = 0 AND claim_token IS NULL",
+                            id.value().toString(),
+                            reference))
+                    .as(label + ": that row is stored settled as expired, uncharged and never claimed")
+                    .isOne();
+        }
         assertThat(count(rig, "SELECT count(*) AS n FROM workflow_signal_waits WHERE instance_id = $1", id.value()))
                 .as(label + ": no reply wait survives")
                 .isZero();
@@ -453,11 +476,14 @@ final class AdmissionRollbackChecks {
 
     // --- The end state ---
 
-    /** Of everything the test wrote, only the two healthy visits are still in the tables an admission writes. */
+    /** Of everything the test wrote, only the two healthy visits and the settled rows of the retried ones remain. */
     private static void assertOnlyHealthyAdmissionsRemain(AdmissionRig rig) {
-        assertThat(count(rig, "SELECT count(*) AS n FROM outbox"))
-                .as("only the healthy rows are in the outbox")
+        assertThat(count(rig, "SELECT count(*) AS n FROM outbox WHERE state = 'PENDING'"))
+                .as("only the healthy rows wait in the outbox")
                 .isEqualTo(2);
+        assertThat(count(rig, "SELECT count(*) AS n FROM outbox"))
+                .as("the healthy rows and one settled row for each retried visit are in the outbox")
+                .isEqualTo(2 + EXPIRED_ROWS);
         assertThat(count(rig, "SELECT count(*) AS n FROM workflow_signal_waits"))
                 .as("only the healthy waits are open")
                 .isEqualTo(2);

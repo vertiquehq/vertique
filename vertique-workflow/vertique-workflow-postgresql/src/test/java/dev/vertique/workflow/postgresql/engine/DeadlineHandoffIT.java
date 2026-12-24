@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxEntryDisposition;
 import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
@@ -35,10 +36,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * The service boundary of a bounded delivery, through the real relay, the real handler set the framework composes, the
  * real service dispatch and the real PostgreSQL parcel path.
  *
- * <p>Every visit is a workflow instance that waits for a reply, a bounded outbox row written through the guarded write
- * of the outbox, and the cutoff of that row stored on the wait in the same transaction. No producer of bounded calls
- * is involved. The service counts what reaches it, with an idempotent count keyed as a participating target would key
- * its own effect. Timing is staged on database locks and on the database clock, never on fixed sleeps.
+ * <p>Every visit is a workflow instance that waits for a reply, an ordinary SERVICE row with an expiry and a reply
+ * handle published through the outbox service, and the cutoff of that row stored on the wait in the same transaction.
+ * No producer of bounded calls is involved. The service counts what reaches it, with an idempotent count keyed as a
+ * participating target would key its own effect. Timing is staged on database locks and on the database clock, never
+ * on fixed sleeps.
  *
  * <p>Each test states its safe controls first and its discriminating assertion next, so that a missing guard fails on
  * the unsafe delivery, charge or overlap itself and not on a missing signature or a failed setup.
@@ -79,33 +81,25 @@ public class DeadlineHandoffIT {
     @Test
     void rejectExpiredAttempt(Vertx vertx) {
         try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, Settings.standard())) {
-            // Given the relay composes one reserved handler that claims the deadline-ready operation
-            assertThat(rig.reservedTargets()).contains(DeadlineHandoffGraph.TRACK);
-
             // Control: a visit that is delivered in time reaches the service once and its reply is applied
             deliverInTime(rig);
 
-            // When the cutoff passes after a claim while the relay waits to read the wait, and again during a retry
-            // and again while it waits for the instance lock, the visit is skipped and nothing reaches the service
-            skipAtTheWaitRead(rig);
+            // When the cutoff passes after a claim while the relay waits to read the wait, and again during a retry,
+            // the visit is skipped and nothing reaches the service
+            skipAtTheWaitRead(rig, "late-read", false);
             skipDuringARetry(rig);
-            skipAtTheInstanceLock(rig, "late-lock", false);
 
-            // And a claim whose payload cannot be decoded, a nonfinal failure, is held at the instance lock until the
+            // And a claim whose payload cannot be decoded, a nonfinal failure, is held at the wait read until the
             // cutoff has passed, while it is still the current claim, and is skipped without a charge or a report
-            skipAtTheInstanceLock(rig, "late-lock-undecodable", true);
+            skipAtTheWaitRead(rig, "late-read-undecodable", true);
 
-            // And the deadline-ready operation received the deadline of the visits it did serve
+            // And the operation that declares the deadline received the deadline of the visits it did serve
             assertThat(rig.service().calls("in-time")).singleElement().satisfies(call -> {
                 assertThat(call.deadline())
                         .as("the deadline value the call carried")
                         .isNotNull();
             });
         }
-
-        // And a lock that outlasts its timeout defers the visit without a permit, a charge or a lost slot
-        deferWhenALockOutlastsItsTimeout(vertx, false);
-        deferWhenALockOutlastsItsTimeout(vertx, true);
     }
 
     private static void deliverInTime(DeadlineHandoffRig rig) {
@@ -121,6 +115,7 @@ public class DeadlineHandoffIT {
                 .as("a delivery in time is not charged")
                 .isZero();
         assertThat(row.getString("skip_reason")).isNull();
+        assertGenericRow(row, visit);
         assertThat(rig.events(visit)).singleElement().satisfies(event -> {
             assertThat(event.outcome()).isEqualTo(OutboxPublishOutcome.SUCCESS);
             assertThat(event.disposition()).isEqualTo(OutboxEntryDisposition.PUBLISHED);
@@ -131,10 +126,25 @@ public class DeadlineHandoffIT {
         assertThat(rig.recordedReplies(visit)).isEqualTo(1);
     }
 
-    /** The first attempt is claimed in time and is paused before its permission until the cutoff has passed. */
-    private static void skipAtTheWaitRead(DeadlineHandoffRig rig) {
+    /** The row is an ordinary SERVICE row with an expiry and none of the reserved admission columns. */
+    private static void assertGenericRow(Row row, Visit visit) {
+        assertThat(row.getString("destination_type"))
+                .as("an expiring call is an ordinary SERVICE row")
+                .isEqualTo("SERVICE");
+        assertThat(row.getValue("admitted_at")).as("no reserved admission time").isNull();
+        assertThat(row.getValue("deadline_at")).as("no reserved cutoff").isNull();
+        assertThat(row.getOffsetDateTime("expires_at").toInstant())
+                .as("the expiry of the row is the cutoff of the wait")
+                .isEqualTo(visit.expiresAt());
+    }
+
+    /**
+     * The first attempt is claimed in time and is paused before its wait read until the cutoff has passed, with a
+     * payload that decodes or, as a nonfinal failure that only a passed gate may charge, one that does not.
+     */
+    private static void skipAtTheWaitRead(DeadlineHandoffRig rig, String reference, boolean undecodable) {
         Visit visit;
-        try (Seeding seeding = rig.beginSeed("late-read", SHORT_BUDGET, false);
+        try (Seeding seeding = rig.beginSeed(reference, SHORT_BUDGET, undecodable);
                 Gate gate = rig.waitTableGate()) {
             gate.awaitQueued();
             visit = seeding.commit();
@@ -142,15 +152,18 @@ public class DeadlineHandoffIT {
             rig.until(
                     "the claim to pause at the wait read or to reach the service",
                     () -> rig.claimedOtherThan(visit, null) && rig.waitingForWaitTable(gate) > 0
-                            || sent(rig, "late-read"));
+                            || sent(rig, reference));
             assertThat(rig.claimedBeforeExpiry(visit))
                     .as("the row is claimed before its cutoff, so the sweep of expired rows cannot take it")
                     .isTrue();
+            assertThat(rig.attempt(visit))
+                    .as("nothing is charged while the wait read is outstanding")
+                    .isZero();
             rig.untilDatabaseReaches(visit.expiresAt());
         }
         rig.awaitEvents(visit, 1);
 
-        assertThat(rig.service().calls("late-read"))
+        assertThat(rig.service().calls(reference))
                 .as("nothing reaches the service after the cutoff")
                 .isEmpty();
         assertSkippedAsExpired(rig, visit, 0);
@@ -161,7 +174,7 @@ public class DeadlineHandoffIT {
         assertThat(rig.result(visit)).isEqualTo("timeout");
     }
 
-    /** A retry is claimed in time, paused before its permission and reaches it after the cutoff. */
+    /** A retry is claimed in time, paused before its wait read and reaches it after the cutoff. */
     private static void skipDuringARetry(DeadlineHandoffRig rig) {
         rig.service()
                 .script(
@@ -197,66 +210,6 @@ public class DeadlineHandoffIT {
         assertSkippedAsExpired(rig, visit, 1);
     }
 
-    /**
-     * The relay holds a claim in time and waits for the instance lock until the cutoff has passed. With an
-     * undecodable payload the claim is a failed preparation that is not final: it has not reached its last attempt, so
-     * only a timely permission may charge it, and an expired claim must be skipped instead.
-     */
-    private static void skipAtTheInstanceLock(DeadlineHandoffRig rig, String reference, boolean undecodable) {
-        Visit visit;
-        try (Seeding seeding = rig.beginSeed(reference, SHORT_BUDGET, undecodable);
-                Gate gate = rig.instanceGate(seeding.instance())) {
-            gate.awaitQueued();
-            visit = seeding.commit();
-            gate.awaitGranted();
-            rig.until(
-                    "the claimed row to wait for the instance lock, to be charged or to reach the service",
-                    () -> rig.waitingForInstanceLock(gate) > 0 || rig.attempt(visit) > 0 || sent(rig, reference));
-            assertThat(rig.service().calls(reference))
-                    .as("nothing reaches the service while the instance lock is held")
-                    .isEmpty();
-            assertThat(rig.attempt(visit))
-                    .as("nothing is charged while the permission is waiting")
-                    .isZero();
-            assertThat(rig.waitingForInstanceLock(gate))
-                    .as("the claimed row is observed waiting for the instance lock")
-                    .isPositive();
-            assertThat(rig.claimedBeforeExpiry(visit))
-                    .as("the row is claimed before its cutoff")
-                    .isTrue();
-            assertThat(rig.row(visit).getInteger("max_attempts"))
-                    .as("the first attempt is nonfinal")
-                    .isGreaterThan(1);
-            UUID claimed = rig.generation(visit);
-            assertThat(claimed).as("the row is claimed with a generation").isNotNull();
-            assertThat(rig.state(visit)).isEqualTo("PROCESSING");
-
-            rig.untilDatabaseReaches(visit.expiresAt());
-
-            // The claim is still the current one when the cutoff has passed, so that nothing but the cutoff
-            // can account for the skip, and the claimed row is still waiting for the instance lock
-            assertThat(rig.waitingForInstanceLock(gate))
-                    .as("the claimed row waits for the instance lock through the cutoff")
-                    .isPositive();
-            assertThat(rig.generation(visit))
-                    .as("the claim that waited before the cutoff is the current claim after it")
-                    .isEqualTo(claimed);
-            assertThat(rig.state(visit)).isEqualTo("PROCESSING");
-            assertThat(rig.attempt(visit))
-                    .as("nothing is charged before the lock is released")
-                    .isZero();
-            assertThat(rig.service().calls(reference))
-                    .as("nothing reaches the service before the lock is released")
-                    .isEmpty();
-        }
-        rig.awaitEvents(visit, 1);
-
-        assertThat(rig.service().calls(reference))
-                .as("the clock is read after the lock wait, so the cutoff is seen")
-                .isEmpty();
-        assertSkippedAsExpired(rig, visit, 0);
-    }
-
     private static void assertSkippedAsExpired(DeadlineHandoffRig rig, Visit visit, int chargedAttempts) {
         Row row = rig.row(visit);
         assertThat(row.getString("state")).isEqualTo("PUBLISHED");
@@ -265,7 +218,6 @@ public class DeadlineHandoffIT {
                 .isEqualTo("EXPIRED");
         assertThat(row.getInteger("attempt")).as("a skip charges no attempt").isEqualTo(chargedAttempts);
         assertThat(row.getString("last_error")).as("a skip records no failure").isNull();
-        assertThat(row.getString("claimed_by")).isNull();
         assertThat(row.getUUID("claim_token")).as("the claim is cleared").isNull();
 
         OutboxPublishCompletedEvent event = rig.events(visit).getLast();
@@ -285,96 +237,7 @@ public class DeadlineHandoffIT {
         assertThat(rig.status(visit)).isEqualTo("WAITING");
     }
 
-    /**
-     * The relay waits for a lock longer than the lock timeout, with capacity for one claim. The visit is deferred with
-     * no permission, no charge and no delivery, its slot is returned so that a later visit is delivered, and once the
-     * lock is free a pulled-forward retry is delivered once.
-     */
-    private static void deferWhenALockOutlastsItsTimeout(Vertx vertx, boolean rowLock) {
-        String reference = rowLock ? "row-timeout" : "instance-timeout";
-        Settings settings = Settings.standard().withLockTimeoutMs(500).withBatchSize(1);
-        try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, settings)) {
-            Visit visit = rowLock ? deferAtTheRowLock(rig, reference) : deferAtTheInstanceLock(rig, reference);
-
-            // The slot is given back: with capacity for one claim, the next visit is claimed and delivered
-            Visit sibling = rig.seed(reference + "-sibling", AMPLE_BUDGET);
-            rig.awaitEvents(sibling, 1);
-            assertThat(rig.service().calls(reference + "-sibling"))
-                    .as("the relay goes on with the next visit")
-                    .hasSize(1);
-
-            // And once the locks are free, the pulled-forward retry is delivered once
-            rig.makeAvailableNow(visit);
-            rig.until("the deferred visit to be delivered once the locks are free", () -> "PUBLISHED"
-                    .equals(rig.state(visit)));
-            assertThat(rig.service().calls(reference)).hasSize(1);
-            assertThat(rig.attempt(visit)).isZero();
-            assertThat(rig.row(visit).getString("skip_reason")).isNull();
-        }
-    }
-
-    /** The instance lock is held past the lock timeout of the check. */
-    private static Visit deferAtTheInstanceLock(DeadlineHandoffRig rig, String reference) {
-        try (Seeding seeding = rig.beginSeed(reference, AMPLE_BUDGET, false);
-                Gate gate = rig.instanceGate(seeding.instance())) {
-            gate.awaitQueued();
-            Visit visit = seeding.commit();
-            gate.awaitGranted();
-            awaitDeferralOrSend(rig, visit);
-            assertDeferred(rig, visit);
-            return visit;
-        }
-    }
-
-    /**
-     * The row lock is held past the lock timeout of the check, after the instance lock was taken. The relay is paused
-     * at the wait read while the test takes the row lock, so that the instance lock timeout cannot be what ends the
-     * check.
-     */
-    private static Visit deferAtTheRowLock(DeadlineHandoffRig rig, String reference) {
-        try (Seeding seeding = rig.beginSeed(reference, AMPLE_BUDGET, false);
-                Gate table = rig.waitTableGate()) {
-            table.awaitQueued();
-            Visit visit = seeding.commit();
-            table.awaitGranted();
-            rig.until(
-                    "the claim to pause at the wait read or to reach the service",
-                    () -> rig.claimedOtherThan(visit, null) && rig.waitingForWaitTable(table) > 0
-                            || !rig.service().calls(reference).isEmpty());
-            assertThat(rig.service().calls(reference))
-                    .as("nothing reaches the service while the relay waits to read the wait")
-                    .isEmpty();
-            try (Gate row = rig.rowGate(visit.entryId())) {
-                row.awaitGranted();
-                table.release();
-                rig.until(
-                        "the check to hold the instance lock and wait for the row",
-                        () -> rig.waitingForRow(row, true) == 1 || sent(rig, reference));
-                assertThat(rig.service().calls(reference)).isEmpty();
-                // Deferral itself needs the same row. Release only after authorization has rolled back.
-                rig.until(
-                        "the deferral to wait without the instance lock",
-                        () -> rig.waitingForRow(row, false) == 1 || sent(rig, reference));
-                assertThat(rig.service().calls(reference)).isEmpty();
-            }
-            awaitDeferralOrSend(rig, visit);
-            assertDeferred(rig, visit);
-            return visit;
-        }
-    }
-
-    /** Waits for the relay to report its attempt or for a send, so that a missing guard fails on the send. */
-    private static void awaitDeferralOrSend(DeadlineHandoffRig rig, Visit visit) {
-        rig.until(
-                "the permission check to time out and defer the visit",
-                () -> !rig.events(visit).isEmpty()
-                        || !rig.service().calls(visit.reference()).isEmpty());
-    }
-
     private static void assertDeferred(DeadlineHandoffRig rig, Visit visit) {
-        assertThat(rig.service().calls(visit.reference()))
-                .as("a failed permission check never sends")
-                .isEmpty();
         assertThat(rig.events(visit)).singleElement().satisfies(event -> {
             assertThat(event.outcome()).isEqualTo(OutboxPublishOutcome.UNRESOLVABLE);
             assertThat(event.disposition()).isEqualTo(OutboxEntryDisposition.DEFERRED);
@@ -387,6 +250,88 @@ public class DeadlineHandoffIT {
                 .isZero();
         assertThat(deferred.getString("claimed_by")).as("the claim is given up").isNull();
         assertThat(deferred.getString("skip_reason")).isNull();
+    }
+
+    // --- The deadline of the row ---
+
+    @Test
+    void passDeadlineWhenDeclared(Vertx vertx) {
+        try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, Settings.standard())) {
+            // Given an expiring SERVICE row with a reply handle for an operation that declares the deadline
+            Visit visit = rig.seed("declared", AMPLE_BUDGET);
+
+            // When the relay delivers it
+            rig.awaitEvents(visit, 1);
+
+            // Then the operation received the deadline of the row, and only that: its expiry and its carrier id
+            assertThat(rig.service().calls("declared"))
+                    .as("the declaring operation is called once")
+                    .singleElement()
+                    .satisfies(call -> {
+                        assertThat(call.deadline())
+                                .as("a declaring target receives the deadline of its row")
+                                .isNotNull();
+                        assertThat(call.deadline())
+                                .isEqualTo(new DispatchDeadline(visit.expiresAt(), rig.carrier(visit)));
+                        assertThat(call.deadline().toString())
+                                .as("the operation id is masked when the whole value is logged")
+                                .contains("expiresAt=" + visit.expiresAt())
+                                .doesNotContain(rig.carrier(visit).toString());
+                    });
+            Row row = rig.row(visit);
+            assertThat(row.getString("state")).isEqualTo("PUBLISHED");
+            assertThat(row.getInteger("attempt"))
+                    .as("a delivery is not charged")
+                    .isZero();
+            assertThat(row.getString("skip_reason")).isNull();
+            assertGenericRow(row, visit);
+        }
+    }
+
+    @Test
+    void holdUndeclaredBoundedRow(Vertx vertx) {
+        try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, Settings.standard())) {
+            // Control: the same kind of row for an operation that declares the deadline is delivered once
+            Visit declared = rig.seed("declared-control", AMPLE_BUDGET);
+            rig.awaitEvents(declared, 1);
+            assertThat(rig.service().calls("declared-control")).hasSize(1);
+
+            // Given an expiring SERVICE row with a reply handle for an operation that lacks the parameter
+            // When the relay claims it
+            Visit held = rig.seed("undeclared", DeadlineHandoffGraph.UNTRACKED, AMPLE_BUDGET);
+            rig.until(
+                    "the relay to report its attempt or to send the row",
+                    () -> !rig.events(held).isEmpty()
+                            || !rig.service().calls("undeclared").isEmpty());
+
+            // Then it is neither sent nor charged: it waits, unclaimed, with nothing recorded for the wait
+            assertThat(rig.service().calls("undeclared"))
+                    .as("a row with an expiry and a reply handle never reaches a handler without the parameter")
+                    .isEmpty();
+            assertDeferred(rig, held);
+            assertThat(rig.recordedReplies(held)).as("no failure signal").isZero();
+            assertThat(rig.openWaits(held)).as("the wait stays open").isEqualTo(1);
+
+            // And the slot went back, so the next visit is delivered
+            Visit sibling = rig.seed("sibling", AMPLE_BUDGET);
+            rig.awaitEvents(sibling, 1);
+            assertThat(rig.service().calls("sibling")).hasSize(1);
+
+            // And the sweep retires the row at its expiry: skipped as expired, still never sent or charged
+            rig.expire(held);
+            assertThat(rig.sweepExpired())
+                    .as("the sweep retires the one expired row")
+                    .isEqualTo(1);
+            Row retired = rig.row(held);
+            assertThat(retired.getString("state")).isEqualTo("PUBLISHED");
+            assertThat(retired.getString("skip_reason")).isEqualTo("EXPIRED");
+            assertThat(retired.getInteger("attempt"))
+                    .as("retiring charges no attempt")
+                    .isZero();
+            assertThat(retired.getValue("published_at")).isNotNull();
+            assertThat(rig.service().calls("undeclared")).as("still never sent").isEmpty();
+            assertThat(rig.status(held)).as("the engine keeps the wait").isEqualTo("WAITING");
+        }
     }
 
     // --- Ownership ---
@@ -402,44 +347,43 @@ public class DeadlineHandoffIT {
             assertThat(rig.service().calls("one-owner")).hasSize(1);
             rig.until("the control reply to be applied", () -> "COMPLETED".equals(rig.status(control)));
 
-            // When an owner paused before its permission loses its lease and its own node claims the row again, only
-            // the current owner delivers and the stale owner changes nothing
-            Reclaimed before = reclaimWhilePausedBeforeThePermit(rig, "paused-before");
+            // When an owner paused before its gate loses its lease and its own node claims the row again, only the
+            // current owner delivers and the stale owner changes nothing
+            Reclaimed before = reclaimWhilePausedBeforeTheGate(rig, "paused-before");
             assertThat(before.secondOwner())
                     .as("the same node claimed the recovered row")
                     .isEqualTo(before.firstOwner());
             assertThat(rig.service().calls("paused-before"))
                     .as("only the current owner reaches the service")
                     .hasSize(1);
-            assertOneOwnerSettled(rig, before.visit());
+            assertOneOwnerSettled(rig, before.visit(), 1);
             assertThat(rig.service().appliedEffects("paused-before")).isEqualTo(1);
             rig.until("the reply to be applied", () -> rig.recordedReplies(before.visit()) == 1);
             assertThat(rig.recordedReplies(before.visit()))
                     .as("one reply is applied")
                     .isEqualTo(1);
 
-            // When an owner paused after its permission loses its lease, both deliveries are authorized in turn,
-            // the target applies one effect, one reply is applied and the stale settlement is rejected
-            Visit after = reclaimWhileAnAuthorizedDeliveryIsInFlight(rig);
+            // When an owner paused after its gate loses its lease, both deliveries pass the gate in turn, the target
+            // applies one effect, one reply is applied and the stale settlement is rejected
+            Visit after = reclaimWhileAPermittedDeliveryIsInFlight(rig);
             assertThat(rig.service().calls("paused-after")).hasSize(2);
             assertThat(rig.service().appliedEffects("paused-after"))
                     .as("the target deduplicates the repeat by its operation key")
                     .isEqualTo(1);
-            assertOneOwnerSettled(rig, after);
+            assertOneOwnerSettled(rig, after, 2);
             rig.until("the reply to be applied", () -> "COMPLETED".equals(rig.status(after)));
             assertThat(rig.recordedReplies(after)).as("one reply is applied").isEqualTo(1);
 
-            // When a reclaimed attempt reaches its permission after the cutoff, it is skipped once and nothing is sent
-            reclaimedAttemptReachesThePermitAfterTheCutoff(rig);
+            // When a reclaimed attempt reaches its gate after the cutoff, it is skipped once and nothing is sent
+            reclaimedAttemptReachesTheGateAfterTheCutoff(rig);
 
-            // And every call to the deadline-ready operation carried the immutable control of its row
+            // And every call to the operation that declares the deadline carried the immutable control of its row
             for (String reference : List.of("paused-before", "paused-after")) {
                 Visit visit = reference.equals("paused-before") ? before.visit() : after;
                 for (ParcelService.Call call : rig.service().calls(reference)) {
                     assertThat(call.deadline())
                             .as("the deadline value of a call")
                             .isNotNull();
-                    assertThat(call.deadline().deadline()).isEqualTo(visit.deadline());
                     assertThat(call.deadline().expiresAt()).isEqualTo(visit.expiresAt());
                     assertThat(call.deadline().operationId()).isEqualTo(rig.carrier(visit));
                 }
@@ -449,14 +393,14 @@ public class DeadlineHandoffIT {
         // When a peer relay reclaims the row, because the first owner's node has no other free slot, the same holds
         Settings peers = Settings.standard().withInstances(2).withBatchSize(1);
         try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, peers)) {
-            Reclaimed peer = reclaimWhilePausedBeforeThePermit(rig, "paused-peer");
+            Reclaimed peer = reclaimWhilePausedBeforeTheGate(rig, "paused-peer");
             assertThat(peer.secondOwner())
                     .as("the peer node claimed the recovered row")
                     .isNotEqualTo(peer.firstOwner());
             assertThat(rig.service().calls("paused-peer"))
                     .as("only the current owner reaches the service")
                     .hasSize(1);
-            assertOneOwnerSettled(rig, peer.visit());
+            assertOneOwnerSettled(rig, peer.visit(), 1);
             assertThat(rig.service().appliedEffects("paused-peer")).isEqualTo(1);
         }
     }
@@ -470,8 +414,11 @@ public class DeadlineHandoffIT {
      */
     private record Reclaimed(Visit visit, String firstOwner, String secondOwner) {}
 
-    /** Two owners pause at the wait read, the first loses its lease, and both resume together. */
-    private static Reclaimed reclaimWhilePausedBeforeThePermit(DeadlineHandoffRig rig, String reference) {
+    /**
+     * Two owners pause at the wait read of the gate, the first loses its lease, and both resume together. The stale
+     * owner's claim check is lost and writes nothing, not even a notice, so the current owner's is the one event.
+     */
+    private static Reclaimed reclaimWhilePausedBeforeTheGate(DeadlineHandoffRig rig, String reference) {
         try (Seeding seeding = rig.beginSeed(reference, AMPLE_BUDGET, false);
                 Gate gate = rig.waitTableGate()) {
             gate.awaitQueued();
@@ -482,7 +429,7 @@ public class DeadlineHandoffIT {
                     () -> rig.claimedOtherThan(visit, null) && rig.waitingForWaitTable(gate) >= 1
                             || sent(rig, reference));
             assertThat(rig.service().calls(reference))
-                    .as("nothing is sent while the owner is paused before its permission")
+                    .as("nothing is sent while the owner is paused before its gate")
                     .isEmpty();
             UUID first = rig.generation(visit);
             String firstOwner = rig.claimedBy(visit);
@@ -494,17 +441,17 @@ public class DeadlineHandoffIT {
                     () -> rig.claimedOtherThan(visit, first) && rig.waitingForWaitTable(gate) >= 2
                             || sent(rig, reference));
             assertThat(rig.service().calls(reference))
-                    .as("nothing is sent while both owners are paused before their permissions")
+                    .as("nothing is sent while both owners are paused before their gates")
                     .isEmpty();
             String secondOwner = rig.claimedBy(visit);
             gate.release();
-            rig.awaitEvents(visit, 2);
+            rig.awaitEvents(visit, 1);
             return new Reclaimed(visit, firstOwner, secondOwner);
         }
     }
 
-    /** The first delivery is in flight when its lease is recovered; the second owner is authorized and delivers too. */
-    private static Visit reclaimWhileAnAuthorizedDeliveryIsInFlight(DeadlineHandoffRig rig) {
+    /** The first delivery is in flight when its lease is recovered; the second owner passes the gate and delivers too. */
+    private static Visit reclaimWhileAPermittedDeliveryIsInFlight(DeadlineHandoffRig rig) {
         Promise<Tracking> inFlight = rig.service().hold("paused-after");
         Visit visit = rig.seed("paused-after", AMPLE_BUDGET);
         rig.until(
@@ -525,8 +472,11 @@ public class DeadlineHandoffIT {
         return visit;
     }
 
-    /** Two owners pause at the wait read until the cutoff has passed; neither may send and one skip is recorded. */
-    private static void reclaimedAttemptReachesThePermitAfterTheCutoff(DeadlineHandoffRig rig) {
+    /**
+     * Two owners pause at the wait read of the gate until the cutoff has passed; neither may send, the stale owner
+     * writes nothing and one skip is recorded.
+     */
+    private static void reclaimedAttemptReachesTheGateAfterTheCutoff(DeadlineHandoffRig rig) {
         String reference = "paused-late";
         Visit visit;
         try (Seeding seeding = rig.beginSeed(reference, SHORT_BUDGET, false);
@@ -550,7 +500,7 @@ public class DeadlineHandoffIT {
                     .isTrue();
             rig.untilDatabaseReaches(visit.expiresAt());
         }
-        rig.awaitEvents(visit, 2);
+        rig.awaitEvents(visit, 1);
 
         assertThat(rig.service().calls(reference))
                 .as("nothing reaches the service after the cutoff")
@@ -560,8 +510,9 @@ public class DeadlineHandoffIT {
         assertThat(row.getString("skip_reason")).isEqualTo("EXPIRED");
         assertThat(row.getInteger("attempt")).as("a skip charges no attempt").isZero();
         assertThat(rig.events(visit).stream().filter(OutboxPublishCompletedEvent::dispositionRecorded))
-                .as("one skip is recorded and the stale settlement is rejected")
+                .as("one skip is recorded and the stale owner wrote nothing")
                 .hasSize(1);
+        assertThat(rig.events(visit)).as("a lost claim notifies nobody").hasSize(1);
         assertThat(rig.recordedReplies(visit)).isZero();
         assertThat(rig.status(visit)).isEqualTo("WAITING");
     }
@@ -570,10 +521,14 @@ public class DeadlineHandoffIT {
         return !rig.service().calls(reference).isEmpty();
     }
 
-    /** One settlement was written and the other was rejected as stale; the row was published once and not charged. */
-    private static void assertOneOwnerSettled(DeadlineHandoffRig rig, Visit visit) {
+    /**
+     * One settlement was written and no other; the row was published once and not charged. An owner whose claim was
+     * lost before its send writes nothing, and one whose send was in flight proposes a settlement that is rejected as
+     * stale, which is why the expected number of notices is given.
+     */
+    private static void assertOneOwnerSettled(DeadlineHandoffRig rig, Visit visit, int notices) {
         List<OutboxPublishCompletedEvent> events = rig.events(visit);
-        assertThat(events).hasSize(2);
+        assertThat(events).hasSize(notices);
         assertThat(events.stream().filter(OutboxPublishCompletedEvent::dispositionRecorded))
                 .as("exactly one settlement is recorded")
                 .hasSize(1);
@@ -585,16 +540,15 @@ public class DeadlineHandoffIT {
         assertThat(row.getString("state")).isEqualTo("PUBLISHED");
         assertThat(row.getInteger("attempt")).isZero();
         assertThat(row.getString("skip_reason")).isNull();
-        assertThat(row.getString("claimed_by")).isNull();
         assertThat(row.getUUID("claim_token")).isNull();
     }
 
-    // --- Permission per handoff ---
+    // --- Gate per handoff ---
 
     @Test
     void authorizeEachHandoff(Vertx vertx) throws Exception {
         try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, Settings.standard())) {
-            // Given a first attempt that was authorized and failed, so that its retry is pending
+            // Given a first attempt that passed the gate and failed, so that its retry is pending
             Promise<Tracking> inFlight = Promise.promise();
             rig.service()
                     .script(
@@ -610,43 +564,34 @@ public class DeadlineHandoffIT {
                     .as("the failed first attempt is charged")
                     .isEqualTo(1);
 
-            // When the retry is due while the instance lock is held, it cannot reach the service
-            try (Gate instanceGate = rig.instanceGate(visit.instance())) {
-                instanceGate.awaitGranted();
+            // When the retry is due while the wait read of the gate is held, it cannot reach the service
+            try (Gate waitGate = rig.waitTableGate()) {
+                waitGate.awaitGranted();
                 rig.makeAvailableNow(visit);
                 rig.until(
-                        "the retry to wait for the instance lock or to reach the service",
-                        () -> rig.waitingForInstanceLock(instanceGate) > 0
+                        "the retry to wait at the gate or to reach the service",
+                        () -> rig.claimedOtherThan(visit, null) && rig.waitingForWaitTable(waitGate) > 0
                                 || rig.service().calls("retried").size() > 1);
                 assertThat(rig.service().calls("retried"))
-                        .as("a retry reaches the service only after a fresh permission, which needs the instance lock")
+                        .as("a retry reaches the service only after a fresh pass of the gate")
                         .hasSize(1);
 
-                // And while it waits, the outbox row is not locked by it, so another transaction can lock the row
+                // And while it waits, the outbox row and the instance are not locked by it, so another transaction
+                // can lock both, now and while it holds the row
+                assertThat(rig.locksFree(visit))
+                        .as("the waiting gate holds neither the instance lock nor the row lock")
+                        .isTrue();
                 try (Gate rowGate = rig.rowGate(visit.entryId())) {
                     rowGate.awaitGranted();
-
-                    // And when the instance lock is free, the same transaction takes the row lock second and waits
-                    instanceGate.release();
-                    rig.until(
-                            "the check to hold the instance lock and wait for the row",
-                            () -> rig.waitingForRow(rowGate, true) > 0
-                                    || rig.service().calls("retried").size() > 1);
-                    assertThat(rig.service().calls("retried"))
-                            .as("the retry still waits for its permission")
-                            .hasSize(1);
-                    assertThat(rig.waitingForRow(rowGate, true))
-                            .as("one transaction holds the instance lock and asks for the row lock")
-                            .isEqualTo(1);
                 }
             }
 
-            // Then the permission commits and the retry is the second and last call
+            // Then the gate passes and the retry is the second and last call
             rig.until(
                     "the retry to reach the service",
                     () -> rig.service().calls("retried").size() == 2);
             assertThat(rig.locksFree(visit))
-                    .as("the authorization transaction released both locks before the service call")
+                    .as("nothing is locked while the service call is pending")
                     .isTrue();
             inFlight.complete(new Tracking("retried"));
             rig.awaitEvents(visit, 2);
@@ -661,33 +606,34 @@ public class DeadlineHandoffIT {
                     .extracting(OutboxPublishCompletedEvent::outcome)
                     .containsExactly(OutboxPublishOutcome.RETRYABLE_FAILURE, OutboxPublishOutcome.SUCCESS);
 
-            // And a preparation failure consumes a permission of its own and sends nothing
-            consumePermissionWithoutASend(rig);
+            // And a preparation failure consumes a gate pass of its own and sends nothing
+            consumeGatePassWithoutASend(rig);
         }
         clearLeftoverRows();
         HandoffTransportChecks.authorizeEachHandoff(vertx, db);
     }
 
-    /** A nonfinal decode failure is charged only after the permission check has passed, and nothing is sent. */
-    private static void consumePermissionWithoutASend(DeadlineHandoffRig rig) {
+    /** A nonfinal decode failure is charged only after the gate has passed, and nothing is sent. */
+    private static void consumeGatePassWithoutASend(DeadlineHandoffRig rig) {
         Visit visit;
         try (Seeding seeding = rig.beginSeed("undecodable", AMPLE_BUDGET, true);
-                Gate gate = rig.instanceGate(seeding.instance())) {
+                Gate gate = rig.waitTableGate()) {
             gate.awaitQueued();
             visit = seeding.commit();
             gate.awaitGranted();
             rig.until(
-                    "the failed preparation to wait for its permission or to be charged",
-                    () -> rig.waitingForInstanceLock(gate) > 0 || rig.attempt(visit) > 0);
+                    "the failed preparation to wait at the gate or to be charged",
+                    () -> rig.claimedOtherThan(visit, null) && rig.waitingForWaitTable(gate) > 0
+                            || rig.attempt(visit) > 0);
             assertThat(rig.attempt(visit))
-                    .as("a preparation failure is charged only after a committed permission")
+                    .as("a preparation failure is charged only after the gate has passed")
                     .isZero();
             assertThat(rig.service().calls("undecodable")).isEmpty();
         }
         rig.awaitEvents(visit, 1);
 
         assertThat(rig.attempt(visit))
-                .as("the authorized failure is charged once")
+                .as("the failure after the gate is charged once")
                 .isEqualTo(1);
         assertThat(rig.service().calls("undecodable"))
                 .as("a preparation failure never reaches the service")
@@ -700,6 +646,65 @@ public class DeadlineHandoffIT {
         assertThat(rig.recordedReplies(visit))
                 .as("a nonfinal failure reports no outcome")
                 .isZero();
+    }
+
+    // --- A reply recorded before the wait is read ---
+
+    @Test
+    void toleratePermitBeforeReply(Vertx vertx) {
+        try (DeadlineHandoffRig rig = new DeadlineHandoffRig(vertx, db, Settings.standard())) {
+            // Given a first delivery that is in flight and a reply that the engine has not applied, so that the wait
+            // is still present
+            Visit visit;
+            Promise<Tracking> inFlight = rig.service().hold("tolerated");
+            try (Seeding seeding = rig.beginSeed("tolerated", AMPLE_BUDGET, false)) {
+                visit = seeding.commit();
+            }
+            DeadlineHandoffRig.SignalHold hold = rig.holdSignals(visit);
+            try {
+                rig.until(
+                        "the first delivery",
+                        () -> rig.service().calls("tolerated").size() == 1);
+
+                // When the reply is recorded while the settlement of that delivery waits for the row, and the claim
+                // is recovered ahead of that settlement
+                try (Gate row = rig.rowGate(visit.entryId())) {
+                    row.awaitGranted();
+                    inFlight.complete(new Tracking("tolerated"));
+                    rig.until(
+                            "the reply to be recorded and the settlement to wait for the row",
+                            () -> rig.recordedReplies(visit) == 1 && rig.waitingForRow(row, false) == 1);
+                    assertThat(rig.openWaits(visit))
+                            .as("the answer is recorded but not applied, so the wait is still present")
+                            .isEqualTo(1);
+                    rig.recoverClaimUnder(row, visit);
+                }
+
+                // Then the second claim reads the wait after the reply was recorded, is still permitted and sends
+                // the same operation again
+                rig.until(
+                        "the second delivery",
+                        () -> rig.service().calls("tolerated").size() == 2);
+                rig.until("the second delivery to settle", () -> "PUBLISHED".equals(rig.state(visit)));
+
+                // And the target committed one change for the one operation
+                assertThat(rig.service().calls("tolerated")).hasSize(2);
+                assertThat(rig.service().appliedEffects("tolerated"))
+                        .as("the target commits one change per operation id")
+                        .isEqualTo(1);
+                assertThat(rig.recordedReplies(visit))
+                        .as("one reply is recorded for the wait")
+                        .isEqualTo(1);
+                Row settled = rig.row(visit);
+                assertThat(settled.getInteger("attempt"))
+                        .as("neither delivery is charged")
+                        .isZero();
+                assertThat(settled.getString("skip_reason")).isNull();
+            } finally {
+                inFlight.tryComplete(new Tracking("tolerated"));
+                hold.close();
+            }
+        }
     }
 
     // --- Checks owned elsewhere ---
@@ -718,7 +723,6 @@ public class DeadlineHandoffIT {
     @Test
     void loseAuthorizationConnection(Vertx vertx) throws Exception {
         HandoffTransportChecks.loseAuthorizationConnection(vertx, db);
-        HandoffAuthorizationChecks.rejectUnsafePermission(vertx, db);
     }
 
     @Test

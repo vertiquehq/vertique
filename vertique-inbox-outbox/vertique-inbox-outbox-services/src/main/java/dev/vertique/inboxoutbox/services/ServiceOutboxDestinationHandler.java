@@ -36,6 +36,7 @@ import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -95,13 +96,24 @@ import java.util.UUID;
  * <p><strong>Reserved companion.</strong> {@link #deadlineHandler()} serves bounded-call entries through the same
  * preparation and the same send. It claims only operations whose actual handler declares exactly one
  * {@link DispatchDeadline} parameter, installs the claimed bounds as a per-dispatch value, and sends only on a fresh
- * permission from a {@link DeadlineConsumer}. An ordinary send never carries a {@link DispatchDeadline}: one decoded
- * from the durable context is removed, and a header is never read for it.
+ * permission from a {@link DeadlineConsumer}. A send never carries a {@link DispatchDeadline} copy that came from
+ * the durable context: it is removed, and a header is never read for it.
+ *
+ * <p><strong>Expiry.</strong> The relay's delivery gate checks the wait and the claim before this handler runs, so the
+ * handler does not read the wait itself. For a row with an expiry, the handler passes
+ * {@code DispatchDeadline(expiresAt, carrierId)}, built from the relay control only, to a target whose actual handler
+ * declares exactly one such parameter. A row with an expiry and a reply handle whose target lacks the parameter is
+ * unresolvable: it is not charged and not sent. A conflicting propagated copy is refused the same way.
  *
  * <p>Instances are registered via the {@code TransactionalMessagingServiceModule} Dagger module.
  */
 @Singleton
 public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler {
+
+    private static final String DEADLINE_UNDECLARED =
+            "A call with an expiry and a reply needs a handler that declares a DispatchDeadline";
+    private static final String DEADLINE_CONFLICT = "The propagated deadline contradicts the row's expiry";
+    private static final String DEADLINE_UNAVAILABLE = "A call with an expiry has no carrier to bound it";
 
     private static final String BOUNDARY = dev.vertique.core.context.DispatchBoundary.OUTBOX_SERVICE;
 
@@ -195,24 +207,43 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
                 .reply()
                 .map(control -> control.handle())
                 .orElse(null);
-        if (handle == null) {
-            try {
-                return deliver(outboxEnvelope, target, null);
-            } catch (RuntimeException e) {
-                return Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e));
+        // The relay's delivery gate has already checked the wait and the claim; a row with an expiry carries the
+        // relay's own copy of it, never one read from a header.
+        Instant expiresAt = outboxEnvelope
+                .metadata()
+                .delivery()
+                .outbox()
+                .map(OutboxRelayControl::expiresAt)
+                .orElse(null);
+        DispatchDeadline deadline = null;
+        if (expiresAt != null) {
+            if (takesDeadline(target.meta())) {
+                deadline = deadlineOf(outboxEnvelope, expiresAt);
+                if (deadline == null) {
+                    return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_UNAVAILABLE));
+                }
+            } else if (handle != null) {
+                return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_UNDECLARED));
             }
         }
-        if (consumer.isEmpty()) return Future.succeededFuture(OutboxPublishResult.unresolvable("No outcome consumer"));
+        if (handle != null && consumer.isEmpty()) {
+            return Future.succeededFuture(OutboxPublishResult.unresolvable("No outcome consumer"));
+        }
         try {
-            return consumer.orElseThrow()
-                    .awaits(handle)
-                    .compose(open -> open
-                            ? deliver(outboxEnvelope, target, handle)
-                            : Future.succeededFuture(OutboxPublishResult.success()))
-                    .recover(e -> Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e)));
+            return deliver(outboxEnvelope, target, handle, deadline);
         } catch (RuntimeException e) {
             return Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e));
         }
+    }
+
+    /** The bounds of a row, built from the relay's control only; {@code null} when the control has no carrier. */
+    private static DispatchDeadline deadlineOf(OutboxEnvelope row, Instant expiresAt) {
+        UUID carrierId = row.metadata()
+                .delivery()
+                .outbox()
+                .map(OutboxRelayControl::carrierId)
+                .orElse(null);
+        return carrierId == null ? null : new DispatchDeadline(expiresAt, carrierId);
     }
 
     /**
@@ -389,8 +420,13 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
                 || !Objects.equals(relay.eventType(), row.eventType())) {
             return null;
         }
+        if (claim.expiresAt() == null
+                || claim.deadline() == null
+                || claim.expiresAt().isAfter(claim.deadline())) {
+            return null;
+        }
         try {
-            return new DispatchDeadline(claim.deadline(), claim.expiresAt(), claim.carrierId());
+            return new DispatchDeadline(claim.expiresAt(), claim.carrierId());
         } catch (RuntimeException e) {
             return null;
         }
@@ -422,8 +458,11 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
     }
 
     private Future<OutboxPublishResult> deliver(
-            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle) {
-        Prepared prepared = prepare(outboxEnvelope, target, handle, null);
+            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle, DispatchDeadline deadline) {
+        Prepared prepared = prepare(outboxEnvelope, target, handle, deadline);
+        if (prepared.conflict()) {
+            return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_CONFLICT));
+        }
         if (prepared.failure() != null) {
             return forwardFailure(outboxEnvelope, handle, Map.of(), prepared.failure());
         }

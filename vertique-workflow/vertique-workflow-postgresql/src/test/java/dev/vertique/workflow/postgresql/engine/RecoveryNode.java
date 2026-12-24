@@ -395,6 +395,13 @@ final class RecoveryNode implements AutoCloseable {
         return new Gate(connection -> commands.lockInstance(id, connection));
     }
 
+    /** The lock that keeps the relay from reading any wait, as its delivery check does before it sends or skips. */
+    Gate waitTableGate() {
+        return new Gate(connection -> connection
+                .query("LOCK TABLE workflow_signal_waits IN ACCESS EXCLUSIVE MODE")
+                .execute());
+    }
+
     /** The lock that keeps every update of the outbox waiting while reads go on. */
     Gate outboxUpdateGate() {
         return new Gate(connection ->

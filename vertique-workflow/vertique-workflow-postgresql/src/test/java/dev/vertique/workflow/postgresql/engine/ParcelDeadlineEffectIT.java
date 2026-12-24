@@ -352,10 +352,7 @@ public class ParcelDeadlineEffectIT {
         SoftAssertions soft = new SoftAssertions();
         Protected protectedValues = new Protected();
 
-        // Guards the relay and the composition already give; they come first so that no other graph is alive.
-        soft.assertThatCode(() -> HandoffPreparationChecks.rejectCarrierMismatch(vertx, db))
-                .as("the relay rejects a carrier different from the locked row before sending")
-                .doesNotThrowAnyException();
+        // A guard the composition already gives; it comes first so that no other graph is alive.
         soft.assertThatCode(() -> HandoffRegistrationChecks.refuseApplicationDeadlineHandler(vertx, db))
                 .as("a bounded target whose handler lacks the typed control is refused at composition")
                 .doesNotThrowAnyException();
@@ -378,8 +375,7 @@ public class ParcelDeadlineEffectIT {
             forged.refused("copied application headers", GRANTED_TENANT, f -> f.withoutControl()
                     .withHeaders(Map.of(
                             DispatchDeadline.class.getName(),
-                            "{\"deadline\":\"" + f.deadline() + "\",\"expiresAt\":\"" + f.expiresAt()
-                                    + "\",\"operationId\":\"" + f.operationId() + "\"}")));
+                            "{\"expiresAt\":\"" + f.expiresAt() + "\",\"operationId\":\"" + f.operationId() + "\"}")));
 
             ordinaryDispatchCarriesNoControl(node, soft);
             copiedHeadersOnARealRow(node, soft);

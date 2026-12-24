@@ -39,7 +39,7 @@ import java.util.concurrent.TimeUnit;
  * executor. The visit is inspected through its original ids before and after every restart, while no executor runs.
  *
  * <p>Two cases run. In the first the service answered before the claimant died and the answer was recorded but not yet
- * applied or settled; recovery must skip the answered visit, and one answer is applied. In the second nobody answered
+ * applied or settled; recovery sends at most one duplicate, and one answer is applied. In the second nobody answered
  * and the cutoff passes before the reclaim; recovery must skip the expired visit, and the timeout is taken once, after
  * the cutoff. Each case counts the calls that reached the service across every node, the dead ones included.
  *
@@ -123,8 +123,8 @@ final class AdmissionRecoveryChecks {
 
     /**
      * The claimant's call is answered and the answer is recorded, and the claimant dies while its settlement waits for
-     * the row. The reclaiming node finds the visit answered: it sends nothing and skips the row as closed, and the
-     * answer is applied once, by a node that runs only the executor.
+     * the row. The reclaiming node finds the wait still open, because the answer is not applied: it sends at most one
+     * duplicate, and the answer is applied once, by a node that runs only the executor.
      */
     private static void recoverAnsweredVisit(Vertx vertx, PostgresContainer db) throws Exception {
         try (Nodes nodes = new Nodes()) {
@@ -175,19 +175,20 @@ final class AdmissionRecoveryChecks {
             recoverer.progress(id, "the reclaimed row to be settled", () -> "PUBLISHED"
                     .equals(recoverer.outbox(id).getString("state")));
 
-            // Then the answered visit is skipped as closed on the original row, and nothing is delivered again
+            // Then the wait is still open, because the answer is recorded and not applied: the original row is
+            // delivered once more, settled without a skip, and the one recorded answer stands
             assertThat(recoverer.service().calls(reference))
-                    .as("answered: the reclaiming node sends nothing")
-                    .isEmpty();
+                    .as("answered: the reclaiming node sends one duplicate")
+                    .hasSize(1);
             assertThat(calls(reference, claimant.service(), recoverer.service()))
-                    .as("answered: one call reached the service across all nodes")
-                    .isEqualTo(1);
-            Row skipped = recoverer.outbox(id);
-            assertThat(skipped.getLong("id")).as("answered: the original row").isEqualTo(admitted.entryId());
-            assertThat(skipped.getString("skip_reason"))
-                    .as("answered: an answered visit is skipped as closed")
-                    .isEqualTo("CLOSED");
-            assertSettledWithoutCharge(skipped, "answered");
+                    .as("answered: the original call and one duplicate reached the service across all nodes")
+                    .isEqualTo(2);
+            Row settled = recoverer.outbox(id);
+            assertThat(settled.getLong("id")).as("answered: the original row").isEqualTo(admitted.entryId());
+            assertThat(settled.getString("skip_reason"))
+                    .as("answered: a visit whose wait is open is delivered, not skipped")
+                    .isNull();
+            assertSettledWithoutCharge(settled, "answered");
             assertThat(footprint(recoverer, id, admitted))
                     .as("answered: recovery leaves the original row, wait, timer and answer as they were")
                     .isEqualTo(answered);
@@ -242,8 +243,8 @@ final class AdmissionRecoveryChecks {
                     .as("answered: still the one original row")
                     .isEqualTo(1);
             assertThat(calls(reference, claimant.service(), recoveredService, applier.service()))
-                    .as("answered: one call reached the service in all")
-                    .isEqualTo(1);
+                    .as("answered: the original call and one duplicate reached the service in all")
+                    .isEqualTo(2);
         }
     }
 
@@ -456,7 +457,6 @@ final class AdmissionRecoveryChecks {
                 .as("claim: the call came from the original row")
                 .isEqualTo(admitted.entryId());
         assertThat(call.deadline()).as("claim: the call carried a deadline").isNotNull();
-        assertThat(call.deadline().deadline()).as("claim: the deadline").isEqualTo(admitted.deadline());
         assertThat(call.deadline().expiresAt()).as("claim: the cutoff").isEqualTo(admitted.expiresAt());
         assertThat(call.deadline().operationId())
                 .as("claim: the operation is the carrier of the row")
@@ -490,18 +490,15 @@ final class AdmissionRecoveryChecks {
                 .isNull();
     }
 
-    /** A skipped row is settled once, released and uncharged, with no failure recorded. */
+    /** A settled row is settled once, released and uncharged, with no failure recorded. */
     private static void assertSettledWithoutCharge(Row row, String label) {
         assertThat(row.getString("state")).as(label + ": the row is settled").isEqualTo("PUBLISHED");
         assertThat(row.getOffsetDateTime("published_at"))
                 .as(label + ": settled at")
                 .isNotNull();
         assertThat(row.getInteger("attempt")).as(label + ": no charge").isZero();
-        assertThat(row.getString("claimed_by"))
-                .as(label + ": the claim is released")
-                .isNull();
         assertThat(row.getUUID("claim_token"))
-                .as(label + ": the claim generation is cleared")
+                .as(label + ": the claim is released")
                 .isNull();
         assertThat(row.getString("last_error"))
                 .as(label + ": no failure is recorded")

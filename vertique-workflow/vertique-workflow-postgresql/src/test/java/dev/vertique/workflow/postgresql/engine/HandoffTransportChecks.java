@@ -25,10 +25,9 @@ import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.deploy.DeployerModule;
 import dev.vertique.inboxoutbox.DeadlineClaim;
 import dev.vertique.inboxoutbox.DeadlineConsumer;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryDisposition;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
@@ -114,20 +113,20 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntFunction;
-import java.util.function.Predicate;
 
 /**
- * The permission check of a bounded call against the failures of the transport it runs over, in the real PostgreSQL
+ * The delivery gate of an expiring call against the failures of the transport it runs over, in the real PostgreSQL
  * parcel path with a capacity of one slot.
  *
- * <p>A bounded call is delivered by the reserved handler of the actual relay, the actual service handler and the actual
- * reply consumer. Only the permission transactions run over a controllable loopback proxy to the
- * database; the relay's claims and settlements, the executor and every observation of the test keep their direct
- * connections, so the settlement and the recorded outcome of a call stay visible while its permission is lost.
+ * <p>An expiring call is an ordinary SERVICE row with an expiry and a reply handle. It is delivered by the actual relay,
+ * the actual service handler and the actual reply consumer. Only the wait read of a handle with a transport fault runs
+ * over a controllable loopback proxy to the database; the relay's claims and settlements, the executor and every
+ * observation of the test keep their direct connections, so the settlement and the recorded outcome of a call stay
+ * visible while its wait read is lost.
  *
  * <p>The test waits only on what an attempt always produces, the observer event of the entry, and on database state.
  * Retry backoff is ten minutes and the unresolvable deferral is a minute, so a settled entry is not claimed again
- * until the test makes it due. Each case asserts the ordinary control before the bounded entry.
+ * until the test makes it due. Each case asserts the ordinary control before the expiring entry.
  */
 final class HandoffTransportChecks {
 
@@ -135,10 +134,12 @@ final class HandoffTransportChecks {
     private static final String ORDINARY = "handoff.ordinary";
     private static final String TRACK_DEFINITION = "handoff-track";
     private static final String ORDINARY_DEFINITION = "handoff-ordinary";
-    private static final DestinationType RESERVED = DeadlineOutbox.DESTINATION_TYPE;
     private static final String APPLICATION = "handoff-permission";
     private static final String PARK_TRIGGER = "handoff_park";
-    private static final String HOLD_TRIGGER = "handoff_hold_signal";
+
+    /** The text a failed delivery gate stores; the cause is never part of it. */
+    private static final String GATE_FAILURE = "Delivery permission check failed";
+
     private static final Duration SETTLE = Duration.ofSeconds(30);
     private static final Duration BOUND = Duration.ofSeconds(20);
 
@@ -157,9 +158,10 @@ final class HandoffTransportChecks {
     // --- Entry point ---
 
     /**
-     * An open ordinary and bounded visit with a current claim and one slot: a failing check of the ordinary path is
-     * retried, and a failing check of the bounded path gives no permit, sends nothing, charges nothing, records no
-     * outcome, returns the slot and is retried or skipped once the transport is healthy again.
+     * An open ordinary and expiring visit with a current claim and one slot: a failing gate of either path sends
+     * nothing, is one retryable attempt with ordinary backoff and the fixed failure text, stores no handle, wait id,
+     * operation id or callback message, records no outcome, returns the slot and is retried or skipped once the
+     * transport is healthy again.
      *
      * @param vertx the Vert.x instance of the test
      * @param db    the migrated test database
@@ -178,7 +180,7 @@ final class HandoffTransportChecks {
     private static void failAwaits(Rig rig) throws Exception {
         for (AwaitsFault fault : AwaitsFault.values()) {
             String label = fault.name().toLowerCase(Locale.ROOT).replace('_', '-');
-            // Given: an open ordinary visit and an open bounded visit, the awaits of both broken in the same way
+            // Given: an open ordinary visit and an open expiring visit, the awaits of both broken in the same way
             Visit ordinary = rig.start(ORDINARY_DEFINITION, "hold-" + label + "-ordinary");
             Visit bounded = rig.startBounded(label + "-bounded");
             rig.controls.breakAwaits(ordinary.handle(), fault);
@@ -188,7 +190,7 @@ final class HandoffTransportChecks {
             // When: the relay claims each in turn with one slot, and a healthy sibling follows
             rig.release(ordinary.parkedRow());
             rig.awaitEvents(ordinary.parkedRow(), 1);
-            long boundedRow = rig.publishReserved(bounded);
+            long boundedRow = rig.publishBounded(bounded);
             rig.awaitEvents(boundedRow, 1);
             long sibling = rig.publishOrdinary(label + "-sibling");
             rig.until("the sibling to be delivered", () -> "PUBLISHED"
@@ -201,32 +203,29 @@ final class HandoffTransportChecks {
             assertThat(rig.probe.calls(ordinary.reference()))
                     .as(label + ": the ordinary call")
                     .isZero();
-            RowState ordinaryRow = rig.row(ordinary.parkedRow());
-            assertThat(ordinaryRow.state()).as(label + ": the ordinary row").isEqualTo("PENDING");
-            assertThat(ordinaryRow.attempt())
-                    .as(label + ": the ordinary attempt")
-                    .isEqualTo(1);
-            assertThat(ordinaryRow.claimedBy())
-                    .as(label + ": the ordinary claim")
-                    .isNull();
-            assertThat(ordinaryRow.lastError())
-                    .as(label + ": the ordinary failure")
-                    .isNotNull();
+            assertGateFailureCharged(rig, rig.row(ordinary.parkedRow()), ordinary, label + ": the ordinary row");
             assertEvent(
                     rig.events.of(ordinary.parkedRow()).getFirst(),
                     OutboxPublishOutcome.RETRYABLE_FAILURE,
                     OutboxEntryDisposition.RETRY_SCHEDULED);
 
-            // And: the same broken check of the bounded path gives no permit and costs nothing
+            // And: the same broken check of the expiring path costs the same retry and sends nothing
             assertThat(rig.controls.awaitsCalls(bounded.handle()))
-                    .as(label + ": the bounded awaits was exercised")
+                    .as(label + ": the expiring awaits was exercised")
                     .isGreaterThanOrEqualTo(1);
             assertThat(rig.probe.calls(bounded.reference()))
-                    .as(label + ": the bounded call")
+                    .as(label + ": the expiring call")
                     .isZero();
-            assertDeferredWithoutCharge(rig, boundedRow, bounded, label);
-            assertThat(rig.controls.authorizations(bounded.handle()))
-                    .as(label + ": no permission was asked for before the preparation succeeded")
+            assertGateFailureCharged(rig, rig.row(boundedRow), bounded, label + ": the expiring row");
+            assertEvent(
+                    rig.events.of(boundedRow).getFirst(),
+                    OutboxPublishOutcome.RETRYABLE_FAILURE,
+                    OutboxEntryDisposition.RETRY_SCHEDULED);
+            assertThat(rig.signals(bounded))
+                    .as(label + ": no outcome was recorded")
+                    .isZero();
+            assertThat(rig.replies.outcomes)
+                    .as(label + ": no outcome was reported")
                     .isEmpty();
 
             // And: the slot went back, the sibling was delivered and the batch went on
@@ -244,32 +243,35 @@ final class HandoffTransportChecks {
                     () -> "PUBLISHED".equals(rig.row(ordinary.parkedRow()).state())
                             && "PUBLISHED".equals(rig.row(boundedRow).state()));
 
-            // Then: each is sent once, the bounded one with its one fresh permission, and each outcome is recorded once
+            // Then: each is sent once, the expiring one with the timing of its row, and each outcome is recorded once
             assertThat(rig.probe.calls(ordinary.reference()))
                     .as(label + ": the ordinary delivery")
                     .isEqualTo(1);
             assertThat(rig.row(ordinary.parkedRow()).attempt())
                     .as(label + ": the charge of the ordinary retry stays")
                     .isEqualTo(1);
-            assertThat(rig.probe.calls(bounded.reference()))
-                    .as(label + ": the bounded delivery")
-                    .isEqualTo(1);
             assertThat(rig.probe.deadlines(bounded.reference()))
-                    .as(label + ": the bounded call received its timing")
+                    .as(label + ": the expiring call received its timing")
                     .singleElement()
-                    .satisfies(deadline -> assertThat(deadline.operationId()).isEqualTo(rig.carrierOf(boundedRow)));
+                    .satisfies(deadline -> {
+                        assertThat(deadline.operationId()).isEqualTo(rig.carrierOf(boundedRow));
+                        assertThat(deadline.expiresAt()).isEqualTo(rig.expiresAtOf(boundedRow));
+                    });
+            assertThat(rig.probe.calls(bounded.reference()))
+                    .as(label + ": the expiring delivery")
+                    .isEqualTo(1);
             RowState delivered = rig.row(boundedRow);
             assertThat(delivered.attempt())
-                    .as(label + ": the bounded delivery is not a charged retry")
-                    .isZero();
+                    .as(label + ": the charge of the failed check stays")
+                    .isEqualTo(1);
             assertThat(delivered.skipReason())
-                    .as(label + ": the bounded delivery is not a skip")
+                    .as(label + ": the expiring delivery is not a skip")
                     .isNull();
-            assertThat(rig.controls.authorizations(bounded.handle()))
-                    .as(label + ": one permission for the one send")
-                    .singleElement()
-                    .satisfies(
-                            authorization -> assertThat(authorization.permit()).isEqualTo(Permit.SEND));
+            assertThat(rig.controls.passes(bounded.handle()).stream()
+                            .filter(pass -> Boolean.TRUE.equals(pass.open()))
+                            .toList())
+                    .as(label + ": one open check for the one send")
+                    .hasSize(1);
             rig.until("both replies to be recorded", () -> rig.signals(ordinary) == 1 && rig.signals(bounded) == 1);
             assertThat(rig.replies.outcomes)
                     .as(label + ": the recorded outcomes")
@@ -295,12 +297,11 @@ final class HandoffTransportChecks {
                 new Transport(HandoffPgProxy.Fault.STALL_CONNECT, Ending.SEND),
                 new Transport(HandoffPgProxy.Fault.STALL_READ, Ending.EXPIRED),
                 new Transport(HandoffPgProxy.Fault.RESET_BEFORE_COMMIT, Ending.SEND),
-                new Transport(HandoffPgProxy.Fault.RESET_AFTER_COMMIT, Ending.SEND),
-                new Transport(HandoffPgProxy.Fault.RESET_AT_CLOCK_READ, Ending.SEND));
+                new Transport(HandoffPgProxy.Fault.RESET_AFTER_COMMIT, Ending.SEND));
         for (Transport transport : matrix) {
             String label = transport.fault().name().toLowerCase(Locale.ROOT).replace('_', '-');
-            // Given: an open bounded visit whose permission connection will fail after its preparation succeeded
-            // Drain the previous permission connection before exercising a new connection fault.
+            // Given: an open expiring visit whose wait read will meet the fault
+            // Drain the previous connection before exercising a new connection fault.
             rig.proxy.recover();
             Visit bounded = rig.startBounded(label);
             rig.controls.breakTransport(bounded.handle(), transport.fault());
@@ -308,29 +309,22 @@ final class HandoffTransportChecks {
             int appliedBefore = rig.proxy.appliedCommits();
             int stalledBefore = rig.proxy.stalledConnections();
             int droppedBefore = rig.proxy.droppedFrames();
-            int clockResetsBefore = rig.proxy.clockReadResets();
-            int commitRequestsBefore = rig.proxy.commitRequests();
-            int journalMark = rig.proxy.statementMark();
             rig.replies.outcomes.clear();
 
-            // When: the relay claims the entry and the permission check meets the fault
+            // When: the relay claims the entry and the check of its wait meets the fault
             long started = System.nanoTime();
-            long row = rig.publishReserved(bounded);
+            long row = rig.publishBounded(bounded);
             rig.awaitEvents(row, 1);
             Duration took = Duration.ofNanos(System.nanoTime() - started);
 
             // Then: the work was bounded and the fault was actually met by the check
             assertThat(took).as(label + ": the time to give up").isLessThan(BOUND);
-            assertThat(rig.controls.authorizations(bounded.handle()))
-                    .as(label + ": the one permission check")
+            assertThat(rig.controls.passes(bounded.handle()))
+                    .as(label + ": the one check")
                     .singleElement()
-                    .satisfies(authorization -> {
-                        assertThat(authorization.permit())
-                                .as(label + ": no permit")
-                                .isNull();
-                        assertThat(authorization.failure())
-                                .as(label + ": the failure")
-                                .isNotNull();
+                    .satisfies(pass -> {
+                        assertThat(pass.open()).as(label + ": no answer").isNull();
+                        assertThat(pass.failure()).as(label + ": the failure").isNotNull();
                     });
             switch (transport.fault()) {
                 case RESET_BEFORE_COMMIT, RESET_AFTER_COMMIT -> {
@@ -342,13 +336,6 @@ final class HandoffTransportChecks {
                             .as(label + ": successful commit responses withheld")
                             .isEqualTo(applied);
                 }
-                case RESET_AT_CLOCK_READ ->
-                    assertClockReadInterrupted(
-                            rig,
-                            label,
-                            clockResetsBefore,
-                            commitRequestsBefore,
-                            rig.proxy.statementsSince(journalMark));
                 case STALL_CONNECT ->
                     assertThat(rig.proxy.stalledConnections())
                             .as(label + ": the connection was stalled")
@@ -362,16 +349,26 @@ final class HandoffTransportChecks {
                 }
             }
 
-            // And: nothing was sent, charged or reported, and the entry waits unclaimed
+            // And: nothing was sent or reported, one retryable attempt was charged with the fixed text, and the
+            // entry waits unclaimed
             assertThat(rig.probe.calls(bounded.reference()))
                     .as(label + ": the call")
                     .isZero();
-            assertDeferredWithoutCharge(rig, row, bounded, label);
+            assertGateFailureCharged(rig, rig.row(row), bounded, label);
+            assertEvent(
+                    rig.events.of(row).getFirst(),
+                    OutboxPublishOutcome.RETRYABLE_FAILURE,
+                    OutboxEntryDisposition.RETRY_SCHEDULED);
+            assertThat(rig.signals(bounded))
+                    .as(label + ": no outcome was recorded")
+                    .isZero();
+            assertThat(rig.replies.outcomes)
+                    .as(label + ": no outcome was reported")
+                    .isEmpty();
 
-            // And: the permission connection was released, with no session or lock left behind
-            rig.until(
-                    label + ": the permission sessions to end their transactions", () -> rig.idleInTransaction() == 0);
-            rig.until(label + ": the permission sessions to hold no advisory lock", () -> rig.advisoryLocks() == 0);
+            // And: the connection was released, with no session or lock left behind
+            rig.until(label + ": the check sessions to end their transactions", () -> rig.idleInTransaction() == 0);
+            rig.until(label + ": the check sessions to hold no advisory lock", () -> rig.advisoryLocks() == 0);
             assertThat(rig.lockable("SELECT id FROM outbox WHERE id = $1 FOR UPDATE NOWAIT", row))
                     .as(label + ": the row is free")
                     .isTrue();
@@ -384,12 +381,12 @@ final class HandoffTransportChecks {
                     .as(label + ": the sibling call")
                     .isEqualTo(1);
             assertThat(rig.row(row).state())
-                    .as(label + ": the entry is still deferred")
+                    .as(label + ": the entry is still waiting for its retry")
                     .isEqualTo("PENDING");
 
             // When: the connection is healthy again and the entry is due, or its cutoff has passed
             UUID failedGeneration =
-                    rig.controls.authorizations(bounded.handle()).getFirst().generation();
+                    rig.controls.passes(bounded.handle()).getFirst().generation();
             rig.controls.repair(bounded.handle());
             if (transport.ending() == Ending.EXPIRED) {
                 rig.expire(row, bounded);
@@ -400,24 +397,29 @@ final class HandoffTransportChecks {
                     .equals(rig.row(row).state()));
             RowState settled = rig.row(row);
 
-            // Then: it is sent once under a fresh permit, or skipped as expired without a send
+            // Then: it is sent once on a fresh claim, or skipped as expired without a send; the charge stays
             assertThat(settled.attempt())
-                    .as(label + ": no attempt was ever charged")
-                    .isZero();
+                    .as(label + ": the one charge of the failed check stays")
+                    .isEqualTo(1);
             if (transport.ending() == Ending.SEND) {
+                assertThat(rig.probe.deadlines(bounded.reference()))
+                        .as(label + ": the send carried the timing of its row")
+                        .singleElement()
+                        .satisfies(
+                                deadline -> assertThat(deadline.operationId()).isEqualTo(rig.carrierOf(row)));
                 assertThat(rig.probe.calls(bounded.reference()))
                         .as(label + ": the send")
                         .isEqualTo(1);
                 assertThat(settled.skipReason())
                         .as(label + ": a delivery, not a skip")
                         .isNull();
-                List<Authorization> asked = rig.controls.authorizations(bounded.handle());
+                List<GatePass> asked = rig.controls.passes(bounded.handle());
                 assertThat(asked)
                         .as(label + ": the failed and the healthy check")
                         .hasSize(2);
-                assertThat(asked.get(1).permit()).as(label + ": the permit").isEqualTo(Permit.SEND);
+                assertThat(asked.get(1).open()).as(label + ": the wait is open").isTrue();
                 assertThat(asked.get(1).generation())
-                        .as(label + ": the permit belongs to a fresh claim")
+                        .as(label + ": the healthy check belongs to a fresh claim")
                         .isNotEqualTo(failedGeneration);
                 rig.until(label + ": the reply to be recorded", () -> rig.signals(bounded) == 1);
                 assertThat(rig.replies.outcomes)
@@ -428,9 +430,6 @@ final class HandoffTransportChecks {
                         .as(label + ": no send")
                         .isZero();
                 assertThat(settled.skipReason()).as(label + ": the skip").isEqualTo("EXPIRED");
-                assertThat(rig.controls.authorizations(bounded.handle()))
-                        .as(label + ": no permit was ever given")
-                        .noneMatch(authorization -> authorization.permit() == Permit.SEND);
                 assertThat(rig.signals(bounded)).as(label + ": no outcome").isZero();
                 assertThat(rig.replies.outcomes)
                         .as(label + ": no recorded outcome")
@@ -440,17 +439,15 @@ final class HandoffTransportChecks {
         }
     }
 
-    // --- A committed permission for every handoff ---
+    // --- One gate pass for every handoff ---
 
     /**
-     * Every send of a bounded call follows one committed permission of its own: a first send, a retry after a failed
-     * send, a delivery after the claim was recovered before the permission and one after it, and a preparation that
-     * fails after its permission and so sends nothing. It also covers a wait that stops being open after the early
-     * check of the handler: answered but still present, and removed. The permission then is CLOSED for a valid and for
-     * an undecodable payload, at the first and at the last attempt. The proof runs one claim at a time and holds a
-     * claim before its permission with a gate of the test, so a missing request for permission shows as a send, a
-     * charge or a report and never as a hang. Run it with no other application of the same database alive: any other
-     * relay would claim its entries.
+     * Every send of an expiring call follows one gate pass of its own: a first send, a retry after a failed send, a
+     * delivery after the claim was recovered before the gate and one after it, and a preparation that fails after its
+     * gate and so sends nothing. It also covers a wait that is removed while the claim waits at the gate, whatever
+     * the payload and the attempt. The proof runs one claim at a time and holds a claim before its gate with a gate of
+     * the test, so a missing check shows as a send, a charge or a report and never as a hang. Run it with no other
+     * application of the same database alive: any other relay would claim its entries.
      *
      * @param vertx the Vert.x instance of the test
      * @param db    the migrated test database
@@ -459,23 +456,22 @@ final class HandoffTransportChecks {
     static void authorizeEachHandoff(Vertx vertx, PostgresContainer db) throws Exception {
         ParcelFixture.clearLeftoverRows(db);
         try (Rig rig = new Rig(vertx, db)) {
-            sendAfterOneFreshPermit(rig);
-            lockAndCheckShareATransaction(rig);
+            sendAfterOneGatePass(rig);
             retryAfterAFailedSend(rig);
-            reclaimBeforeThePermit(rig);
-            reclaimAfterThePermit(rig);
-            int consumedWithoutASend = authorizedPreparationFailure(rig);
-            closedAfterTheEarlyCheck(rig);
-            accountForEverySend(rig, consumedWithoutASend);
+            reclaimBeforeTheGate(rig);
+            reclaimAfterTheGate(rig);
+            authorizedPreparationFailure(rig);
+            closedBeforeTheGate(rig);
+            accountForEverySend(rig);
         }
     }
 
     /**
-     * Control: one timely entry is sent once, after exactly one permission that returned after its commit. The
-     * reply is committed before the entry settles: while a test holds the outbox row, the one reported outcome is
-     * already visible to another connection and the claim is still the one that was authorized.
+     * Control: one timely entry is sent once, after exactly one gate pass. The reply is committed before the entry
+     * settles: while a test holds the outbox row, the one reported outcome is already visible to another connection
+     * and the claim is still the one that passed the gate.
      */
-    private static void sendAfterOneFreshPermit(Rig rig) {
+    private static void sendAfterOneGatePass(Rig rig) {
         Visit visit = rig.startBounded("each-send");
         String reference = visit.reference();
         Promise<Reply> inFlight = Promise.promise();
@@ -483,16 +479,18 @@ final class HandoffTransportChecks {
                 reference,
                 number -> number == 1 ? inFlight.future() : Future.succeededFuture(new Reply("tracked-" + reference)));
         rig.replies.outcomes.clear();
-        int committedBefore = rig.proxy.commitCompletions();
 
         long row;
         try {
-            row = rig.publishReserved(visit);
+            row = rig.publishBounded(visit);
             rig.until("the first send", () -> rig.probe.calls(reference) == 1);
-            UUID authorized = sendPermits(rig, visit).getFirst().generation();
+            assertThat(rig.controls.awaitsCalls(visit.handle()))
+                    .as("first send: the wait was read once, at the gate")
+                    .isEqualTo(1);
+            UUID passed = openPasses(rig, visit).getFirst().generation();
             assertThat(rig.row(row).generation())
-                    .as("first send: the in-flight claim is the authorized one")
-                    .isEqualTo(authorized);
+                    .as("first send: the in-flight claim is the one that passed the gate")
+                    .isEqualTo(passed);
 
             try (Rig.RowHold hold = rig.holdRow(row)) {
                 inFlight.complete(new Reply("tracked-" + reference));
@@ -509,7 +507,7 @@ final class HandoffTransportChecks {
                         .isEqualTo("PROCESSING");
                 assertThat(reported.generation())
                         .as("first send: the claim is unchanged")
-                        .isEqualTo(authorized);
+                        .isEqualTo(passed);
                 assertThat(rig.events.of(row))
                         .as("first send: nothing is settled while the row is held")
                         .isEmpty();
@@ -521,10 +519,7 @@ final class HandoffTransportChecks {
                 .equals(rig.row(row).state()));
         rig.awaitEvents(row, 1);
 
-        assertOnePermitPerSend(rig, visit, "first send", 1);
-        assertThat(rig.proxy.commitCompletions() - committedBefore)
-                .as("first send: the one permission returned after its own commit")
-                .isEqualTo(1);
+        assertOnePassPerSend(rig, visit, "first send", 1);
         RowState delivered = rig.row(row);
         assertThat(delivered.attempt()).as("first send: no charge").isZero();
         assertThat(delivered.skipReason())
@@ -539,83 +534,8 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * The instance lock, the unanswered check and the claim check run in one transaction of the permission
-     * connection. While a test holds the outbox row, that session holds the instance lock and waits for the row, and
-     * the journal of the proxy shows one {@code BEGIN}, the instance lock, the row lock, the clock read and one
-     * {@code COMMIT}, with nothing else between.
-     */
-    private static void lockAndCheckShareATransaction(Rig rig) {
-        Visit visit = rig.startBounded("each-lock");
-        String reference = visit.reference();
-        rig.replies.outcomes.clear();
-        int mark = rig.proxy.statementMark();
-        Controls.Gate gate = rig.controls.pauseAuthorization(visit.handle());
-        long row;
-        try {
-            row = rig.publishReserved(visit);
-            rig.until(
-                    "the claim to pause before its permission, or the service to be reached",
-                    () -> gate.arrivals() > 0 || rig.probe.calls(reference) > 0);
-            assertThat(gate.arrivals())
-                    .as("same transaction: a send is preceded by a request for permission")
-                    .isEqualTo(1);
-            assertThat(rig.probe.calls(reference))
-                    .as("same transaction: nothing is sent yet")
-                    .isZero();
-
-            try (Rig.RowHold hold = rig.holdRow(row)) {
-                gate.release();
-                rig.until(
-                        "the permission to wait for the row after the instance lock, or the service to be reached",
-                        () -> rig.permissionWaitsForRowAfterInstanceLock() > 0 || rig.probe.calls(reference) > 0);
-                assertThat(rig.permissionWaitsForRowAfterInstanceLock())
-                        .as("same transaction: one session of the permission connection holds the instance lock"
-                                + " and waits for the row lock")
-                        .isEqualTo(1);
-                assertThat(rig.probe.calls(reference))
-                        .as("same transaction: still no send")
-                        .isZero();
-            }
-        } finally {
-            gate.release();
-        }
-        rig.until("the entry to be delivered", () -> "PUBLISHED"
-                .equals(rig.row(row).state()));
-        rig.awaitEvents(row, 1);
-
-        assertOnePermitPerSend(rig, visit, "same transaction", 1);
-        List<String> journal = rig.proxy.statementsSince(mark).stream()
-                .map(statement -> statement.strip().toUpperCase(Locale.ROOT))
-                .toList();
-        assertThat(journal.stream().filter(statement -> statement.startsWith("BEGIN")))
-                .as("same transaction: one transaction")
-                .hasSize(1);
-        assertThat(journal.stream().filter(statement -> statement.startsWith("COMMIT")))
-                .as("same transaction: one commit")
-                .hasSize(1);
-        assertThat(journal.getFirst()).as("same transaction: it opens").startsWith("BEGIN");
-        assertThat(journal.getLast())
-                .as("same transaction: it ends with the commit")
-                .startsWith("COMMIT");
-        int instanceLock = indexOfFirst(journal, statement -> statement.contains("ADVISORY"));
-        int rowLock =
-                indexOfFirst(journal, statement -> statement.contains("FOR UPDATE") && statement.contains("OUTBOX"));
-        int clockRead = journal.indexOf("SELECT CLOCK_TIMESTAMP() AS SAMPLED_AT");
-        assertThat(instanceLock)
-                .as("same transaction: the instance lock was taken")
-                .isNotNegative();
-        assertThat(rowLock)
-                .as("same transaction: the row lock was taken after it")
-                .isGreaterThan(instanceLock);
-        assertThat(clockRead).as("same transaction: the clock was read last").isGreaterThan(rowLock);
-        assertThat(journal.subList(clockRead + 1, journal.size()))
-                .as("same transaction: no other transaction opens after the clock read")
-                .noneMatch(statement -> statement.startsWith("BEGIN"));
-    }
-
-    /**
-     * A first send fails and is charged; the retry is a new claim that waits for a permission of its own before it
-     * reaches the service, and the first permission is neither reused nor still the latest.
+     * A first send fails and is charged; the retry is a new claim that waits at the gate of its own before it reaches
+     * the service, and the first pass is neither reused nor still the latest.
      */
     private static void retryAfterAFailedSend(Rig rig) {
         Visit visit = rig.startBounded("each-retry");
@@ -627,15 +547,15 @@ final class HandoffTransportChecks {
                         : Future.succeededFuture(new Reply("tracked-" + reference)));
         rig.replies.outcomes.clear();
 
-        long row = rig.publishReserved(visit);
+        long row = rig.publishBounded(visit);
         rig.awaitEvents(row, 1);
 
-        // Then the first send was authorized and its failure is charged without any report
+        // Then the first send passed the gate and its failure is charged without any report
         assertThat(rig.probe.calls(reference)).as("retry: the first send").isEqualTo(1);
-        assertThat(sendPermits(rig, visit))
-                .as("retry: the first send had its permission")
+        assertThat(openPasses(rig, visit))
+                .as("retry: the first send passed the gate")
                 .hasSize(1);
-        UUID first = sendPermits(rig, visit).getFirst().generation();
+        UUID first = openPasses(rig, visit).getFirst().generation();
         RowState failed = rig.row(row);
         assertThat(failed.state()).as("retry: the failed send waits").isEqualTo("PENDING");
         assertThat(failed.attempt()).as("retry: the failed send is charged").isEqualTo(1);
@@ -648,28 +568,27 @@ final class HandoffTransportChecks {
                 .as("retry: a nonfinal failure reports nothing")
                 .isZero();
 
-        // When the retry is due but its permission is held back
-        Controls.Gate gate = rig.controls.pauseAuthorization(visit.handle());
-        int committedBefore = rig.proxy.commitCompletions();
+        // When the retry is due but its gate is held back
+        Controls.Gate gate = rig.controls.pauseGate(visit.handle());
         try {
             rig.makeDue(row);
             rig.until(
-                    "the retry to pause before its permission, or reach the service",
+                    "the retry to pause at its gate, or reach the service",
                     () -> gate.arrivals() > 0 || rig.probe.calls(reference) > 1);
 
-            // Then it asks for its own permission on its own claim and cannot reach the service without it
+            // Then it passes a gate of its own on its own claim and cannot reach the service without it
             assertThat(gate.arrivals())
-                    .as("retry: the retry asks for a permission before it sends")
+                    .as("retry: the retry asks at the gate before it sends")
                     .isEqualTo(1);
             assertThat(rig.probe.calls(reference))
-                    .as("retry: no send without the new permission")
+                    .as("retry: no send without the new pass")
                     .isEqualTo(1);
             assertThat(gate.generation(0)).as("retry: the retry is a new claim").isNotEqualTo(first);
             assertThat(rig.row(row).generation())
-                    .as("retry: the permission is asked for the claim the row holds")
+                    .as("retry: the gate is passed for the claim the row holds")
                     .isEqualTo(gate.generation(0));
-            assertThat(sendPermits(rig, visit))
-                    .as("retry: the first permit is not reused")
+            assertThat(openPasses(rig, visit))
+                    .as("retry: the first pass is not reused")
                     .hasSize(1);
         } finally {
             gate.release();
@@ -678,13 +597,10 @@ final class HandoffTransportChecks {
                 .equals(rig.row(row).state()));
         rig.awaitEvents(row, 2);
 
-        assertOnePermitPerSend(rig, visit, "retry", 2);
-        assertThat(sendPermits(rig, visit).get(1).generation())
-                .as("retry: the second permit belongs to the retry's claim")
+        assertOnePassPerSend(rig, visit, "retry", 2);
+        assertThat(openPasses(rig, visit).get(1).generation())
+                .as("retry: the second pass belongs to the retry's claim")
                 .isEqualTo(gate.generation(0));
-        assertThat(rig.proxy.commitCompletions() - committedBefore)
-                .as("retry: the retry's one permission returned after its commit")
-                .isEqualTo(1);
         RowState settled = rig.row(row);
         assertThat(settled.attempt())
                 .as("retry: the successful retry adds no charge")
@@ -698,28 +614,28 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * The claim is recovered while its owner waits to ask for a permission. The stale owner's permission is LOST and
-     * nothing is sent, charged or reported; the next claim has a new generation, a permission of its own
-     * and the one send.
+     * The claim is recovered while its owner waits at the gate. The stale owner's claim check is lost and nothing is
+     * sent, charged, reported or written, not even a notice; the next claim has a new generation, a gate pass of its
+     * own and the one send.
      */
-    private static void reclaimBeforeThePermit(Rig rig) {
+    private static void reclaimBeforeTheGate(Rig rig) {
         Visit visit = rig.startBounded("reclaim-before");
         String reference = visit.reference();
         rig.replies.outcomes.clear();
-        Controls.Gate gate = rig.controls.pauseAuthorization(visit.handle());
+        Controls.Gate gate = rig.controls.pauseGate(visit.handle());
         long row;
         UUID stale;
         JsonObject recovered;
         try {
-            row = rig.publishReserved(visit);
+            row = rig.publishBounded(visit);
             long entry = row;
             rig.until(
-                    "the claim to pause before its permission, or the entry to be settled",
+                    "the claim to pause at its gate, or the entry to be settled",
                     () -> gate.arrivals() > 0
                             || rig.probe.calls(reference) > 0
                             || !rig.events.of(entry).isEmpty());
             assertThat(gate.arrivals())
-                    .as("reclaim before: a send is preceded by a request for permission")
+                    .as("reclaim before: a send is preceded by a pass of the gate")
                     .isEqualTo(1);
             stale = gate.generation(0);
             assertThat(rig.row(row).generation())
@@ -734,45 +650,45 @@ final class HandoffTransportChecks {
         } finally {
             gate.release();
         }
-        rig.awaitEvents(row, 1);
 
-        // Then the stale owner was refused and left everything as it found it
+        // Then the stale owner was refused and left everything as it found it; the slot went back, so a healthy
+        // sibling is delivered with the recovered row still parked
+        long sibling = rig.publishOrdinary("reclaim-before-sibling");
+        rig.until("the sibling to be delivered", () -> "PUBLISHED"
+                .equals(rig.row(sibling).state()));
         assertThat(rig.probe.calls(reference))
                 .as("reclaim before: a lost claim sends nothing")
                 .isZero();
-        assertThat(rig.controls.authorizations(visit.handle()))
-                .as("reclaim before: the stale owner's one permission")
+        assertThat(rig.controls.passes(visit.handle()))
+                .as("reclaim before: the stale owner's one pass of the wait read")
                 .singleElement()
-                .satisfies(authorization -> {
-                    assertThat(authorization.permit())
-                            .as("reclaim before: the stale permit")
-                            .isEqualTo(Permit.LOST);
-                    assertThat(authorization.generation()).isEqualTo(stale);
-                });
+                .satisfies(pass -> assertThat(pass.generation()).isEqualTo(stale));
         assertThat(rig.controls.outcomeCalls(visit.handle()))
                 .as("reclaim before: no outcome call")
                 .isZero();
         assertThat(rig.snapshot(row))
                 .as("reclaim before: the recovered row is unchanged")
                 .isEqualTo(recovered);
-        assertLost(rig.events.of(row).getFirst(), 0, "reclaim before");
+        assertThat(rig.events.of(row))
+                .as("reclaim before: a lost claim writes nothing and notifies nobody")
+                .isEmpty();
         assertThat(rig.signals(visit)).isZero();
         assertThat(rig.replies.outcomes).isEmpty();
-
-        // And the slot went back, so a healthy sibling is delivered with the recovered row still parked
-        long sibling = rig.publishOrdinary("reclaim-before-sibling");
-        rig.until("the sibling to be delivered", () -> "PUBLISHED"
-                .equals(rig.row(sibling).state()));
         assertThat(rig.row(row).state()).isEqualTo("PENDING");
 
-        // When the recovered row is due, the new claim has its own permission and the one send
+        // When the recovered row is due, the new claim has its own gate pass and the one send
         rig.makeDue(row);
         rig.until("the entry to be delivered", () -> "PUBLISHED"
                 .equals(rig.row(row).state()));
-        rig.awaitEvents(row, 2);
-        assertOnePermitPerSend(rig, visit, "reclaim before", 1);
-        assertThat(sendPermits(rig, visit).getFirst().generation())
-                .as("reclaim before: the permit belongs to a new claim")
+        rig.awaitEvents(row, 1);
+        assertThat(openPasses(rig, visit))
+                .as("reclaim before: both claims asked")
+                .hasSize(2);
+        assertThat(rig.probe.calls(reference))
+                .as("reclaim before: the one send")
+                .isEqualTo(1);
+        assertThat(openPasses(rig, visit).get(1).generation())
+                .as("reclaim before: the send followed a pass of a new claim")
                 .isNotEqualTo(stale);
         assertThat(rig.row(row).attempt())
                 .as("reclaim before: nothing was ever charged")
@@ -783,11 +699,11 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * The claim is recovered while an authorized send is in flight, and the send then fails. The settlement of the
-     * stale owner is refused without a charge; the next claim has a new generation and a new permission, and the old
-     * permission is not reused for its send.
+     * The claim is recovered while a send that passed the gate is in flight, and the send then fails. The settlement
+     * of the stale owner is refused without a charge; the next claim has a new generation and a gate pass of its own,
+     * and the old pass is not reused for its send.
      */
-    private static void reclaimAfterThePermit(Rig rig) {
+    private static void reclaimAfterTheGate(Rig rig) {
         Visit visit = rig.startBounded("reclaim-after");
         String reference = visit.reference();
         Promise<Reply> inFlight = Promise.promise();
@@ -796,12 +712,12 @@ final class HandoffTransportChecks {
                 number -> number == 1 ? inFlight.future() : Future.succeededFuture(new Reply("tracked-" + reference)));
         rig.replies.outcomes.clear();
         try {
-            long row = rig.publishReserved(visit);
+            long row = rig.publishBounded(visit);
             rig.until("the first send", () -> rig.probe.calls(reference) == 1);
-            assertThat(sendPermits(rig, visit))
-                    .as("reclaim after: the first send had its permission")
+            assertThat(openPasses(rig, visit))
+                    .as("reclaim after: the first send passed")
                     .hasSize(1);
-            UUID stale = sendPermits(rig, visit).getFirst().generation();
+            UUID stale = openPasses(rig, visit).getFirst().generation();
             assertThat(rig.row(row).generation())
                     .as("reclaim after: the in-flight claim")
                     .isEqualTo(stale);
@@ -814,7 +730,7 @@ final class HandoffTransportChecks {
             assertThat(rig.snapshot(row))
                     .as("reclaim after: the stale settlement wrote nothing")
                     .isEqualTo(recovered);
-            // The send was authorized. Its retry proposal survives, but its stale write must fail.
+            // The send had passed. Its retry proposal survives, but its stale write must fail.
             OutboxPublishCompletedEvent proposed = rig.events.of(row).getFirst();
             assertThat(proposed.outcome()).isEqualTo(OutboxPublishOutcome.RETRYABLE_FAILURE);
             assertThat(proposed.disposition()).isEqualTo(OutboxEntryDisposition.RETRY_SCHEDULED);
@@ -829,9 +745,9 @@ final class HandoffTransportChecks {
             rig.until("the entry to be delivered", () -> "PUBLISHED"
                     .equals(rig.row(row).state()));
             rig.awaitEvents(row, 2);
-            assertOnePermitPerSend(rig, visit, "reclaim after", 2);
-            assertThat(sendPermits(rig, visit).get(1).generation())
-                    .as("reclaim after: the second send's permit belongs to a new claim")
+            assertOnePassPerSend(rig, visit, "reclaim after", 2);
+            assertThat(openPasses(rig, visit).get(1).generation())
+                    .as("reclaim after: the second send's pass belongs to a new claim")
                     .isNotEqualTo(stale);
             assertThat(rig.row(row).attempt())
                     .as("reclaim after: nothing was ever charged")
@@ -844,33 +760,28 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * A permitted preparation failure consumes its permission and sends nothing: one permission, no call, a charged
-     * retry and no report.
-     *
-     * @return the number of permissions that were consumed without a send
+     * A preparation failure after the gate sends nothing: one pass, no call, a charged retry and no report.
      */
-    private static int authorizedPreparationFailure(Rig rig) {
+    private static void authorizedPreparationFailure(Rig rig) {
         Visit visit = rig.startBounded("each-failed-preparation");
         rig.replies.outcomes.clear();
-        int committedBefore = rig.proxy.commitCompletions();
 
-        long row = rig.publishReserved(visit, Tuning.undecodable(0, 20));
+        long row = rig.publishBounded(visit, Tuning.undecodable(0, 20));
         rig.awaitEvents(row, 1);
 
         assertThat(rig.probe.calls(visit.reference()))
                 .as("failed preparation: nothing reaches the service")
                 .isZero();
-        assertThat(rig.controls.authorizations(visit.handle()))
-                .as("failed preparation: the failure consumed one permission")
-                .singleElement()
-                .satisfies(authorization -> assertThat(authorization.permit()).isEqualTo(Permit.SEND));
-        assertThat(rig.proxy.commitCompletions() - committedBefore)
-                .as("failed preparation: the permission returned after its commit")
+        assertThat(openPasses(rig, visit))
+                .as("failed preparation: the failure followed one pass of the gate")
+                .hasSize(1);
+        assertThat(rig.controls.awaitsCalls(visit.handle()))
+                .as("failed preparation: the wait was read once, at the gate")
                 .isEqualTo(1);
         RowState charged = rig.row(row);
         assertThat(charged.state()).isEqualTo("PENDING");
         assertThat(charged.attempt())
-                .as("failed preparation: charged once after the permission")
+                .as("failed preparation: charged once after the gate")
                 .isEqualTo(1);
         assertThat(charged.claimedBy()).isNull();
         assertEvent(
@@ -880,23 +791,6 @@ final class HandoffTransportChecks {
         assertThat(rig.controls.outcomeCalls(visit.handle()))
                 .as("failed preparation: a nonfinal failure reports nothing")
                 .isZero();
-        return 1;
-    }
-
-    /** What became of the reply wait after the early check of the handler returned true and before the permission. */
-    private enum Waiting {
-        /** A real answer is committed for the wait, but the engine has not applied it: the wait is still present. */
-        ANSWERED("answered wait still present", true),
-        /** The same answer was applied by the engine and the wait is gone. */
-        REMOVED("removed wait", false);
-
-        private final String description;
-        private final boolean present;
-
-        Waiting(String description, boolean present) {
-            this.description = description;
-            this.present = present;
-        }
     }
 
     /** Whether the stored payload of the entry can be decoded to the request of the operation. */
@@ -934,106 +828,72 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * The early check of the handler found the wait open; then the wait stops being open while the claim waits to ask
-     * for its permission, and the cutoff is still ahead. The permission must be CLOSED, whichever way the wait stopped
-     * being open and whatever the entry would have done with its permission: the handler sends nothing, charges no attempt and
-     * reports no outcome. The entry is skipped as closed, and the slot goes back. Both ways run for a valid and an undecodable
-     * payload at the first and at the last attempt, and every failure is collected, so that a single run names every
-     * scenario that does not hold.
+     * The wait is removed while the claim waits at the gate and the cutoff is still ahead. The gate must close, whatever
+     * the payload and the attempt: the handler sends nothing, charges no attempt and reports no outcome. The entry
+     * is skipped as closed, and the slot goes back. It runs for a valid and an undecodable payload at the first and at
+     * the last attempt, and every failure is collected, so that a single run names every scenario that does not hold.
      */
-    private static void closedAfterTheEarlyCheck(Rig rig) {
+    private static void closedBeforeTheGate(Rig rig) {
         List<String> failures = new ArrayList<>();
         int scenarios = 0;
-        for (Waiting waiting : Waiting.values()) {
-            for (Payload payload : Payload.values()) {
-                for (Position position : Position.values()) {
-                    scenarios++;
-                    String label = waiting.description + ", " + payload.description + " at attempt " + position.attempt
-                            + " of " + position.maxAttempts;
-                    try {
-                        closedAfterTheEarlyCheck(rig, waiting, payload, position, label);
-                    } catch (AssertionError | RuntimeException failure) {
-                        failures.add(label + "\n" + failure.getMessage());
-                    }
+        for (Payload payload : Payload.values()) {
+            for (Position position : Position.values()) {
+                scenarios++;
+                String label = "removed wait, " + payload.description + " at attempt " + position.attempt + " of "
+                        + position.maxAttempts;
+                try {
+                    closedBeforeTheGate(rig, payload, position, label);
+                } catch (AssertionError | RuntimeException failure) {
+                    failures.add(label + "\n" + failure.getMessage());
                 }
             }
         }
         if (!failures.isEmpty()) {
             throw new AssertionError(failures.size() + " of " + scenarios
-                    + " closed-after-the-early-check scenario(s) failed:\n\n" + String.join("\n\n", failures));
+                    + " closed-before-the-gate scenario(s) failed:\n\n" + String.join("\n\n", failures));
         }
     }
 
-    private static void closedAfterTheEarlyCheck(
-            Rig rig, Waiting waiting, Payload payload, Position position, String label) {
-        Visit visit = rig.startBounded("closed-" + waiting.name().toLowerCase(Locale.ROOT) + "-"
+    private static void closedBeforeTheGate(Rig rig, Payload payload, Position position, String label) {
+        Visit visit = rig.startBounded("closed-"
                 + payload.name().toLowerCase(Locale.ROOT) + "-"
                 + position.name().toLowerCase(Locale.ROOT));
         String reference = visit.reference();
         String handle = visit.handle();
         rig.replies.outcomes.clear();
-        Controls.Gate gate = rig.controls.pauseAuthorization(handle);
-        Rig.SignalHold hold = null;
+        Controls.Gate gate = rig.controls.pauseGate(handle);
         long row = -1;
         try {
-            // Given: a claim whose early check returned true, held before its permission
-            row = rig.publishReserved(visit, payload.tuning(reference, position));
+            // Given: a claim held at its gate, before it reads the wait
+            row = rig.publishBounded(visit, payload.tuning(reference, position));
             long entry = row;
             rig.until(
-                    "the claim to pause before its permission, or to be settled, reported or sent",
+                    "the claim to pause at its gate, or to be settled, reported or sent",
                     () -> gate.arrivals() > 0
                             || !rig.events.of(entry).isEmpty()
                             || rig.controls.outcomeCalls(handle) > 0
                             || rig.probe.calls(reference) > 0);
             assertThat(gate.arrivals())
-                    .as(label + ": the early check found the wait open, so the claim asks for a permission")
-                    .isEqualTo(1);
-            assertThat(rig.controls.awaitsCalls(handle))
-                    .as(label + ": the early check ran once")
+                    .as(label + ": the claim asks at the gate")
                     .isEqualTo(1);
             assertThat(rig.replies.outcomes)
-                    .as(label + ": the early check found no stale wait")
+                    .as(label + ": no stale wait was met before the answer")
                     .isEmpty();
             UUID claimed = gate.generation(0);
             assertThat(rig.waitsOpen(visit))
                     .as(label + ": the wait is open before the answer")
                     .isEqualTo(1);
-            assertThat(rig.answered(visit))
-                    .as(label + ": the wait is unanswered before the answer")
-                    .isFalse();
 
-            // When the wait stops being open before the permission is asked for
-            if (waiting == Waiting.ANSWERED) {
-                hold = rig.holdSignals(visit);
-            }
+            // When the wait is answered and closed before the gate reads it
             await(rig.controls.outcomes.onOutcome(
                     new OutboxOutcome.Success(row, TRACK, handle, Map.of(), 1, new Reply("competing-" + reference))));
-            if (waiting == Waiting.REMOVED) {
-                rig.until("the engine to apply the answer and close the wait", () -> rig.waitsOpen(visit) == 0);
-            }
+            rig.until("the engine to apply the answer and close the wait", () -> rig.waitsOpen(visit) == 0);
 
-            // Then the wait is present or absent as the state says, the answer is committed once, and the claim is
-            // still the current one and still before its cutoff, so that nothing else can account for a skip
-            assertThat(rig.waitsOpen(visit))
-                    .as(label + ": the wait is " + (waiting.present ? "still present" : "gone")
-                            + " when the permission is asked for")
-                    .isEqualTo(waiting.present ? 1 : 0);
-            assertThat(rig.answered(visit))
-                    .as(label + ": the answer is committed for the wait")
-                    .isTrue();
+            // Then the answer is committed once, and the claim is still the current one and still before its cutoff,
+            // so that nothing else can account for a skip
             assertThat(rig.signals(visit))
                     .as(label + ": the competing answer is the one recorded signal")
                     .isEqualTo(1);
-            if (waiting.present) {
-                assertThat(rig.signalStates(visit))
-                        .as(label + ": the engine has not applied the answer")
-                        .containsExactly("PENDING");
-            } else {
-                assertThat(rig.signalStates(visit))
-                        .as(label + ": the engine applied the answer")
-                        .hasSize(1)
-                        .doesNotContain("PENDING", "DEFERRED", "CLAIMED");
-            }
             RowState paused = rig.row(row);
             assertThat(paused.state()).as(label + ": the claim is still held").isEqualTo("PROCESSING");
             assertThat(paused.generation())
@@ -1044,33 +904,30 @@ final class HandoffTransportChecks {
                     .as(label + ": the cutoff is still ahead")
                     .isTrue();
             assertThat(rig.events.of(row))
-                    .as(label + ": nothing is settled while the permission is outstanding")
+                    .as(label + ": nothing is settled while the gate is outstanding")
                     .isEmpty();
             assertThat(rig.probe.calls(reference))
-                    .as(label + ": nothing is sent while the permission is outstanding")
+                    .as(label + ": nothing is sent while the gate is outstanding")
                     .isZero();
             assertThat(rig.controls.outcomeCalls(handle))
-                    .as(label + ": nothing is reported while the permission is outstanding")
+                    .as(label + ": nothing is reported while the gate is outstanding")
                     .isZero();
-            assertThat(rig.controls.authorizations(handle))
-                    .as(label + ": no permission has been given yet")
-                    .isEmpty();
 
             gate.release();
             rig.awaitEvents(row, 1);
 
-            // Then the permission is CLOSED on the paused claim and nothing is sent, charged or reported
-            assertThat(rig.controls.authorizations(handle))
-                    .as(label + ": one permission, asked on the paused claim")
+            // Then the gate closes on the paused claim and nothing is sent, charged or reported
+            assertThat(rig.controls.passes(handle))
+                    .as(label + ": one pass, on the paused claim")
                     .singleElement()
-                    .satisfies(authorization -> {
-                        assertThat(authorization.failure())
+                    .satisfies(pass -> {
+                        assertThat(pass.failure())
                                 .as(label + ": the check did not fail")
                                 .isNull();
-                        assertThat(authorization.permit())
-                                .as(label + ": the permit of a wait that is no longer open and unanswered")
-                                .isEqualTo(Permit.CLOSED);
-                        assertThat(authorization.generation()).isEqualTo(claimed);
+                        assertThat(pass.open())
+                                .as(label + ": the wait is no longer open")
+                                .isFalse();
+                        assertThat(pass.generation()).isEqualTo(claimed);
                     });
             assertThat(rig.probe.calls(reference))
                     .as(label + ": nothing is sent")
@@ -1090,9 +947,6 @@ final class HandoffTransportChecks {
             assertThat(skipped.lastError())
                     .as(label + ": no failure is recorded")
                     .isNull();
-            assertThat(skipped.claimedBy())
-                    .as(label + ": the claim is released")
-                    .isNull();
             assertThat(skipped.generation())
                     .as(label + ": the claim generation is cleared")
                     .isNull();
@@ -1108,8 +962,8 @@ final class HandoffTransportChecks {
                     .as(label + ": nothing is recorded beyond the competing answer")
                     .isEqualTo(1);
             assertThat(rig.replies.outcomes)
-                    .as(label + ": nothing is reported beyond the competing answer")
-                    .containsExactly(ReplyOutcomeObserver.Outcome.RECORDED);
+                    .as(label + ": only the competing answer and the one stale read of the closed wait are reported")
+                    .containsExactly(ReplyOutcomeObserver.Outcome.RECORDED, ReplyOutcomeObserver.Outcome.STALE);
             assertThat(rig.cutoffAhead(row))
                     .as(label + ": the cutoff is still ahead after the skip")
                     .isTrue();
@@ -1128,93 +982,60 @@ final class HandoffTransportChecks {
                     .hasSize(1);
         } finally {
             gate.release();
-            if (hold != null) {
-                hold.close();
-            }
             if (row >= 0) {
                 rig.exec("DELETE FROM outbox WHERE id = $1", row);
             }
         }
     }
 
-    /** Over the whole run: SEND permissions equal sends plus the permissions consumed by a failed preparation. */
-    private static void accountForEverySend(Rig rig, int consumedWithoutASend) {
-        List<Authorization> all = rig.controls.allAuthorizations();
-        assertThat(all.stream().filter(authorization -> authorization.permit() == Permit.SEND))
-                .as("every SEND permission is either one send of the bounded operation or one failed preparation")
-                .hasSize(rig.probe.boundedCalls() + consumedWithoutASend);
+    /** Over the whole run: every claim passed the gate once, and no check failed in a healthy run. */
+    private static void accountForEverySend(Rig rig) {
+        List<GatePass> all = rig.controls.allPasses();
         assertThat(all)
-                .as("every permission belongs to a claim of its own")
-                .extracting(Authorization::generation)
+                .as("every gate pass belongs to a claim of its own")
+                .extracting(GatePass::generation)
                 .doesNotHaveDuplicates();
-        assertThat(all.stream().filter(authorization -> authorization.failure() != null))
+        assertThat(all.stream().filter(pass -> pass.failure() != null))
                 .as("no check failed in a healthy run")
                 .isEmpty();
     }
 
-    /** The SEND permissions of a visit, in the order their checks returned. */
-    private static List<Authorization> sendPermits(Rig rig, Visit visit) {
-        return rig.controls.authorizations(visit.handle()).stream()
-                .filter(authorization -> authorization.permit() == Permit.SEND)
-                .sorted(Comparator.comparingLong(Authorization::order))
+    /** The passes of a visit that found its wait open, in the order their checks returned. */
+    private static List<GatePass> openPasses(Rig rig, Visit visit) {
+        return rig.controls.passes(visit.handle()).stream()
+                .filter(pass -> Boolean.TRUE.equals(pass.open()))
+                .sorted(Comparator.comparingLong(GatePass::order))
                 .toList();
     }
 
-    /**
-     * Each send reached the service after a SEND permission of its own claim, and the next permission came after
-     * that send.
-     */
-    private static void assertOnePermitPerSend(Rig rig, Visit visit, String label, int sends) {
-        List<Authorization> permits = sendPermits(rig, visit);
+    /** Each send reached the service after an open pass of its own claim, and the next pass came after that send. */
+    private static void assertOnePassPerSend(Rig rig, Visit visit, String label, int sends) {
+        List<GatePass> passes = openPasses(rig, visit);
         List<Long> calls = rig.probe.callOrders(visit.reference());
         assertThat(calls).as(label + ": the sends").hasSize(sends);
-        assertThat(permits).as(label + ": one committed SEND per send").hasSize(sends);
-        assertThat(permits.stream().map(Authorization::generation).distinct().count())
-                .as(label + ": each permit belongs to a claim of its own")
+        assertThat(passes).as(label + ": one open pass per send").hasSize(sends);
+        assertThat(passes.stream().map(GatePass::generation).distinct().count())
+                .as(label + ": each pass belongs to a claim of its own")
                 .isEqualTo((long) sends);
         for (int i = 0; i < sends; i++) {
-            assertThat(permits.get(i).order())
-                    .as(label + ": permit " + (i + 1) + " came before send " + (i + 1))
+            assertThat(passes.get(i).order())
+                    .as(label + ": pass " + (i + 1) + " came before send " + (i + 1))
                     .isLessThan(calls.get(i));
             if (i + 1 < sends) {
                 assertThat(calls.get(i))
-                        .as(label + ": send " + (i + 1) + " came before permit " + (i + 2))
-                        .isLessThan(permits.get(i + 1).order());
+                        .as(label + ": send " + (i + 1) + " came before pass " + (i + 2))
+                        .isLessThan(passes.get(i + 1).order());
             }
         }
     }
 
-    private static void assertLost(OutboxPublishCompletedEvent event, int attempt, String label) {
-        assertThat(event.dispositionRecorded())
-                .as(label + ": a lost claim records no disposition")
-                .isFalse();
-        assertThat(event.outcome()).as(label + ": the proposed outcome").isEqualTo(OutboxPublishOutcome.SUCCESS);
-        assertThat(event.disposition())
-                .as(label + ": the proposed disposition")
-                .isEqualTo(OutboxEntryDisposition.PUBLISHED);
-        assertThat(event.attempt())
-                .as(label + ": the attempt is the one claimed")
-                .isEqualTo(attempt);
-        assertThat(event.nextAttemptAt()).as(label + ": no next attempt").isNull();
-        assertThat(event.errorType()).as(label + ": no failure").isNull();
-    }
-
-    private static int indexOfFirst(List<String> statements, Predicate<String> test) {
-        for (int i = 0; i < statements.size(); i++) {
-            if (test.test(statements.get(i))) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    // --- A failed preparation under a permission that is not given ---
+    // --- A failed preparation under a claim that is lost ---
 
     /** How far a decode failure is from the last attempt of its entry. */
     private enum Kind {
-        /** The first of twenty: a charged retry once permitted, and no report. */
+        /** The first of twenty: a charged retry once the gate is passed, and no report. */
         NONFINAL(0, 20),
-        /** The last of three: one reported failure once permitted. */
+        /** The last of three: one reported failure once the gate is passed. */
         TERMINAL(2, 3);
 
         private final int attempt;
@@ -1226,7 +1047,7 @@ final class HandoffTransportChecks {
         }
     }
 
-    /** How the claim of the entry is invalidated while its owner waits to ask for a permission. */
+    /** How the claim of the entry is invalidated while its owner waits at the gate. */
     private enum Invalidation {
         /** Maintenance returns the row to the queue and a day passes before it is due. */
         MAINTENANCE,
@@ -1237,10 +1058,10 @@ final class HandoffTransportChecks {
     }
 
     /**
-     * A decode failure at the first and at the last attempt is charged or reported only on a SEND permission. With the
-     * claim invalidated while its owner waits to ask, the permission is LOST and the failure is not charged, reported
-     * or written: no outcome call reaches the consumer, the recovered row is unchanged and the observer is told
-     * {@code recorded=false}. Run it with no other application of the same database alive.
+     * A decode failure at the first and at the last attempt is charged or reported only once the claim has passed the
+     * gate. With the claim invalidated while its owner waits at the gate, the claim check is lost and the failure is
+     * not charged, reported or written: no outcome call reaches the consumer, the recovered row is unchanged and no
+     * notice is made. Run it with no other application of the same database alive.
      *
      * @param vertx the Vert.x instance of the test
      * @param db    the migrated test database
@@ -1271,22 +1092,19 @@ final class HandoffTransportChecks {
         }
     }
 
-    /** Control: the owner of an intact claim is permitted, so the failure is charged or reported as always. */
+    /** Control: the owner of an intact claim passes the gate, so the failure is charged or reported as always. */
     private static void permittedPreparationFailure(Rig rig, Kind kind) {
         String label = kind + " at attempt " + kind.attempt + ", permitted";
         Visit visit = rig.startBounded("failed-" + kind.name().toLowerCase(Locale.ROOT) + "-permitted");
         rig.replies.outcomes.clear();
 
-        long row = rig.publishReserved(visit, Tuning.undecodable(kind.attempt, kind.maxAttempts));
+        long row = rig.publishBounded(visit, Tuning.undecodable(kind.attempt, kind.maxAttempts));
         rig.awaitEvents(row, 1);
 
         assertThat(rig.probe.calls(visit.reference()))
                 .as(label + ": nothing reaches the service")
                 .isZero();
-        assertThat(rig.controls.authorizations(visit.handle()))
-                .as(label + ": one permission")
-                .singleElement()
-                .satisfies(authorization -> assertThat(authorization.permit()).isEqualTo(Permit.SEND));
+        assertThat(openPasses(rig, visit)).as(label + ": one pass of the gate").hasSize(1);
         RowState state = rig.row(row);
         if (kind == Kind.NONFINAL) {
             assertThat(state.state()).as(label + ": the row").isEqualTo("PENDING");
@@ -1340,19 +1158,19 @@ final class HandoffTransportChecks {
                 + invalidation.name().toLowerCase(Locale.ROOT).replace('_', '-'));
         String reference = visit.reference();
         rig.replies.outcomes.clear();
-        Controls.Gate gate = rig.controls.pauseAuthorization(visit.handle());
+        Controls.Gate gate = rig.controls.pauseGate(visit.handle());
         long row = -1;
         try {
-            row = rig.publishReserved(visit, Tuning.undecodable(kind.attempt, kind.maxAttempts));
+            row = rig.publishBounded(visit, Tuning.undecodable(kind.attempt, kind.maxAttempts));
             long entry = row;
             rig.until(
-                    "the failed preparation to pause before its permission, or to be charged or reported",
+                    "the failed preparation to pause at its gate, or to be charged or reported",
                     () -> gate.arrivals() > 0
                             || !rig.events.of(entry).isEmpty()
                             || rig.controls.outcomeCalls(visit.handle()) > 0
                             || rig.probe.calls(reference) > 0);
             assertThat(gate.arrivals())
-                    .as(label + ": a failed preparation asks for a permission before it is charged or reported")
+                    .as(label + ": a failed preparation passes the gate before it is charged or reported")
                     .isEqualTo(1);
             UUID stale = gate.generation(0);
             RowState held = rig.row(row);
@@ -1360,10 +1178,10 @@ final class HandoffTransportChecks {
             assertThat(held.generation()).isEqualTo(stale);
             assertThat(held.attempt()).isEqualTo(kind.attempt);
             assertThat(rig.events.of(row))
-                    .as(label + ": nothing is settled while the permission is outstanding")
+                    .as(label + ": nothing is settled while the gate is outstanding")
                     .isEmpty();
             assertThat(rig.controls.outcomeCalls(visit.handle()))
-                    .as(label + ": nothing is reported while the permission is outstanding")
+                    .as(label + ": nothing is reported while the gate is outstanding")
                     .isZero();
 
             rig.invalidate(row, invalidation);
@@ -1372,38 +1190,9 @@ final class HandoffTransportChecks {
                     .as(label + ": the claim of the paused owner is gone")
                     .isNotEqualTo(stale);
             gate.release();
-            rig.awaitEvents(row, 1);
 
-            // Then the permission is LOST, so nothing is charged, reported, sent or written
-            assertThat(rig.controls.outcomeCalls(visit.handle()))
-                    .as(label + ": no outcome call reached the consumer")
-                    .isZero();
-            assertThat(rig.probe.calls(reference))
-                    .as(label + ": nothing is sent")
-                    .isZero();
-            assertThat(rig.controls.authorizations(visit.handle()))
-                    .as(label + ": one permission, asked on the stale claim")
-                    .singleElement()
-                    .satisfies(authorization -> {
-                        assertThat(authorization.permit())
-                                .as(label + ": the permit")
-                                .isEqualTo(Permit.LOST);
-                        assertThat(authorization.generation()).isEqualTo(stale);
-                    });
-            assertThat(rig.snapshot(row))
-                    .as(label + ": the row is unchanged: no charge, no failure, no settlement")
-                    .isEqualTo(recovered);
-            assertThat(rig.row(row).attempt()).as(label + ": no charge").isEqualTo(kind.attempt);
-            assertLost(rig.events.of(row).getFirst(), kind.attempt, label);
-            assertThat(rig.events.of(row)).as(label + ": one observer event").hasSize(1);
-            assertThat(rig.signals(visit))
-                    .as(label + ": no outcome was recorded")
-                    .isZero();
-            assertThat(rig.replies.outcomes)
-                    .as(label + ": no outcome was reported")
-                    .isEmpty();
-
-            // And the slot went back
+            // Then the claim check is lost, so nothing is charged, reported, sent or written; the slot went back,
+            // which a healthy sibling delivered after the stale owner proves
             // The workflow reference starts with hold-, which would park an ordinary row for a day.
             String siblingReference = "sibling-" + reference;
             long sibling = rig.publishOrdinary(siblingReference);
@@ -1412,6 +1201,29 @@ final class HandoffTransportChecks {
             assertThat(rig.probe.calls(siblingReference))
                     .as(label + ": the freed slot delivered the ordinary sibling once")
                     .isEqualTo(1);
+            assertThat(rig.controls.outcomeCalls(visit.handle()))
+                    .as(label + ": no outcome call reached the consumer")
+                    .isZero();
+            assertThat(rig.probe.calls(reference))
+                    .as(label + ": nothing is sent")
+                    .isZero();
+            assertThat(rig.controls.passes(visit.handle()))
+                    .as(label + ": one pass, asked on the stale claim")
+                    .singleElement()
+                    .satisfies(pass -> assertThat(pass.generation()).isEqualTo(stale));
+            assertThat(rig.snapshot(row))
+                    .as(label + ": the row is unchanged: no charge, no failure, no settlement")
+                    .isEqualTo(recovered);
+            assertThat(rig.row(row).attempt()).as(label + ": no charge").isEqualTo(kind.attempt);
+            assertThat(rig.events.of(row))
+                    .as(label + ": a lost claim notifies nobody")
+                    .isEmpty();
+            assertThat(rig.signals(visit))
+                    .as(label + ": no outcome was recorded")
+                    .isZero();
+            assertThat(rig.replies.outcomes)
+                    .as(label + ": no outcome was reported")
+                    .isEmpty();
         } finally {
             gate.release();
             if (row >= 0) {
@@ -1420,51 +1232,38 @@ final class HandoffTransportChecks {
         }
     }
 
-    // --- The final clock read ---
-
-    /**
-     * The fault met the last statement of the check: the clock read followed a row lock in the same transaction, the
-     * database never saw a commit, and nothing was applied.
-     */
-    private static void assertClockReadInterrupted(
-            Rig rig, String label, int clockResetsBefore, int commitRequestsBefore, List<String> journal) {
-        assertThat(rig.proxy.clockReadResets())
-                .as(label + ": the connection was reset at the clock read")
-                .isEqualTo(clockResetsBefore + 1);
-        assertThat(rig.proxy.commitRequests())
-                .as(label + ": the transaction never sent a commit")
-                .isEqualTo(commitRequestsBefore);
-        List<String> normalized = journal.stream()
-                .map(statement -> statement.strip().toUpperCase(Locale.ROOT))
-                .toList();
-        assertThat(normalized).as(label + ": the check reached the database").isNotEmpty();
-        assertThat(normalized.getLast())
-                .as(label + ": the last statement the proxy read was the clock read")
-                .isEqualTo("SELECT CLOCK_TIMESTAMP() AS SAMPLED_AT");
-        assertThat(normalized)
-                .as(label + ": the clock read followed the row lock of the same transaction")
-                .anyMatch(statement -> statement.contains("FOR UPDATE") && statement.contains("OUTBOX"));
-        assertThat(normalized.stream().filter(statement -> statement.startsWith("COMMIT")))
-                .as(label + ": no commit statement")
-                .isEmpty();
-    }
-
     // --- Shared assertions ---
 
-    /** The entry is back in the queue, unclaimed, uncharged and deferred, and reported to nobody. */
-    private static void assertDeferredWithoutCharge(Rig rig, long row, Visit visit, String label) {
-        RowState state = rig.row(row);
-        assertThat(state.attempt()).as(label + ": the bounded attempt").isZero();
-        assertThat(state.state()).as(label + ": the bounded row").isEqualTo("PENDING");
-        assertThat(state.claimedBy()).as(label + ": the bounded claim").isNull();
-        assertThat(state.generation())
-                .as(label + ": the bounded claim generation")
-                .isNull();
-        assertThat(state.skipReason()).as(label + ": the bounded skip").isNull();
-        assertThat(state.deferred()).as(label + ": the bounded row waits").isTrue();
-        assertEvent(rig.events.of(row).getFirst(), OutboxPublishOutcome.UNRESOLVABLE, OutboxEntryDisposition.DEFERRED);
-        assertThat(rig.signals(visit)).as(label + ": no outcome was recorded").isZero();
-        assertThat(rig.replies.outcomes).as(label + ": no outcome was reported").isEmpty();
+    /**
+     * The entry is back in the queue after one retryable failed check: charged one attempt, unclaimed, backed off,
+     * with the fixed text and only the class of the cause, and none of the protected values anywhere in it.
+     */
+    private static void assertGateFailureCharged(Rig rig, RowState state, Visit visit, String label) {
+        assertThat(state.state()).as(label + ": the row").isEqualTo("PENDING");
+        assertThat(state.attempt()).as(label + ": one retryable attempt").isEqualTo(1);
+        assertThat(state.claimedBy()).as(label + ": the claim").isNull();
+        assertThat(state.generation()).as(label + ": the claim generation").isNull();
+        assertThat(state.skipReason()).as(label + ": a failed check is no skip").isNull();
+        assertThat(state.deferred())
+                .as(label + ": the retry waits for its backoff")
+                .isTrue();
+        assertThat(state.lastError())
+                .as(label + ": the stored failure is the fixed text")
+                .isEqualTo(GATE_FAILURE);
+        assertThat(state.errorType())
+                .as(label + ": only the class of the cause is stored")
+                .isNotNull()
+                .matches("[A-Za-z0-9_.$]+");
+        for (String secret : List.of(
+                visit.handle(),
+                visit.waitId().toString(),
+                visit.instance().value().toString(),
+                "the awaits threw",
+                "the awaits failed")) {
+            assertThat(state.lastError() + " " + state.errorType())
+                    .as(label + ": nothing protected is stored")
+                    .doesNotContain(secret);
+        }
     }
 
     private static void assertEvent(
@@ -1488,29 +1287,37 @@ final class HandoffTransportChecks {
         NULL_VALUE
     }
 
-    /** One permission check as the relay's reserved handler asked for it. */
-    private record Authorization(UUID generation, Permit permit, Throwable failure, long order) {}
+    /**
+     * One read of a reply wait, as the relay's gate asked for it.
+     *
+     * @param generation the claim token of the row at the time of the read, or {@code null} when it could not be read
+     * @param open       whether the wait was open, or {@code null} when the read failed
+     * @param failure    why the read failed, or {@code null}
+     * @param order      when the read returned, on the clock of the whole proof
+     */
+    private record GatePass(UUID generation, Boolean open, Throwable failure, long order) {}
 
     /**
-     * The consumer the actual service handler is built with: the actual reply consumer over a pool that runs through
-     * the proxy for the permission check, and over a direct pool for the lookup and recorded outcome. It
-     * breaks the awaits of chosen handles, and arms a transport fault of a chosen handle once its awaits succeeded, so
-     * that the fault meets the permission transaction and not the lookup before it.
+     * The consumer the relay and the actual service handler are built with: the actual reply consumer over a direct
+     * pool for the wait read and the recorded outcome, and over a pool that runs through the proxy for a handle that has
+     * a transport fault. It breaks the awaits of chosen handles, arms the transport fault of a chosen handle just before
+     * its wait is read, and records every read with the claim token of the row it was made for.
      */
     static final class Controls implements DeadlineConsumer {
-        private final DeadlineConsumer permission;
-        private final OutboxOutcomeConsumer outcomes;
+        private final DeadlineConsumer proxied;
+        private final DeadlineConsumer outcomes;
+        private final Pool pool;
         private final HandoffPgProxy proxy;
         private final ConcurrentMap<String, AwaitsFault> awaitsFaults = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, HandoffPgProxy.Fault> transportFaults = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, AtomicInteger> awaitsCalls = new ConcurrentHashMap<>();
-        private final ConcurrentMap<String, List<Authorization>> authorizations = new ConcurrentHashMap<>();
+        private final ConcurrentMap<String, List<GatePass>> passes = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, List<OutboxOutcome>> reported = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, Gate> gates = new ConcurrentHashMap<>();
 
         /**
-         * A pause of the permission check of one handle, immediately before the actual consumer is asked. It records
-         * the generation of every claim that arrives and holds each arrival until it is released.
+         * A pause of the wait read of one handle, immediately before the actual consumer is asked. It records the
+         * claim token of every claim that arrives and holds each arrival until it is released.
          */
         final class Gate {
             private final String handle;
@@ -1526,7 +1333,7 @@ final class HandoffTransportChecks {
                 return generations.size();
             }
 
-            /** The generation of the claim that arrived at the given position. */
+            /** The claim token of the claim that arrived at the given position. */
             UUID generation(int index) {
                 return generations.get(index);
             }
@@ -1538,9 +1345,10 @@ final class HandoffTransportChecks {
             }
         }
 
-        Controls(DeadlineConsumer permission, OutboxOutcomeConsumer outcomes, HandoffPgProxy proxy) {
-            this.permission = permission;
+        Controls(DeadlineConsumer proxied, DeadlineConsumer outcomes, Pool pool, HandoffPgProxy proxy) {
+            this.proxied = proxied;
             this.outcomes = outcomes;
+            this.pool = pool;
             this.proxy = proxy;
         }
 
@@ -1565,26 +1373,27 @@ final class HandoffTransportChecks {
             return count == null ? 0 : count.get();
         }
 
-        List<Authorization> authorizations(String handle) {
-            return List.copyOf(authorizations.getOrDefault(handle, List.of()));
+        /** Every read of the handle that returned, oldest first. */
+        List<GatePass> passes(String handle) {
+            return List.copyOf(passes.getOrDefault(handle, List.of()));
         }
 
-        /** Every permission check that returned, whatever its handle, oldest first. */
-        List<Authorization> allAuthorizations() {
-            return authorizations.values().stream()
+        /** Every read that returned, whatever its handle, oldest first. */
+        List<GatePass> allPasses() {
+            return passes.values().stream()
                     .flatMap(List::stream)
-                    .sorted(Comparator.comparingLong(Authorization::order))
+                    .sorted(Comparator.comparingLong(GatePass::order))
                     .toList();
         }
 
-        /** Holds the next permission checks of the handle immediately before the actual consumer is asked. */
-        Gate pauseAuthorization(String handle) {
+        /** Holds the next reads of the handle immediately before the actual consumer is asked. */
+        Gate pauseGate(String handle) {
             Gate gate = new Gate(handle);
             gates.put(handle, gate);
             return gate;
         }
 
-        /** Lets every held permission check through, so that no claim is left waiting when the rig ends. */
+        /** Lets every held read through, so that no claim is left waiting when the rig ends. */
         void releaseGates() {
             gates.values().forEach(Gate::release);
         }
@@ -1616,34 +1425,45 @@ final class HandoffTransportChecks {
                     }
                 }
             }
-            return outcomes.awaits(handle).andThen(result -> {
-                if (result.succeeded() && Boolean.TRUE.equals(result.result())) {
-                    HandoffPgProxy.Fault armed = transportFaults.get(handle);
+            HandoffPgProxy.Fault armed = transportFaults.get(handle);
+            return generationOf(handle).compose(generation -> {
+                Gate gate = gates.get(handle);
+                Future<Void> turn = Future.succeededFuture();
+                if (gate != null) {
+                    gate.generations.add(generation);
+                    turn = gate.released.future();
+                }
+                return turn.compose(ignored -> {
+                    DeadlineConsumer reader = outcomes;
                     if (armed != null) {
                         proxy.arm(armed);
+                        reader = proxied;
                     }
-                }
+                    return reader.awaits(handle).andThen(result -> passes.computeIfAbsent(
+                                    handle, ignoredHandle -> new CopyOnWriteArrayList<>())
+                            .add(new GatePass(
+                                    generation,
+                                    result.succeeded() ? result.result() : null,
+                                    result.cause(),
+                                    LEDGER.incrementAndGet())));
+                });
             });
+        }
+
+        /** The claim token of the row the handle belongs to, or {@code null} when it has none or cannot be read. */
+        private Future<UUID> generationOf(String handle) {
+            return pool.preparedQuery("SELECT claim_token FROM outbox WHERE state = 'PROCESSING'"
+                            + " AND metadata->'delivery'->'reply'->>'handle' = $1")
+                    .execute(Tuple.of(handle))
+                    .map(rows -> rows.size() == 0
+                            ? (UUID) null
+                            : rows.iterator().next().getUUID("claim_token"))
+                    .recover(failure -> Future.succeededFuture((UUID) null));
         }
 
         @Override
         public Future<Permit> authorize(String handle, DeadlineClaim claim) {
-            UUID generation = claim.generation();
-            Gate gate = gates.get(handle);
-            Future<Permit> asked;
-            if (gate == null) {
-                asked = permission.authorize(handle, claim);
-            } else {
-                gate.generations.add(generation);
-                asked = gate.released.future().compose(ignored -> permission.authorize(handle, claim));
-            }
-            return asked.andThen(result -> authorizations
-                    .computeIfAbsent(handle, ignored -> new CopyOnWriteArrayList<>())
-                    .add(new Authorization(
-                            generation,
-                            result.succeeded() ? result.result() : null,
-                            result.cause(),
-                            LEDGER.incrementAndGet())));
+            return proxied.authorize(handle, claim);
         }
 
         @Override
@@ -1976,11 +1796,11 @@ final class HandoffTransportChecks {
                 ContextHolder holder,
                 Optional<WorkflowRecordingConfig> recording) {
             WorkflowRecordingConfig config = recording.orElseGet(WorkflowRecordingConfig::defaults);
-            DeadlineConsumer permission =
+            DeadlineConsumer proxied =
                     HandoffConsumerFactory.create(signals, permissionPool, vertx, scope, observers, holder, config);
-            DeadlineConsumer outcomes =
+            DeadlineConsumer direct =
                     HandoffConsumerFactory.create(signals, pool, vertx, scope, observers, holder, config);
-            return new Controls(permission, outcomes, proxy);
+            return new Controls(proxied, direct, pool, proxy);
         }
 
         @Provides
@@ -2039,6 +1859,7 @@ final class HandoffTransportChecks {
             UUID generation,
             String skipReason,
             String lastError,
+            String errorType,
             boolean deferred) {}
 
     /**
@@ -2160,33 +1981,36 @@ final class HandoffTransportChecks {
         }
 
         /**
-         * Publishes the bounded entry of the visit and stores its cutoff on the wait in the same transaction, so that
+         * Publishes the expiring entry of the visit and stores its cutoff on the wait in the same transaction, so that
          * the relay never sees one without the other.
          */
-        long publishReserved(Visit visit) {
-            return publishReserved(visit, null);
+        long publishBounded(Visit visit) {
+            return publishBounded(visit, null);
         }
 
         /**
-         * Publishes the bounded entry as {@link #publishReserved(Visit)} does and, in the same transaction, replaces
-         * its stored payload and attempt counters, so that the relay never sees the entry as the guarded write made
-         * it.
+         * Publishes the expiring entry as {@link #publishBounded(Visit)} does and, in the same transaction, replaces
+         * its stored payload and attempt counters, so that the relay never sees the entry as the write made it.
          */
-        long publishReserved(Visit visit, Tuning tuning) {
-            OutboxEntry entry = draft(RESERVED, TRACK, visit.reference())
-                    .reply(new OutboxReplyControl(visit.handle(), false))
-                    .build();
+        long publishBounded(Visit visit, Tuning tuning) {
             Instant cutoff =
                     Instant.ofEpochSecond(rows("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now")
                                     .getFirst()
                                     .getLong("now")
                             + 3600);
-            DeadlineOutbox deadlines = (DeadlineOutbox) graph.outboxService();
-            DeadlineWrite write = await(inTransaction(tx -> deadlines
-                    .publishBefore(tx, entry, cutoff, Duration.ofMinutes(30))
-                    .map(Optional::orElseThrow)
+            OutboxEntry entry = draft(DestinationType.SERVICE, TRACK, visit.reference())
+                    .reply(new OutboxReplyControl(visit.handle(), false))
+                    .expiresAt(cutoff)
+                    .timeToLive(Duration.ofMinutes(30))
+                    .build();
+            OutboxService service = graph.outboxService();
+            OutboxAdmission.Admitted written = await(inTransaction(tx -> service.publish(tx, entry)
+                    .map(admission -> {
+                        if (admission instanceof OutboxAdmission.Admitted admitted) return admitted;
+                        throw new IllegalStateException("The entry reached its cutoff before it was admitted");
+                    })
                     .compose(admitted -> tuning == null
-                            ? Future.<DeadlineWrite>succeededFuture(admitted)
+                            ? Future.<OutboxAdmission.Admitted>succeededFuture(admitted)
                             : tx.preparedQuery("UPDATE outbox SET payload = $2, attempt = $3, max_attempts = $4"
                                             + " WHERE id = $1")
                                     .execute(Tuple.of(
@@ -2205,7 +2029,7 @@ final class HandoffTransportChecks {
                                 }
                                 return admitted;
                             }))));
-            return write.entryId();
+            return written.entryId();
         }
 
         long publishOrdinary(String reference) {
@@ -2267,8 +2091,8 @@ final class HandoffTransportChecks {
         }
 
         /**
-         * Moves the admission, the expiry and the stored cutoff two hours back together, so that the entry and its wait
-         * agree on a cutoff that has passed, and makes the entry claimable now.
+         * Moves the expiry and the stored cutoff two hours back together, so that the entry and its wait agree on a
+         * cutoff that has passed, and makes the entry claimable now.
          */
         void expire(long row, Visit visit) {
             await(pool.withTransaction(tx -> tx.preparedQuery(
@@ -2276,8 +2100,7 @@ final class HandoffTransportChecks {
                                     + " WHERE wait_id = $1")
                     .execute(Tuple.of(visit.waitId()))
                     .compose(ignored -> tx.preparedQuery(
-                                    "UPDATE outbox SET admitted_at = admitted_at - interval '2 hours',"
-                                            + " expires_at = expires_at - interval '2 hours',"
+                                    "UPDATE outbox SET expires_at = expires_at - interval '2 hours',"
                                             + " available_at = clock_timestamp() WHERE id = $1")
                             .execute(Tuple.of(row)))
                     .<Void>mapEmpty()));
@@ -2287,7 +2110,7 @@ final class HandoffTransportChecks {
 
         RowState row(long id) {
             Row row = rows(
-                            "SELECT state, attempt, claimed_by, claim_token, skip_reason, last_error,"
+                            "SELECT state, attempt, claimed_by, claim_token, skip_reason, last_error, error_type,"
                                     + " available_at > clock_timestamp() + interval '30 seconds' AS deferred"
                                     + " FROM outbox WHERE id = $1",
                             id)
@@ -2299,6 +2122,7 @@ final class HandoffTransportChecks {
                     row.getUUID("claim_token"),
                     row.getString("skip_reason"),
                     row.getString("last_error"),
+                    row.getString("error_type"),
                     row.getBoolean("deferred"));
         }
 
@@ -2340,23 +2164,6 @@ final class HandoffTransportChecks {
             return new RowHold(id);
         }
 
-        /**
-         * The sessions of the permission pool that wait for a row lock while they already hold an instance execution
-         * lock; for a transaction-level lock, one transaction took the instance lock first and then asks for the row.
-         */
-        int permissionWaitsForRowAfterInstanceLock() {
-            return rows(
-                            "SELECT count(*) AS n FROM pg_stat_activity a JOIN pg_locks w ON w.pid = a.pid"
-                                    + " WHERE a.application_name = $1 AND NOT w.granted"
-                                    + " AND w.locktype IN ('transactionid', 'tuple')"
-                                    + " AND EXISTS (SELECT 1 FROM pg_locks h WHERE h.pid = a.pid"
-                                    + " AND h.locktype = 'advisory' AND h.objsubid = 2 AND h.granted)",
-                            APPLICATION)
-                    .getFirst()
-                    .getLong("n")
-                    .intValue();
-        }
-
         /** An open transaction that holds one outbox row. */
         final class RowHold implements AutoCloseable {
             private final SqlConnection connection;
@@ -2396,6 +2203,13 @@ final class HandoffTransportChecks {
             return rows("SELECT carrier_id FROM outbox WHERE id = $1", id)
                     .getFirst()
                     .getUUID("carrier_id");
+        }
+
+        Instant expiresAtOf(long id) {
+            return rows("SELECT expires_at FROM outbox WHERE id = $1", id)
+                    .getFirst()
+                    .getOffsetDateTime("expires_at")
+                    .toInstant();
         }
 
         int signals(Visit visit) {
@@ -2444,49 +2258,6 @@ final class HandoffTransportChecks {
             return rows("SELECT expires_at > clock_timestamp() AS ahead FROM outbox WHERE id = $1", id)
                     .getFirst()
                     .getBoolean("ahead");
-        }
-
-        /**
-         * Keeps every signal command the instance of the visit records from becoming claimable for a day, so that the
-         * engine cannot apply an answer that is committed while the hold is open.
-         */
-        SignalHold holdSignals(Visit visit) {
-            return new SignalHold(visit);
-        }
-
-        /** The hold of the signal commands of one instance; closing it removes the trigger that keeps them back. */
-        final class SignalHold implements AutoCloseable {
-            private SignalHold(Visit visit) {
-                try (Connection connection = ParcelFixture.connect(db);
-                        Statement statement = connection.createStatement()) {
-                    statement.execute("""
-                            CREATE OR REPLACE FUNCTION handoff_hold_signal() RETURNS trigger LANGUAGE plpgsql AS $$
-                            BEGIN
-                                NEW.available_at := clock_timestamp() + interval '1 day';
-                                RETURN NEW;
-                            END $$
-                            """);
-                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
-                    statement.execute("CREATE TRIGGER " + HOLD_TRIGGER
-                            + " BEFORE INSERT ON workflow_commands FOR EACH ROW"
-                            + " WHEN (NEW.kind = 'SIGNAL' AND NEW.workflow_id = '"
-                            + visit.instance().value() + "')"
-                            + " EXECUTE FUNCTION handoff_hold_signal()");
-                } catch (SQLException failure) {
-                    throw new AssertionError("The signal hold could not be installed", failure);
-                }
-            }
-
-            @Override
-            public void close() {
-                try (Connection connection = ParcelFixture.connect(db);
-                        Statement statement = connection.createStatement()) {
-                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
-                    statement.execute("DROP FUNCTION IF EXISTS handoff_hold_signal()");
-                } catch (SQLException failure) {
-                    throw new AssertionError("The signal hold could not be removed", failure);
-                }
-            }
         }
 
         /** The sessions of the permission pool that sit in an open transaction. */
@@ -2567,7 +2338,8 @@ final class HandoffTransportChecks {
                 statement.execute("DROP TRIGGER IF EXISTS " + PARK_TRIGGER + " ON outbox");
                 statement.execute("CREATE TRIGGER " + PARK_TRIGGER
                         + " BEFORE INSERT ON outbox FOR EACH ROW"
-                        + " WHEN (NEW.destination_type = 'SERVICE' AND NEW.payload->>'reference' LIKE 'hold-%')"
+                        + " WHEN (NEW.destination_type = 'SERVICE' AND NEW.headers->>'x-workflow-id' IS NOT NULL"
+                        + " AND NEW.payload->>'reference' LIKE 'hold-%')"
                         + " EXECUTE FUNCTION handoff_park()");
             }
         }
@@ -2595,8 +2367,6 @@ final class HandoffTransportChecks {
                         Statement statement = connection.createStatement()) {
                     statement.execute("DROP TRIGGER IF EXISTS " + PARK_TRIGGER + " ON outbox");
                     statement.execute("DROP FUNCTION IF EXISTS handoff_park()");
-                    statement.execute("DROP TRIGGER IF EXISTS " + HOLD_TRIGGER + " ON workflow_commands");
-                    statement.execute("DROP FUNCTION IF EXISTS handoff_hold_signal()");
                 }
                 ParcelFixture.clearLeftoverRows(db);
             }

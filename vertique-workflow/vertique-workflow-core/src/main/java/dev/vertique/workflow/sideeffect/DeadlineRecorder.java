@@ -6,7 +6,6 @@ package dev.vertique.workflow.sideeffect;
 import io.vertx.core.Future;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Optional;
 
 /**
  * A {@link WorkflowSideEffectRecorder} that can also record an intent only while a deadline has
@@ -25,7 +24,7 @@ import java.util.Optional;
  * genuinely able to admit before the deadline and must not merely inherit the ordinary behavior.
  *
  * <p>The decision runs in the caller's transaction. An admitted record, and everything the engine
- * writes after it, commits or rolls back with that transaction; the elapsed result writes nothing.
+ * writes after it, commits or rolls back with that transaction; an elapsed result is never delivered.
  * An admission made before the deadline can become visible after it, so the result must never be
  * inferred from commit time.
  *
@@ -37,10 +36,9 @@ public interface DeadlineRecorder<TX> extends WorkflowSideEffectRecorder<TX> {
      * Records a durable side-effect intent within the caller's transaction if it can be admitted
      * before {@code deadline}.
      *
-     * <p>An empty result means exclusively that the deadline had already been reached or passed when
-     * the recorder observed its clock; nothing was written and the caller takes the elapsed path.
-     * It does not describe an admitted record whose delivery was later skipped because the reply
-     * wait had closed or the expiry had passed.
+     * <p>An {@link Admission.Elapsed} result means exclusively that the deadline had already been reached or passed
+     * when the recorder observed its clock; the caller takes the elapsed path. It does not describe an admitted
+     * record whose delivery was later skipped because the reply wait had closed or the expiry had passed.
      * Every other outcome, including an unavailable clock or a database error, fails the returned
      * {@link Future} so the caller's transaction rolls back. A failure is never an elapsed
      * decision.
@@ -50,8 +48,8 @@ public interface DeadlineRecorder<TX> extends WorkflowSideEffectRecorder<TX> {
      * @param budget the time allowed after admission for the intent to be delivered and answered;
      *     the resulting expiry never exceeds {@code deadline}; never null
      * @param tx the active transaction context; all writes must use this context
-     * @return a {@link Future} that completes with the {@link Admission} when the intent was
-     *     recorded, or with an empty {@link Optional} when the deadline had already been reached
+     * @return a {@link Future} that completes with {@link Admission.Admitted} when the intent was
+     *     recorded, or with {@link Admission.Elapsed} when the deadline had already been reached
      */
-    Future<Optional<Admission>> recordBefore(WorkflowSideEffectIntent intent, Instant deadline, Duration budget, TX tx);
+    Future<Admission> recordBefore(WorkflowSideEffectIntent intent, Instant deadline, Duration budget, TX tx);
 }

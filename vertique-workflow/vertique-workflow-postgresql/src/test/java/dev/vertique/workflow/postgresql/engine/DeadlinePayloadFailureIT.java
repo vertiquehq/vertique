@@ -204,12 +204,15 @@ public class DeadlinePayloadFailureIT {
                         .as("the start left no error")
                         .isEmpty(),
                 () -> assertThat(seen.outbox()).as("the call was admitted").hasSize(1),
+                () -> assertThat(texts(seen.outbox(), "destination_type"))
+                        .as("the admitted row is an ordinary service row with an expiry")
+                        .containsExactly("SERVICE"),
                 () -> assertThat(instants(seen.outbox(), "deadline_at"))
-                        .as("the admitted row carries the cutoff")
-                        .containsExactly(cutoff),
+                        .as("the admitted row carries no reserved cutoff column")
+                        .isEmpty(),
                 () -> assertThat(instants(seen.outbox(), "admitted_at"))
-                        .as("the admitted row records its admission")
-                        .hasSize(1),
+                        .as("the admitted row carries no reserved admission column")
+                        .isEmpty(),
                 () -> assertThat(instants(seen.outbox(), "expires_at"))
                         .as("the reply budget, not the cutoff, ends the wait")
                         .hasSize(1)
@@ -795,7 +798,7 @@ public class DeadlinePayloadFailureIT {
                     rows(commands + "'START'", id),
                     rows(commands + "'TIMER'", id),
                     rows("SELECT status, error_type, error_message FROM workflow_instances WHERE id = $1", id),
-                    rows("SELECT admitted_at, expires_at, deadline_at FROM outbox"),
+                    rows("SELECT destination_type, admitted_at, expires_at, deadline_at FROM outbox"),
                     texts(history, "entry_type"),
                     String.join(" ", texts(history, "payload")));
         }

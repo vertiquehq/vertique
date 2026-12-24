@@ -5,17 +5,13 @@ package dev.vertique.workflow.postgresql.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
-import dev.vertique.inboxoutbox.DeadlineOutbox;
-import dev.vertique.inboxoutbox.DeadlineWrite;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxAdmission;
@@ -32,6 +28,7 @@ import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.services.recorder.OutboxSideEffectRecorder;
 import dev.vertique.workflow.services.reply.ReplyHandle;
+import dev.vertique.workflow.sideeffect.Admission;
 import dev.vertique.workflow.sideeffect.DeadlineRecorder;
 import dev.vertique.workflow.sideeffect.IntentKind;
 import dev.vertique.workflow.sideeffect.RecorderResult;
@@ -45,14 +42,14 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import org.mockito.ArgumentCaptor;
 
 /**
- * Checks that the service recorder writes an ordinary call and a bounded call to different rows, and that it
- * reports the guarded outcome exactly as the outbox gave it. It runs the production recorder over a mocked
- * outbox and resolver, so it needs no database.
+ * Checks that the service recorder writes an ordinary call and a bounded call as ordinary service rows, the bounded one
+ * with its cutoff and reply budget as expiry, through one publish on the caller's transaction, and that it reports the
+ * outbox's answer exactly as the outbox gave it. It runs the production recorder over a mocked outbox and resolver, so
+ * it needs no database.
  */
 final class AdmissionRecorderChecks {
 
@@ -75,7 +72,7 @@ final class AdmissionRecorderChecks {
 
     /** The recorder with the mocks it was built over. */
     private record Rig(
-            DeadlineOutbox outbox, SqlClient tx, ServiceTargetResolver resolver, OutboxSideEffectRecorder recorder) {
+            OutboxService outbox, SqlClient tx, ServiceTargetResolver resolver, OutboxSideEffectRecorder recorder) {
 
         /** Guarded view of the recorder. */
         DeadlineRecorder<SqlClient> guarded() {
@@ -89,7 +86,7 @@ final class AdmissionRecorderChecks {
     static void checkRecorder() throws Exception {
         recorderOffersTheGuardedCapability();
         ordinaryCallWritesOneOrdinaryRow();
-        guardedCallWritesOneReservedRowWithTheSameContent();
+        guardedCallWritesOneExpiringRowWithTheSameContent();
         guardedOutcomeIsMappedWithoutRoundingOrAnotherClock();
         guardedFailureIsNeverElapsed();
         guardedCallRefusesTargetsThatAreNotReady();
@@ -115,39 +112,40 @@ final class AdmissionRecorderChecks {
         Future<RecorderResult> result = rig.recorder().record(intent(Map.of(), true, false), rig.tx());
 
         assertThat(result.succeeded()).as("ordinary call recorded").isTrue();
-        OutboxEntry entry = ordinaryEntry(rig);
-        verify(rig.outbox(), never()).publishBefore(any(), any(), any(), any());
+        OutboxEntry entry = entryOf(rig);
         verifyNoMoreInteractions(rig.outbox());
         assertThat(entry.destinationType()).isEqualTo(DestinationType.SERVICE);
-        assertThat(entry.destinationType()).isNotEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(entry.expiresAt()).as("an ordinary call has no expiry").isNull();
+        assertThat(entry.timeToLive()).as("an ordinary call has no lifetime").isNull();
     }
 
-    private static void guardedCallWritesOneReservedRowWithTheSameContent() throws Exception {
+    private static void guardedCallWritesOneExpiringRowWithTheSameContent() throws Exception {
         WorkflowSideEffectIntent intent = intent(headers(), true, false);
         Rig ordinary = rig(plainMeta());
         when(ordinary.outbox().publish(same(ordinary.tx()), any(OutboxEntry.class)))
                 .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(7L, Instant.now(), null)));
         assertThat(ordinary.recorder().record(intent, ordinary.tx()).succeeded())
                 .isTrue();
-        OutboxEntry plain = ordinaryEntry(ordinary);
+        OutboxEntry plain = entryOf(ordinary);
 
         Rig rig = rig(readyMeta());
         Instant admitted = DEADLINE.minusSeconds(60);
         Instant expires = admitted.plus(BUDGET);
-        admit(rig, new DeadlineWrite(4242L, admitted, expires));
+        admit(rig, new OutboxAdmission.Admitted(4242L, admitted, expires));
 
         var result = rig.guarded().recordBefore(intent, DEADLINE, BUDGET, rig.tx());
 
         assertThat(result.succeeded())
                 .as("guarded call recorded: %s", result.cause())
                 .isTrue();
-        OutboxEntry entry = guardedEntry(rig);
-        verify(rig.outbox(), never()).publish(any(), any());
+        OutboxEntry entry = entryOf(rig);
         verifyNoMoreInteractions(rig.outbox());
 
         WorkflowInstanceId id = intent.correlation().workflowId();
         UUID wait = intent.correlation().reply().waitId();
-        assertThat(entry.destinationType()).isEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(entry.destinationType()).isEqualTo(DestinationType.SERVICE);
+        assertThat(entry.expiresAt()).as("the cutoff is the expiry").isEqualTo(DEADLINE);
+        assertThat(entry.timeToLive()).as("the reply budget is the lifetime").isEqualTo(BUDGET);
         assertThat(entry.destination()).isEqualTo(TARGET);
         assertThat(entry.eventType()).isEqualTo(OPERATION);
         assertThat(entry.aggregateType()).isEqualTo("WorkflowInstance");
@@ -168,9 +166,9 @@ final class AdmissionRecorderChecks {
         assertThat(entry.availableAt()).isNull();
         assertThat(entry.delayedJob()).isNull();
         assertThat(entry)
-                .as("only the destination type differs from the ordinary entry")
+                .as("only the expiry and the lifetime differ from the ordinary entry")
                 .usingRecursiveComparison()
-                .ignoringFields("destinationType")
+                .ignoringFields("expiresAt", "timeToLive")
                 .isEqualTo(plain);
     }
 
@@ -179,52 +177,58 @@ final class AdmissionRecorderChecks {
         Instant past = Instant.parse("2001-01-01T00:00:00.000003Z");
         Instant admitted = Instant.parse("2000-12-31T23:59:58.000001Z");
         Instant budgeted = admitted.plus(BUDGET);
-        mapped("budget-capped", past, new DeadlineWrite(11L, admitted, budgeted));
+        mapped("budget-capped", past, new OutboxAdmission.Admitted(11L, admitted, budgeted));
 
         // A deadline-capped admission: the expiry is the deadline itself.
         Instant late = Instant.parse("2031-04-05T06:07:08.122001Z");
-        mapped("deadline-capped", DEADLINE, new DeadlineWrite(12L, late, DEADLINE));
+        mapped("deadline-capped", DEADLINE, new OutboxAdmission.Admitted(12L, late, DEADLINE));
 
-        // An elapsed outcome, with a deadline that is far ahead by the local clock.
+        // An expired outcome, with a deadline that is far ahead by the local clock: the row exists and is named.
         Instant far = Instant.parse("9999-12-31T23:59:59.999999Z");
+        Instant checkedAt = Instant.parse("2031-04-05T06:07:08.000009Z");
+        Instant reached = Instant.parse("2031-04-05T06:07:08.000004Z");
         Rig elapsed = rig(readyMeta());
-        when(elapsed.outbox().publishBefore(same(elapsed.tx()), any(OutboxEntry.class), eq(far), eq(BUDGET)))
-                .thenReturn(Future.succeededFuture(Optional.<DeadlineWrite>empty()));
+        admit(elapsed, new OutboxAdmission.Expired(13L, checkedAt, reached));
         var none = elapsed.guarded().recordBefore(intent(headers(), true, false), far, BUDGET, elapsed.tx());
         assertThat(none.succeeded())
                 .as("elapsed is a success: %s", none.cause())
                 .isTrue();
-        assertThat(none.result()).as("empty exclusively means elapsed").isEmpty();
-        assertThat(guardedEntry(elapsed).destinationType()).isEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(none.result())
+                .as("the expired write is reported as its own result, with its row, its sample and its expiry")
+                .isEqualTo(new Admission.Elapsed(13L, checkedAt, reached));
+        assertThat(entryOf(elapsed).expiresAt()).isEqualTo(far);
         verifyNoMoreInteractions(elapsed.outbox());
     }
 
-    private static void mapped(String label, Instant deadline, DeadlineWrite write) throws Exception {
+    private static void mapped(String label, Instant deadline, OutboxAdmission.Admitted write) throws Exception {
         Rig rig = rig(readyMeta());
-        admit(rig, deadline, write);
+        admit(rig, write);
         var admission = rig.guarded().recordBefore(intent(headers(), true, false), deadline, BUDGET, rig.tx());
         assertThat(admission.succeeded())
                 .as("%s recorded as the outbox admitted it: %s", label, admission.cause())
                 .isTrue();
-        assertThat(admission.result()).as(label).isPresent();
-        assertThat(admission.result().get().entryId()).as(label).isEqualTo(write.entryId());
-        assertThat(admission.result().get().admittedAt()).as(label).isEqualTo(write.admittedAt());
-        assertThat(admission.result().get().expiresAt()).as(label).isEqualTo(write.expiresAt());
-        assertThat(guardedEntry(rig).destinationType()).as(label).isEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(admission.result()).as(label).isInstanceOf(Admission.Admitted.class);
+        Admission.Admitted admitted = (Admission.Admitted) admission.result();
+        assertThat(admitted.entryId()).as(label).isEqualTo(write.entryId());
+        assertThat(admitted.admittedAt()).as(label).isEqualTo(write.admittedAt());
+        assertThat(admitted.expiresAt()).as(label).isEqualTo(write.expiresAt());
+        OutboxEntry entry = entryOf(rig);
+        assertThat(entry.destinationType()).as(label).isEqualTo(DestinationType.SERVICE);
+        assertThat(entry.expiresAt()).as(label).isEqualTo(deadline);
+        assertThat(entry.timeToLive()).as(label).isEqualTo(BUDGET);
         verifyNoMoreInteractions(rig.outbox());
     }
 
     private static void guardedFailureIsNeverElapsed() throws Exception {
         Rig rig = rig(readyMeta());
         IllegalStateException failure = new IllegalStateException("clock unavailable");
-        when(rig.outbox().publishBefore(same(rig.tx()), any(OutboxEntry.class), eq(DEADLINE), eq(BUDGET)))
-                .thenReturn(Future.failedFuture(failure));
+        when(rig.outbox().publish(same(rig.tx()), any(OutboxEntry.class))).thenReturn(Future.failedFuture(failure));
 
         var result = rig.guarded().recordBefore(intent(headers(), true, false), DEADLINE, BUDGET, rig.tx());
 
         assertThat(result.failed()).as("a write failure fails the recording").isTrue();
         assertThat(result.cause()).isSameAs(failure);
-        assertThat(guardedEntry(rig).destinationType()).isEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(entryOf(rig).destinationType()).isEqualTo(DestinationType.SERVICE);
         verifyNoMoreInteractions(rig.outbox());
     }
 
@@ -262,14 +266,14 @@ final class AdmissionRecorderChecks {
     private static void guardedCallAcceptsHandlerOnlyDeadlineParameter() throws Exception {
         ServiceMethodMeta split = meta(false, List.of(payloadParam()), List.of(payloadParam(), deadlineParam()));
         Rig rig = rig(split);
-        admit(rig, new DeadlineWrite(9L, DEADLINE.minusMillis(1), DEADLINE));
+        admit(rig, new OutboxAdmission.Admitted(9L, DEADLINE.minusMillis(1), DEADLINE));
 
         var result = rig.guarded().recordBefore(intent(headers(), true, false), DEADLINE, BUDGET, rig.tx());
 
         assertThat(result.succeeded())
                 .as("ready by the actual handler: %s", result.cause())
                 .isTrue();
-        assertThat(guardedEntry(rig).destinationType()).isEqualTo(DeadlineOutbox.DESTINATION_TYPE);
+        assertThat(entryOf(rig).destinationType()).isEqualTo(DestinationType.SERVICE);
     }
 
     private static void guardedCallRefusesMissingOrLaterReply() throws Exception {
@@ -308,31 +312,43 @@ final class AdmissionRecorderChecks {
     }
 
     private static void guardedCallNeverDowngradesToTheOrdinaryOutbox() throws Exception {
-        OutboxService ordinary = mock(OutboxService.class);
-        ServiceTargetResolver resolver = resolverOf(readyMeta());
-        OutboxSideEffectRecorder recorder = new OutboxSideEffectRecorder(ordinary, resolver);
-        DeadlineRecorder<SqlClient> guarded = recorder;
-        SqlClient tx = mock(SqlClient.class);
+        // A repository or decorator that ignores the expiry answers an expiring write without one
+        Rig ignoring = rig(readyMeta());
+        admit(ignoring, new OutboxAdmission.Admitted(1L, Instant.now(), null));
 
-        var result = guarded.recordBefore(intent(headers(), true, false), DEADLINE, BUDGET, tx);
+        var admitted = ignoring.guarded().recordBefore(intent(headers(), true, false), DEADLINE, BUDGET, ignoring.tx());
 
-        assertThat(result.failed())
-                .as("an outbox without bounded writes cannot take a bounded call")
+        assertThat(admitted.failed())
+                .as("an outbox answer without an expiry is no admission")
                 .isTrue();
-        assertCarriesNoTargetOrPayload("plain outbox without bounded writes", result.cause());
-        verifyNoInteractions(ordinary);
+        assertThat(admitted.result()).as("no admission is returned").isNull();
+        assertCarriesNoTargetOrPayload("answer without an expiry", admitted.cause());
+        assertThat(entryOf(ignoring).expiresAt())
+                .as("the write asked for the expiry")
+                .isEqualTo(DEADLINE);
 
+        Rig expired = rig(readyMeta());
+        admit(expired, new OutboxAdmission.Expired(2L, Instant.now(), null));
+
+        var settled = expired.guarded().recordBefore(intent(headers(), true, false), DEADLINE, BUDGET, expired.tx());
+
+        assertThat(settled.failed())
+                .as("an expired answer without an expiry is no elapsed result")
+                .isTrue();
+        assertThat(settled.result()).as("no admission is returned").isNull();
+        assertCarriesNoTargetOrPayload("expired answer without an expiry", settled.cause());
+
+        // A header cannot select another route for an ordinary call
         Rig forged = rig(readyMeta());
         when(forged.outbox().publish(same(forged.tx()), any(OutboxEntry.class)))
                 .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
-        Map<String, String> reserved = Map.of("x-destination-type", DeadlineOutbox.DESTINATION_TYPE.id());
+        Map<String, String> routed = Map.of("x-destination-type", DestinationType.KAFKA.id());
         assertThat(forged.recorder()
-                        .record(intent(reserved, true, false), forged.tx())
+                        .record(intent(routed, true, false), forged.tx())
                         .succeeded())
                 .isTrue();
-        verify(forged.outbox(), never()).publishBefore(any(), any(), any(), any());
-        assertThat(ordinaryEntry(forged).destinationType())
-                .as("a header cannot select the reserved route")
+        assertThat(entryOf(forged).destinationType())
+                .as("a header cannot select the route")
                 .isEqualTo(DestinationType.SERVICE);
     }
 
@@ -351,7 +367,7 @@ final class AdmissionRecorderChecks {
     }
 
     private static Rig rig(ServiceMethodMeta meta) {
-        DeadlineOutbox outbox = mock(DeadlineOutbox.class);
+        OutboxService outbox = mock(OutboxService.class);
         ServiceTargetResolver resolver = resolverOf(meta);
         return new Rig(outbox, mock(SqlClient.class), resolver, new OutboxSideEffectRecorder(outbox, resolver));
     }
@@ -364,24 +380,14 @@ final class AdmissionRecorderChecks {
         return resolver;
     }
 
-    private static void admit(Rig rig, DeadlineWrite write) {
-        admit(rig, DEADLINE, write);
+    private static void admit(Rig rig, OutboxAdmission answer) {
+        when(rig.outbox().publish(same(rig.tx()), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(answer));
     }
 
-    private static void admit(Rig rig, Instant deadline, DeadlineWrite write) {
-        when(rig.outbox().publishBefore(same(rig.tx()), any(OutboxEntry.class), eq(deadline), eq(BUDGET)))
-                .thenReturn(Future.succeededFuture(Optional.of(write)));
-    }
-
-    private static OutboxEntry ordinaryEntry(Rig rig) {
+    /** The entry of the one publish the recorder made on the transaction. */
+    private static OutboxEntry entryOf(Rig rig) {
         ArgumentCaptor<OutboxEntry> captor = ArgumentCaptor.forClass(OutboxEntry.class);
         verify(rig.outbox()).publish(same(rig.tx()), captor.capture());
-        return captor.getValue();
-    }
-
-    private static OutboxEntry guardedEntry(Rig rig) {
-        ArgumentCaptor<OutboxEntry> captor = ArgumentCaptor.forClass(OutboxEntry.class);
-        verify(rig.outbox()).publishBefore(same(rig.tx()), captor.capture(), any(Instant.class), any(Duration.class));
         return captor.getValue();
     }
 

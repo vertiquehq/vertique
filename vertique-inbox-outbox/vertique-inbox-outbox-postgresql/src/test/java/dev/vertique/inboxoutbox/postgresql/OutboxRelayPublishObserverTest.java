@@ -369,7 +369,7 @@ class OutboxRelayPublishObserverTest {
     class EnvelopeCannotBeBuilt {
 
         @Test
-        @DisplayName("no notification, nothing recorded, slot released and polling continues")
+        @DisplayName("no notification, a charged retry through the gate, slot released and polling continues")
         void noNotificationWhenTheEnvelopeCannotBeBuilt() throws Exception {
             RecordingObserver observer = new RecordingObserver();
             // A record without metadata makes the relay's envelope construction throw.
@@ -380,7 +380,9 @@ class OutboxRelayPublishObserverTest {
             verify(outboxRepository, timeout(WAIT_MS).atLeast(4)).claimBatch(eq(BATCH_SIZE), eq(NODE), any());
             assertTrue(observer.notifications.isEmpty(), "there is no attempt to report without an envelope");
             verify(outboxRepository, never()).markPublished(anyLong(), anyString(), any());
-            verify(outboxRepository, never()).markRetry(anyLong(), anyString(), any(), anyInt(), any(), any(), any());
+            // An unreadable record fails closed: the gate runs and its failure is charged as a retry.
+            verify(outboxRepository, timeout(WAIT_MS))
+                    .markRetry(eq(ENTRY_ID), eq(NODE), any(), anyInt(), any(), any(), any());
             verify(outboxRepository, never()).markDeadLetter(anyLong(), anyString(), any(), any(), any());
             verify(outboxRepository, never()).markUnresolvable(anyLong(), anyString(), any(), any());
         }

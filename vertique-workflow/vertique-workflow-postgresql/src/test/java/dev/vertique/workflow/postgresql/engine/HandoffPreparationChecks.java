@@ -191,10 +191,6 @@ final class HandoffPreparationChecks {
             refused("forged carrier", entry, entry.claim().withCarrier(UUID.randomUUID()), null);
         });
         run(failures, "a closed wait settles as a skip", HandoffPreparationChecks::closedWaitSkipsWithoutSend);
-        run(
-                failures,
-                "an ordinary entry with a closed wait still succeeds without a send",
-                HandoffPreparationChecks::ordinaryClosedWaitSucceedsWithoutSend);
         run(failures, "a row and control naming another operation", () -> {
             Entry entry = Entry.at(0);
             refused(
@@ -252,7 +248,7 @@ final class HandoffPreparationChecks {
                     "propagated deadline of another expiry",
                     entry,
                     entry.claim(),
-                    new DispatchDeadline(DEADLINE, EXPIRES.minusSeconds(5), entry.carrier()));
+                    new DispatchDeadline(EXPIRES.minusSeconds(5), entry.carrier()));
         });
         run(failures, "a propagated deadline of another operation", () -> {
             Entry entry = Entry.at(0);
@@ -260,7 +256,7 @@ final class HandoffPreparationChecks {
                     "propagated deadline of another operation",
                     entry,
                     entry.claim(),
-                    new DispatchDeadline(DEADLINE, EXPIRES, UUID.randomUUID()));
+                    new DispatchDeadline(EXPIRES, UUID.randomUUID()));
         });
         run(
                 failures,
@@ -655,25 +651,6 @@ final class HandoffPreparationChecks {
         wiring.consumer.requireScripted();
     }
 
-    /** An ordinary entry whose wait is closed still succeeds without a send or an outcome. */
-    private static void ordinaryClosedWaitSucceedsWithoutSend() throws Exception {
-        Wiring wiring = Wiring.delivering();
-        Entry entry = Entry.at(0);
-        wiring.consumer.awaiting(false);
-
-        OutboxPublishResult result = await(wiring.ordinary.publish(entry.envelope()));
-
-        assertThat(result)
-                .as("an ordinary entry with a closed wait succeeds")
-                .isInstanceOf(OutboxPublishResult.Success.class);
-        assertThat(wiring.sent)
-                .as("an ordinary entry with a closed wait sends nothing")
-                .isEmpty();
-        assertThat(wiring.consumer.outcomes)
-                .as("an ordinary entry with a closed wait reports no outcome")
-                .isEmpty();
-    }
-
     /** A matching claim installs exactly the claimed bounds and the durable carrier, after its one permission. */
     private static void typedDeadlineIsInstalledAfterPermission() throws Exception {
         Wiring wiring = Wiring.delivering();
@@ -688,7 +665,7 @@ final class HandoffPreparationChecks {
         DispatchEnvelope<?> sent = wiring.sent.getFirst();
         assertThat(sent.metadata().context(DispatchDeadline.class))
                 .as("the typed deadline of the claim and the durable carrier")
-                .contains(new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier()));
+                .contains(new DispatchDeadline(EXPIRES, entry.carrier()));
         assertThat(sent.metadata().context(TransactionalMessageContext.class))
                 .as("the message context still reaches the target")
                 .hasValueSatisfying(context -> {
@@ -709,8 +686,7 @@ final class HandoffPreparationChecks {
         Wiring wiring = Wiring.delivering();
         Entry entry = Entry.at(0).withoutHandle().withHeaders(Map.of(DispatchDeadline.class.getName(), "forged"));
         if (propagated) {
-            wiring.propagate(
-                    Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier())));
+            wiring.propagate(Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(EXPIRES, entry.carrier())));
         }
 
         OutboxPublishResult result = await(wiring.ordinary.publish(entry.envelope()));
@@ -765,12 +741,12 @@ final class HandoffPreparationChecks {
                 Wiring.answeringSender(reply::answer));
         Entry entry = Entry.at(MAX_ATTEMPTS - 1);
         FakeClaim claim = entry.claim();
-        DispatchDeadline claimed = new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier());
+        DispatchDeadline claimed = new DispatchDeadline(EXPIRES, entry.carrier());
         Map<String, Object> decoded = new HashMap<>();
         decoded.put(COMPATIBLE_KEY, "kept");
         if (propagated) {
             // A separate instance that equals the claim, as a durable context would decode it.
-            decoded.put(key, new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier()));
+            decoded.put(key, new DispatchDeadline(EXPIRES, entry.carrier()));
         }
         wiring.propagate(decoded);
         wiring.consumer.permit(Permit.SEND);

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 package dev.vertique.workflow.postgresql.engine;
 
-import static dev.vertique.workflow.postgresql.engine.HandoffPreparationChecks.DEADLINE;
 import static dev.vertique.workflow.postgresql.engine.HandoffPreparationChecks.EXPIRES;
 import static dev.vertique.workflow.postgresql.engine.HandoffPreparationChecks.MAX_ATTEMPTS;
 import static dev.vertique.workflow.postgresql.engine.HandoffPreparationChecks.await;
@@ -247,7 +246,7 @@ final class HandoffBusChecks {
             DispatchEnvelope<?> received = wiring.sent.getFirst();
             assertThat(received.metadata().context(DispatchDeadline.class))
                     .as("the deadline the target received")
-                    .contains(new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier()));
+                    .contains(new DispatchDeadline(EXPIRES, entry.carrier()));
             assertThat(received.metadata().context(TransactionalMessageContext.class))
                     .as("the message context the target received")
                     .hasValueSatisfying(
@@ -269,8 +268,7 @@ final class HandoffBusChecks {
         try (Bus bus = new Bus(vertx, Behavior.SUCCESS)) {
             Entry entry = Entry.at(0).withoutHandle().withHeaders(Map.of(DispatchDeadline.class.getName(), "forged"));
             Wiring wiring = bus.wire();
-            wiring.propagate(
-                    Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(DEADLINE, EXPIRES, entry.carrier())));
+            wiring.propagate(Map.of(DispatchDeadline.class.getName(), new DispatchDeadline(EXPIRES, entry.carrier())));
 
             OutboxPublishResult result = await(wiring.ordinary.publish(entry.envelope()));
 

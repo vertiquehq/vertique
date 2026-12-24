@@ -22,8 +22,8 @@ import java.util.function.Function;
 import org.assertj.core.api.SoftAssertions;
 
 /**
- * A relay with one slot whose wake-ups are lost or whose work is interrupted: the listener's database session ends, a
- * permission check cannot take its lock, the handler fails, a settlement write fails, the relay stops while a claim is
+ * A relay with one slot whose wake-ups are lost or whose work is interrupted: the listener's database session ends, the
+ * handler fails, a settlement write fails, the relay stops while a claim is
  * in flight, and a bounded row is already expired when it is claimed.
  *
  * <p>Every case starts a bounded row and an ordinary row on the same one-slot relay, and the relay never gets a
@@ -40,9 +40,6 @@ final class RecoveryPollingChecks {
     /** How long the clock runs while a row that must not be claimed is watched, about several polling intervals. */
     private static final Duration DWELL = Duration.ofMillis(800);
 
-    /** The wait for the instance lock of a permission check, short enough for a case to run out of it. */
-    private static final long SHORT_LOCK_WAIT_MS = 1_500L;
-
     private static final String SETTLE_SEQUENCE = "zz_recovery_settle_seq";
     private static final String SETTLE_TRIGGER = "zz_recovery_refuse_settle";
 
@@ -58,7 +55,6 @@ final class RecoveryPollingChecks {
     static void recoverMissedNotification(Vertx vertx, PostgresContainer db) throws Exception {
         SoftAssertions softly = new SoftAssertions();
         scenario(db, softly, "listener lost", () -> pollAfterListenerLoss(vertx, db, softly));
-        scenario(db, softly, "check interrupted", () -> interruptCheck(vertx, db, softly));
         scenario(db, softly, "handler interrupted", () -> interruptHandler(vertx, db, softly));
         scenario(db, softly, "settlement interrupted", () -> interruptSettlement(vertx, db, softly));
         scenario(db, softly, "stop interrupted", () -> interruptStop(vertx, db, softly));
@@ -234,83 +230,6 @@ final class RecoveryPollingChecks {
                     .as(name + ": no attempt charged")
                     .isZero();
         }
-    }
-
-    // --- The permission check is interrupted ---
-
-    /**
-     * The check of a bounded row cannot take the instance lock within its wait. The row is deferred with no attempt
-     * charged and no send, the slot goes back, and the ordinary row behind it progresses. After the lock is free and
-     * the delay is pulled forward the bounded row is sent once.
-     */
-    private static void interruptCheck(Vertx vertx, PostgresContainer db, SoftAssertions softly) {
-        String name = "check interrupted";
-        try (RecoveryNode node = new RecoveryNode(vertx, db, 1, SHORT_LOCK_WAIT_MS)) {
-            Target target = new Target();
-            Claims claims = new Claims(node);
-            target.succeed(node, "check-bounded");
-            target.succeed(node, "check-ordinary");
-            node.pauseRelay();
-            WorkflowInstanceId bounded = bounded(node, "check-bounded");
-            WorkflowInstanceId ordinary = ordinary(node, "check-ordinary");
-            awaitRows(node, bounded, ordinary);
-            long entry = node.entryId(bounded);
-
-            // Given the instance lock of the bounded visit held by someone else
-            try (RecoveryNode.Gate gate = node.instanceGate(bounded)) {
-                // When the relay claims the bounded row first and its check runs out of its wait
-                node.resumeRelay();
-                claims.until(
-                        name + ": the bounded row to be deferred and the ordinary visit to complete",
-                        () -> completed(node, ordinary) && deferred(node, entry));
-
-                // Then the bounded row was neither sent nor charged, and the ordinary row went on
-                softly.assertThat(node.rowState(bounded))
-                        .as(name + ": still pending")
-                        .isEqualTo("PENDING");
-                softly.assertThat(node.outbox(bounded).getInteger("attempt"))
-                        .as(name + ": no attempt charged")
-                        .isZero();
-                softly.assertThat(node.outbox(bounded).getString("claimed_by"))
-                        .as(name + ": the claim is released")
-                        .isNull();
-                softly.assertThat(node.service().calls("check-bounded"))
-                        .as(name + ": nothing sent")
-                        .isEmpty();
-                softly.assertThat(node.signals(bounded))
-                        .as(name + ": no failure signal")
-                        .isEmpty();
-                softly.assertThat(node.service().calls("check-ordinary"))
-                        .as(name + ": the next row was sent")
-                        .hasSize(1);
-            }
-
-            // And the deferred row is sent once when the lock is free and the delay is over
-            node.makeAvailableNow(entry);
-            claims.until(name + ": the bounded visit to complete", () -> completed(node, bounded));
-            softly.assertThat(node.result(bounded))
-                    .as(name + ": the answer applies")
-                    .isEqualTo("received");
-            softly.assertThat(node.service().calls("check-bounded"))
-                    .as(name + ": one send")
-                    .hasSize(1);
-            softly.assertThat(node.outbox(bounded).getInteger("attempt"))
-                    .as(name + ": still no attempt charged")
-                    .isZero();
-            softly.assertThat(claims.peak()).as(name + ": never two claims").isLessThanOrEqualTo(1);
-            softly.assertThat(target.peak())
-                    .as(name + ": never two calls at the target")
-                    .isEqualTo(1);
-        }
-    }
-
-    /** Whether a pending row was deferred by a minute or more, as an unresolvable permission check does. */
-    private static boolean deferred(RecoveryNode node, long entry) {
-        return node.count(
-                        "SELECT count(*) FROM outbox WHERE id = $1 AND state = 'PENDING'"
-                                + " AND available_at > now() + interval '30 seconds'",
-                        entry)
-                == 1;
     }
 
     // --- The handler is interrupted ---

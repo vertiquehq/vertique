@@ -184,13 +184,13 @@ final class RecoveryRolloutChecks {
             AdmissionRig.until(
                     "both calls to be admitted", () -> node.outbox(ordinary) != null && node.outbox(bounded) != null);
             long ordinaryRow = node.entryId(ordinary);
-            long guardedRow = node.entryId(bounded);
             String scopeKey = node.outbox(ordinary).getString("scope_key");
             List<String> ordinaryBefore = content(node, ordinaryRow);
             Row guardedBefore = node.outbox(bounded);
             Set<String> targets = serviceTargets(node);
 
-            // And an incompatible writer: it cannot store a guarded row of any shape or turn a row into one
+            // And an incompatible writer: it cannot store a row of the reserved type or an ordinary row with reserved
+            // timing
             softly.assertThat(legacy.refusal("INSERT INTO outbox (carrier_id, aggregate_type, aggregate_id, event_type,"
                             + " destination, destination_type, payload, headers, metadata, max_attempts, scope_key)"
                             + " VALUES (gen_random_uuid(), 'Parcel', 'plain-reserved', 'track', 'parcel.track',"
@@ -204,18 +204,12 @@ final class RecoveryRolloutChecks {
                             + "', NOW(), NOW() + interval '1 minute', NOW() + interval '2 minutes')"))
                     .as("incompatible writer: an ordinary row that carries guarded timing")
                     .isEqualTo("23514");
-            softly.assertThat(legacy.refusal("UPDATE outbox SET destination_type = 'SERVICE' WHERE id = " + guardedRow))
-                    .as("incompatible writer: turning a guarded row into an ordinary one by its type alone")
-                    .isEqualTo("23514");
-            softly.assertThat(legacy.refusal("UPDATE outbox SET expires_at = NULL WHERE id = " + guardedRow))
-                    .as("incompatible writer: removing the expiry of a guarded row")
-                    .isEqualTo("23514");
 
             // When the older writer writes an ordinary row and the older relay claims what it may
             long writtenByLegacy = legacy.insertOrdinary("legacy-written-a", scopeKey);
             List<Long> claimed = legacy.claim(targets, "legacy-relay");
 
-            // Then it claims the ordinary rows and never the guarded one, which stays exactly as it was written
+            // Then it claims the ordinary rows and never the expiring one, which stays exactly as it was written
             softly.assertThat(claimed)
                     .as("older relay: the rows it claims")
                     .containsExactlyInAnyOrder(ordinaryRow, writtenByLegacy);
@@ -226,7 +220,7 @@ final class RecoveryRolloutChecks {
                             String.valueOf(guardedAfter.getValue("claim_token")),
                             String.valueOf(guardedAfter.getInteger("attempt")),
                             String.valueOf(guardedAfter.getValue("updated_at"))))
-                    .as("older relay: the guarded row is untouched")
+                    .as("older relay: the expiring row is untouched")
                     .containsExactly(
                             "PENDING", "null", "null", "0", String.valueOf(guardedBefore.getValue("updated_at")));
 
@@ -541,10 +535,10 @@ final class RecoveryRolloutChecks {
 
             // Then the redrive requeued the same rows with the times they were written with
             softly.assertThat(timing(node, inTimeRow))
-                    .as("redrive: the row with time left keeps its admission, cutoff, expiry and carrier")
+                    .as("redrive: the row with time left keeps its expiry and carrier")
                     .isEqualTo(inTimeTiming);
             softly.assertThat(timing(node, lateRow))
-                    .as("redrive: the row past its expiry keeps its admission, cutoff, expiry and carrier")
+                    .as("redrive: the row past its expiry keeps its expiry and carrier")
                     .isEqualTo(lateTiming);
 
             // When the relay runs
@@ -595,10 +589,7 @@ final class RecoveryRolloutChecks {
     }
 
     private static List<String> timing(RecoveryNode node, long id) {
-        Row row = node.rows(
-                        "SELECT admitted_at::text, deadline_at::text, expires_at::text, carrier_id::text, destination_type"
-                                + " FROM outbox WHERE id = $1",
-                        id)
+        Row row = node.rows("SELECT expires_at::text, carrier_id::text, destination_type FROM outbox WHERE id = $1", id)
                 .getFirst();
         List<String> values = new ArrayList<>();
         for (int index = 0; index < row.size(); index++) values.add(String.valueOf(row.getValue(index)));
@@ -797,18 +788,13 @@ final class RecoveryRolloutChecks {
             Throwable olderBounded = validate(older, graph, bounded);
             Throwable olderOrdinary = validate(older, graph, ordinary);
 
-            // Then only the older stack refuses the bounded one, without naming its target, and keeps the ordinary one
+            // Then both stacks activate the bounded definition, since it is delivered as an ordinary service row
             softly.assertThat(capableBounded)
                     .as("capability: the capable stack activates the bounded definition")
                     .isNull();
             softly.assertThat(olderBounded)
-                    .as("capability: the stack without the reserved handler refuses the bounded definition")
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("compose-bounded")
-                    .hasMessageContaining("probe")
-                    .hasMessageContaining("no single framework deadline handler")
-                    .message()
-                    .doesNotContain("ready.direct");
+                    .as("capability: the stack without the reserved handler activates the bounded definition")
+                    .isNull();
             softly.assertThat(olderOrdinary)
                     .as("capability: the stack without the reserved handler keeps an ordinary definition active")
                     .isNull();
@@ -842,9 +828,9 @@ final class RecoveryRolloutChecks {
     private static final String REMAINING = "SELECT"
             + " (SELECT count(*) FROM workflow_instances WHERE definition_id LIKE 'recovery-bounded%'"
             + "    AND status IN ('RUNNING', 'WAITING', 'COMPENSATING')) AS pins,"
-            + " (SELECT count(*) FROM outbox WHERE destination_type = 'WF_DEADLINE_V1'"
+            + " (SELECT count(*) FROM outbox WHERE expires_at IS NOT NULL"
             + "    AND state IN ('PENDING', 'PROCESSING')) AS actionable_rows,"
-            + " (SELECT count(*) FROM outbox WHERE destination_type = 'WF_DEADLINE_V1'"
+            + " (SELECT count(*) FROM outbox WHERE expires_at IS NOT NULL"
             + "    AND state = 'DEAD_LETTER') AS redrivable_rows,"
             + " (SELECT count(*) FROM workflow_timers WHERE status = 'SCHEDULED') AS timers,"
             + " (SELECT count(*) FROM workflow_commands WHERE kind = 'SIGNAL'"
@@ -857,7 +843,7 @@ final class RecoveryRolloutChecks {
         WorkflowInstanceId answered;
         List<String> held;
         try (RecoveryNode node = new RecoveryNode(vertx, db, 10, 25_000L)) {
-            // Given pinned visits, an actionable guarded row, scheduled timers and a recorded reply not yet applied
+            // Given pinned visits, an actionable expiring row, scheduled timers and a recorded reply not yet applied
             node.pauseRelay();
             actionable = node.start(RecoveryGraph.BOUNDED_LONG, "rollback-actionable", node.ahead(AMPLE));
             answered = node.start(RecoveryGraph.BOUNDED_LONG, "rollback-answered", node.ahead(AMPLE));
@@ -882,13 +868,7 @@ final class RecoveryRolloutChecks {
                     .containsEntry("reply_commands", 1L);
             held = snapshot(node);
 
-            // When the rollback is attempted by editing control and by replaying as an ordinary row
-            Throwable downgrade =
-                    failureOf(node, "UPDATE outbox SET destination_type = 'SERVICE' WHERE id = $1", actionableRow);
-            Throwable stripped = failureOf(
-                    node,
-                    "UPDATE outbox SET admitted_at = NULL, expires_at = NULL, deadline_at = NULL WHERE id = $1",
-                    actionableRow);
+            // When the rollback is attempted by replaying as a row of the reserved type
             OutboxEntry replay = OutboxEntry.builder()
                     .aggregateType("Parcel")
                     .aggregateId("replay")
@@ -907,17 +887,9 @@ final class RecoveryRolloutChecks {
                 replayed = failure;
             }
 
-            // Then each is refused and nothing the work holds changed
-            softly.assertThat(downgrade)
-                    .as("rollback: turning a guarded row into an ordinary one by its type alone")
-                    .isNotNull();
-            softly.assertThat(chain(downgrade)).contains("outbox_deadline_timing_ck");
-            softly.assertThat(stripped)
-                    .as("rollback: removing the timing of a guarded row")
-                    .isNotNull();
-            softly.assertThat(chain(stripped)).contains("outbox_deadline_timing_ck");
+            // Then it is refused and nothing the work holds changed
             softly.assertThat(replayed)
-                    .as("rollback: replaying a guarded row as an ordinary publish")
+                    .as("rollback: replaying a row of the reserved type as an ordinary publish")
                     .isNotNull();
             softly.assertThat(replayed)
                     .as("rollback: the refusal of the ordinary publish names the reserved type")
@@ -992,15 +964,6 @@ final class RecoveryRolloutChecks {
             for (Row row : node.rows(sql)) values.add(row.toJson().toString());
         }
         return values;
-    }
-
-    private static Throwable failureOf(RecoveryNode node, String sql, long id) {
-        try {
-            node.exec(sql, id);
-            return null;
-        } catch (AssertionError failure) {
-            return failure;
-        }
     }
 
     private static String chain(Throwable failure) {

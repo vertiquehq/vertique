@@ -30,7 +30,6 @@ import io.vertx.sqlclient.SqlClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -228,7 +227,7 @@ class RecorderRouterTest {
 
     // --- Deadline-guarded routing ---
 
-    private static void assertUnsupportedDeadline(Future<Optional<Admission>> result) {
+    private static void assertUnsupportedDeadline(Future<Admission> result) {
         assertTrue(result.failed(), "Future must be failed, never an elapsed or no-op result");
         Throwable cause = result.cause();
         assertInstanceOf(IllegalStateException.class, cause);
@@ -243,7 +242,7 @@ class RecorderRouterTest {
         RecorderRouter router = new RecorderRouter(Set.of(), Set.of());
         SqlClient tx = mock(SqlClient.class);
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
 
         assertFalse(router.supportsDeadline(IntentKind.SERVICE), "No recorder must not support a deadline");
@@ -256,7 +255,7 @@ class RecorderRouterTest {
         RecorderRouter router = new RecorderRouter(Set.of(), Set.of(IntentKind.SERVICE));
         SqlClient tx = mock(SqlClient.class);
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
 
         assertFalse(router.supportsDeadline(IntentKind.SERVICE), "An optional kind must not support a deadline");
@@ -270,7 +269,7 @@ class RecorderRouterTest {
         RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of(IntentKind.SERVICE));
         SqlClient tx = mock(SqlClient.class);
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
 
         assertFalse(router.supportsDeadline(IntentKind.SERVICE), "An ordinary recorder must not support a deadline");
@@ -285,7 +284,7 @@ class RecorderRouterTest {
         RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
         SqlClient tx = mock(SqlClient.class);
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.routeBefore(intent(IntentKind.DELAYED_JOB), Instant.now(), Duration.ofSeconds(5), tx);
 
         assertFalse(router.supportsDeadline(IntentKind.DELAYED_JOB), "Only SERVICE supports a deadline");
@@ -300,10 +299,10 @@ class RecorderRouterTest {
         SqlClient tx = mock(SqlClient.class);
         Instant deadline = Instant.parse("2026-01-01T00:00:10Z");
         Duration budget = Duration.ofSeconds(3);
-        Admission admission =
-                new Admission(7L, Instant.parse("2026-01-01T00:00:01Z"), Instant.parse("2026-01-01T00:00:04Z"));
+        Admission.Admitted admission = new Admission.Admitted(
+                7L, Instant.parse("2026-01-01T00:00:01Z"), Instant.parse("2026-01-01T00:00:04Z"));
         when(recorder.recordBefore(any(), eq(deadline), eq(budget), eq(tx)))
-                .thenReturn(Future.succeededFuture(Optional.of(admission)));
+                .thenReturn(Future.succeededFuture(admission));
         RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
         WorkflowInstanceId id = new WorkflowInstanceId(UUID.randomUUID());
         Object payload = new Object();
@@ -316,12 +315,12 @@ class RecorderRouterTest {
         SegmentCommand command = new SegmentCommand(
                 1L, id, "SIGNAL", null, null, null, null, null, null, null, null, new WorkflowActor.User("alice"));
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.executing(command, tx, () -> router.routeBefore(intent, deadline, budget, tx));
 
         assertTrue(router.supportsDeadline(IntentKind.SERVICE), "A deadline recorder must support SERVICE");
         assertTrue(result.succeeded(), "Future must succeed");
-        assertEquals(Optional.of(admission), result.result());
+        assertEquals(admission, result.result());
         ArgumentCaptor<WorkflowSideEffectIntent> routed = ArgumentCaptor.forClass(WorkflowSideEffectIntent.class);
         verify(recorder).recordBefore(routed.capture(), eq(deadline), eq(budget), eq(tx));
         WorkflowSideEffectIntent attributed = routed.getValue();
@@ -344,7 +343,7 @@ class RecorderRouterTest {
         when(recorder.recordBefore(any(), any(), any(), any())).thenReturn(Future.failedFuture(failure));
         RecorderRouter router = new RecorderRouter(Set.of(recorder), Set.of());
 
-        Future<Optional<Admission>> result =
+        Future<Admission> result =
                 router.routeBefore(intent(IntentKind.SERVICE), Instant.now(), Duration.ofSeconds(5), tx);
 
         assertTrue(result.failed(), "Future must be failed");

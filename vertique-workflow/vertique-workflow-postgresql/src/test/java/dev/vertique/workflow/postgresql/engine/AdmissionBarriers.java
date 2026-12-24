@@ -262,11 +262,13 @@ final class AdmissionBarriers {
             return notifications;
         }
 
-        /** Asserts that no outbox row was announced up to a sentinel sent now. */
-        void assertQuiet(AdmissionRig rig) {
+        /** Asserts that exactly the given outbox row was announced up to a sentinel sent now. */
+        void assertAnnounced(AdmissionRig rig, long entryId) {
             rig.exec("SELECT pg_notify('" + CHANNEL + "', 'sentinel')");
             AdmissionRig.until("the sentinel announcement", () -> payloads.contains("sentinel"));
-            assertThat(payloads).as("no outbox row was announced").containsExactly("sentinel");
+            assertThat(payloads)
+                    .as("only the row stored settled was announced")
+                    .containsExactly(Long.toString(entryId), "sentinel");
         }
 
         @Override

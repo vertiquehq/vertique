@@ -50,7 +50,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -411,16 +410,16 @@ public class DeadlineAdmissionFailureIT {
         }
 
         @Override
-        public Future<Optional<Admission>> recordBefore(
+        public Future<Admission> recordBefore(
                 WorkflowSideEffectIntent intent, Instant deadline, Duration budget, SqlClient tx) {
             bounded.incrementAndGet();
             Instant admitted = deadline.minusSeconds(1);
             return Future.succeededFuture(
                     switch (decision) {
                         case MISSING -> null;
-                        case LATE -> Optional.of(new Admission(1L, admitted, deadline.plusNanos(1_000)));
-                        case AT_CUTOFF -> Optional.of(new Admission(1L, admitted, deadline));
-                        case ELAPSED -> Optional.empty();
+                        case LATE -> new Admission.Admitted(1L, admitted, deadline.plusNanos(1_000));
+                        case AT_CUTOFF -> new Admission.Admitted(1L, admitted, deadline);
+                        case ELAPSED -> new Admission.Elapsed(1L, deadline, deadline);
                     });
         }
     }

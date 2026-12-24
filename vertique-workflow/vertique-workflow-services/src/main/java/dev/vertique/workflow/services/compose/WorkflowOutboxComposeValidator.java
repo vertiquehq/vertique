@@ -3,9 +3,6 @@
 
 package dev.vertique.workflow.services.compose;
 
-import dev.vertique.inboxoutbox.ClaimScope;
-import dev.vertique.inboxoutbox.DeadlineHandler;
-import dev.vertique.inboxoutbox.DeadlineOutbox;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
@@ -23,7 +20,6 @@ import dev.vertique.workflow.types.WorkflowTypeNames;
 import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
-import java.util.List;
 import java.util.Set;
 
 /**
@@ -41,12 +37,10 @@ import java.util.Set;
  *       contract drift when the plan is built rather than at the first dispatch attempt — the
  *       runtime check in {@link dev.vertique.workflow.services.recorder.OutboxSideEffectRecorder}
  *       still applies as defense in depth.</li>
- *   <li>A {@link ServiceDispatchNode} bounded by a deadline also needs an immediate reply wait, a target whose actual
- *       handler takes exactly one {@link DispatchDeadline} (a contract that declares it does not count), and the
- *       framework's {@link DeadlineHandler} for {@link DeadlineOutbox#DESTINATION_TYPE} in the application's graph
- *       with the target among its claimed destinations. A target that is not ready is refused even when other targets of
- *       the stack are, and a graph without that handler, for example one whose outcome consumer cannot authorize a
- *       deadline, refuses every bounded plan.</li>
+ *   <li>A {@link ServiceDispatchNode} bounded by a deadline also needs an immediate reply wait and a target
+ *       whose actual handler takes exactly one {@link DispatchDeadline} (a contract that declares it does not
+ *       count). A target that is not ready is refused even when other targets of the stack are. Such a call is an
+ *       ordinary expiring {@link DestinationType#SERVICE} row, so the check in item 1 covers its delivery.</li>
  * </ol>
  *
  * <h2>When validation runs</h2>
@@ -146,33 +140,6 @@ public final class WorkflowOutboxComposeValidator implements WorkflowDefinitionV
         if (deadlineParams != 1) {
             throw new IllegalStateException(
                     where + ", so its handler must take exactly one DispatchDeadline; got " + deadlineParams);
-        }
-        List<OutboxDestinationHandler> reserved = handlers.stream()
-                .filter(h -> h.destinationType().equals(DeadlineOutbox.DESTINATION_TYPE))
-                .toList();
-        if (reserved.size() != 1 || !(reserved.get(0) instanceof DeadlineHandler handler)) {
-            throw new IllegalStateException(where + " but the application's graph has no single framework deadline "
-                    + "handler for " + DeadlineOutbox.DESTINATION_TYPE.id()
-                    + ". Add TransactionalMessagingServiceModule from vertique-inbox-outbox-services "
-                    + "and an outcome consumer that can authorize a deadline.");
-        }
-        if (!claims(handler, target.targetId())) {
-            throw new IllegalStateException(where + " but the deadline handler for "
-                    + DeadlineOutbox.DESTINATION_TYPE.id() + " does not claim the target on this node");
-        }
-    }
-
-    private static boolean claims(DeadlineHandler handler, String targetId) {
-        try {
-            return switch (handler.claimScope()) {
-                case ClaimScope.All all -> true;
-                case ClaimScope.Destinations scope -> {
-                    Set<String> claimed = scope.claimableTargets().get();
-                    yield claimed != null && claimed.contains(targetId);
-                }
-            };
-        } catch (RuntimeException ex) {
-            return false;
         }
     }
 

@@ -155,6 +155,20 @@ reply handle retain the ordinary delivery behavior.
 
 ### Bounded-call delivery
 
+An ordinary `SERVICE` row with an expiry is delivered after the relay's
+delivery gate has checked the wait and the claim; the handler does not read the
+wait itself. The relay projects the row's expiry into the relay control. When
+the actual handler declares exactly one `DispatchDeadline`, it receives
+`DispatchDeadline(expiresAt, carrierId)`, built from that control only. A row
+with an expiry and a reply handle whose target does not declare the parameter
+is held as unresolvable: it is not sent and spends no attempt, and the expiry
+sweep retires it. A propagated `DispatchDeadline` copy is removed, and a copy
+that contradicts the row's expiry makes the row unresolvable. A row without an
+expiry never gets the parameter.
+
+The remainder of this section describes the reserved handler that older rows
+may still use.
+
 The service adapter contributes the reserved handler only when the outcome
 consumer can authorize attempts and at least one local operation accepts a
 deadline. The actual handler method must accept exactly one injected
