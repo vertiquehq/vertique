@@ -215,6 +215,7 @@ class RestServerRequestMetricsListenerTest {
             Timer timer = findTimer(registry, "GET", "/orders/{id}", "getOrder", "200", "SUCCESS", "none");
             assertNotNull(timer, "timer with the success event's tags must be present");
             assertEquals(1, timer.count(), "timer must have count=1 after one success event");
+            assertEquals("Per-request HTTP server timer", timer.getId().getDescription());
             // totalTime in seconds from 150ms → ≈0.15; allow ±5ms tolerance
             assertEquals(
                     0.150,

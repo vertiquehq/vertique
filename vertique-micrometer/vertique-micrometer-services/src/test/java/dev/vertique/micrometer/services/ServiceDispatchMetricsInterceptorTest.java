@@ -113,6 +113,7 @@ class ServiceDispatchMetricsInterceptorTest {
             Timer timer = findTimer("integration.svc.op", "SUCCESS", "false", "none");
             assertTrue(timer != null, "expected timer to be registered");
             assertEquals(1, timer.count());
+            assertEquals("Per-dispatch service timer", timer.getId().getDescription());
             assertEquals(
                     Duration.between(T0, T1).toNanos(),
                     timer.totalTime(java.util.concurrent.TimeUnit.NANOSECONDS),

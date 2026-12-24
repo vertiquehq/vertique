@@ -8,6 +8,7 @@ import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.workflow.source.SignalSourceEvent;
 import dev.vertique.workflow.source.SignalSourceObserver;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.Nullable;
 import jakarta.inject.Inject;
@@ -38,8 +39,8 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
     /** Tag value per outcome, computed once instead of on every event. */
     private static final Map<SignalSourceEvent.Outcome, String> OUTCOME_TAGS = outcomeTags();
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Counter> outcomes;
 
     /**
      * Creates the observer with the application meter registry and optional metrics configuration.
@@ -51,8 +52,8 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
      */
     @Inject
     public SignalSourceMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.outcomes = Counter.builder(OUTCOMES_COUNTER).withRegistry(registry);
     }
 
     /**
@@ -71,13 +72,12 @@ public final class SignalSourceMetricsObserver implements SignalSourceObserver {
             return;
         }
         try {
-            Counter.builder(OUTCOMES_COUNTER)
-                    .tag("transport", tag(event.transport()))
-                    .tag("contract", tag(event.contractName()))
-                    .tag("signal", tag(event.signalName()))
-                    .tag("definition", tag(event.definitionId()))
-                    .tag("outcome", OUTCOME_TAGS.get(event.outcome()))
-                    .register(registry)
+            outcomes.withTags(
+                            "transport", tag(event.transport()),
+                            "contract", tag(event.contractName()),
+                            "signal", tag(event.signalName()),
+                            "definition", tag(event.definitionId()),
+                            "outcome", OUTCOME_TAGS.get(event.outcome()))
                     .increment();
         } catch (Throwable failure) {
             if (isFatal(failure)) {

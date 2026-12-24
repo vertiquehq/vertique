@@ -8,8 +8,11 @@ import dev.vertique.job.JobDispatchContext;
 import dev.vertique.job.JobState;
 import dev.vertique.job.JobType;
 import dev.vertique.micrometer.MetricsConfig;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
+import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
@@ -36,9 +39,14 @@ final class JobEventMeters {
 
     private static final Duration MAX_TIMER_INTERVAL = Duration.ofNanos(Long.MAX_VALUE);
 
-    private final MeterRegistry registry;
     private final boolean enabled;
     private final JobMetricsConfig config;
+    private final Meter.MeterProvider<Counter> dispatches;
+    private final Meter.MeterProvider<Counter> retries;
+    private final Meter.MeterProvider<Timer> waitTime;
+    private final Meter.MeterProvider<Timer> executions;
+    private final Meter.MeterProvider<Counter> transitions;
+    private final Meter.MeterProvider<Counter> deadLetter;
     private final FailureLog failures = new FailureLog(JobEventMeters.class, System::nanoTime);
 
     @Inject
@@ -47,9 +55,14 @@ final class JobEventMeters {
     }
 
     JobEventMeters(MeterRegistry registry, boolean enabled, JobMetricsConfig config) {
-        this.registry = registry;
         this.enabled = enabled;
         this.config = config;
+        this.dispatches = Counter.builder(DISPATCHES).withRegistry(registry);
+        this.retries = Counter.builder(RETRIES).withRegistry(registry);
+        this.waitTime = Timer.builder(WAIT_TIME).withRegistry(registry);
+        this.executions = Timer.builder(EXECUTIONS).withRegistry(registry);
+        this.transitions = Counter.builder(TRANSITIONS).withRegistry(registry);
+        this.deadLetter = Counter.builder(DEAD_LETTER).withRegistry(registry);
     }
 
     void dispatch(JobDispatchContext ctx) {
@@ -58,13 +71,13 @@ final class JobEventMeters {
         }
         try {
             Tags tags = tags(ctx.jobType(), ctx.queue());
-            registry.counter(DISPATCHES, tags).increment();
+            dispatches.withTags(tags).increment();
             if (ctx.jobType() == JobType.DELAYED && ctx.attemptNumber() > 0) {
-                registry.counter(RETRIES, tags).increment();
+                retries.withTags(tags).increment();
             }
             Duration wait = interval(ctx.scheduledAt(), ctx.startedAt());
             if (wait != null) {
-                registry.timer(WAIT_TIME, tags).record(wait);
+                waitTime.withTags(tags).record(wait);
             }
         } catch (Throwable failure) {
             contain(failure, "dispatch");
@@ -88,7 +101,7 @@ final class JobEventMeters {
             } else {
                 tags = tags.and("outcome", "failure", "error.type", "handler");
             }
-            registry.timer(EXECUTIONS, tags).record(elapsed);
+            executions.withTags(tags).record(elapsed);
         } catch (Throwable failure) {
             contain(failure, "reply");
         }
@@ -100,9 +113,9 @@ final class JobEventMeters {
         }
         try {
             Tags tags = tags(type, queue);
-            registry.counter(TRANSITIONS, tags.and("state", newState.name())).increment();
+            transitions.withTags(tags.and("state", newState.name())).increment();
             if (newState == JobState.DEAD_LETTER) {
-                registry.counter(DEAD_LETTER, tags).increment();
+                deadLetter.withTags(tags).increment();
             }
         } catch (Throwable failure) {
             contain(failure, "transition");

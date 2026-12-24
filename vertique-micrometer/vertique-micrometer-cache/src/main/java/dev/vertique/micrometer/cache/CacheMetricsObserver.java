@@ -13,6 +13,7 @@ import dev.vertique.cache.spi.event.CacheOutcome;
 import dev.vertique.codegen.RegisterIntoSet;
 import dev.vertique.micrometer.MetricsConfig;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
@@ -33,13 +34,16 @@ public final class CacheMetricsObserver implements CacheObserver {
     private static final String CLEANUP_DELETED_COUNTER = "cache.cleanup.deleted";
     private static final String CLEANUP_BACKLOG_COUNTER = "cache.cleanup.backlog";
 
-    // Timer names and outcome tag values, computed once instead of on every event.
-    private static final Map<CacheOperation, String> TIMER_NAMES = timerNames();
+    // Outcome tag values, computed once instead of on every event.
     private static final Map<CacheOutcome, String> OUTCOME_TAGS = outcomeTags("");
     private static final Map<CacheOutcome, String> LATE_OUTCOME_TAGS = outcomeTags("late_");
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Map<CacheOperation, Meter.MeterProvider<Timer>> operationTimers;
+    private final Meter.MeterProvider<Counter> cleanupRuns;
+    private final Meter.MeterProvider<Counter> cleanupScanned;
+    private final Meter.MeterProvider<Counter> cleanupDeleted;
+    private final Meter.MeterProvider<Counter> cleanupBacklog;
 
     /**
      * Creates the observer with the application meter registry and optional metrics configuration.
@@ -51,8 +55,12 @@ public final class CacheMetricsObserver implements CacheObserver {
      */
     @Inject
     public CacheMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.operationTimers = operationTimers(registry);
+        this.cleanupRuns = Counter.builder(CLEANUP_RUNS_COUNTER).withRegistry(registry);
+        this.cleanupScanned = Counter.builder(CLEANUP_SCANNED_COUNTER).withRegistry(registry);
+        this.cleanupDeleted = Counter.builder(CLEANUP_DELETED_COUNTER).withRegistry(registry);
+        this.cleanupBacklog = Counter.builder(CLEANUP_BACKLOG_COUNTER).withRegistry(registry);
     }
 
     /**
@@ -77,14 +85,14 @@ public final class CacheMetricsObserver implements CacheObserver {
             switch (event) {
                 case CacheOperationCompleted completed ->
                     operation(
-                            TIMER_NAMES.get(completed.operation()),
+                            completed.operation(),
                             completed.provider(),
                             completed.cacheName(),
                             OUTCOME_TAGS.get(completed.outcome()),
                             completed.elapsed());
                 case CacheLateCompletion late ->
                     operation(
-                            TIMER_NAMES.get(late.operation()),
+                            late.operation(),
                             late.provider(),
                             late.cacheName(),
                             LATE_OUTCOME_TAGS.get(late.outcome()),
@@ -106,12 +114,11 @@ public final class CacheMetricsObserver implements CacheObserver {
                 || failure instanceof LinkageError;
     }
 
-    private void operation(String timerName, String provider, String cacheName, String outcome, Duration elapsed) {
-        Timer.builder(timerName)
-                .tag("provider", bounded(provider))
-                .tag("cache", bounded(cacheName))
-                .tag("outcome", bounded(outcome))
-                .register(registry)
+    private void operation(
+            CacheOperation operation, String provider, String cacheName, String outcome, Duration elapsed) {
+        operationTimers
+                .get(operation)
+                .withTags("provider", bounded(provider), "cache", bounded(cacheName), "outcome", bounded(outcome))
                 .record(elapsed);
     }
 
@@ -120,22 +127,21 @@ public final class CacheMetricsObserver implements CacheObserver {
                 "profile", cleanup.profile(),
                 "namespace", cleanup.namespace(),
                 "outcome", cleanup.outcome());
-        counter(CLEANUP_RUNS_COUNTER, tags).increment();
-        counter(CLEANUP_SCANNED_COUNTER, tags).increment(cleanup.scanned());
-        counter(CLEANUP_DELETED_COUNTER, tags).increment(cleanup.deleted());
-        counter(CLEANUP_BACKLOG_COUNTER, tags).increment(cleanup.backlog());
+        cleanupRuns.withTags(tags).increment();
+        cleanupScanned.withTags(tags).increment(cleanup.scanned());
+        cleanupDeleted.withTags(tags).increment(cleanup.deleted());
+        cleanupBacklog.withTags(tags).increment(cleanup.backlog());
     }
 
-    private Counter counter(String name, Tags tags) {
-        return Counter.builder(name).tags(tags).register(registry);
-    }
-
-    private static Map<CacheOperation, String> timerNames() {
-        Map<CacheOperation, String> names = new EnumMap<>(CacheOperation.class);
+    private static Map<CacheOperation, Meter.MeterProvider<Timer>> operationTimers(MeterRegistry registry) {
+        Map<CacheOperation, Meter.MeterProvider<Timer>> timers = new EnumMap<>(CacheOperation.class);
         for (CacheOperation operation : CacheOperation.values()) {
-            names.put(operation, "cache." + operation.name().toLowerCase(Locale.ROOT));
+            timers.put(
+                    operation,
+                    Timer.builder("cache." + operation.name().toLowerCase(Locale.ROOT))
+                            .withRegistry(registry));
         }
-        return names;
+        return timers;
     }
 
     private static Map<CacheOutcome, String> outcomeTags(String prefix) {

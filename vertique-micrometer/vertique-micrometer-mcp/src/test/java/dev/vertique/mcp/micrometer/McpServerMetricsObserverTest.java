@@ -121,6 +121,15 @@ class McpServerMetricsObserverTest {
                 RequestOrigin.unknown());
         openAndComplete(observer, otherMethod, McpRequestCompletedEvent.written(otherMethod, COMPLETED_AT));
 
+        // Every request and tool-call timer keeps the description its builder carries.
+        assertThat(registry.find(McpServerMetricsObserver.REQUESTS_TIMER).timers())
+                .isNotEmpty()
+                .allSatisfy(
+                        timer -> assertThat(timer.getId().getDescription()).isEqualTo("Per-request MCP server timer"));
+        assertThat(registry.find(McpServerMetricsObserver.TOOL_CALLS_TIMER).timers())
+                .isNotEmpty()
+                .allSatisfy(timer -> assertThat(timer.getId().getDescription()).isEqualTo("Per-tool-call MCP timer"));
+
         // DECISIVE: every terminal outcome recorded the exact frozen request-timer name with the
         // exact tag set the contract freezes — not merely that some counter moved.
         assertExactTimer(

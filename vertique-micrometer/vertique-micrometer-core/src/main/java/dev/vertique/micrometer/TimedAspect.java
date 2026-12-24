@@ -6,6 +6,7 @@ package dev.vertique.micrometer;
 import dev.vertique.aop.AspectProvider;
 import dev.vertique.aop.MethodInterceptor;
 import dev.vertique.core.codegen.MethodMetadata;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
@@ -81,7 +82,7 @@ public final class TimedAspect implements AspectProvider<Timed> {
      * Builds the timing interceptor for one {@code @Timed} method.
      *
      * <p>This factory runs once per intercepted method (at proxy construction), so all
-     * call-invariant work is hoisted here: the timer {@code name} and the pre-parsed
+     * call-invariant work is hoisted here: the timer {@code name}, its builder and the pre-parsed
      * {@link Timed#extraTags()} as {@link Tags}. The returned interceptor captures a monotonic
      * start, runs the downstream chain, and on settle records a {@link Timer} sample tagged with
      * the call's outcome, propagating the original outcome (value or failure) unchanged.
@@ -105,9 +106,10 @@ public final class TimedAspect implements AspectProvider<Timed> {
                     "@Timed.extraTags() must have an even number of elements (key, value, ...): " + name);
         }
         Tags extraTags = Tags.of(extraTagPairs);
+        Meter.MeterProvider<Timer> timer = Timer.builder(name).withRegistry(registry);
         return invocation -> {
             long startNanos = System.nanoTime();
-            return invocation.proceed().andThen(ar -> record(name, extraTags, startNanos, ar.cause()));
+            return invocation.proceed().andThen(ar -> record(name, timer, extraTags, startNanos, ar.cause()));
         };
     }
 
@@ -137,11 +139,13 @@ public final class TimedAspect implements AspectProvider<Timed> {
      * {@link LinkageError}) is rethrown instead.
      *
      * @param name the resolved timer name
+     * @param timer the timer's builder, bound to the registry
      * @param extraTags the pre-parsed {@link Timed#extraTags()} key-value pairs
      * @param startNanos the {@link System#nanoTime()} value captured before the downstream call
      * @param cause the failure cause, or {@code null} on success
      */
-    private void record(String name, Tags extraTags, long startNanos, Throwable cause) {
+    private void record(
+            String name, Meter.MeterProvider<Timer> timer, Tags extraTags, long startNanos, Throwable cause) {
         if (!enabled) {
             return;
         }
@@ -153,7 +157,7 @@ public final class TimedAspect implements AspectProvider<Timed> {
 
             Duration duration = Duration.ofNanos(System.nanoTime() - startNanos);
 
-            Timer.builder(name).tags(tags).register(registry).record(duration);
+            timer.withTags(tags).record(duration);
         } catch (Throwable t) {
             if (isFatal(t)) {
                 throw (Error) t;

@@ -7,6 +7,7 @@ import dev.vertique.codegen.RegisterIntoSet;
 import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.rest.core.events.RestRequestCompletedEvent;
 import dev.vertique.rest.core.events.RestRequestCompletedListener;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
@@ -95,8 +96,8 @@ public final class RestServerRequestMetricsListener implements RestRequestComple
      */
     static final String NONE = "none";
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Timer> requests;
 
     /**
      * Creates the listener with the given meter registry and optional metrics configuration.
@@ -108,8 +109,10 @@ public final class RestServerRequestMetricsListener implements RestRequestComple
      */
     @Inject
     public RestServerRequestMetricsListener(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.requests = Timer.builder(METER_NAME)
+                .description("Per-request HTTP server timer")
+                .withRegistry(registry);
     }
 
     /**
@@ -155,11 +158,7 @@ public final class RestServerRequestMetricsListener implements RestRequestComple
                 duration = Duration.ZERO;
             }
 
-            Timer.builder(METER_NAME)
-                    .description("Per-request HTTP server timer")
-                    .tags(tags)
-                    .register(registry)
-                    .record(duration);
+            requests.withTags(tags).record(duration);
         } catch (Exception e) {
             log.warn("RestServerRequestMetricsListener failed: {}", e.getClass().getName());
         }

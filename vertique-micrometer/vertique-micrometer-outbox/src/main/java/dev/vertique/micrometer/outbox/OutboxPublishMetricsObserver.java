@@ -9,6 +9,8 @@ import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxPublishObserver;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
 import dev.vertique.micrometer.MetricsConfig;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -48,8 +50,10 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
         }
     };
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Counter> attempts;
+    private final Meter.MeterProvider<Counter> failures;
+    private final Meter.MeterProvider<Counter> outcomes;
 
     /**
      * Creates the observer with the application meter registry and optional metrics configuration.
@@ -59,8 +63,10 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
      */
     @Inject
     OutboxPublishMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.attempts = Counter.builder(ATTEMPTS).withRegistry(registry);
+        this.failures = Counter.builder(FAILURES).withRegistry(registry);
+        this.outcomes = Counter.builder(OUTCOMES).withRegistry(registry);
     }
 
     @Override
@@ -70,13 +76,13 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
         }
         try {
             String destinationType = kebab(event.destinationType().id());
-            registry.counter(ATTEMPTS, "destination.type", destinationType).increment();
+            attempts.withTag("destination.type", destinationType).increment();
             if (event.outcome() != OutboxPublishOutcome.SUCCESS) {
-                registry.counter(FAILURES, "destination.type", destinationType, "outcome", enumValue(event.outcome()))
+                failures.withTags("destination.type", destinationType, "outcome", enumValue(event.outcome()))
                         .increment();
             }
             String disposition = event.dispositionRecorded() ? enumValue(event.disposition()) : UNRECORDED;
-            registry.counter(OUTCOMES, "destination.type", destinationType, "outcome", disposition)
+            outcomes.withTags("destination.type", destinationType, "outcome", disposition)
                     .increment();
         } catch (Throwable failure) {
             if (isFatal(failure)) {

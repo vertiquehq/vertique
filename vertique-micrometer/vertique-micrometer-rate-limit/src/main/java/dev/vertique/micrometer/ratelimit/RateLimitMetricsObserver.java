@@ -10,8 +10,8 @@ import dev.vertique.ratelimit.spi.RateLimitObserver;
 import dev.vertique.ratelimit.spi.event.RateLimitDecisionCompleted;
 import dev.vertique.ratelimit.spi.event.RateLimitEvent;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -54,13 +54,17 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
         }
     };
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Timer> decisions;
+    private final Meter.MeterProvider<Counter> rejections;
+    private final Meter.MeterProvider<Counter> failures;
 
     @Inject
     RateLimitMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.decisions = Timer.builder(DECISION_METER).withRegistry(registry);
+        this.rejections = Counter.builder(REJECTIONS_METER).withRegistry(registry);
+        this.failures = Counter.builder(FAILURES_METER).withRegistry(registry);
     }
 
     @Override
@@ -82,25 +86,22 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
 
     private void recordDecision(RateLimitDecisionCompleted completed) {
         RateLimitOutcome outcome = completed.outcome();
-        recordTimer(
-                DECISION_METER,
-                Tags.of(
+        decisions
+                .withTags(
                         POLICY_TAG,
                         completed.policyName(),
                         OUTCOME_TAG,
                         enumValue(outcome),
                         MODE_TAG,
-                        enumValue(completed.mode())),
-                completed.backendLatencyNanos());
+                        enumValue(completed.mode()))
+                .record(Duration.ofNanos(completed.backendLatencyNanos()));
 
         if (outcome == RateLimitOutcome.QUOTA_EXCEEDED) {
-            increment(REJECTIONS_METER, Tags.of(POLICY_TAG, completed.policyName()));
+            rejections.withTag(POLICY_TAG, completed.policyName()).increment();
         }
 
         if (outcome == RateLimitOutcome.BACKEND_FAILURE_OPEN || outcome == RateLimitOutcome.BACKEND_FAILURE_CLOSED) {
-            increment(
-                    FAILURES_METER,
-                    Tags.of(
+            failures.withTags(
                             POLICY_TAG,
                             completed.policyName(),
                             CODE_TAG,
@@ -109,16 +110,9 @@ final class RateLimitMetricsObserver implements RateLimitObserver {
                                     .map(RateLimitMetricsObserver::enumValue)
                                     .orElse(UNKNOWN_FAILURE_CODE),
                             MODE_TAG,
-                            enumValue(completed.mode())));
+                            enumValue(completed.mode()))
+                    .increment();
         }
-    }
-
-    private void recordTimer(String name, Tags tags, long elapsedNanos) {
-        Timer.builder(name).tags(tags).register(registry).record(Duration.ofNanos(elapsedNanos));
-    }
-
-    private void increment(String name, Tags tags) {
-        Counter.builder(name).tags(tags).register(registry).increment();
     }
 
     private static String enumValue(Enum<?> value) {

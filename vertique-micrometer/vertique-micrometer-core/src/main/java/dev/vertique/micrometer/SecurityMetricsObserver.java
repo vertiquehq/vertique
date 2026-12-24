@@ -14,6 +14,7 @@ import dev.vertique.security.events.CredentialAcceptedEvent;
 import dev.vertique.security.events.CredentialRejectedEvent;
 import dev.vertique.security.events.SecurityEventObserver;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.vertx.core.Future;
 import jakarta.inject.Inject;
@@ -69,7 +70,8 @@ final class SecurityMetricsObserver implements SecurityEventObserver {
 
     // --- State ---
 
-    private final MeterRegistry registry;
+    private final Meter.MeterProvider<Counter> authorizationDecisions;
+    private final Meter.MeterProvider<Counter> credentials;
 
     /**
      * {@code true} when both top-level metrics and security metrics are enabled. Cached at
@@ -95,8 +97,9 @@ final class SecurityMetricsObserver implements SecurityEventObserver {
      */
     @Inject
     SecurityMetricsObserver(MeterRegistry registry, MetricsConfig config) {
-        this.registry = registry;
         this.enabled = config.enabled() && config.security().enabled();
+        this.authorizationDecisions = Counter.builder(AUTHZ_DECISIONS_COUNTER).withRegistry(registry);
+        this.credentials = Counter.builder(CREDENTIALS_COUNTER).withRegistry(registry);
         if (enabled) {
             try {
                 registry.gauge(ACTIVE_CHANNELS_GAUGE, activeChannels);
@@ -179,7 +182,7 @@ final class SecurityMetricsObserver implements SecurityEventObserver {
         }
         try {
             String decision = event.decision().permitted() ? "permit" : "deny";
-            registry.counter(AUTHZ_DECISIONS_COUNTER, "decision", decision).increment();
+            authorizationDecisions.withTag("decision", decision).increment();
         } catch (Throwable ex) {
             if (isFatal(ex)) {
                 throw (Error) ex;
@@ -239,7 +242,7 @@ final class SecurityMetricsObserver implements SecurityEventObserver {
      * @return the counter; never null
      */
     private Counter credentialsCounter(String outcome, String method) {
-        return registry.counter(CREDENTIALS_COUNTER, "outcome", outcome, "method", method);
+        return credentials.withTags("outcome", outcome, "method", method);
     }
 
     /**

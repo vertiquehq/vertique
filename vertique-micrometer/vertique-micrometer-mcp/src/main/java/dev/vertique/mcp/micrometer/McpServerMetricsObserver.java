@@ -10,8 +10,9 @@ import dev.vertique.mcp.lifecycle.McpRequestLifecycleObserver;
 import dev.vertique.mcp.lifecycle.McpRequestObservation;
 import dev.vertique.mcp.lifecycle.McpRequestTerminalEvent;
 import dev.vertique.micrometer.MetricsConfig;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -108,8 +109,10 @@ final class McpServerMetricsObserver implements McpRequestLifecycleObserver {
     /** No-op session returned by {@link #open} when metrics recording is disabled. */
     private static final McpRequestObservation DISABLED = new McpRequestObservation() {};
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Timer> requests;
+    private final Meter.MeterProvider<Counter> validationFailures;
+    private final Meter.MeterProvider<Timer> toolCalls;
 
     /** Backing counter for the active-requests gauge; registered once at construction. */
     private final AtomicInteger active = new AtomicInteger(0);
@@ -131,8 +134,14 @@ final class McpServerMetricsObserver implements McpRequestLifecycleObserver {
      */
     @Inject
     McpServerMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.requests = Timer.builder(REQUESTS_TIMER)
+                .description("Per-request MCP server timer")
+                .withRegistry(registry);
+        this.validationFailures = Counter.builder(VALIDATION_FAILURES_COUNTER).withRegistry(registry);
+        this.toolCalls = Timer.builder(TOOL_CALLS_TIMER)
+                .description("Per-tool-call MCP timer")
+                .withRegistry(registry);
         if (enabled) {
             try {
                 registry.gauge(ACTIVE_GAUGE, active);
@@ -216,29 +225,23 @@ final class McpServerMetricsObserver implements McpRequestLifecycleObserver {
                 duration = Duration.ZERO;
             }
 
-            Timer.builder(REQUESTS_TIMER)
-                    .description("Per-request MCP server timer")
-                    .tags(Tags.of(
+            requests.withTags(
                             TAG_METHOD, method,
                             TAG_OUTCOME, outcome,
                             TAG_ERROR_TYPE, errorType,
                             TAG_RESULT_TYPE, resultType,
-                            TAG_TRANSPORT_OUTCOME, transportOutcome))
-                    .register(registry)
+                            TAG_TRANSPORT_OUTCOME, transportOutcome)
                     .record(duration);
 
             if (isValidationFailure(terminal.errorType())) {
-                registry.counter(
-                                VALIDATION_FAILURES_COUNTER,
-                                Tags.of(TAG_METHOD, method, TAG_TOOL, tool, TAG_ERROR_TYPE, errorType))
+                validationFailures
+                        .withTags(TAG_METHOD, method, TAG_TOOL, tool, TAG_ERROR_TYPE, errorType)
                         .increment();
             }
 
             if (terminal.method() == McpMethod.TOOLS_CALL) {
-                Timer.builder(TOOL_CALLS_TIMER)
-                        .description("Per-tool-call MCP timer")
-                        .tags(Tags.of(TAG_TOOL, tool, TAG_OUTCOME, outcome, TAG_ERROR_TYPE, errorType))
-                        .register(registry)
+                toolCalls
+                        .withTags(TAG_TOOL, tool, TAG_OUTCOME, outcome, TAG_ERROR_TYPE, errorType)
                         .record(duration);
             }
         } catch (Exception e) {
