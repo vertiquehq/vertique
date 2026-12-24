@@ -14,10 +14,12 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.DoubleSupplier;
@@ -43,7 +45,7 @@ public final class Resilience {
     private final ResilienceAdapterSupport adapterSupport;
     private final ResiliencePolicyResolver policyResolver;
     private final Set<ResilienceObserver> observers;
-    private long nextExecutionId;
+    private final AtomicLong nextExecutionId = new AtomicLong();
     private final Object lifecycleMonitor = new Object();
     private final Set<RuntimeExecution> activeExecutions = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
@@ -260,6 +262,8 @@ public final class Resilience {
             }
             closed = true;
             closePromise.set(shutdown);
+            // Pairs with the fence in register: a racing registration is either refused or in this snapshot
+            VarHandle.fullFence();
             executions = Set.copyOf(activeExecutions);
         }
 
@@ -353,25 +357,39 @@ public final class Resilience {
         completeCloseIfIdle();
     }
 
+    /**
+     * Registers an execution unless the runtime is closed. Lock-free: the execution is added first and
+     * the closed flag read after a full fence, while close sets the flag before a full fence and then
+     * snapshots, so close either sees the execution or the execution sees close. A refused execution
+     * is removed again through {@link #remove}, so a close waiting for it still completes.
+     */
     boolean register(RuntimeExecution execution) {
-        synchronized (lifecycleMonitor) {
-            if (closed) {
-                return false;
-            }
-            activeExecutions.add(Objects.requireNonNull(execution, "execution"));
-            return true;
+        Objects.requireNonNull(execution, "execution");
+        if (closed) {
+            return false;
         }
+        activeExecutions.add(execution);
+        VarHandle.fullFence();
+        if (closed) {
+            remove(execution);
+            return false;
+        }
+        return true;
     }
 
+    /**
+     * Starts a registered execution unless the runtime closed or the execution settled. The start runs
+     * without a lock: the only caller, a timeout or retry execution, is removed only by its own
+     * settlement on its context, and a close that lands after this check reaches it through its close
+     * request, which fences the outcome.
+     */
     <T> T startIfOpen(RuntimeExecution execution, Supplier<T> start) {
         Objects.requireNonNull(execution, "execution");
         Objects.requireNonNull(start, "start");
-        synchronized (lifecycleMonitor) {
-            if (closed || !activeExecutions.contains(execution)) {
-                return null;
-            }
-            return start.get();
+        if (closed || !activeExecutions.contains(execution)) {
+            return null;
         }
+        return start.get();
     }
 
     /** Returns whether a breaker belongs to this runtime owner. */
@@ -396,9 +414,7 @@ public final class Resilience {
     }
 
     long nextExecutionId() {
-        synchronized (lifecycleMonitor) {
-            return ++nextExecutionId;
-        }
+        return nextExecutionId.incrementAndGet();
     }
 
     /** Returns whether any observer receives this runtime's events; callers skip building events otherwise. */
