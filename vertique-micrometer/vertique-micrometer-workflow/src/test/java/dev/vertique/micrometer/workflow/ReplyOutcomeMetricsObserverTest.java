@@ -34,4 +34,24 @@ class ReplyOutcomeMetricsObserverTest {
                         .map(tag -> tag.getKey())
                         .collect(Collectors.toSet()));
     }
+
+    @Test
+    void countsALateReplyUnderItsOwnTag() {
+        var registry = new SimpleMeterRegistry();
+        var observer = new ReplyOutcomeMetricsObserver(
+                registry, MetricsConfig.builder().build());
+        observer.onOutcome(Outcome.LATE);
+        assertEquals(
+                1.0,
+                registry.get("vertique.workflow.reply.outcomes")
+                        .tag("outcome", "late")
+                        .counter()
+                        .count());
+        assertEquals(
+                0,
+                registry.find("vertique.workflow.reply.outcomes")
+                        .tag("outcome", "stale")
+                        .counters()
+                        .size());
+    }
 }

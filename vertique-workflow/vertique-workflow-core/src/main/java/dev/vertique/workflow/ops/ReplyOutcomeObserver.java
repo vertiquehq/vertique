@@ -9,7 +9,10 @@ public interface ReplyOutcomeObserver {
     enum Outcome {
         RECORDED,
         DUPLICATE,
+        /** The wait was already closed when the pre-send check ran, so the request was never sent. */
         STALE,
+        /** A reply arrived that found no open wait it may answer, or the opposite outcome was already recorded. */
+        LATE,
         REFUSED
     }
 

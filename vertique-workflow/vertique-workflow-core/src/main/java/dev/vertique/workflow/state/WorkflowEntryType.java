@@ -226,5 +226,12 @@ public enum WorkflowEntryType {
     DECISION,
 
     /** A baseline snapshot of the instance state was recorded. */
-    STATE_BASELINE
+    STATE_BASELINE,
+
+    /**
+     * A reply to a service call arrived after its wait no longer accepted it and was dropped. The payload records the
+     * wait id, the outcome ({@code success} or {@code failure}) and the source ({@code relay} or {@code completion}),
+     * never the reply value.
+     */
+    REPLY_LATE_IGNORED
 }

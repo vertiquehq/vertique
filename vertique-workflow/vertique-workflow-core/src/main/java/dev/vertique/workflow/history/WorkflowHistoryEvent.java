@@ -192,6 +192,13 @@ public sealed interface WorkflowHistoryEvent {
     record TaskCancelled(EntryInfo entryInfo, UUID taskId) implements WorkflowHistoryEvent {}
 
     /**
+     * A reply to a service call arrived after its wait no longer accepted it and was dropped; no state changed.
+     *
+     * @param entryInfo the shared entry information
+     */
+    record LateReplyIgnored(EntryInfo entryInfo) implements WorkflowHistoryEvent {}
+
+    /**
      * A durable timer changed state.
      *
      * @param entryInfo the shared entry information

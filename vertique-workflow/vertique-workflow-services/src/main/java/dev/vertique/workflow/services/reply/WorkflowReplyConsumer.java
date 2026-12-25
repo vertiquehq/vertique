@@ -132,7 +132,13 @@ final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplie
                                         .map(WorkflowReplyConsumer::recordedOutcome);
                             }
                             return recording.recover(error -> error instanceof WorkflowSignalNoMatchException
-                                    ? Future.succeededFuture(ReplyOutcomeObserver.Outcome.STALE)
+                                    ? ops.recordLateReply(
+                                                    id,
+                                                    handle.waitId(),
+                                                    !(outcome instanceof OutboxOutcome.Success),
+                                                    provenance,
+                                                    tx)
+                                            .map(ReplyOutcomeObserver.Outcome.LATE)
                                     : Future.failedFuture(error));
                         }))
                 .map(recorded -> {
@@ -192,17 +198,16 @@ final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplie
                                                         return Future.failedFuture(new IllegalStateException(
                                                                 "Recorded reply outcome is missing"));
                                                     boolean same = ReplySignals.isFailure(name.get()) == failure;
-                                                    return Future.succeededFuture(new CompletionDecision(
-                                                            same ? Completion.DUPLICATE : Completion.STALE,
-                                                            same
-                                                                    ? ReplyOutcomeObserver.Outcome.DUPLICATE
-                                                                    : ReplyOutcomeObserver.Outcome.STALE));
+                                                    return same
+                                                            ? Future.succeededFuture(new CompletionDecision(
+                                                                    Completion.DUPLICATE,
+                                                                    ReplyOutcomeObserver.Outcome.DUPLICATE))
+                                                            : late(ops, id, handle, failure, provenance, tx);
                                                 });
                                     })
                                     .recover(error -> {
                                         if (error instanceof WorkflowSignalNoMatchException)
-                                            return Future.succeededFuture(new CompletionDecision(
-                                                    Completion.STALE, ReplyOutcomeObserver.Outcome.STALE));
+                                            return late(ops, id, handle, failure, provenance, tx);
                                         if (!failure && error instanceof WorkflowInvalidPayloadException) {
                                             return ops.failWait(
                                                             id,
@@ -213,9 +218,7 @@ final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplie
                                                     .map(ignored -> new CompletionDecision(
                                                             Completion.STALE, ReplyOutcomeObserver.Outcome.REFUSED))
                                                     .recover(fail -> fail instanceof WorkflowSignalNoMatchException
-                                                            ? Future.succeededFuture(new CompletionDecision(
-                                                                    Completion.STALE,
-                                                                    ReplyOutcomeObserver.Outcome.STALE))
+                                                            ? late(ops, id, handle, failure, provenance, tx)
                                                             : Future.failedFuture(fail));
                                         }
                                         return Future.failedFuture(error);
@@ -225,6 +228,18 @@ final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplie
                     report(result.outcome());
                     return result.completion();
                 });
+    }
+
+    /** Notes the dropped reply on the instance history and answers that it found no wait it may answer. */
+    private static Future<CompletionDecision> late(
+            RelayedSignals<SqlClient> ops,
+            WorkflowInstanceId id,
+            ReplyHandle handle,
+            boolean failure,
+            SignalProvenance provenance,
+            SqlClient tx) {
+        return ops.recordLateReply(id, handle.waitId(), failure, provenance, tx)
+                .map(ignored -> new CompletionDecision(Completion.STALE, ReplyOutcomeObserver.Outcome.LATE));
     }
 
     private record CompletionDecision(Completion completion, ReplyOutcomeObserver.Outcome outcome) {}

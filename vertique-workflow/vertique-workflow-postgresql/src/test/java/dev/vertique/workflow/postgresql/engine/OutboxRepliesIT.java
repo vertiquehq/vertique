@@ -6,19 +6,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
+import dev.vertique.inboxoutbox.OutboxOutcome;
 import dev.vertique.inboxoutbox.OutboxReplies.Completion;
 import dev.vertique.security.PrincipalRef;
 import dev.vertique.security.PrincipalType;
 import dev.vertique.security.SecurityContext;
 import dev.vertique.security.SecurityContexts;
 import dev.vertique.security.SecurityIdentity;
+import dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
+import dev.vertique.workflow.services.reply.ReplyHandle;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.sqlclient.Tuple;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
@@ -258,7 +262,7 @@ class OutboxRepliesIT {
             assertThat(complete(run, th, new ReplyGraph.Reserved("late"), null, false))
                     .isEqualTo(Completion.STALE);
             assertThat(run.graph.replyProbe().outcomes)
-                    .containsExactly(dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.STALE);
+                    .containsExactly(dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.LATE);
             assertThat(run.signals(timed)).isEmpty();
 
             WorkflowInstanceId success = run.startLater("fence-success");
@@ -289,10 +293,10 @@ class OutboxRepliesIT {
                         .isEqualTo(Completion.STALE);
                 assertThat(run.graph.replyProbe().outcomes)
                         .containsExactly(
-                                dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.STALE,
+                                dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.LATE,
                                 dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.RECORDED,
                                 dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.DUPLICATE,
-                                dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.STALE,
+                                dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.LATE,
                                 dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.REFUSED);
                 assertThat(run.signals(success)).hasSize(1);
             } finally {
@@ -324,6 +328,155 @@ class OutboxRepliesIT {
             assertThat(malformed.cause()).isInstanceOf(IllegalArgumentException.class);
             assertThat(malformed.cause().getMessage()).doesNotContain(bad);
         }
+    }
+
+    @Test
+    void lateReplyIsNotedOnTheInstanceHistoryAndChangesNothingElse(Vertx vertx) {
+        try (ReplyGraph run = new ReplyGraph(vertx, db)) {
+            // The timeout took the wait: a completion, a failure and both relay outcomes each add one entry
+            WorkflowInstanceId timed = run.startLater("late-timed");
+            String th = run.storedHandle("late-timed", 0);
+            published(run, timed);
+            fireTimeout(run, timed);
+            done(run, timed, "timeout");
+            var waitId = ReplyHandle.parse(th).waitId();
+            List<String> before = footprint(run, timed);
+            assertThat(complete(run, th, new ReplyGraph.Reserved("late"), null, false))
+                    .isEqualTo(Completion.STALE);
+            ReplyGraph.await(run.graph
+                    .outcomeConsumer()
+                    .orElseThrow()
+                    .onOutcome(new OutboxOutcome.Success(
+                            1L, "inventory.reserve", th, Map.of(), 1, new ReplyGraph.Reserved("late"))));
+            ReplyGraph.await(run.graph
+                    .outcomeConsumer()
+                    .orElseThrow()
+                    .onOutcome(new OutboxOutcome.Failure(
+                            2L, "inventory.reserve", th, Map.of(), 3, OutboxOutcome.Failure.Kind.PERMANENT)));
+            assertThat(ReplyGraph.await(run.graph.replies().fail(th))).isEqualTo(Completion.STALE);
+            assertThat(lateEntries(run, timed))
+                    .containsExactly(
+                            lateEntry(waitId, "success", "completion"),
+                            lateEntry(waitId, "success", "relay"),
+                            lateEntry(waitId, "failure", "relay"),
+                            lateEntry(waitId, "failure", "completion"));
+            assertThat(footprint(run, timed)).isEqualTo(before);
+            assertThat(run.graph.replyProbe().outcomes).containsOnly(Outcome.LATE);
+            assertThat(run.graph.replyProbe().outcomes).hasSize(4);
+
+            // The opposite outcome is already recorded
+            WorkflowInstanceId opposite = run.startLater("late-opposite");
+            String oh = run.storedHandle("late-opposite", 0);
+            published(run, opposite);
+            run.pauseExecutor();
+            try {
+                assertThat(complete(run, oh, new ReplyGraph.Reserved("first"), null, false))
+                        .isEqualTo(Completion.RECORDED);
+                assertThat(complete(run, oh, new ReplyGraph.Reserved("again"), null, false))
+                        .isEqualTo(Completion.DUPLICATE);
+                assertThat(lateEntries(run, opposite)).isEmpty();
+                List<String> recorded = footprint(run, opposite);
+                assertThat(ReplyGraph.await(run.graph.replies().fail(oh))).isEqualTo(Completion.STALE);
+                assertThat(lateEntries(run, opposite))
+                        .containsExactly(lateEntry(ReplyHandle.parse(oh).waitId(), "failure", "completion"));
+                assertThat(footprint(run, opposite)).isEqualTo(recorded);
+            } finally {
+                run.resumeExecutor();
+            }
+            done(run, opposite, "first");
+
+            // The first answer arrives after the cutoff, before the timeout took the wait
+            WorkflowInstanceId overdue = run.startLater("late-overdue");
+            String vh = run.storedHandle("late-overdue", 0);
+            published(run, overdue);
+            run.pauseExecutor();
+            try {
+                ReplyGraph.await(run.pool
+                        .preparedQuery("UPDATE workflow_signal_waits SET reply_expires_at = now() - interval '1 second'"
+                                + " WHERE instance_id = $1")
+                        .execute(Tuple.of(overdue.value())));
+                List<String> open = footprint(run, overdue);
+                assertThat(complete(run, vh, new ReplyGraph.Reserved("overdue"), null, false))
+                        .isEqualTo(Completion.STALE);
+                assertThat(lateEntries(run, overdue))
+                        .containsExactly(lateEntry(ReplyHandle.parse(vh).waitId(), "success", "completion"));
+                assertThat(footprint(run, overdue)).isEqualTo(open);
+                assertThat(run.signals(overdue)).isEmpty();
+            } finally {
+                run.resumeExecutor();
+            }
+
+            // The instance is gone: the reply is dropped without an entry and without failing
+            WorkflowInstanceId gone = run.startLater("late-gone");
+            String gh = run.storedHandle("late-gone", 0);
+            published(run, gone);
+            ReplyGraph.await(run.pool
+                    .preparedQuery("DELETE FROM workflow_instances WHERE id = $1")
+                    .execute(Tuple.of(gone.value())));
+            long lateBefore = run.graph.replyProbe().outcomes.stream()
+                    .filter(outcome -> outcome == Outcome.LATE)
+                    .count();
+            assertThat(complete(run, gh, new ReplyGraph.Reserved("gone"), null, false))
+                    .isEqualTo(Completion.STALE);
+            assertThat(lateEntries(run, gone)).isEmpty();
+            assertThat(run.graph.replyProbe().outcomes.stream()
+                            .filter(outcome -> outcome == Outcome.LATE)
+                            .count())
+                    .isEqualTo(lateBefore + 1);
+        }
+    }
+
+    private static void fireTimeout(ReplyGraph run, WorkflowInstanceId id) {
+        ReplyGraph.await(run.pool.withTransaction(tx -> tx.preparedQuery(
+                        "UPDATE workflow_timers SET fire_at = now() - interval '1 second' WHERE workflow_id = $1")
+                .execute(Tuple.of(id.value()))
+                .compose(v -> tx.preparedQuery(
+                                "UPDATE workflow_commands SET fire_at = now() - interval '1 second', available_at = now() - interval '1 second' WHERE workflow_id = $1 AND kind = 'TIMER'")
+                        .execute(Tuple.of(id.value())))));
+    }
+
+    /** What a late reply must leave alone: the instance row, its commands, dedup claims, waits and queue counters. */
+    private static List<String> footprint(ReplyGraph run, WorkflowInstanceId id) {
+        return List.of(
+                run.rows(
+                                "SELECT version || '|' || status || '|' || current_step_id || '|' || state_json::text || '|' || updated_at::text AS v FROM workflow_instances WHERE id = $1",
+                                id.value())
+                        .getFirst()
+                        .getString("v"),
+                run.rows("SELECT count(*) AS v FROM workflow_commands WHERE workflow_id = $1", id.value())
+                        .getFirst()
+                        .getLong("v")
+                        .toString(),
+                run.rows("SELECT count(*) AS v FROM workflow_dedup WHERE workflow_id = $1", id.value())
+                        .getFirst()
+                        .getLong("v")
+                        .toString(),
+                run.rows("SELECT count(*) AS v FROM workflow_signal_waits WHERE instance_id = $1", id.value())
+                        .getFirst()
+                        .getLong("v")
+                        .toString(),
+                run.rows(
+                                "SELECT next_seq || '|' || open_signals AS v FROM workflow_command_queues WHERE workflow_id = $1",
+                                id.value())
+                        .getFirst()
+                        .getString("v"));
+    }
+
+    private static List<io.vertx.core.json.JsonObject> lateEntries(ReplyGraph run, WorkflowInstanceId id) {
+        return run
+                .rows(
+                        "SELECT payload_json::text AS payload FROM workflow_history WHERE workflow_id = $1 AND entry_type = 'REPLY_LATE_IGNORED' ORDER BY sequence",
+                        id.value())
+                .stream()
+                .map(row -> new io.vertx.core.json.JsonObject(row.getString("payload")))
+                .toList();
+    }
+
+    private static io.vertx.core.json.JsonObject lateEntry(java.util.UUID waitId, String outcome, String source) {
+        return new io.vertx.core.json.JsonObject()
+                .put("waitId", waitId.toString())
+                .put("outcome", outcome)
+                .put("source", source);
     }
 
     @Test

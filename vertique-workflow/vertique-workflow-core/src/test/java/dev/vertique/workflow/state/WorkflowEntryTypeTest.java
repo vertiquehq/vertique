@@ -103,7 +103,8 @@ class WorkflowEntryTypeTest {
                 "SIGNAL_PARKED",
                 "SIGNAL_APPLIED",
                 "DECISION",
-                "STATE_BASELINE");
+                "STATE_BASELINE",
+                "REPLY_LATE_IGNORED");
 
         // When the constants are read in declaration order
         List<String> names = Arrays.stream(WorkflowEntryType.values())

@@ -160,6 +160,7 @@ final class HistoryEventMapper {
             case TASK_EXPIRED -> new WorkflowHistoryEvent.TaskExpired(info);
             case TASK_CANCELLED -> taskCancelled(entry, info);
             case TASK_REMINDER_FIRED -> new WorkflowHistoryEvent.TaskReminderFired(info);
+            case REPLY_LATE_IGNORED -> new WorkflowHistoryEvent.LateReplyIgnored(info);
 
             case TIMER_SCHEDULED -> new WorkflowHistoryEvent.TimerChanged(info, TimerChange.SCHEDULED);
             case TIMER_FIRED -> new WorkflowHistoryEvent.TimerChanged(info, TimerChange.FIRED);

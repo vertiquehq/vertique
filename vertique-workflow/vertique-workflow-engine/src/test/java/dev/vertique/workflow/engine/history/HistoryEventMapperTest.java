@@ -105,6 +105,8 @@ class HistoryEventMapperTest {
                 .isInstanceOf(WorkflowHistoryEvent.TaskExpired.class);
         assertThat(map(WorkflowEntryType.TASK_REMINDER_FIRED).orElseThrow())
                 .isInstanceOf(WorkflowHistoryEvent.TaskReminderFired.class);
+        assertThat(map(WorkflowEntryType.REPLY_LATE_IGNORED).orElseThrow())
+                .isInstanceOf(WorkflowHistoryEvent.LateReplyIgnored.class);
         assertThat(map(WorkflowEntryType.SIDE_EFFECT_RECORDED).orElseThrow())
                 .isInstanceOf(WorkflowHistoryEvent.SideEffectRecorded.class);
         assertThat(map(WorkflowEntryType.FORK_DISPATCHED).orElseThrow())

@@ -703,7 +703,7 @@ class ServiceReplyIT {
     }
 
     @Test
-    void closedWaitSettlesTheRowAndCountsItStale(Vertx vertx) {
+    void closedWaitSettlesTheRowAndCountsTheReplyLate(Vertx vertx) {
         // The call is held in flight for several seconds. With the default 1 s lease, the stale-lease recovery
         // cron (every 30 s on the wall clock) reclaims the in-flight row whenever the run spans :00 or :30, and the
         // redelivery makes the second service call arrive before the wait timeout re-enters the step.
@@ -720,7 +720,7 @@ class ServiceReplyIT {
             assertThat(run.instance(id).getString("status")).isEqualTo("CANCELLED");
             assertThat(run.row(id).getInteger("attempt")).isZero();
             assertThat(run.graph.replyProbe().outcomes)
-                    .contains(dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.STALE);
+                    .contains(dev.vertique.workflow.ops.ReplyOutcomeObserver.Outcome.LATE);
             for (boolean fail : new boolean[] {false, true}) {
                 run.graph.inventoryProbe().held = Promise.promise();
                 String reference = fail ? "timed-failure" : "timed-success";
