@@ -88,7 +88,8 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
             if (event.skipReason() != null) {
                 String reason =
                         event.dispositionRecorded() ? kebab(event.skipReason().name()) : UNRECORDED;
-                skips.withTags("destination.type", destinationType, "reason", reason).increment();
+                skips.withTags("destination.type", destinationType, "reason", reason)
+                        .increment();
                 return;
             }
             attempts.withTag("destination.type", destinationType).increment();
