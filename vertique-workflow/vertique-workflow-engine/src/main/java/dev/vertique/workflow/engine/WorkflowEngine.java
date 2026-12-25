@@ -356,6 +356,37 @@ final class WorkflowEngine implements WorkflowEngineHandle {
         }
 
         @Override
+        public Future<Void> recordLateReply(
+                WorkflowInstanceId id,
+                java.util.UUID waitId,
+                boolean failure,
+                SignalProvenance provenance,
+                SqlClient tx) {
+            if (id == null || waitId == null || provenance == null)
+                return Future.failedFuture(new NullPointerException("id, waitId and provenance are required"));
+            Future<Void> invalid = WorkflowTransactionClientGuard.reject("recordLateReply", tx);
+            if (invalid != null) return invalid;
+            return commands.lockInstance(id, tx)
+                    .compose(locked -> instances.findById(id, tx))
+                    .compose(found -> {
+                        if (found.isEmpty()) return Future.<Void>succeededFuture();
+                        io.vertx.core.json.JsonObject payload = new io.vertx.core.json.JsonObject()
+                                .put("waitId", waitId.toString())
+                                .put("outcome", failure ? "failure" : "success")
+                                .put("source", "completed".equals(provenance.source()) ? "completion" : "relay");
+                        return historyPublisher.aroundLocked(null, id, tx, () -> history.nextSequence(id, tx)
+                                .compose(seq -> history.append(
+                                        new WorkflowHistoryEntry(
+                                                id,
+                                                seq,
+                                                WorkflowEntryType.REPLY_LATE_IGNORED,
+                                                payload.encode(),
+                                                clock.instant()),
+                                        tx)));
+                    });
+        }
+
+        @Override
         public Future<Boolean> waitOpen(WorkflowInstanceId id, java.util.UUID waitId, SqlClient tx) {
             if (id == null || waitId == null)
                 return Future.failedFuture(new NullPointerException("id and waitId are required"));

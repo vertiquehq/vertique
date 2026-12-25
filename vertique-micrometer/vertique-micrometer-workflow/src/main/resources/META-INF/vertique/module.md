@@ -91,8 +91,11 @@ it through the module rather than constructing it.
 
 Public final `@Singleton` observer of service reply outcomes, contributed to the `Set<ReplyOutcomeObserver>`
 multibinding that `WorkflowReplyModule` in `vertique-workflow-services` declares. It counts outcomes in
-`vertique.workflow.reply.outcomes` with only an `outcome` tag: `recorded`, `duplicate`, `stale` or `refused`, and carries no
-payload or handle. Applications normally obtain it through the module rather than constructing it.
+`vertique.workflow.reply.outcomes` with only an `outcome` tag: `recorded`, `duplicate`, `stale`, `late` or `refused`, and carries no
+payload or handle. `stale` counts only a relayed request that was never sent because its wait had already closed when the
+relay checked. `late` counts a reply that arrived after its wait no longer accepted it (the wait timed out, its deadline
+passed, or the opposite outcome was already recorded) and was dropped; each one also adds a late-reply entry to the
+instance history. Applications normally obtain it through the module rather than constructing it.
 
 ### WorkflowExecutorMetricsObserver
 

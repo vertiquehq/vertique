@@ -54,6 +54,43 @@ class RelayedSignalsReplyDefaultsTest {
     }
 
     @Test
+    void lateReplyNoteWritesNothingByDefault() {
+        RelayedSignals<Object> signals = new RelayedSignals<>() {
+            @Override
+            public Future<Void> signal(
+                    WorkflowInstanceId id,
+                    String name,
+                    Object payload,
+                    String key,
+                    String fork,
+                    String branch,
+                    Object tx) {
+                return Future.succeededFuture();
+            }
+
+            @Override
+            public Future<Void> signal(
+                    WorkflowInstanceId id,
+                    String name,
+                    Object payload,
+                    String key,
+                    String fork,
+                    String branch,
+                    DurableMetadata metadata,
+                    Object tx) {
+                return Future.succeededFuture();
+            }
+        };
+        var note = signals.recordLateReply(
+                new WorkflowInstanceId(UUID.randomUUID()),
+                UUID.randomUUID(),
+                false,
+                SignalProvenance.completed(),
+                new Object());
+        assertThat(note.succeeded()).isTrue();
+    }
+
+    @Test
     void replyCorrelationRequiresAWaitId() {
         assertThatThrownBy(() -> new WorkflowSideEffectIntent.Correlation.Reply(null, false))
                 .isInstanceOf(NullPointerException.class);

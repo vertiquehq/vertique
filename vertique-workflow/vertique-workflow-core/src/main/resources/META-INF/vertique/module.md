@@ -224,6 +224,17 @@ admission takes the elapsed step. If the relay later finds a closed or answered
 wait, or an expired request, it skips delivery and leaves the original reply or
 timeout path in charge.
 
+#### Late replies
+
+A reply that arrives after its wait no longer accepts it is dropped and changes no workflow state: the wait
+timed out, its cutoff passed, or the opposite outcome was already recorded. An exact repeat of the recorded
+outcome is a duplicate, not a late reply. Each late reply adds one `REPLY_LATE_IGNORED` entry to the instance
+history, in the same transaction, and counts as `late` in the reply outcome observer. The entry holds the wait id,
+the `outcome` (`success` or `failure`) and the `source` (`relay` or `completion`), never the reply value or the
+handle. Every late attempt adds an entry, so a redelivery or a repeated completion adds another. A reply for an
+instance that no longer exists adds no entry. `RelayedSignals.recordLateReply` writes the entry; its default writes
+nothing.
+
 #### Deployment requirements
 
 - Use the workflow services `DeadlineRecorder` for `SERVICE`. Marking a kind
@@ -233,6 +244,20 @@ timeout path in charge.
   handler. The target must enforce the cutoff when it changes business data.
 - Before rolling back, stop new admissions and keep capable workers running
   until admitted requests, timers and replies are resolved.
+
+### Reversing a call that completes after its deadline
+
+A callee can act and still reply too late, or crash before it replies at all. The elapsed or timeout step cannot
+know which, so it cancels by reference instead of waiting.
+
+- Put the workflow's own reference in the call payload, for example the instance's business key or a request id the
+  state holds, so the callee and the reversal name the same operation.
+- Route the elapsed or timeout path to an ordinary call step that cancels, voids or refunds by that reference.
+- Make the reverse operation idempotent and safe when the original never happened. The callee may have acted and
+  crashed before replying, so a late reply may never arrive and cannot be the trigger.
+- A late reply that does arrive is dropped and noted: see "Late replies" above. The `REPLY_LATE_IGNORED` history
+  entry and the `late` outcome count (`vertique.workflow.reply.outcomes` in the Micrometer adapter) show an
+  operator which calls finished after their deadline.
 
 ### Signal Wait Key
 
@@ -920,6 +945,7 @@ one variant:
 | `SignalReceived`, `SignalParked`, `SignalApplied` | `SIGNAL_RECEIVED`, `SIGNAL_PARKED`, `SIGNAL_APPLIED` |
 | `TaskCreated`, `TaskDecided`, `TaskReassigned`, `TaskCancelled` | `TASK_CREATED`, `TASK_COMPLETED`, `TASK_REASSIGNED`, `TASK_CANCELLED`; each carries the task id, and `TaskCreated` adds `assignment`, `TaskDecided` adds `decisionName`, `TaskReassigned` adds `from` and `to` |
 | `TaskExpired`, `TaskReminderFired` | `TASK_EXPIRED`, `TASK_REMINDER_FIRED` |
+| `LateReplyIgnored` | `REPLY_LATE_IGNORED`; see "Late replies" under bounded service calls. The event carries only the shared entry information |
 | `TimerChanged` (`SCHEDULED`, `FIRED`, `TIMED_OUT`, `CANCELLED`, `FAILED`) | `TIMER_SCHEDULED`, `TIMER_FIRED`, `TIMEOUT`, `TIMER_CANCELLED`, `TIMER_FAILED` |
 | `CompensationChanged` (`STARTED`, `STEP_RECORDED`, `COMPENSATED`) | `COMPENSATING_START`, `COMPENSATING_STEP`, `COMPENSATED` |
 | `SideEffectRecorded` | `SIDE_EFFECT_RECORDED` |
@@ -1495,7 +1521,7 @@ Behaviors that are load-bearing for correct use and not obvious from method sign
 - **security-core** - `SecurityIdentity` and `SecurityContext`, which `WorkflowActorMapper` and `TaskPrincipalsMapper` map from.
 - **json** - `VertiqueJson.codec()`; payload bounds encode through `VertiqueJson.codec().encodeTo(..)`.
 
-`ReplyOutcomeObserver` is an internal observer of recorded, duplicate, stale and refused reply outcomes. It carries no payload or handle.
+`ReplyOutcomeObserver` is an internal observer of recorded, duplicate, stale, late and refused reply outcomes. `stale` means only that the relay's pre-send check found the wait closed, so the request was never sent; `late` means a reply arrived and found no open wait it may answer. It carries no payload or handle.
 
 `RelayedSignals.recordedOutcomeName` reads the previously recorded name for a reply wait, including after it closes; its default fails with `UnsupportedOperationException`. A reply to an entry that stores a cutoff is recorded only if the database clock is strictly before it; a later first reply, in either name, answers `WorkflowSignalNoMatchException` and leaves no command, dedup claim, queue position or open count. `SignalProvenance.completed()` identifies an in-process completion without an outbox entry.
 

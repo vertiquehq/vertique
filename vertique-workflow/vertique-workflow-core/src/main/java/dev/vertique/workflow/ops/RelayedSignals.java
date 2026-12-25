@@ -116,4 +116,23 @@ public interface RelayedSignals<TX> {
     default Future<Optional<String>> recordedOutcomeName(WorkflowInstanceId id, UUID waitId, TX tx) {
         return Future.failedFuture(new UnsupportedOperationException("Reply outcome lookup is not supported"));
     }
+
+    /**
+     * Notes on the instance's history that a reply found no open wait it may answer and was dropped. The entry holds
+     * the wait id, whether the reply was a success or a failure and whether it came from the relay or from a
+     * completion, never the reply value or the handle. The write runs under the instance's execution lock, in the
+     * caller's transaction, and changes nothing else of the instance; an instance that does not exist gets no entry.
+     * The default writes nothing.
+     *
+     * @param id instance id
+     * @param waitId wait entry id
+     * @param failure whether the dropped reply was a failure
+     * @param provenance delivery provenance of the dropped reply
+     * @param tx active transaction
+     * @return a future that completes when the entry is written or skipped
+     */
+    default Future<Void> recordLateReply(
+            WorkflowInstanceId id, UUID waitId, boolean failure, SignalProvenance provenance, TX tx) {
+        return Future.succeededFuture();
+    }
 }
