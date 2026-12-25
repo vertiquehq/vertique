@@ -3,8 +3,7 @@
 
 -- Adds the partial indexes that serve the outbox entry listing for the two states an operator works with, and the
 -- purge of discarded entries. Also adds the nullable identifier that inbox processing can record for a message, and the
--- expiry and claim columns, integrity constraints and expiry index of outbox entries that expire, and the trigger that
--- keeps a claim without a fresh token from taking such an entry.
+-- expiry and claim columns, integrity constraints and expiry index of outbox entries that expire.
 --
 -- The listing orders by updated_at or created_at, then id. Entries enter DEAD_LETTER and DISCARDED rarely, so
 -- indexing only those two states costs the relay's insert, claim and publish path nothing. PENDING and PROCESSING
@@ -74,33 +73,6 @@ BEGIN
                     WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_skip_reason_ck') THEN
         ALTER TABLE outbox ADD CONSTRAINT outbox_skip_reason_ck CHECK (
             skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'));
-    END IF;
-END
-$$;
-
--- Claim fence. A relay that does not know the claim token takes a pending entry with an update of state alone, which
--- leaves claim_token as it was. The trigger skips that update for an entry that carries an expiry: the entry stays
--- pending, so it is never delivered past its expiry by a relay that cannot check it. An update that stamps a token
--- different from the one the entry held, as the relay that knows the token does, passes. The WHEN clause holds the whole
--- predicate, so an entry without an expiry and every other update never enter the function, which only returns NULL to
--- skip the update. The function and the trigger resolve through the search path, as the notify trigger of the first
--- script does, so a mapped schema gets its own copies; CREATE OR REPLACE and the catalog check let the script rerun.
-CREATE OR REPLACE FUNCTION skip_unfenced_expiring_claim() RETURNS trigger AS $$
-BEGIN
-    RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_trigger
-                    WHERE tgrelid = 'outbox'::regclass AND tgname = 'outbox_expiring_claim_fence') THEN
-        CREATE TRIGGER outbox_expiring_claim_fence
-            BEFORE UPDATE OF state ON outbox
-            FOR EACH ROW
-            WHEN (OLD.state = 'PENDING' AND NEW.state = 'PROCESSING' AND NEW.expires_at IS NOT NULL
-                  AND (NEW.claim_token IS NULL OR NEW.claim_token IS NOT DISTINCT FROM OLD.claim_token))
-            EXECUTE FUNCTION skip_unfenced_expiring_claim();
     END IF;
 END
 $$;

@@ -55,8 +55,8 @@ public class DeadlineRecoveryIT {
     }
 
     @Test
-    void excludeLegacyRelays(Vertx vertx) throws Exception {
-        RecoveryRolloutChecks.excludeLegacyRelays(vertx, db);
+    void checkRolloutAndRollback(Vertx vertx) throws Exception {
+        RecoveryRolloutChecks.checkRolloutAndRollback(vertx, db);
     }
 
     @Test

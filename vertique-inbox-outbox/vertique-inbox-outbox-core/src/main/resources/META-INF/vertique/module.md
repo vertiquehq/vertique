@@ -187,11 +187,9 @@ enclosing work.
   as expired in that same step, and return the exact persisted values.
 - **Rollout.** Do not write an entry with expiry until every relay of the deployment runs a version that stamps claim
   tokens and gates expiring rows, and every maintenance and administration node runs a version that sweeps and settles
-  them. Deploy those nodes first. The PostgreSQL migration adds a database fence that stops a relay that does not stamp a
-  token from claiming an expiring row: the claim of such a relay is skipped, the row stays pending, and a relay that
-  has taken it from the same claim attempt is reaped by lease recovery before a current relay claims the row again. An
-  old maintenance worker does not sweep expiring rows, so a row left behind is retired only once a current worker runs.
-  The fence is a safety net, not a substitute for upgrading every node first.
+  them. Deploy those nodes first. A relay of an earlier release does not know about expiry and would deliver an
+  expiring row unchecked, even after it expired. An old maintenance worker does not sweep expiring rows, so a row left
+  behind is retired only once a current worker runs.
 - **Delivery.** The relay never calls a handler for a claimed entry with an expiry, or with a reply handle, before a
   gate: it asks the bound `OutboxOutcomeConsumer` whether a reply wait is still open (`awaits`; with none bound a reply
   entry is deferred unsent), then asks the repository to check the claim. A closed wait or an expired entry is settled

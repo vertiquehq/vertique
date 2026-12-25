@@ -149,8 +149,6 @@ public class PgInboxOutboxSchemaIT {
     private static final String SCOPE_COLUMN = "scope_key";
     private static final String NOTIFY_FUNCTION = "notify_transactional_outbox";
     private static final String NOTIFY_TRIGGER = "transactional_outbox_notify";
-    private static final String FENCE_FUNCTION = "skip_unfenced_expiring_claim";
-    private static final String FENCE_TRIGGER = "outbox_expiring_claim_fence";
 
     /** Column names disjoint from every column the adapter references, so any unmapped statement fails. */
     private static final List<String> DECOY_COLUMNS = List.of("decoy_key", "sentinel");
@@ -493,13 +491,10 @@ public class PgInboxOutboxSchemaIT {
                 assertFalse(deadlineDefinition.contains("'" + state.name() + "'"), deadlineDefinition);
             }
         }
-        assertEquals(Set.of(NOTIFY_FUNCTION, FENCE_FUNCTION), functionsIn(MAPPED_SCHEMA));
+        assertEquals(Set.of(NOTIFY_FUNCTION), functionsIn(MAPPED_SCHEMA));
         assertEquals(
-                Set.of(
-                        NOTIFY_TRIGGER + " on " + MAPPED_SCHEMA + ".outbox calls " + MAPPED_SCHEMA + "."
-                                + NOTIFY_FUNCTION,
-                        FENCE_TRIGGER + " on " + MAPPED_SCHEMA + ".outbox calls " + MAPPED_SCHEMA + "."
-                                + FENCE_FUNCTION),
+                Set.of(NOTIFY_TRIGGER + " on " + MAPPED_SCHEMA + ".outbox calls " + MAPPED_SCHEMA + "."
+                        + NOTIFY_FUNCTION),
                 triggersIn(MAPPED_SCHEMA));
 
         // No other schema received any of them
@@ -517,12 +512,6 @@ public class PgInboxOutboxSchemaIT {
                         "SELECT n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
                                 + " WHERE p.proname = ?",
                         NOTIFY_FUNCTION)));
-        assertEquals(
-                Set.of(MAPPED_SCHEMA),
-                Set.copyOf(column(
-                        "SELECT n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
-                                + " WHERE p.proname = ?",
-                        FENCE_FUNCTION)));
         assertEquals(
                 Set.of(MAPPED_SCHEMA),
                 Set.copyOf(column(
@@ -1043,7 +1032,6 @@ public class PgInboxOutboxSchemaIT {
         assertEquals(DECOY_INDEXES, indexesIn(DECOY_SCHEMA), "no migrated index may appear in the decoy schema");
         assertTrue(sequencesIn(DECOY_SCHEMA).isEmpty(), "no sequence may appear in the decoy schema");
         assertFalse(functionsIn(DECOY_SCHEMA).contains(NOTIFY_FUNCTION), "no notify function in the decoy schema");
-        assertFalse(functionsIn(DECOY_SCHEMA).contains(FENCE_FUNCTION), "no fence function in the decoy schema");
         assertTrue(triggersIn(DECOY_SCHEMA).isEmpty(), "no trigger may appear in the decoy schema");
     }
 

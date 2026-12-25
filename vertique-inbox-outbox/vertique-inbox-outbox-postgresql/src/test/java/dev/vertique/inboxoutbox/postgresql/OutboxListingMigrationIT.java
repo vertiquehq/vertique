@@ -307,16 +307,6 @@ class OutboxListingMigrationIT {
                         + " WHERE c.relname = 'idx_outbox_expiring_pending' AND i.indpred IS NOT NULL"
                         + " AND i.indisvalid"));
 
-        // the claim fence: one row trigger on the outbox, with its predicate in the WHEN clause
-        String fence = string(
-                "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t WHERE t.tgname = 'outbox_expiring_claim_fence'"
-                        + " AND t.tgrelid = 'outbox'::regclass AND NOT t.tgisinternal");
-        assertTrue(fence.contains("BEFORE UPDATE OF state ON"), fence);
-        assertTrue(fence.contains("FOR EACH ROW"), fence);
-        assertTrue(fence.contains("WHEN ("), fence);
-        assertTrue(fence.contains("new.expires_at IS NOT NULL"), fence);
-        assertTrue(fence.contains("IS DISTINCT FROM"), fence);
-
         // the ordinary arm of the timing constraint allows a finite expiry and skip reasons CLOSED and EXPIRED only
         String timing = string("SELECT pg_get_constraintdef(oid) FROM pg_constraint"
                 + " WHERE conname = 'outbox_expiry_shape_ck' AND conrelid = 'outbox'::regclass");

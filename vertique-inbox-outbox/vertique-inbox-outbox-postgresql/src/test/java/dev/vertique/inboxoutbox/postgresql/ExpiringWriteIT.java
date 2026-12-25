@@ -23,23 +23,18 @@ import dev.vertique.db.DbSchemas;
 import dev.vertique.db.postgresql.PgDbExceptionMapper;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
-import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEntryState;
-import dev.vertique.inboxoutbox.OutboxRecord;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
-import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.exception.InboxOutboxPersistenceException;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
-import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Singleton;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -58,9 +53,6 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
-import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,12 +64,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 /**
  * Integration tests for the opt-in expiry of an outbox entry of any destination type, against a real PostgreSQL
  * instance: the admission of a custom entry before its cutoff and its settlement as expired after it, the unchanged
- * ordinary entry, the write on a pool and on a connection without a transaction, the fence that keeps a claim without a fresh token from taking an expiring row, and the
- * administrative retry that keeps the expiry.
+ * ordinary entry, the write on a pool and on a connection without a transaction, and the administrative retry that
+ * keeps the expiry.
  *
- * <p>The fence scenario runs the claim and reaper statements of the last release, copied verbatim, because the point
- * is what a relay that predates the token does to a row it cannot know about. Every scenario reads the database
- * clock, never the clock of the test host.
+ * <p>Every scenario reads the database clock, never the clock of the test host.
  */
 @ExtendWith(DatabaseExtension.class)
 @Timeout(value = 90, unit = TimeUnit.SECONDS)
@@ -91,51 +81,14 @@ class ExpiringWriteIT {
     private static final String SCOPE = "tenant-a";
     private static final String AMBIENT_SCOPE = "acme";
     private static final int RELAY_MAX_ATTEMPTS = 7;
-    private static final String MAPPED = "messaging";
-    private static final String UPGRADED = "upgraded";
     private static final long STALL = 4412;
     /** How far ahead of the write a cutoff lies when a scenario must cross it; the write must be parked well before. */
     private static final Duration CROSSING = Duration.ofSeconds(3);
 
     private static final String NODE = "node-a";
-    private static final String OLD_RELAY = "old-relay";
-    private static final String NEW_RELAY = "new-relay";
 
     /** A cutoff no scenario reaches. */
     private static final Duration FAR = Duration.ofMinutes(10);
-
-    // The claim and reaper statements below are the ones the last release ships, unchanged: the claim is the prefix,
-    // one predicate per destination type in play and the suffix, as the release builds it for a scope that admits every
-    // row of a type. They name the table without a schema, so a scenario runs them with the schema on the search path.
-
-    private static final String OLD_SQL_OUTBOX_CLAIM_PREFIX = "WITH eligible AS ("
-            + "SELECT o.id FROM outbox o"
-            + " WHERE o.state = 'PENDING'"
-            + "   AND o.available_at <= NOW()"
-            + "   AND (o.scheduled_at IS NULL OR o.scheduled_at <= NOW())"
-            + "   AND (";
-
-    private static final String OLD_SQL_OUTBOX_CLAIM_SUFFIX = ")"
-            + "   AND ("
-            + "       o.aggregate_id IS NULL"
-            + "       OR o.id = ("
-            + "           SELECT MIN(head.id) FROM outbox head"
-            + "           WHERE head.aggregate_id = o.aggregate_id"
-            + "             AND head.state IN ('PENDING', 'PROCESSING')"
-            + "       )"
-            + "   )"
-            + " ORDER BY o.available_at ASC, o.id ASC"
-            + " LIMIT $1"
-            + " FOR UPDATE SKIP LOCKED"
-            + ")"
-            + " UPDATE outbox"
-            + " SET state = 'PROCESSING', claimed_at = NOW(), claimed_by = $2, updated_at = NOW()"
-            + " FROM eligible WHERE outbox.id = eligible.id"
-            + " RETURNING outbox.*";
-
-    private static final String OLD_SQL_RECLAIM_STALE =
-            "UPDATE outbox SET state = 'PENDING', claimed_at = NULL, claimed_by = NULL, updated_at = NOW()"
-                    + " WHERE state = 'PROCESSING' AND claimed_at < NOW() - ($1 * interval '1 millisecond')";
 
     static Vertx vertx;
     static OutboxFixture fixture;
@@ -560,30 +513,6 @@ class ExpiringWriteIT {
     }
 
     @Test
-    @DisplayName(
-            "a claim that stamps no fresh token never takes an expiring row, in fresh, mapped and upgraded schemas")
-    void fenceUngatedClaim() throws Exception {
-        fixture.exec("DROP SCHEMA IF EXISTS " + MAPPED + " CASCADE");
-        fixture.exec("DROP SCHEMA IF EXISTS " + UPGRADED + " CASCADE");
-        migrate(MAPPED, null);
-        migrate(UPGRADED, "1");
-        OutboxFixture mapped = new OutboxFixture(db, vertx, MAPPED);
-        OutboxFixture upgraded = new OutboxFixture(db, vertx, UPGRADED);
-        try {
-            seedLegacyRows(upgraded);
-            migrate(UPGRADED, null);
-            assertFencedIn(new Place("public", fixture));
-            assertFencedIn(new Place(MAPPED, mapped));
-            assertFencedIn(new Place(UPGRADED, upgraded));
-        } finally {
-            mapped.close();
-            upgraded.close();
-            fixture.exec("DROP SCHEMA IF EXISTS " + MAPPED + " CASCADE");
-            fixture.exec("DROP SCHEMA IF EXISTS " + UPGRADED + " CASCADE");
-        }
-    }
-
-    @Test
     @DisplayName("the table refuses a row whose expiry is not finite or whose skip reason is not one a relay writes")
     void refuseInconsistentRow() throws Exception {
         fixture.reset();
@@ -629,7 +558,7 @@ class ExpiringWriteIT {
                     NODE,
                     token,
                     id);
-            assertEquals("PROCESSING", fixture.outboxRow(id).get("state"), "the fence lets a fresh token through");
+            assertEquals("PROCESSING", fixture.outboxRow(id).get("state"), "the row is claimed under the fresh token");
             assertTrue(await(repository.markDeadLetter(id, NODE, token, "boom", "java.io.IOException")));
         }
         await(operations.discard(customDiscarded, OutboxEntryState.DEAD_LETTER));
@@ -653,213 +582,6 @@ class ExpiringWriteIT {
             assertEquals(instantOf(was.get("expires_at")), instantOf(now.get("expires_at")));
             assertNull(now.get("claim_token"));
             assertNull(now.get("claimed_by"));
-        }
-    }
-
-    // --- Fence scenarios ---
-
-    /** Where a fence scenario runs: the schema name the statements resolve through and the fixture that reaches it. */
-    private record Place(String schema, OutboxFixture target) {
-        DbSchemas schemas() {
-            return "public".equals(schema) ? DbSchemas.empty() : new DbSchemas(Map.of("inbox-outbox", schema));
-        }
-
-        DefaultOutboxService service() {
-            return serviceOn(target.pool(), schemas());
-        }
-
-        PgInboxOutboxRepository repository() {
-            return new PgInboxOutboxRepository(target.pool(), new PgDbExceptionMapper(), schemas());
-        }
-    }
-
-    private static void assertFencedIn(Place place) throws Exception {
-        String label = place.schema();
-        DefaultOutboxService placed = place.service();
-        assertOldClaimSkipsAfterRequeue(label, place);
-        assertOldClaimSkips(
-                label + ": a custom row admitted by the expiring write",
-                place,
-                List.of(ORDERS),
-                aggregate -> publishWithExpiryIn(place.target(), placed, aggregate));
-    }
-
-    /**
-     * One aggregate holds an ordinary row, the expiring row and another ordinary row, in that order. The released
-     * claim delivers the first, then leaves the expiring row and the row behind it alone.
-     */
-    private static void assertOldClaimSkips(String label, Place place, List<DestinationType> types, Writer row2)
-            throws Exception {
-        // Given: the rows in order on one aggregate
-        clear(place);
-        String aggregate = UUID.randomUUID().toString();
-        long first = publishOrdinary(place, aggregate);
-        long expiring = row2.write(aggregate);
-        long third = publishOrdinary(place, aggregate);
-
-        // When: the released relay claims, finishes the first row and claims again
-        assertEquals(List.of(first), oldClaim(place, types), label + ": the first claim delivers the first row");
-        place.target().exec("UPDATE outbox SET state = 'PUBLISHED', published_at = NOW() WHERE id = ?", first);
-        List<Long> second = oldClaim(place, types);
-
-        // Then: the expiring row is not claimed, nor is the row behind it, and nothing was sent unguarded
-        assertEquals(List.of(), second, label + ": the released claim must leave the expiring row");
-        assertPending(place, expiring, label);
-        assertPending(place, third, label);
-        assertNoUnguardedProcessing(place, label);
-    }
-
-    /** A claim that stamped a token, a lease that ran out and a reaper that kept the token: still no claim without one. */
-    private static void assertOldClaimSkipsAfterRequeue(String label, Place place) throws Exception {
-        // Given: a gated claim holds the expiring row under a fresh token, and the released reaper requeues it
-        clear(place);
-        DefaultOutboxService placed = place.service();
-        String aggregate = UUID.randomUUID().toString();
-        List<DestinationType> types = List.of(ORDERS);
-        long first = publishOrdinary(place, aggregate);
-        long expiring = publishWithExpiryIn(place.target(), placed, aggregate);
-        long third = publishOrdinary(place, aggregate);
-        assertEquals(List.of(first), oldClaim(place, types));
-        place.target().exec("UPDATE outbox SET state = 'PUBLISHED', published_at = NOW() WHERE id = ?", first);
-        RelayCapabilities caps = new RelayCapabilities(Map.of(ORDERS, ClaimScope.all()));
-        PgInboxOutboxRepository current = place.repository();
-        List<OutboxRecord> gated = await(current.claimBatch(10, NEW_RELAY, caps));
-        assertEquals(List.of(expiring), ids(gated), label + ": the current claim takes the expiring row");
-        UUID firstToken = (UUID) place.target().outboxRow(expiring).get("claim_token");
-        assertNotNull(firstToken, label + ": the current claim stamps a token");
-        place.target().exec("UPDATE outbox SET claimed_at = NOW() - interval '1 hour' WHERE id = ?", expiring);
-        await(run(place, OLD_SQL_RECLAIM_STALE, Tuple.of(1000L)));
-        Map<String, Object> requeued = place.target().outboxRow(expiring);
-        assertEquals("PENDING", requeued.get("state"), label + ": the reaper requeued the row");
-        assertEquals(firstToken, requeued.get("claim_token"), label + ": the released reaper keeps the token");
-
-        // When: the released claim tries the requeued row
-        List<Long> claimedByOld = oldClaim(place, types);
-
-        // Then: the row stays pending under its old token and nothing was sent unguarded
-        assertEquals(List.of(), claimedByOld, label + ": the released claim must leave the requeued row");
-        assertPending(place, expiring, label);
-        assertEquals(firstToken, place.target().outboxRow(expiring).get("claim_token"));
-        assertNoUnguardedProcessing(place, label);
-
-        // When: the current claim stamps a new token
-        List<OutboxRecord> again = await(current.claimBatch(10, NEW_RELAY, caps));
-
-        // Then: it takes the row under a token distinct from the one before
-        assertEquals(List.of(expiring), ids(again), label + ": the current claim still takes the expiring row");
-        Map<String, Object> reclaimed = place.target().outboxRow(expiring);
-        assertEquals("PROCESSING", reclaimed.get("state"));
-        assertEquals(NEW_RELAY, reclaimed.get("claimed_by"));
-        assertNotNull(reclaimed.get("claim_token"));
-        assertNotEquals(firstToken, reclaimed.get("claim_token"), label + ": a fresh, distinct token");
-
-        // When: the row is finished and the released claim looks again
-        place.target().exec("UPDATE outbox SET state = 'PUBLISHED', published_at = NOW() WHERE id = ?", expiring);
-        List<Long> behind = oldClaim(place, types);
-
-        // Then: the ordinary row behind it, which carries no expiry, is still claimed without a token
-        assertEquals(List.of(third), behind, label + ": an ordinary row is still claimed by the released claim");
-        Map<String, Object> ordinary = place.target().outboxRow(third);
-        assertEquals("PROCESSING", ordinary.get("state"));
-        assertNull(ordinary.get("expires_at"));
-        assertNull(ordinary.get("claim_token"));
-    }
-
-    private static List<Long> oldClaim(Place place, List<DestinationType> types) throws Exception {
-        StringBuilder predicates = new StringBuilder();
-        Tuple params = Tuple.tuple();
-        params.addInteger(10);
-        params.addString(OLD_RELAY);
-        int index = 2;
-        for (DestinationType type : types) {
-            index++;
-            params.addString(type.id());
-            predicates.append(predicates.length() == 0 ? "" : " OR ").append("(o.destination_type = $" + index + ")");
-        }
-        List<Row> rows =
-                await(run(place, OLD_SQL_OUTBOX_CLAIM_PREFIX + predicates + OLD_SQL_OUTBOX_CLAIM_SUFFIX, params));
-        List<Long> claimed = new ArrayList<>();
-        for (Row row : rows) {
-            claimed.add(row.getLong("id"));
-        }
-        return claimed;
-    }
-
-    /** Runs a statement that names the table without a schema, with the place's schema on the search path. */
-    private static Future<List<Row>> run(Place place, String sql, Tuple params) {
-        return place.target().pool().withTransaction(connection -> connection
-                .query("SET LOCAL search_path TO " + place.schema())
-                .execute()
-                .compose(ignored -> connection.preparedQuery(sql).execute(params))
-                .map(rows -> {
-                    List<Row> collected = new ArrayList<>();
-                    for (Row row : rows) {
-                        collected.add(row);
-                    }
-                    return collected;
-                }));
-    }
-
-    private static void assertPending(Place place, long id, String label) throws SQLException {
-        Map<String, Object> row = place.target().outboxRow(id);
-        assertEquals("PENDING", row.get("state"), label + ": row " + id + " stays pending");
-        assertNull(row.get("claimed_by"), label + ": row " + id + " is held by no relay");
-    }
-
-    /** No row with an expiry is held in PROCESSING by the relay that stamps no token. */
-    private static void assertNoUnguardedProcessing(Place place, String label) throws SQLException {
-        assertEquals(
-                0L,
-                place.target()
-                        .longValue(
-                                "SELECT count(*) FROM outbox WHERE expires_at IS NOT NULL"
-                                        + " AND state = 'PROCESSING' AND claimed_by = ?",
-                                OLD_RELAY),
-                label + ": an expiring row was moved to PROCESSING without a fresh token");
-    }
-
-    private static void clear(Place place) throws SQLException {
-        place.target().exec("DELETE FROM outbox WHERE destination_type = 'ORDERS_V1'");
-    }
-
-    private static long publishOrdinary(Place place, String aggregate) throws Exception {
-        OutboxEntry entry = draft(ORDERS, "ordinary").aggregateId(aggregate).build();
-        DefaultOutboxService placed = place.service();
-        return await(inTransaction(place.target().pool(), tx -> placed.publish(tx, entry)))
-                .entryId();
-    }
-
-    /** Writes the second row of a scenario's aggregate. */
-    @FunctionalInterface
-    private interface Writer {
-        long write(String aggregate) throws Exception;
-    }
-
-    private static long publishWithExpiryIn(OutboxFixture target, DefaultOutboxService placed, String aggregate)
-            throws Exception {
-        OutboxEntry entry =
-                draft(ORDERS, "expiring").aggregateId(aggregate).timeToLive(FAR).build();
-        OutboxAdmission admission = await(inTransaction(target.pool(), tx -> placed.publish(tx, entry)));
-        return assertInstanceOf(OutboxAdmission.Admitted.class, admission, "the expiring row elapsed")
-                .entryId();
-    }
-
-    private static List<Long> ids(List<OutboxRecord> records) {
-        List<Long> ids = new ArrayList<>();
-        for (OutboxRecord record : records) {
-            ids.add(record.id());
-        }
-        return ids;
-    }
-
-    private static void seedLegacyRows(OutboxFixture target) throws SQLException {
-        for (OutboxEntryState state : OutboxEntryState.values()) {
-            target.exec(
-                    "INSERT INTO outbox (carrier_id, event_type, destination, destination_type, payload, state)"
-                            + " VALUES (?, 'legacy.event', ?, 'SERVICE', '{}'::jsonb, ?)",
-                    UUID.randomUUID(),
-                    "legacy-" + state.name(),
-                    state.name());
         }
     }
 
@@ -972,6 +694,15 @@ class ExpiringWriteIT {
 
     // --- Helpers ---
 
+    private static long publishWithExpiryIn(OutboxFixture target, DefaultOutboxService placed, String aggregate)
+            throws Exception {
+        OutboxEntry entry =
+                draft(ORDERS, "expiring").aggregateId(aggregate).timeToLive(FAR).build();
+        OutboxAdmission admission = await(inTransaction(target.pool(), tx -> placed.publish(tx, entry)));
+        return assertInstanceOf(OutboxAdmission.Admitted.class, admission, "the expiring row elapsed")
+                .entryId();
+    }
+
     private static DefaultOutboxService serviceOn(Pool pool, DbSchemas schemas) {
         return new DefaultOutboxService(
                 new PgInboxOutboxRepository(pool, new PgDbExceptionMapper(), schemas),
@@ -1083,17 +814,5 @@ class ExpiringWriteIT {
         long control = await(inTransaction(fixture.pool(), tx -> service.publish(tx, controlEntry())))
                 .entryId();
         assertEquals(List.of(Long.toString(control)), notificationsThrough(listener, control));
-    }
-
-    private static void migrate(String schema, String targetVersion) {
-        FluentConfiguration configuration = Flyway.configure()
-                .dataSource(db.jdbcUrl(), db.username(), db.password())
-                .locations("classpath:db/migration/inbox-outbox")
-                .schemas(schema)
-                .defaultSchema(schema);
-        if (targetVersion != null) {
-            configuration.target(MigrationVersion.fromVersion(targetVersion));
-        }
-        configuration.load().migrate();
     }
 }
