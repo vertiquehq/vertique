@@ -8,6 +8,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.Mockito.mock;
 
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.workflow.events.WorkflowEventEnvelope;
@@ -161,7 +162,7 @@ class WorkflowEventEnvelopeMappingTest {
         AtomicReference<OutboxEntry> published = new AtomicReference<>();
         OutboxService outbox = (tx, entry) -> {
             published.set(entry);
-            return Future.succeededFuture(1L);
+            return Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null));
         };
         WorkflowEventSideEffectRecorder recorder = new WorkflowEventSideEffectRecorder(
                 outbox, new WorkflowEventOutboxBinding(DestinationType.KAFKA, "workflow-events"), null);

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
 import dev.vertique.core.scope.ScopeKey;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -150,6 +151,18 @@ public class OutboxEntry {
     private final String scopeKey = ScopeKey.DEFAULT.value();
 
     /**
+     * Optional absolute cutoff after which the entry is no longer delivered, or {@code null} for an entry that does
+     * not expire at a fixed time. Any destination type may carry it. The effective expiry is the earlier of this value and the admission time plus {@link #timeToLive}.
+     */
+    private final Instant expiresAt;
+
+    /**
+     * Optional lifetime counted from the moment the database admits the entry, or {@code null} for an entry that
+     * does not expire after a lifetime. Positive when set. Any destination type may carry it.
+     */
+    private final Duration timeToLive;
+
+    /**
      * Creates an entry from the builder's values, taking an unmodifiable copy of the header map.
      *
      * @param aggregateType   optional domain aggregate type
@@ -165,6 +178,8 @@ public class OutboxEntry {
      * @param reply           optional internal reply control
      * @param availableAt     earliest time at which the entry may be claimed
      * @param scopeKey        scope label; held as given and validated when the entry is published
+     * @param expiresAt       optional absolute expiry
+     * @param timeToLive      optional lifetime counted from admission; positive when set
      */
     OutboxEntry(
             String aggregateType,
@@ -179,7 +194,9 @@ public class OutboxEntry {
             DelayedJobControl delayedJob,
             OutboxReplyControl reply,
             Instant availableAt,
-            String scopeKey) {
+            String scopeKey,
+            Instant expiresAt,
+            Duration timeToLive) {
         this.aggregateType = aggregateType;
         this.aggregateId = aggregateId;
         this.eventType = eventType;
@@ -193,6 +210,40 @@ public class OutboxEntry {
         this.reply = reply;
         this.availableAt = availableAt;
         this.scopeKey = scopeKey;
+        this.expiresAt = expiresAt;
+        this.timeToLive = timeToLive;
+    }
+
+    OutboxEntry(
+            String aggregateType,
+            String aggregateId,
+            String eventType,
+            DestinationType destinationType,
+            String destination,
+            Object payload,
+            Map<String, String> headers,
+            Integer maxAttempts,
+            Instant scheduledAt,
+            DelayedJobControl delayedJob,
+            OutboxReplyControl reply,
+            Instant availableAt,
+            String scopeKey) {
+        this(
+                aggregateType,
+                aggregateId,
+                eventType,
+                destinationType,
+                destination,
+                payload,
+                headers,
+                maxAttempts,
+                scheduledAt,
+                delayedJob,
+                reply,
+                availableAt,
+                scopeKey,
+                null,
+                null);
     }
 
     OutboxEntry(
@@ -271,8 +322,11 @@ public class OutboxEntry {
                 defaultMaxAttempts,
                 scheduledAt,
                 delayedJob,
+                null,
                 availableAt,
-                scopeKey);
+                scopeKey,
+                expiresAt,
+                timeToLive);
     }
 
     /**
@@ -309,6 +363,8 @@ public class OutboxEntry {
 
         private Integer maxAttempts;
 
+        private Duration timeToLive;
+
         /**
          * Sets the entry's own attempt limit; an explicit JSON {@code null} leaves it unset.
          *
@@ -322,6 +378,21 @@ public class OutboxEntry {
                 throw new IllegalArgumentException("maxAttempts must be at least 1");
             }
             this.maxAttempts = maxAttempts;
+            return this;
+        }
+
+        /**
+         * Sets the entry's lifetime counted from admission; {@code null} leaves it unset.
+         *
+         * @param timeToLive the lifetime, positive, or {@code null} for none
+         * @return this builder
+         * @throws IllegalArgumentException when {@code timeToLive} is zero or negative
+         */
+        public OutboxEntryBuilder timeToLive(Duration timeToLive) {
+            if (timeToLive != null && (timeToLive.isZero() || timeToLive.isNegative())) {
+                throw new IllegalArgumentException("timeToLive must be positive");
+            }
+            this.timeToLive = timeToLive;
             return this;
         }
     }

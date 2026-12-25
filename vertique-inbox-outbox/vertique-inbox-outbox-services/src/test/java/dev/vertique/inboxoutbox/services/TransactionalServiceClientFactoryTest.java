@@ -15,6 +15,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.resilience.annotation.ResilienceAnnotations;
@@ -26,6 +27,7 @@ import dev.vertique.services.dispatch.ServiceMethodMeta;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
 import java.lang.reflect.Method;
+import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -179,7 +181,8 @@ class TransactionalServiceClientFactoryTest {
             when(targetResolver.resolve(eq(ValidContract.class), any(Method.class)))
                     .thenReturn(makeValidTarget());
             ArgumentCaptor<OutboxEntry> entryCaptor = forClass(OutboxEntry.class);
-            when(outboxService.publish(eq(tx), entryCaptor.capture())).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), entryCaptor.capture()))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             ValidContract proxy = factory.create(ValidContract.class, tx);
             proxy.sendNotification("hello").result();
@@ -196,7 +199,8 @@ class TransactionalServiceClientFactoryTest {
         void invocationReturnsFutureVoid() throws Exception {
             when(targetResolver.resolve(eq(ValidContract.class), any(Method.class)))
                     .thenReturn(makeValidTarget());
-            when(outboxService.publish(eq(tx), any())).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any()))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             ValidContract proxy = factory.create(ValidContract.class, tx);
             Future<Void> result = proxy.sendNotification("hello");
@@ -209,7 +213,8 @@ class TransactionalServiceClientFactoryTest {
         void invocationUsesTransactionFromCreate() throws Exception {
             when(targetResolver.resolve(eq(ValidContract.class), any(Method.class)))
                     .thenReturn(makeValidTarget());
-            when(outboxService.publish(eq(tx), any())).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any()))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             ValidContract proxy = factory.create(ValidContract.class, tx);
             proxy.sendNotification("hello").result();
@@ -225,7 +230,8 @@ class TransactionalServiceClientFactoryTest {
     void selectsScope() throws Exception {
         when(targetResolver.resolve(eq(ValidContract.class), any(Method.class))).thenReturn(makeValidTarget());
         ArgumentCaptor<OutboxEntry> entryCaptor = forClass(OutboxEntry.class);
-        when(outboxService.publish(eq(tx), entryCaptor.capture())).thenReturn(Future.succeededFuture(1L));
+        when(outboxService.publish(eq(tx), entryCaptor.capture()))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
         factory.create(ValidContract.class, "acme", tx)
                 .sendNotification("hello")

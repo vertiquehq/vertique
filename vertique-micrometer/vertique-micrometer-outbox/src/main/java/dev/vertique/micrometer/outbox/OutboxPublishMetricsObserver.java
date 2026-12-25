@@ -16,12 +16,18 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * Counts outbox publish attempts as bounded Micrometer counters.
+ * Counts outbox publish attempts and skips as bounded Micrometer counters.
  *
- * <p>Three counters, each incremented once per attempt, tagged with the entry's destination type
+ * <p>Three counters, each incremented once per handler call, tagged with the entry's destination type
  * (lower-case kebab-case, at most 32 characters) and nothing else that varies by entry: no
  * destination, aggregate id, entry id, header, payload, error type or message. {@code failures} adds
  * the attempt outcome, and {@code outcomes} the relay's disposition.
+ *
+ * <p>A notice that carries a skip reason is not an attempt: the relay settled the entry without calling its
+ * handler. It increments only {@code skips}, tagged with the destination type and the {@code reason}
+ * ({@code closed} or {@code expired}, or {@code unrecorded} when the repository did not confirm the skip), and
+ * leaves the three counters above untouched. The counters count notices, not entries: a skip that was not
+ * confirmed and the entry's later settlement count once each.
  *
  * <p>The observer is fail-open: no exception leaves {@link #onPublishCompleted}, and it reads
  * nothing from the envelope.
@@ -33,6 +39,7 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
     static final String ATTEMPTS = "vertique.outbox.publish.attempts";
     static final String FAILURES = "vertique.outbox.publish.failures";
     static final String OUTCOMES = "vertique.outbox.publish.outcomes";
+    static final String SKIPS = "vertique.outbox.publish.skips";
     static final String UNRECORDED = "unrecorded";
 
     /** Tag value per enum constant, computed once per enum type instead of on every event. */
@@ -70,6 +77,13 @@ final class OutboxPublishMetricsObserver implements OutboxPublishObserver {
         }
         try {
             String destinationType = kebab(event.destinationType().id());
+            if (event.skipReason() != null) {
+                String reason =
+                        event.dispositionRecorded() ? kebab(event.skipReason().name()) : UNRECORDED;
+                registry.counter(SKIPS, "destination.type", destinationType, "reason", reason)
+                        .increment();
+                return;
+            }
             registry.counter(ATTEMPTS, "destination.type", destinationType).increment();
             if (event.outcome() != OutboxPublishOutcome.SUCCESS) {
                 registry.counter(FAILURES, "destination.type", destinationType, "outcome", enumValue(event.outcome()))

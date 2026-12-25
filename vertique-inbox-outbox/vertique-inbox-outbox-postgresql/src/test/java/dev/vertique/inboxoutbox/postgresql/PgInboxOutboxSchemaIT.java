@@ -142,7 +142,9 @@ public class PgInboxOutboxSchemaIT {
             "idx_outbox_listing_updated",
             "idx_outbox_listing_created",
             "idx_outbox_discarded",
+            "idx_outbox_expiring_pending",
             "idx_inbox_processed_at");
+    private static final List<String> DEADLINE_COLUMNS = List.of("expires_at", "claim_token", "skip_reason");
     private static final String OUTBOX_SEQUENCE = "outbox_id_seq";
     private static final String SCOPE_COLUMN = "scope_key";
     private static final String NOTIFY_FUNCTION = "notify_transactional_outbox";
@@ -472,6 +474,23 @@ public class PgInboxOutboxSchemaIT {
         assertTrue(
                 indexesIn(MAPPED_SCHEMA).containsAll(MIGRATED_INDEXES),
                 "migrated indexes in the mapped schema: " + indexesIn(MAPPED_SCHEMA));
+        // the expiry index is partial: pending entries that carry an expiry, in expiry order
+        List<String> deadlineIndex = column(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = ? AND tablename = 'outbox'"
+                        + " AND indexname = 'idx_outbox_expiring_pending'",
+                MAPPED_SCHEMA);
+        assertEquals(1, deadlineIndex.size(), "expiry index in the mapped schema");
+        String deadlineDefinition = deadlineIndex.get(0);
+        assertTrue(deadlineDefinition.contains("USING btree (expires_at, id)"), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains(" WHERE "), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains("'PENDING'"), deadlineDefinition);
+        assertTrue(deadlineDefinition.contains("expires_at IS NOT NULL"), deadlineDefinition);
+        assertFalse(deadlineDefinition.contains("destination_type"), deadlineDefinition);
+        for (OutboxEntryState state : OutboxEntryState.values()) {
+            if (state != OutboxEntryState.PENDING) {
+                assertFalse(deadlineDefinition.contains("'" + state.name() + "'"), deadlineDefinition);
+            }
+        }
         assertEquals(Set.of(NOTIFY_FUNCTION), functionsIn(MAPPED_SCHEMA));
         assertEquals(
                 Set.of(NOTIFY_TRIGGER + " on " + MAPPED_SCHEMA + ".outbox calls " + MAPPED_SCHEMA + "."
@@ -499,6 +518,15 @@ public class PgInboxOutboxSchemaIT {
                         "SELECT table_schema FROM information_schema.columns"
                                 + " WHERE table_name = 'outbox' AND column_name = ?",
                         SCOPE_COLUMN)));
+        for (String deadlineColumn : DEADLINE_COLUMNS) {
+            assertEquals(
+                    Set.of(MAPPED_SCHEMA),
+                    Set.copyOf(column(
+                            "SELECT table_schema FROM information_schema.columns"
+                                    + " WHERE table_name = 'outbox' AND column_name = ?",
+                            deadlineColumn)),
+                    "deadline column " + deadlineColumn);
+        }
     }
 
     private static List<String> versionedHistory() throws SQLException {
@@ -564,12 +592,16 @@ public class PgInboxOutboxSchemaIT {
         // insert in the caller's transaction, directly and through the publishing service; one entry belongs
         // to an aggregate so the head-of-line predicate selects a real row
         UUID carrier = UUID.randomUUID();
-        long toPublish = await(pool.withTransaction(
-                tx -> outbox.insert(serviceEntry(target, unique("aggregate")), OutboxMetadata.empty(), carrier, tx)));
-        long toRetry = await(pool.withTransaction(tx -> service.publish(tx, serviceEntry(target, null))));
+        long toPublish = await(pool.withTransaction(tx ->
+                        outbox.insert(serviceEntry(target, unique("aggregate")), OutboxMetadata.empty(), carrier, tx)))
+                .entryId();
+        long toRetry = await(pool.withTransaction(tx -> service.publish(tx, serviceEntry(target, null))))
+                .entryId();
         long toDeadLetter = await(pool.withTransaction(
-                tx -> outbox.insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)));
-        long toUnresolvable = await(pool.withTransaction(tx -> service.publish(tx, kafkaEntry(unique("topic")))));
+                        tx -> outbox.insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)))
+                .entryId();
+        long toUnresolvable = await(pool.withTransaction(tx -> service.publish(tx, kafkaEntry(unique("topic")))))
+                .entryId();
         assertEquals(carrier.toString(), mappedOutbox(toPublish, "carrier_id"));
         for (long id : List.of(toPublish, toRetry, toDeadLetter, toUnresolvable)) {
             assertEquals("PENDING", mappedOutbox(id, "state"));
@@ -596,27 +628,35 @@ public class PgInboxOutboxSchemaIT {
                         .carrierId());
 
         // markPublished is guarded by the claim identity
-        assertFalse(await(repository.markPublished(toPublish, "another-node")), "only the claiming node may publish");
-        assertTrue(await(repository.markPublished(toPublish, nodeId)));
+        assertFalse(
+                await(repository.markPublished(toPublish, "another-node", tokenOf(claimed, toPublish))),
+                "only the claiming node may publish");
+        assertTrue(await(repository.markPublished(toPublish, nodeId, tokenOf(claimed, toPublish))));
         assertEquals("PUBLISHED", mappedOutbox(toPublish, "state"));
         assertEquals("true", mappedOutbox(toPublish, "published_at IS NOT NULL"));
 
         // markRetry releases the claim and schedules the next attempt
         Instant retryAt = Instant.now().plus(Duration.ofHours(1));
-        assertTrue(await(outbox.markRetry(toRetry, nodeId, 1, retryAt, "transient failure", "java.io.IOException")));
+        assertTrue(await(outbox.markRetry(
+                toRetry, nodeId, tokenOf(claimed, toRetry), 1, retryAt, "transient failure", "java.io.IOException")));
         assertEquals("PENDING", mappedOutbox(toRetry, "state"));
         assertEquals("1", mappedOutbox(toRetry, "attempt"));
         assertEquals("transient failure", mappedOutbox(toRetry, "last_error"));
         assertNull(mappedOutbox(toRetry, "claimed_by"));
 
         // markDeadLetter keeps the failure
-        assertTrue(await(
-                outbox.markDeadLetter(toDeadLetter, nodeId, "permanent failure", "java.lang.IllegalStateException")));
+        assertTrue(await(outbox.markDeadLetter(
+                toDeadLetter,
+                nodeId,
+                tokenOf(claimed, toDeadLetter),
+                "permanent failure",
+                "java.lang.IllegalStateException")));
         assertEquals("DEAD_LETTER", mappedOutbox(toDeadLetter, "state"));
         assertEquals("permanent failure", mappedOutbox(toDeadLetter, "last_error"));
 
         // markUnresolvable releases the claim and delays the next claim
-        assertTrue(await(outbox.markUnresolvable(toUnresolvable, nodeId, Duration.ofMinutes(5))));
+        assertTrue(await(outbox.markUnresolvable(
+                toUnresolvable, nodeId, tokenOf(claimed, toUnresolvable), Duration.ofMinutes(5))));
         assertEquals("PENDING", mappedOutbox(toUnresolvable, "state"));
         assertNull(mappedOutbox(toUnresolvable, "claimed_by"));
         assertEquals("true", mappedOutbox(toUnresolvable, "available_at > NOW() + INTERVAL '4 minutes'"));
@@ -647,14 +687,15 @@ public class PgInboxOutboxSchemaIT {
         long toDiscard = insertServiceEntry(runtime, target);
         long toRetry = insertServiceEntry(runtime, target);
         long oversized = await(runtime.pool().withTransaction(tx -> runtime.outboxService()
-                .publish(
-                        tx,
-                        OutboxEntry.builder()
-                                .destinationType(DestinationType.SERVICE)
-                                .destination(target)
-                                .eventType("schema.placement.test")
-                                .payload(new JsonObject().put("blob", "x".repeat(2 * QUERY_MAX_PAYLOAD_BYTES)))
-                                .build())));
+                        .publish(
+                                tx,
+                                OutboxEntry.builder()
+                                        .destinationType(DestinationType.SERVICE)
+                                        .destination(target)
+                                        .eventType("schema.placement.test")
+                                        .payload(new JsonObject().put("blob", "x".repeat(2 * QUERY_MAX_PAYLOAD_BYTES)))
+                                        .build())))
+                .entryId();
 
         // reads see the mapped entries, and the decoy's single row never appears
         List<OutboxEntrySummary> listed = await(query.list(
@@ -762,12 +803,16 @@ public class PgInboxOutboxSchemaIT {
         long expiredPublished = insertServiceEntry(runtime, target);
         long expiredDeadLetter = insertServiceEntry(runtime, target);
         long recentPublished = insertServiceEntry(runtime, target);
-        assertEquals(
-                Set.of(expiredPublished, expiredDeadLetter, recentPublished),
-                ids(await(outbox.claimBatch(10, nodeId, serviceScope(target)))));
-        assertTrue(await(outbox.markPublished(expiredPublished, nodeId)));
-        assertTrue(await(outbox.markDeadLetter(expiredDeadLetter, nodeId, "permanent failure", "java.lang.Error")));
-        assertTrue(await(outbox.markPublished(recentPublished, nodeId)));
+        List<OutboxRecord> claimedForCleanup = await(outbox.claimBatch(10, nodeId, serviceScope(target)));
+        assertEquals(Set.of(expiredPublished, expiredDeadLetter, recentPublished), ids(claimedForCleanup));
+        assertTrue(await(outbox.markPublished(expiredPublished, nodeId, tokenOf(claimedForCleanup, expiredPublished))));
+        assertTrue(await(outbox.markDeadLetter(
+                expiredDeadLetter,
+                nodeId,
+                tokenOf(claimedForCleanup, expiredDeadLetter),
+                "permanent failure",
+                "java.lang.Error")));
+        assertTrue(await(outbox.markPublished(recentPublished, nodeId, tokenOf(claimedForCleanup, recentPublished))));
         String expiredMessage = unique("maintenance-expired");
         String recentMessage = unique("maintenance-recent");
         assertTrue(await(pool.<Boolean>withTransaction(tx -> inbox.tryInsert(expiredMessage, SOURCE, tx))));
@@ -809,8 +854,9 @@ public class PgInboxOutboxSchemaIT {
                 OutboxRelay.deriveCapabilities(handlers),
                 runtime.pgConnectOptions(),
                 relayNodeId);
-        long entryId = await(
-                runtime.pool().withTransaction(tx -> runtime.outboxService().publish(tx, serviceEntry(target, null))));
+        long entryId = await(runtime.pool()
+                        .withTransaction(tx -> runtime.outboxService().publish(tx, serviceEntry(target, null))))
+                .entryId();
 
         // When: the relay is deployed
         String deploymentId = await(vertx.deployVerticle(relay));
@@ -917,10 +963,12 @@ public class PgInboxOutboxSchemaIT {
 
             // When: the unqualified statements run on those connections
             String target = unique("legacy");
-            long entryId = await(mappedDefault.withTransaction(
-                    tx -> legacy.insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)));
-            assertEquals(Set.of(entryId), ids(await(legacy.claimBatch(10, legacy.nodeId(), serviceScope(target)))));
-            assertTrue(await(legacy.markPublished(entryId, legacy.nodeId())));
+            long entryId = await(mappedDefault.withTransaction(tx ->
+                            legacy.insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)))
+                    .entryId();
+            List<OutboxRecord> legacyClaimed = await(legacy.claimBatch(10, legacy.nodeId(), serviceScope(target)));
+            assertEquals(Set.of(entryId), ids(legacyClaimed));
+            assertTrue(await(legacy.markPublished(entryId, legacy.nodeId(), tokenOf(legacyClaimed, entryId))));
 
             // Then: they resolved through the connection's default schema to the mapped objects
             assertEquals("PUBLISHED", mappedOutbox(entryId, "state"));
@@ -1157,7 +1205,8 @@ public class PgInboxOutboxSchemaIT {
 
     private static long insertServiceEntry(RuntimeComponent runtime, String target) throws Exception {
         return await(runtime.pool().withTransaction(tx -> runtime.outboxRepository()
-                .insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)));
+                        .insert(serviceEntry(target, null), OutboxMetadata.empty(), UUID.randomUUID(), tx)))
+                .entryId();
     }
 
     private static RelayCapabilities serviceScope(String target) {
@@ -1234,6 +1283,14 @@ public class PgInboxOutboxSchemaIT {
             }
         }
         return values;
+    }
+
+    private static UUID tokenOf(List<OutboxRecord> claimed, long id) {
+        return claimed.stream()
+                .filter(record -> record.id() == id)
+                .findFirst()
+                .orElseThrow()
+                .claimToken();
     }
 
     private static <T> T await(Future<T> future) throws Exception {

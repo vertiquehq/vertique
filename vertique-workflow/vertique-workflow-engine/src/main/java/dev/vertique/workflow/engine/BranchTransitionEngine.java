@@ -444,6 +444,10 @@ final class BranchTransitionEngine {
             return Future.failedFuture(new WorkflowDefinitionException("Branch step '" + token.currentStepId()
                     + "' not found in plan '" + rw.plan().definitionId() + "'"));
         }
+        WorkflowDefinitionException refused = WorkflowTransitionDriver.boundedCallRefusal(node, rw);
+        if (refused != null) {
+            return Future.failedFuture(refused);
+        }
         if (node instanceof ServiceDispatchNode sdn) {
             return branchHandleServiceDispatch(
                     token, sdn, parentStateJson, parentSubjectVersion, rw, instanceScope, tx);

@@ -111,6 +111,7 @@ public interface RelayedSignals<TX> {
     default Future<Boolean> waitOpen(WorkflowInstanceId id, UUID waitId, TX tx) {
         return Future.failedFuture(new UnsupportedOperationException("Reply wait lookup is not supported"));
     }
+
     /** Returns the recorded reply outcome name, if this wait already has one. */
     default Future<Optional<String>> recordedOutcomeName(WorkflowInstanceId id, UUID waitId, TX tx) {
         return Future.failedFuture(new UnsupportedOperationException("Reply outcome lookup is not supported"));

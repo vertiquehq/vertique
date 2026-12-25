@@ -5,6 +5,7 @@ package dev.vertique.workflow.dsl;
 
 import dev.vertique.workflow.exception.WorkflowDefinitionException;
 import dev.vertique.workflow.ops.ServiceFailure;
+import dev.vertique.workflow.plan.BoundedCalls;
 import dev.vertique.workflow.plan.BranchResult;
 import dev.vertique.workflow.plan.BranchRetryPolicy;
 import dev.vertique.workflow.plan.BranchStart;
@@ -127,6 +128,31 @@ public final class WorkflowBuilder<S> {
 
     /** State mutators keyed by CallbackId value. */
     private final Map<String, Function<Object, Object>> stateMutators = new HashMap<>();
+
+    /**
+     * The first refusal of a bounded call. Once set, no build overload publishes a plan, even when the application
+     * caught the exception that reported it and went on declaring.
+     */
+    @Nullable
+    private WorkflowDefinitionException refusal;
+
+    /**
+     * The next operation each bounded call accepts, keyed by call step id from {@code before(...)} on. Every operation
+     * of the chain is accepted once, in this order, whichever retained stage it is called on.
+     */
+    private final Map<String, BoundedStage> boundedStages = new HashMap<>();
+
+    /** The operations of a bounded call's chain, in the order each is accepted once. */
+    private enum BoundedStage {
+        ON_REPLY,
+        TO_STEP_ON_REPLY,
+        ON_FAILURE,
+        TO_STEP_ON_FAILURE,
+        TIMEOUT_AFTER,
+        ON_TIMEOUT_OR_END,
+        TO_STEP_ON_TIMEOUT,
+        DONE
+    }
 
     /** Names the state and payload classes the plan refers to; the builder only reads it and never indexes. */
     private final WorkflowTypeNames typeNames;
@@ -331,6 +357,9 @@ public final class WorkflowBuilder<S> {
         private final Function<S, Object> payloadFactory;
         private String compensation;
         private boolean later;
+        private @Nullable Function<S, Instant> deadline;
+        private @Nullable String elapsedStepId;
+        private boolean repliesStarted;
 
         private CallBuilder(String stepId, String targetId, Function<S, Object> payloadFactory) {
             this.stepId = stepId;
@@ -339,17 +368,104 @@ public final class WorkflowBuilder<S> {
         }
 
         public CallBuilder compensateWith(String compensationStepId) {
+            if (deadline != null) {
+                throw refuse("bounded call '" + stepId + "' cannot be compensated: compensateWith(...) cannot be"
+                        + " combined with before(...)");
+            }
             this.compensation = compensationStepId;
             return this;
         }
 
         public CallBuilder completesLater() {
+            if (deadline != null) {
+                throw refuse("bounded call '" + stepId + "' cannot complete later: completesLater() cannot be"
+                        + " combined with before(...)");
+            }
             this.later = true;
+            return this;
+        }
+
+        /**
+         * Bounds the call by a cutoff instant that is read from the workflow state when the call is admitted.
+         *
+         * <p>Admission is exclusive: the request is admitted only when the instant of admission is strictly before the
+         * cutoff, so a cutoff that has passed or is equal to it records no request and the workflow continues at
+         * {@code elapsedStepId} with unchanged state. Otherwise the request is recorded and the reply wait runs on its
+         * relative {@link SignalWaitWithNextStep#timeoutAfter(Duration) timeoutAfter} budget, which is also capped by
+         * the cutoff. Admission is the only thing the cutoff decides. A delivery permitted before the cutoff can still
+         * be in flight after it, and a reply that arrives after the cutoff, or after the permit the delivery was
+         * given has run out, is not a promise about the target's effect. The permit and the reply wait limit when
+         * the request may be sent and when a reply is accepted; they never undo an effect. A target that must not act
+         * late has to guard its effect against the cutoff itself; this call never promises that an effect did not
+         * happen.
+         *
+         * <p>Call it once, before {@code onReply}. A bounded call requires {@code timeoutAfter} with a positive whole
+         * number of milliseconds, and it cannot be combined with {@code timeoutAt}, {@code timeoutFromState}, no
+         * timeout, {@code completesLater}, {@code compensateWith}, or a place inside a branch, directly or through
+         * other steps. The elapsed step must be an ordinary main step. It cannot be the call's reply wait, a join, a
+         * compensation or a step inside a branch, and it cannot lead back to the call through steps that never wait.
+         * No other step may enter the generated reply wait, and a branch may not reach the call. Each step of the
+         * chain after {@code before} is declared once, in order, on whichever stage it is called; a stage kept from
+         * an earlier step cannot declare it again.
+         *
+         * <p>The resolver must be deterministic, total and free of side effects, and it must read the same persisted
+         * {@link Instant} every time it runs for the same state. A result with a finer resolution than a microsecond,
+         * outside UTC years 0001 to 9999, null, or thrown by the resolver is a definition failure when the call is
+         * admitted. Changing only the body of a resolver does not change the plan hash: publish such a change as a new
+         * definition version.
+         *
+         * <p>A declaration that breaks one of these rules throws {@link WorkflowDefinitionException} (a budget that
+         * breaks them throws {@link IllegalArgumentException}), and the builder refuses to build a plan afterwards,
+         * even if the application caught the exception.
+         *
+         * <p>This stage is returned unchanged, so the declaration chains. Running a bounded call needs an engine and a
+         * service stack that support it, including a {@code SERVICE} recorder that implements
+         * {@link dev.vertique.workflow.sideeffect.DeadlineRecorder}. A stack without the required support refuses
+         * registration or dispatch. The engine never falls back to an ordinary call. The request, reply wait and
+         * timer share the segment transaction and roll back together on failure.
+         *
+         * @param deadline reads the cutoff instant from the workflow state; must not be null
+         * @param elapsedStepId id of the step that runs when the cutoff has passed at admission; must not be blank
+         * @return this stage
+         * @throws WorkflowDefinitionException if an argument is null or blank, an id is not valid Unicode, or the call
+         *     was already bounded, replied to, completed, made compensable or made to complete later
+         */
+        public CallBuilder before(Function<S, Instant> deadline, String elapsedStepId) {
+            String call = "call '" + stepId + "'";
+            if (deadline == null) {
+                throw refuse(call + ": before(...) needs a deadline resolver");
+            }
+            if (elapsedStepId == null || elapsedStepId.isBlank()) {
+                throw refuse(call + ": before(...) needs a non-blank elapsed step id");
+            }
+            if (!BoundedCalls.isWellFormed(elapsedStepId)
+                    || !BoundedCalls.isWellFormed(BoundedCalls.resolverId(stepId))) {
+                throw refuse(call + ": before(...) needs ids that are valid Unicode");
+            }
+            if (this.deadline != null) {
+                throw refuse(call + " already declares before(...); declare it once");
+            }
+            if (repliesStarted) {
+                throw refuse(call + ": before(...) must come before onReply(...)");
+            }
+            if (later) {
+                throw refuse(call + ": before(...) cannot be combined with completesLater()");
+            }
+            if (compensation != null) {
+                throw refuse(call + ": before(...) cannot be combined with compensateWith(...)");
+            }
+            this.deadline = deadline;
+            this.elapsedStepId = elapsedStepId;
+            boundedStages.put(stepId, BoundedStage.ON_REPLY);
             return this;
         }
 
         @SuppressWarnings("unchecked")
         public <R> CallReplyTerminator onReply(Class<R> replyType, BiFunction<S, R, S> applicator) {
+            if (deadline != null) {
+                advance(stepId, BoundedStage.ON_REPLY, BoundedStage.TO_STEP_ON_REPLY, "onReply(...)");
+            }
+            repliesStarted = true;
             String waitStep = ReplySignals.waitStepId(stepId);
             CallbackId updater = callbackId(waitStep, "updater");
             stateUpdaters.put(updater.value(), (BiFunction<Object, Object, Object>) (BiFunction<?, ?, ?>) applicator);
@@ -371,6 +487,9 @@ public final class WorkflowBuilder<S> {
         }
 
         public CallWithReply toStepOnReply(String nextStepId) {
+            if (call.deadline != null) {
+                advance(call.stepId, BoundedStage.TO_STEP_ON_REPLY, BoundedStage.ON_FAILURE, "toStepOnReply(...)");
+            }
             return new CallWithReply(call, replyType, updater, nextStepId);
         }
     }
@@ -391,6 +510,7 @@ public final class WorkflowBuilder<S> {
 
         @SuppressWarnings("unchecked")
         public CallFailureTerminator onFailure(BiFunction<S, ServiceFailure, S> applicator) {
+            advanceFailureRoute();
             CallbackId failureUpdater = callbackId(ReplySignals.waitStepId(call.stepId), "failureUpdater");
             stateUpdaters.put(
                     failureUpdater.value(), (BiFunction<Object, Object, Object>) (BiFunction<?, ?, ?>) applicator);
@@ -398,7 +518,15 @@ public final class WorkflowBuilder<S> {
         }
 
         public CallFailureTerminator onFailure() {
+            advanceFailureRoute();
             return new CallFailureTerminator(this, null);
+        }
+
+        /** A bounded call declares its failure route once; an ordinary call keeps its earlier behavior. */
+        private void advanceFailureRoute() {
+            if (call.deadline != null) {
+                advance(call.stepId, BoundedStage.ON_FAILURE, BoundedStage.TO_STEP_ON_FAILURE, "onFailure(...)");
+            }
         }
     }
 
@@ -417,8 +545,25 @@ public final class WorkflowBuilder<S> {
             CallBuilder call = reply.call;
             String waitStep = ReplySignals.waitStepId(call.stepId);
             CallbackId payload = callbackId(call.stepId, "payload");
+            ServiceDispatchNode.Deadline bound = null;
+            if (call.deadline != null) {
+                // Guard the stage, then check every slot the call owns, before writing any, so a refusal leaves the
+                // declared call untouched.
+                advance(
+                        call.stepId,
+                        BoundedStage.TO_STEP_ON_FAILURE,
+                        BoundedStage.TIMEOUT_AFTER,
+                        "toStepOnFailure(...)");
+                CallbackId resolver = callbackId(call.stepId, BoundedCalls.RESOLVER_ROLE);
+                if (timerResolvers.containsKey(resolver.value()) || payloadFactories.containsKey(payload.value())) {
+                    throw refuse("bounded call '" + call.stepId + "' has callback slots that are already taken; a"
+                            + " bounded call is completed once");
+                }
+                timerResolvers.put(resolver.value(), (Function<Object, Instant>) (Function<?, ?>) call.deadline);
+                bound = new ServiceDispatchNode.Deadline(resolver, call.elapsedStepId);
+            }
             payloadFactories.put(payload.value(), (Function<Object, Object>) (Function<?, ?>) call.payloadFactory);
-            nodes.add(new ServiceDispatchNode(call.stepId, call.targetId, payload, call.compensation, waitStep));
+            nodes.add(new ServiceDispatchNode(call.stepId, call.targetId, payload, call.compensation, waitStep, bound));
             replyWaits.put(
                     waitStep,
                     new WaitSignalNode.ReplyWait(
@@ -1056,8 +1201,10 @@ public final class WorkflowBuilder<S> {
             effectiveInitialStep = nodes.get(0).stepId();
         }
 
+        requireNotRefused();
         if (expansion != null) expansion.validate(effectiveInitialStep, nodes);
         validateStepReferences();
+        validateBoundedCalls(definitionId, definitionVersion, effectiveInitialStep);
 
         // The builder does not know the state type; the registry passes its logical name to the
         // three-argument build overload.
@@ -1107,8 +1254,10 @@ public final class WorkflowBuilder<S> {
             effectiveInitialStep = nodes.get(0).stepId();
         }
 
+        requireNotRefused();
         if (expansion != null) expansion.validate(effectiveInitialStep, nodes);
         validateStepReferences();
+        validateBoundedCalls(definitionId, definitionVersion, effectiveInitialStep);
 
         CallbackId outputMapperId = outputType == null ? null : OUTPUT_MAPPER_ID;
         String planHash = computePlanHash(
@@ -1527,6 +1676,11 @@ public final class WorkflowBuilder<S> {
          * @return the enclosing {@link WorkflowBuilder} for continued chaining
          */
         public WorkflowBuilder<S> build() {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                throw refuse("bounded call '" + bounded + "' needs timeoutAfter(...): its reply wait '" + stepId
+                        + "' cannot wait without a budget");
+            }
             nodes.add(new WaitSignalNode(
                     stepId,
                     signalName,
@@ -1548,6 +1702,11 @@ public final class WorkflowBuilder<S> {
          *     timeout successor step
          */
         public SignalWaitWithTimeout timeoutAfter(Duration delay) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                advance(bounded, BoundedStage.TIMEOUT_AFTER, BoundedStage.ON_TIMEOUT_OR_END, "timeoutAfter(...)");
+                requireBoundedBudget(bounded, delay);
+            }
             return new SignalWaitWithTimeout(
                     stepId,
                     signalName,
@@ -1566,6 +1725,11 @@ public final class WorkflowBuilder<S> {
          *     timeout successor step
          */
         public SignalWaitWithTimeout timeoutAt(Instant fireAt) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                throw refuse("bounded call '" + bounded + "' cannot use timeoutAt(...): only a relative"
+                        + " timeoutAfter(...) budget is supported");
+            }
             return new SignalWaitWithTimeout(
                     stepId,
                     signalName,
@@ -1587,6 +1751,11 @@ public final class WorkflowBuilder<S> {
          */
         @SuppressWarnings("unchecked")
         public SignalWaitWithTimeout timeoutFromState(Function<S, Instant> resolver) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                throw refuse("bounded call '" + bounded + "' cannot use timeoutFromState(...): only a relative"
+                        + " timeoutAfter(...) budget is supported");
+            }
             CallbackId cbId = callbackId(stepId, "timeoutResolver");
             timerResolvers.put(cbId.value(), (Function<Object, Instant>) (Function<?, ?>) resolver);
             return new SignalWaitWithTimeout(
@@ -1657,6 +1826,10 @@ public final class WorkflowBuilder<S> {
          */
         @SuppressWarnings("unchecked")
         public SignalWaitWithTimeoutMutator onTimeout(Function<S, S> mutator) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                advance(bounded, BoundedStage.ON_TIMEOUT_OR_END, BoundedStage.TO_STEP_ON_TIMEOUT, "onTimeout(...)");
+            }
             CallbackId cbId = callbackId(stepId, "timeoutMutator");
             stateMutators.put(cbId.value(), (Function<Object, Object>) (Function<?, ?>) mutator);
             return new SignalWaitWithTimeoutMutator(
@@ -1680,6 +1853,10 @@ public final class WorkflowBuilder<S> {
          * @return the enclosing {@link WorkflowBuilder} for continued chaining
          */
         public WorkflowBuilder<S> toStepOnTimeout(String timeoutNextStepId) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                advance(bounded, BoundedStage.ON_TIMEOUT_OR_END, BoundedStage.DONE, "toStepOnTimeout(...)");
+            }
             // No explicit onTimeout — register identity mutator
             CallbackId cbId = callbackId(stepId, "timeoutMutator");
             stateMutators.put(cbId.value(), s -> s);
@@ -1754,6 +1931,10 @@ public final class WorkflowBuilder<S> {
          * @return the enclosing {@link WorkflowBuilder} for continued chaining
          */
         public WorkflowBuilder<S> toStepOnTimeout(String timeoutNextStepId) {
+            String bounded = boundedCall(reply);
+            if (bounded != null) {
+                advance(bounded, BoundedStage.TO_STEP_ON_TIMEOUT, BoundedStage.DONE, "toStepOnTimeout(...)");
+            }
             WaitSignalNode.TimeoutBranch branch =
                     new WaitSignalNode.TimeoutBranch(timeoutSpec, timeoutMutatorCbId, timeoutNextStepId);
             nodes.add(new WaitSignalNode(
@@ -2287,6 +2468,68 @@ public final class WorkflowBuilder<S> {
     }
 
     /**
+     * Records the first refusal of a bounded call and returns it for the caller to throw. From then on no build
+     * overload publishes a plan.
+     *
+     * @param message what is wrong; names the call
+     * @return the exception to throw
+     */
+    private WorkflowDefinitionException refuse(String message) {
+        WorkflowDefinitionException refused = new WorkflowDefinitionException(message);
+        if (refusal == null) {
+            refusal = refused;
+        }
+        return refused;
+    }
+
+    /** Throws the first refusal of a bounded call, so that a caught refusal cannot be repaired by going on. */
+    private void requireNotRefused() {
+        if (refusal != null) {
+            throw new WorkflowDefinitionException(refusal.getMessage(), refusal);
+        }
+    }
+
+    /**
+     * Returns the step id of the bounded call that owns a reply wait.
+     *
+     * @param reply the reply of the wait stage; null for an ordinary signal wait
+     * @return the call step id, or null when the wait does not belong to a bounded call
+     */
+    private @Nullable String boundedCall(@Nullable WaitSignalNode.ReplyWait reply) {
+        return reply != null && boundedStages.containsKey(reply.callStepId()) ? reply.callStepId() : null;
+    }
+
+    /**
+     * Moves a bounded call to its next stage when it is at the expected one, and refuses before the caller writes
+     * anything otherwise, so each operation of the chain is accepted once whichever retained stage it is called on.
+     */
+    private void advance(String callStepId, BoundedStage expected, BoundedStage next, String operation) {
+        if (boundedStages.get(callStepId) != expected) {
+            throw refuse("bounded call '" + callStepId + "' cannot declare " + operation
+                    + " here; each step of its chain is declared once, in order");
+        }
+        boundedStages.put(callStepId, next);
+    }
+
+    /** Checks the budget of a bounded call and, when it is invalid, poisons the build before rethrowing. */
+    private void requireBoundedBudget(String callStepId, @Nullable Duration delay) {
+        String problem = BoundedCalls.budgetProblem(delay);
+        if (problem == null) {
+            return;
+        }
+        if (refusal == null) {
+            refusal = new WorkflowDefinitionException(
+                    "bounded call '" + callStepId + "' has an invalid timeoutAfter budget: " + problem);
+        }
+        throw new IllegalArgumentException(problem);
+    }
+
+    /** Checks the bounded calls of the declared nodes; does nothing beyond one scan when there is none. */
+    private void validateBoundedCalls(String definitionId, long definitionVersion, @Nullable String initialStep) {
+        BoundedCalls.validate(nodes, initialStep, "plan '" + definitionId + "' v" + definitionVersion);
+    }
+
+    /**
      * Throws {@link WorkflowDefinitionException} if a node with the given {@code stepId} already
      * exists in the builder's node list.
      *
@@ -2361,6 +2604,11 @@ public final class WorkflowBuilder<S> {
      * identically to before.
      * A {@link WaitSignalNode} that declares a correlation key appends the key callback id after any
      * timeout branch; a wait with no key writes nothing for it, so its hash is unchanged.
+     * A {@link ServiceDispatchNode} that carries a deadline appends, right after its next step id, three fields in
+     * order: the tag {@value BoundedCalls#HASH_TAG}, the resolver callback id and the elapsed step id. Each is the
+     * strict UTF-8 encoding of the string with its byte length as an unsigned 32-bit big-endian prefix, and a lone
+     * surrogate is refused. An ordinary dispatch writes nothing for it, so its hash is unchanged. The cutoff instants
+     * and the bodies of the resolvers are never hashed.
      *
      * @param definitionId the definition id
      * @param definitionVersion the definition version
@@ -2394,6 +2642,15 @@ public final class WorkflowBuilder<S> {
                         update(digest, n.payloadCallbackId().value());
                         update(digest, n.compensationStepId() != null ? n.compensationStepId() : "");
                         update(digest, n.nextStepId());
+                        // A bounded call appends a tagged trailer, and only then, so an ordinary dispatch keeps its
+                        // previous bytes. The ids are encoded strictly: a lone surrogate is refused, never replaced.
+                        if (n.deadline() != null) {
+                            String owner = "'" + n.stepId() + "'";
+                            updateStrict(digest, BoundedCalls.HASH_TAG, "the bounded call tag");
+                            updateStrict(
+                                    digest, n.deadline().resolver().value(), "the deadline resolver id of " + owner);
+                            updateStrict(digest, n.deadline().elapsedStepId(), "the elapsed step id of " + owner);
+                        }
                     }
                     case WaitSignalNode n -> {
                         update(digest, n.signalName());
@@ -2645,7 +2902,24 @@ public final class WorkflowBuilder<S> {
      * @param value the string value to incorporate
      */
     private static void update(MessageDigest digest, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        update(digest, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Updates the digest like {@link #update(MessageDigest, String)}, but refuses a string that is not well-formed
+     * Unicode instead of encoding a replacement character for it.
+     *
+     * @param digest the digest to update
+     * @param value the string value to incorporate
+     * @param what what the string is, for the refusal
+     * @throws WorkflowDefinitionException if {@code value} contains a lone surrogate
+     */
+    private static void updateStrict(MessageDigest digest, String value, String what) {
+        update(digest, BoundedCalls.utf8(value, what));
+    }
+
+    /** Updates the digest with the bytes of a string field, prefixed by their length. */
+    private static void update(MessageDigest digest, byte[] bytes) {
         // Prefix with length (as 4-byte big-endian) to avoid concatenation ambiguity
         int len = bytes.length;
         digest.update((byte) (len >>> 24));

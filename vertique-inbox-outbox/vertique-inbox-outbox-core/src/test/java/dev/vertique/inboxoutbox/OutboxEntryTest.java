@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.json.JsonObject;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -287,6 +288,8 @@ class OutboxEntryTest {
                     .headers(Map.of("x-trace-id", "abc123"))
                     .scheduledAt(Instant.parse("2030-01-01T00:00:00Z"))
                     .scopeKey("tenant-a")
+                    .expiresAt(Instant.parse("2030-01-02T00:00:00Z"))
+                    .timeToLive(Duration.ofMinutes(5))
                     .build();
 
             OutboxEntry filled = entry.withDefaultMaxAttempts(7);
@@ -304,6 +307,8 @@ class OutboxEntryTest {
             assertEquals(entry.delayedJob(), filled.delayedJob());
             assertEquals(entry.availableAt(), filled.availableAt());
             assertEquals(entry.scopeKey(), filled.scopeKey());
+            assertEquals(entry.expiresAt(), filled.expiresAt());
+            assertEquals(entry.timeToLive(), filled.timeToLive());
         }
 
         @Test
@@ -326,6 +331,43 @@ class OutboxEntryTest {
             assertFalse(unset.hasOwnMaxAttempts());
             assertTrue(own.hasOwnMaxAttempts());
             assertEquals(3, own.maxAttempts());
+        }
+    }
+
+    @Nested
+    @DisplayName("expiry")
+    class Expiry {
+
+        @Test
+        @DisplayName("an entry carries no expiry unless one is set")
+        void noExpiryByDefault() {
+            OutboxEntry entry = minimalEntry().build();
+
+            assertNull(entry.expiresAt());
+            assertNull(entry.timeToLive());
+        }
+
+        @Test
+        @DisplayName("the builder keeps a cutoff and a lifetime as given")
+        void keepsCutoffAndLifetime() {
+            Instant cutoff = Instant.parse("2030-01-02T00:00:00Z");
+            OutboxEntry entry = minimalEntry()
+                    .expiresAt(cutoff)
+                    .timeToLive(Duration.ofSeconds(30))
+                    .build();
+
+            assertEquals(cutoff, entry.expiresAt());
+            assertEquals(Duration.ofSeconds(30), entry.timeToLive());
+        }
+
+        @Test
+        @DisplayName("a lifetime of zero or less is rejected; the smallest positive one is accepted")
+        void nonPositiveLifetimeIsRejected() {
+            assertThrows(IllegalArgumentException.class, () -> minimalEntry().timeToLive(Duration.ZERO));
+            assertThrows(IllegalArgumentException.class, () -> minimalEntry().timeToLive(Duration.ofSeconds(-1)));
+            assertEquals(
+                    Duration.ofNanos(1),
+                    minimalEntry().timeToLive(Duration.ofNanos(1)).build().timeToLive());
         }
     }
 

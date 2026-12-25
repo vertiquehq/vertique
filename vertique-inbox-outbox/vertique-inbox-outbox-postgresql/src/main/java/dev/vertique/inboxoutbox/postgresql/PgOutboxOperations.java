@@ -185,12 +185,13 @@ public class PgOutboxOperations implements OutboxOperations {
 
         this.sqlLockEntry = "SELECT state FROM " + outbox + " WHERE id = $1 FOR UPDATE";
 
-        // Everything the relay owns on a requeue is reset; the row id, carrier, destination, payload, headers,
-        // metadata, identity, scheduling, created_at and max_attempts are left as they are. The entry becomes
-        // available at its scheduled time when that is still ahead, so the claim order by availability stays
-        // meaningful.
+        // Everything the relay owns on a requeue is reset, including the claim token and the skip reason; the row id,
+        // carrier, destination, payload, headers, metadata, identity, scheduling, expiry, created_at and max_attempts
+        // are left as they are, so a requeue never renews an expiry. The entry becomes available at its scheduled time
+        // when that is still ahead, so the claim order by availability stays meaningful.
         this.sqlRetry = "UPDATE " + outbox + " SET state = 'PENDING', attempt = 0,"
-                + " claimed_at = NULL, claimed_by = NULL, last_error = NULL, error_type = NULL,"
+                + " claimed_at = NULL, claimed_by = NULL, claim_token = NULL, last_error = NULL,"
+                + " error_type = NULL, skip_reason = NULL,"
                 + " available_at = GREATEST(NOW(), COALESCE(scheduled_at, NOW())), updated_at = NOW()"
                 + " WHERE id = $1 AND state = $2";
 
@@ -198,7 +199,7 @@ public class PgOutboxOperations implements OutboxOperations {
 
         // The attempt count and the last error stay, as the record of why the entry was dropped; only the lease goes.
         this.sqlDiscard = "UPDATE " + outbox + " SET state = 'DISCARDED', claimed_at = NULL, claimed_by = NULL,"
-                + " updated_at = NOW() WHERE id = $1 AND state = $2";
+                + " claim_token = NULL, updated_at = NOW() WHERE id = $1 AND state = $2";
     }
 
     @Override
@@ -209,7 +210,8 @@ public class PgOutboxOperations implements OutboxOperations {
             return reported(call, Future.failedFuture(invalid));
         }
         return reported(call, inTransaction("outbox entry retry", conn -> lockEntry(conn, entryId)
-                .compose(current -> {
+                .compose(locked -> {
+                    OutboxEntryState current = OutboxEntryState.valueOf(locked.getString(OutboxRecordMapper.COL_STATE));
                     if (current != expectedState) {
                         return Future.failedFuture(new OutboxEntryStateException(entryId, expectedState, current));
                     }
@@ -231,7 +233,8 @@ public class PgOutboxOperations implements OutboxOperations {
             return reported(call, Future.failedFuture(invalid));
         }
         return reported(call, inTransaction("outbox entry discard", conn -> lockEntry(conn, entryId)
-                .compose(current -> {
+                .compose(locked -> {
+                    OutboxEntryState current = OutboxEntryState.valueOf(locked.getString(OutboxRecordMapper.COL_STATE));
                     if (current == OutboxEntryState.DISCARDED) {
                         // Already done, whatever the caller expected: repeating a discard is safe.
                         return Future.succeededFuture(
@@ -355,14 +358,16 @@ public class PgOutboxOperations implements OutboxOperations {
                 .recover(t -> Future.failedFuture(PgOutboxFailures.translate(exceptionMapper, t, operation)));
     }
 
-    /** Locks the entry and returns its committed state, or fails with {@link OutboxEntryNotFoundException}. */
-    private Future<OutboxEntryState> lockEntry(SqlConnection conn, long entryId) {
+    /**
+     * Locks the entry for the state check and returns the columns needed to validate a retry, or fails with
+     * {@link OutboxEntryNotFoundException}.
+     */
+    private Future<Row> lockEntry(SqlConnection conn, long entryId) {
         return conn.preparedQuery(sqlLockEntry).execute(Tuple.of(entryId)).compose(rows -> {
             if (rows.size() == 0) {
                 return Future.failedFuture(new OutboxEntryNotFoundException(entryId));
             }
-            Row row = rows.iterator().next();
-            return Future.succeededFuture(OutboxEntryState.valueOf(row.getString("state")));
+            return Future.succeededFuture(rows.iterator().next());
         });
     }
 

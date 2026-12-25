@@ -31,6 +31,7 @@ import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
@@ -556,7 +557,8 @@ public class DurableScopeOutboxRelayIT {
             ContextHolder.Scope sender =
                     senderScope == null ? () -> {} : graph.holder().bind(ScopeContext.class, senderScope);
             try {
-                return pool.withTransaction(tx -> graph.producer().publish(tx, entry))
+                return pool.withTransaction(
+                                tx -> graph.producer().publish(tx, entry).map(OutboxAdmission::entryId))
                         .eventually(() -> {
                             sender.close();
                             return Future.succeededFuture();
@@ -570,7 +572,8 @@ public class DurableScopeOutboxRelayIT {
 
     private static Future<Long> insert(DurableMetadata context) {
         return pool.withTransaction(tx -> graph.repository()
-                .insert(entry(), new OutboxMetadata(context, OutboxDeliveryMetadata.empty()), UUID.randomUUID(), tx));
+                .insert(entry(), new OutboxMetadata(context, OutboxDeliveryMetadata.empty()), UUID.randomUUID(), tx)
+                .map(OutboxAdmission::entryId));
     }
 
     private static Future<JsonObject> persistedContext(Long id) {

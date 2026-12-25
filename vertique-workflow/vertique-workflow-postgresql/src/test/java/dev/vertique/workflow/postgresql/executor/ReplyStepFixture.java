@@ -83,6 +83,7 @@ final class ReplyStepFixture implements AutoCloseable {
         REDUCER,
         IDENTITY,
         TIMED,
+        TIMED_LOOP,
         BROKEN_TIMEOUT,
         COMPENSATION,
         FORK,
@@ -574,7 +575,9 @@ final class ReplyStepFixture implements AutoCloseable {
                         : call.onFailure(
                                 (state, value) -> new State(state.ref(), value.reason() + ":" + value.attempts()));
                 var wait = failure.toStepOnFailure("failure-route");
-                if (mode == Mode.TIMED || mode == Mode.BROKEN_TIMEOUT) {
+                if (mode == Mode.TIMED_LOOP) {
+                    wait.timeoutAfter(java.time.Duration.ofHours(1)).toStepOnTimeout("reserve");
+                } else if (mode == Mode.TIMED || mode == Mode.BROKEN_TIMEOUT) {
                     wait.timeoutAfter(
                                     mode == Mode.TIMED
                                             ? java.time.Duration.ofSeconds(5)

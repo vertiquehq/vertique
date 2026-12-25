@@ -10,6 +10,7 @@ import dev.vertique.core.context.DurableMetadataHeaderCodec;
 import dev.vertique.core.context.DurableTarget;
 import dev.vertique.core.scope.ScopeKey;
 import dev.vertique.inboxoutbox.DelayedJobControl;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxMetadata;
@@ -17,9 +18,13 @@ import dev.vertique.inboxoutbox.OutboxRelayConfig;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.OutboxService;
 import io.vertx.core.Future;
+import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.SqlClient;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -61,6 +66,12 @@ import java.util.UUID;
 class DefaultOutboxService implements OutboxService {
 
     private static final String BOUNDARY = dev.vertique.core.context.DispatchBoundary.OUTBOX;
+
+    /** First instant of the years the database stores exactly: 0001-01-01T00:00:00Z. */
+    private static final Instant EARLIEST_CUTOFF = Instant.parse("0001-01-01T00:00:00Z");
+
+    /** First instant after those years: 10000-01-01T00:00:00Z. */
+    private static final Instant LATEST_CUTOFF_EXCLUSIVE = Instant.parse("+10000-01-01T00:00:00Z");
 
     /**
      * Canonical durable-target kind for the outbox row-carrier — matches the
@@ -116,6 +127,21 @@ class DefaultOutboxService implements OutboxService {
      * snapshot, it is persisted in {@code metadata.delivery.delayedJob}; all other entries receive
      * an empty delivery section.
      *
+     * <p><b>Expiry:</b> an entry that carries {@code expiresAt}, {@code timeToLive} or both is written by the guarded
+     * write of {@link OutboxRepository#insert}: {@link OutboxAdmission.Admitted} when the effective expiry has not
+     * passed at the write, {@link OutboxAdmission.Expired} when it has, in which case the row is stored already
+     * settled as expired and is never sent. Before any database work the future fails with an
+     * {@link IllegalArgumentException} for a {@code timeToLive} that is not positive, an {@code expiresAt} outside the
+     * years 0001 to 9999 UTC, or a {@code scheduledAt} at or after {@code expiresAt}; a {@code scheduledAt} at or
+     * after the end of the {@code timeToLive} fails the same way and leaves no row. Both limits are cut down to whole
+     * microseconds, the database precision, so the stored expiry is never later than asked. Given a {@link Pool}, an
+     * entry with expiry is written in a transaction of its own and gives no atomicity with other work; on a connection
+     * with no open transaction it fails with a database error and writes nothing. The service also checks the
+     * repository's answer: an entry with expiry that comes back {@code Admitted} with no expiry or with one later than
+     * its own {@code expiresAt}, or {@code Expired} with no expiry, fails the future with an
+     * {@link IllegalStateException}, so a repository that ignores expiry never yields an admission. A database error is
+     * never reported as {@code Expired}.
+     *
      * <p><b>Attempt limit:</b> an entry that set its own {@code maxAttempts} keeps it; an entry that
      * set none is stored with {@code inboxOutbox.relay.maxAttempts}.
      *
@@ -137,21 +163,50 @@ class DefaultOutboxService implements OutboxService {
      * {@link PgInboxOutboxExceptionMapper#translate} so that callers see typed inbox/outbox failures.
      */
     @Override
-    public Future<Long> publish(SqlClient tx, OutboxEntry entry) {
+    public Future<OutboxAdmission> publish(SqlClient tx, OutboxEntry entry) {
+        IllegalArgumentException invalid = invalidEntry(entry);
+        if (invalid == null) {
+            invalid = invalidExpiry(entry);
+        }
+        if (invalid != null) {
+            return Future.failedFuture(invalid);
+        }
+        PreparedEntry prepared = prepare(entry);
+        return repository
+                .insert(prepared.stored(), prepared.metadata(), prepared.carrierId(), tx)
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox publish")))
+                .compose(admission -> checkExpiry(entry, admission));
+    }
+
+    /** What a prepared row needs besides its entry: the entry with its attempt limit, its metadata and its carrier. */
+    private record PreparedEntry(OutboxEntry stored, OutboxMetadata metadata, UUID carrierId) {}
+
+    /**
+     * Finds the first reason an entry cannot be stored while the caller's transaction can still roll back: an
+     * undeliverable header, or an invalid scope. The row's scope is chosen by the entry alone; the ambient
+     * {@code ScopeContext} never selects it.
+     */
+    private static IllegalArgumentException invalidEntry(OutboxEntry entry) {
         // Reject headers no destination can deliver while the caller's transaction can still roll
         // back; found at relay time they would dead-letter the entry after the business commit.
         IllegalArgumentException undeliverable = undeliverableHeader(entry.headers());
         if (undeliverable != null) {
-            return Future.failedFuture(undeliverable);
+            return undeliverable;
         }
-        // The row's scope is chosen by the entry alone; the ambient ScopeContext never selects it.
         try {
             ScopeKey.requireValid(entry.scopeKey());
         } catch (IllegalArgumentException e) {
-            return Future.failedFuture(e);
+            return e;
         }
-        // Row binding: allocate the carrier id up front so the durable snapshot this call
-        // captures is signed for THIS row, then persist the same id into the first-class column.
+        return null;
+    }
+
+    /**
+     * Builds what is stored with a validated entry. Row binding: the carrier id is allocated up front
+     * so the durable snapshot this call captures is signed for THIS row, and the same id is persisted into the
+     * first-class column by the repository.
+     */
+    private PreparedEntry prepare(OutboxEntry entry) {
         UUID carrierId = UUID.randomUUID();
         DurableCarrierDescriptor carrier = new DurableCarrierDescriptor(
                 carrierId.toString(),
@@ -159,11 +214,52 @@ class DefaultOutboxService implements OutboxService {
         DurableMetadata context = propagator.mergeCaptured(DurableMetadata.empty(), BOUNDARY, carrier);
         OutboxDeliveryMetadata delivery = new OutboxDeliveryMetadata(
                 Optional.empty(), Optional.ofNullable(entry.delayedJob()), Optional.ofNullable(entry.reply()));
-        OutboxMetadata metadata = new OutboxMetadata(context, delivery);
-        OutboxEntry stored = entry.withDefaultMaxAttempts(relayConfig.maxAttempts());
-        return repository
-                .insert(stored, metadata, carrierId, tx)
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "outbox publish")));
+        return new PreparedEntry(
+                entry.withDefaultMaxAttempts(relayConfig.maxAttempts()),
+                new OutboxMetadata(context, delivery),
+                carrierId);
+    }
+
+    /**
+     * Finds the first reason an entry's expiry cannot be written, naming the rule and never a value: a lifetime that is
+     * not positive, a cutoff outside the years 0001 to 9999 UTC, or a schedule at or after the cutoff. An entry without
+     * expiry has none.
+     */
+    private static IllegalArgumentException invalidExpiry(OutboxEntry entry) {
+        Instant expiresAt = entry.expiresAt();
+        Duration timeToLive = entry.timeToLive();
+        if (timeToLive != null && (timeToLive.isZero() || timeToLive.isNegative())) {
+            return new IllegalArgumentException("timeToLive must be positive");
+        }
+        if (expiresAt == null) {
+            return null;
+        }
+        if (expiresAt.isBefore(EARLIEST_CUTOFF) || !expiresAt.isBefore(LATEST_CUTOFF_EXCLUSIVE)) {
+            return new IllegalArgumentException("expiresAt must be in the years 0001 to 9999 UTC");
+        }
+        Instant scheduledAt = entry.scheduledAt();
+        if (scheduledAt != null && !scheduledAt.isBefore(expiresAt.truncatedTo(ChronoUnit.MICROS))) {
+            return new IllegalArgumentException("scheduledAt must be before expiresAt");
+        }
+        return null;
+    }
+
+    /**
+     * Fails an answer that ignores the entry's expiry: {@code Admitted} with no expiry or with one later than the
+     * entry's own cutoff, or {@code Expired} with no expiry. An entry without expiry passes unchanged.
+     */
+    private static Future<OutboxAdmission> checkExpiry(OutboxEntry entry, OutboxAdmission admission) {
+        if (entry.expiresAt() == null && entry.timeToLive() == null) {
+            return Future.succeededFuture(admission);
+        }
+        Instant expiresAt = admission.expiresAt();
+        boolean ignored = expiresAt == null
+                || (admission instanceof OutboxAdmission.Admitted
+                        && entry.expiresAt() != null
+                        && expiresAt.isAfter(entry.expiresAt()));
+        return ignored
+                ? Future.failedFuture(new IllegalStateException("The outbox store ignored the expiry of the entry"))
+                : Future.succeededFuture(admission);
     }
 
     /**

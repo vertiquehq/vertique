@@ -54,6 +54,9 @@ import java.util.Objects;
  *                            never {@code null}
  * @param completedAt         the time the relay notified the observers, after the repository call
  *                            for the attempt settled; never {@code null}
+ * @param skipReason          why the relay settled the entry without calling its handler, for the one
+ *                            notice of such a skip, whether or not the repository confirmed it; {@code null}
+ *                            for every notice of a handler call or of a deferral
  */
 public record OutboxPublishCompletedEvent(
         String entryId,
@@ -67,7 +70,53 @@ public record OutboxPublishCompletedEvent(
         @Nullable Instant nextAttemptAt,
         @Nullable String errorType,
         Duration elapsed,
-        Instant completedAt) {
+        Instant completedAt,
+        @Nullable SkipReason skipReason) {
+
+    /**
+     * Creates an event that is not a skip.
+     *
+     * @param entryId             the outbox entry id, as a string
+     * @param destinationType     the entry's destination type
+     * @param destination         the entry's destination
+     * @param attempt             the number of attempts made before this one
+     * @param maxAttempts         the entry's attempt limit
+     * @param outcome             how the attempt ended
+     * @param disposition         what the relay did with the entry
+     * @param dispositionRecorded whether the repository confirmed the state change
+     * @param nextAttemptAt       the earliest time of the next attempt, or {@code null}
+     * @param errorType           the class name of the failure's cause, or {@code null}
+     * @param elapsed             the time of the handler call
+     * @param completedAt         the time the relay notified the observers
+     */
+    public OutboxPublishCompletedEvent(
+            String entryId,
+            DestinationType destinationType,
+            String destination,
+            int attempt,
+            int maxAttempts,
+            OutboxPublishOutcome outcome,
+            OutboxEntryDisposition disposition,
+            boolean dispositionRecorded,
+            @Nullable Instant nextAttemptAt,
+            @Nullable String errorType,
+            Duration elapsed,
+            Instant completedAt) {
+        this(
+                entryId,
+                destinationType,
+                destination,
+                attempt,
+                maxAttempts,
+                outcome,
+                disposition,
+                dispositionRecorded,
+                nextAttemptAt,
+                errorType,
+                elapsed,
+                completedAt,
+                null);
+    }
 
     /** Validates required components. */
     public OutboxPublishCompletedEvent {

@@ -33,6 +33,7 @@ import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.deploy.VerticleDeployment;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
 import dev.vertique.inboxoutbox.OutboxPublishResult;
@@ -78,6 +79,7 @@ import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Singleton;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -300,7 +302,7 @@ public class WorkflowDurableScopeContextIT {
         static WorkflowSideEffectRecorder<SqlClient> eventRecorder(Probe probe) {
             OutboxService outbox = (tx, entry) -> {
                 probe.events.add(assertInstanceOf(WorkflowEventEnvelope.class, entry.payload()));
-                return Future.succeededFuture(1L);
+                return Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null));
             };
             WorkflowEventOutboxBinding binding =
                     new WorkflowEventOutboxBinding(DestinationType.SERVICE, "scope.events");

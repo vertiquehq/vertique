@@ -12,6 +12,7 @@ import dev.vertique.workflow.exception.WorkflowNodeRoleException;
 import dev.vertique.workflow.exception.WorkflowVersionPinUnavailableException;
 import dev.vertique.workflow.migration.WorkflowStateCompatibility;
 import dev.vertique.workflow.ops.ServiceFailure;
+import dev.vertique.workflow.plan.BoundedCalls;
 import dev.vertique.workflow.plan.CompensationNode;
 import dev.vertique.workflow.plan.HumanTaskNode;
 import dev.vertique.workflow.plan.ReplySignals;
@@ -733,6 +734,8 @@ public final class DefaultWorkflowRegistry implements WorkflowRegistry {
      *   <li>For every {@link CompensationNode}: {@code forwardStepId} must resolve to a
      *       {@link ServiceDispatchNode} whose {@code compensationStepId} equals this node's
      *       {@code stepId}.</li>
+     *   <li>For every bounded call (a {@link ServiceDispatchNode} with a deadline): the structure that
+     *       {@link BoundedCalls#validate} describes. A plan without a bounded call pays one scan.</li>
      * </ol>
      *
      * @param plan the plan to validate
@@ -853,6 +856,9 @@ public final class DefaultWorkflowRegistry implements WorkflowRegistry {
                 }
             }
         }
+
+        // --- 7. Bounded calls: elapsed route, generated wait, branches and instantaneous cycles ---
+        BoundedCalls.validate(plan.nodes(), plan.initialStepId(), label);
     }
 
     /**
@@ -872,6 +878,10 @@ public final class DefaultWorkflowRegistry implements WorkflowRegistry {
      *       {@link WorkflowCallbackRegistry#stateMutator(CallbackId)}.</li>
      *   <li>For every {@link WaitSignalNode} with a non-null {@code correlationKeyCallbackId}: the
      *       id must resolve via {@link WorkflowCallbackRegistry#correlationKeyResolver(CallbackId)}.</li>
+     *   <li>For every {@link ServiceDispatchNode} with a deadline: the resolver id must be the one the call owns,
+     *       {@code <step>.deadlineResolver}, and must resolve via
+     *       {@link WorkflowCallbackRegistry#timerResolver(CallbackId)}; the payload factory and the reply updater
+     *       of the call must resolve too.</li>
      * </ul>
      *
      * @param plan the validated plan
@@ -898,6 +908,11 @@ public final class DefaultWorkflowRegistry implements WorkflowRegistry {
         }
         for (WorkflowNode node : plan.nodes()) {
             switch (node) {
+                case ServiceDispatchNode sdn -> {
+                    if (sdn.deadline() != null) {
+                        validateBoundedCallbacks(plan, sdn, callbacks, label);
+                    }
+                }
                 case TimerNode tn -> {
                     if (tn.spec() instanceof TimerSpec.FromState fs) {
                         CallbackId cbId = fs.resolverCallbackId();
@@ -942,6 +957,44 @@ public final class DefaultWorkflowRegistry implements WorkflowRegistry {
                 }
                 default -> {
                     /* no extra checks for other node types */
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates the callbacks a bounded call owns: the deadline resolver under its reserved id, the payload factory
+     * and the state updater of the generated reply wait.
+     */
+    private static void validateBoundedCallbacks(
+            WorkflowPlan plan, ServiceDispatchNode call, WorkflowCallbackRegistry callbacks, String label) {
+        CallbackId resolver = call.deadline().resolver();
+        if (!BoundedCalls.resolverId(call.stepId()).equals(resolver.value())) {
+            throw new WorkflowDefinitionException("ServiceDispatchNode '" + call.stepId() + "' in " + label
+                    + " names deadline resolver '" + resolver.value() + "' but a bounded call owns only '"
+                    + BoundedCalls.resolverId(call.stepId()) + "'");
+        }
+        try {
+            callbacks.timerResolver(resolver);
+        } catch (IllegalArgumentException | UnsupportedOperationException ex) {
+            throw new WorkflowDefinitionException("ServiceDispatchNode '" + call.stepId() + "' in " + label
+                    + " is bounded but no timerResolver is registered for callback '" + resolver.value() + "'");
+        }
+        try {
+            callbacks.payloadFactory(call.payloadCallbackId());
+        } catch (IllegalArgumentException | UnsupportedOperationException ex) {
+            throw new WorkflowDefinitionException("ServiceDispatchNode '" + call.stepId() + "' in " + label
+                    + " is bounded but no payloadFactory is registered for callback '"
+                    + call.payloadCallbackId().value() + "'");
+        }
+        for (WorkflowNode node : plan.nodes()) {
+            if (node instanceof WaitSignalNode wait && wait.stepId().equals(call.nextStepId())) {
+                try {
+                    callbacks.stateUpdater(wait.stateUpdaterCallbackId());
+                } catch (IllegalArgumentException | UnsupportedOperationException ex) {
+                    throw new WorkflowDefinitionException("WaitSignalNode '" + wait.stepId() + "' in " + label
+                            + " is the reply wait of a bounded call but no stateUpdater is registered for callback '"
+                            + wait.stateUpdaterCallbackId().value() + "'");
                 }
             }
         }

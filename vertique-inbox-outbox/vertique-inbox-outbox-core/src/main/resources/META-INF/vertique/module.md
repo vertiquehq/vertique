@@ -128,15 +128,76 @@ Both records reject an empty `resultId` with `IllegalArgumentException`. Equalit
 
 ### `OutboxService`
 
-Records an outbound side-effect atomically within the caller's transaction. Returns the assigned outbox entry id.
+Records an outbound side-effect atomically within the caller's transaction. Returns an `OutboxAdmission` that names the written row.
 
 ```java
 public interface OutboxService {
-    Future<Long> publish(SqlClient tx, OutboxEntry entry);
+    Future<OutboxAdmission> publish(SqlClient tx, OutboxEntry entry);
 }
 ```
 
 The insert participates in the caller's transaction. If the transaction rolls back, the outbox row rolls back with it. The relay engine only sees committed rows.
+
+#### Expiring entries
+
+An entry of any destination type can carry an expiry: `expiresAt` (an absolute
+cutoff), `timeToLive` (a positive lifetime counted from admission) or both. There is one write method for every entry,
+`OutboxService.publish(tx, entry)`. The effective expiry is the earlier of `expiresAt` and the admission time plus
+`timeToLive`. An entry with an expiry is never delivered after it.
+
+`publish` returns the sealed `OutboxAdmission`, which has exactly two cases and names the one row it wrote:
+
+- `Admitted(entryId, admittedAt, expiresAt)`: the row was written. For an entry without expiry `expiresAt` is `null` and
+  `admittedAt` is the row's `created_at`. For an entry with expiry the database read its clock after every wait of the
+  insert, that reading is `admittedAt`, and the relay delivers the row before `expiresAt` or retires it.
+- `Expired(entryId, checkedAt, expiresAt)`: that reading was at or after the effective expiry. The row is stored already
+  settled as published with the skip reason `EXPIRED`, is never claimed and is never sent. The result is the explicit
+  case, never an empty value.
+
+Both cases describe the row as written in your transaction and hold only if it commits: a rollback removes the row
+whichever case was returned. The two cases are closed, so a `switch` needs no default branch; repository
+implementers construct them through the public record constructors. A failed future is never `Expired`; roll back the
+enclosing work.
+
+- **Transaction.** The write joins the caller's transaction and owns a savepoint inside it. Given a `Pool`, an entry
+  with expiry is written in a transaction of its own, so it gives no atomicity with your other work, as an ordinary
+  entry on a `Pool` does not either; an ordinary entry on a `Pool` is inserted as before. Any other client is treated as
+  your transaction, and `publish` never begins or commits on it. On a connection with no open transaction an ordinary
+  entry is inserted with autocommit as before, while an entry with expiry fails with a database error
+  (`InboxOutboxPersistenceException`) and nothing is written.
+- **Refusals.** Each fails the future with an `IllegalArgumentException` and writes nothing: a `timeToLive` that is not
+  positive, an `expiresAt` outside the years 0001 to 9999 UTC, a `scheduledAt` at or after `expiresAt` and anything
+  else `publish` refuses (headers, scope). A `scheduledAt` at or after the end of the
+  `timeToLive` is refused after the write is attempted and leaves no row; it is a caller error, not an expiry.
+- **Availability.** The row becomes available at the latest of the admission time, `availableAt` and `scheduledAt`, as
+  for an ordinary entry. An `availableAt` at or after the expiry is not refused; the row is swept at the expiry.
+- **Precision.** `expiresAt` and `timeToLive` are cut down to whole microseconds, the database precision, so the stored
+  expiry is never later than asked. A `timeToLive` shorter than a microsecond therefore expires at admission and the
+  result is `Expired`. A `timeToLive` that moves the expiry beyond the range the database stores fails the future with
+  a database error and writes nothing.
+- **Notification and observers.** The insert's wake-up notification still fires on commit, so a relay may wake and find
+  nothing to claim for an expired row. No publish observer is notified for a row expired at the write: observer events
+  are per relay attempt, and that row is not an attempt.
+- **Result check.** `DefaultOutboxService` checks what the repository returns for an entry with expiry. A repository
+  or decorator that ignores the expiry fails the future with an `IllegalStateException` and never yields an
+  `Admitted`: that is the case for `Admitted` with a null `expiresAt` or one later than the entry's own `expiresAt`,
+  and for `Expired` with a null `expiresAt`.
+- **Storage.** A custom `OutboxRepository.insert` must implement the same rule for an entry with expiry: check the
+  expiry against fresh database time after every wait of the insert, keep the row private until then, settle a late row
+  as expired in that same step, and return the exact persisted values.
+- **Rollout.** Do not write an entry with expiry until every relay of the deployment runs a version that stamps claim
+  tokens and gates expiring rows, and every maintenance and administration node runs a version that sweeps and settles
+  them. Deploy those nodes first. A relay of an earlier release does not know about expiry and would deliver an
+  expiring row unchecked, even after it expired. An old maintenance worker does not sweep expiring rows, so a row left
+  behind is retired only once a current worker runs.
+- **Delivery.** The relay never calls a handler for a claimed entry with an expiry, or with a reply handle, before a
+  gate: it asks the bound `OutboxOutcomeConsumer` whether a reply wait is still open (`awaits`; with none bound a reply
+  entry is deferred unsent), then asks the repository to check the claim. A closed wait or an expired entry is settled
+  as published with the skip reason `CLOSED` or `EXPIRED`, with no attempt, no handler call and no outcome; a lost claim
+  writes nothing. A check that fails charges one retryable attempt with the fixed `last_error` `Delivery permission
+  check failed` and the class of its cause. The relay also retires every pending entry of any destination type whose
+  expiry has passed, a batch at a time, so an expired entry never holds back later entries of its aggregate. Publish
+  observers receive one notice per skip, with its `skipReason` (see [`OutboxPublishObserver`](#outboxpublishobserver)).
 
 ### `OutboxEntry`
 
@@ -154,6 +215,8 @@ Lombok `@Builder` value object describing a single outbound side-effect.
 | `maxAttempts` | No | Attempts before the row dead-letters. An entry that sets none is stored with `inboxOutbox.relay.maxAttempts` (default `20`) when it is published through the PostgreSQL outbox service; an entry's own limit always wins, including `20`. `maxAttempts()` reads `20` for an entry without its own limit. The builder rejects a limit below `1` with `IllegalArgumentException`; reading one from JSON fails with a `JsonMappingException` caused by it |
 | `scheduledAt` | No | Time after which the relay may publish |
 | `availableAt` | No | Internal retry scheduling override; applications normally omit |
+| `expiresAt` | No | Absolute expiry. Any destination type may carry it; `publish` writes the row, stored already expired if the expiry has passed. See [Expiring entries](#expiring-entries) |
+| `timeToLive` | No | Positive lifetime counted from admission; the builder rejects a zero or negative value with `IllegalArgumentException`. See [Expiring entries](#expiring-entries) |
 | `scopeKey` | No | Scope label stored with the row; defaults to `"default"` (`ScopeKey.DEFAULT.value()`). `OutboxService.publish` validates it as a core `ScopeKey`. See [Scope](#scope) |
 
 For `SERVICE` destinations, `destination` must be a stable service target id (not a raw event bus address). For `DELAYED_JOB` destinations, `destination` must be a durable delayed-job target id. For `KAFKA` destinations, `destination` is the Kafka topic name. For custom adapter destinations, the meaning of `destination` is defined by the adapter's `OutboxDestinationHandler`.
@@ -182,6 +245,7 @@ Reply control resides in delivery metadata and is never forwarded as a header. S
 - **`aggregateId` ordering is global across scopes.** Entries that share an `aggregateId` order across scopes, except that rows both carrying reply control in delivery metadata may run together. A row without a reply handle blocks later rows, and waits for all earlier live rows. Two scopes that reuse an id therefore share this barrier. Keep aggregate ids unique across scopes, for example `<scope>:<id>`.
 - **A custom `OutboxRepository` must persist `scopeKey`.** `OutboxRepository.insert` receives the entry; an implementation that drops `scopeKey` returns rows that read `default`.
 - **A custom `OutboxRepository` must implement `cleanupDiscarded`.** It deletes `DISCARDED` entries past the retention window, in batches, and must not delete an entry an operator brought back in the meantime; `OutboxMaintenanceService` calls it with the dead-letter and published cleanups.
+- **A custom `OutboxRepository` must stamp and honour a claim token.** `claimBatch` returns every record with a fresh `claimToken()`, and the four settlements `markPublished`, `markRetry`, `markDeadLetter` and `markUnresolvable` take that token and change the row only while its id, `PROCESSING` state, owner and token all match, ending the token. The defaults of the four fail, and the settlements without a token no longer exist. The relay refuses a claimed record that has no token: it makes no call to a handler, notifies no observer and writes nothing, and the row waits for stale-lease recovery. It also calls `checkClaim(entryId, claimedBy, token)`, which answers `CURRENT`, `EXPIRED` or `LOST` in one read without a row lock, and the `SkipReason` form of `markSkipped`, which settles a claimed entry of any destination type as published with a skip reason under the same token fence and returns `false` when the claim is no longer current. Both defaults fail and write nothing, so a store or decorator that does not override them cannot deliver an entry that carries an expiry or a reply handle.
 - **Inbox deduplication is not scoped.** `InboxService` keys on `(messageId, source)` only.
 
 #### Header model
@@ -223,8 +287,12 @@ Domain record representing a persisted outbox row. Carries all relay state field
 | `createdAt` | `Instant` | When the row was inserted |
 | `updatedAt` | `Instant` | When the row last changed state |
 | `scopeKey` | `String` | Scope label chosen when the entry was published; never `null` — a `null` component reads `default`. See [Scope](#scope) |
+| `claimToken` | `UUID` | Internal token of the claim the relay holds on a `PROCESSING` row, otherwise null; every settlement is fenced by it |
+| `expiresAt` | `Instant` | The row's expiry cutoff, or null when it has none |
 
-The record is the canonical 23-component form with `scopeKey` last; a public 22-argument constructor without it remains and reads `default`.
+The canonical record has 25 components. The 22- and 23-argument constructors still work
+and supply no claim token and no expiry. The shorter one also supplies the default scope. Update record patterns
+to include the trailing components or use accessors.
 
 ### `OutboxEntryState`
 
@@ -234,7 +302,7 @@ Relay state machine for outbox rows.
 |-------|-------------|
 | `PENDING` | Waiting for relay to claim |
 | `PROCESSING` | Claimed by relay; publication in progress |
-| `PUBLISHED` | The handler settled successfully. A correlated service row whose wait closed settles without delivery. |
+| `PUBLISHED` | The handler settled successfully. A closed wait or an expired entry can settle without delivery. |
 | `DEAD_LETTER` | Exhausted attempts or permanent failure |
 | `DISCARDED` | Dropped by an operator through `OutboxOperations.discard`; never claimed by the relay and removed after the discarded retention period |
 
@@ -365,6 +433,23 @@ Publish-side access to the application/transport headers for an outbound message
 
 The record is the canonical seven-component form with `scopeKey` and `replyHandle` last; public five- and six-argument constructors without them remain and read `default` and `null`.
 
+### `DispatchDeadline`
+
+Declare one `DispatchDeadline` parameter on the service handler to receive
+the timing of a bounded call. The service adapter builds the value from the
+row's expiry and its durable carrier, as the relay projects them. Headers
+cannot supply it. The framework does not propagate it onward. The target still
+authenticates and authorizes its caller.
+
+| Field | Description |
+|-------|-------------|
+| `expiresAt` | The row's effective expiry, the exclusive cutoff for authorizing an attempt |
+| `operationId` | Durable carrier UUID shared by every attempt of the row. Use it to deduplicate retries. |
+
+The constructor throws `NullPointerException` for a missing field. `toString()`
+masks the operation id. A permitted request can still arrive after expiry.
+The target must enforce its own cutoff before applying an effect.
+
 ### Reading and administering entries
 
 `OutboxQueryService` and `OutboxOperations` are the in-process API an administration adapter (for example a REST module) uses to look at outbox entries and act on them. They are programmatic only: this module exposes no endpoint, and neither service performs authorization or takes an acting identity. The adapter authorizes the caller and records who acted. Neither service decides which scopes a caller may see. A listing narrows to the caller's scopes when the query carries `visibleTo` (below), and an adapter checks a single entry's `scopeKey` against the same scopes before it reads or acts on it; a query without `visibleTo` lists every scope, so a caller that has not resolved its scopes must not rely on it for isolation. Carrier, security and context metadata are never returned.
@@ -401,6 +486,7 @@ public interface OutboxOperations {
 | `discard` | `PENDING`, `DEAD_LETTER`, `DISCARDED` | Entry becomes `DISCARDED`: attempt count and last error kept, lease cleared. An already `DISCARDED` entry succeeds with `changed = false`, whatever state the caller expected. |
 
 - **Failures.** An id that is not positive or an expected state a command cannot act on fails with `ValidationException`; an unknown id with `OutboxEntryNotFoundException`; an entry that is not in the expected state with `OutboxEntryStateException`, whose `current()` says where it is. `PROCESSING` and `PUBLISHED` entries are never touched.
+- **Expiring entries.** A retry preserves the carrier and the expiry, so it never renews one. An entry whose expiry has passed settles without delivery.
 - **A second retry** finds the entry `PENDING` and fails with `OutboxEntryStateException`; a caller can read that as "already requeued".
 - **Discarding `PENDING` drops a promise.** The row was recorded by a committed business transaction and nothing tells the code that recorded it, so for example a workflow still waits for the result of a discarded side effect. Discarding the oldest `PENDING` entry of an aggregate also releases the later entries of that aggregate to the relay.
 - **Retry can reorder an aggregate.** A retried entry is delivered after later entries of the same aggregate that were delivered while it was parked.
@@ -465,7 +551,7 @@ A service may implement `OutboxPermanentFailure` on an exception to stop retries
 
 `OutboxBackoff`, `RelayStrategy`, `OutboxDeliveryMetadata`,
 `DelayedJobControl`, `OutboxRelayControl`, `OutboxReplyControl`, `OutboxOutcome`,
-`OutboxOutcomeConsumer`, and `TransactionalMessagingModule` are public for the
+`OutboxOutcomeConsumer` and `TransactionalMessagingModule` are public for the
 inbox-outbox adapters and sibling framework modules; their Javadoc marks them INTERNAL and they are
 outside this module's compatibility promise. Applications install the store adapter module
 (`TransactionalMessagingPostgresqlModule`, which includes the core wiring, or `InboxPostgresqlModule`
@@ -650,6 +736,7 @@ the destination type.
 | `errorType` | Class name of the failure's cause; `null` when the attempt did not fail or the failure has no cause |
 | `elapsed` | Time from the call to `publish` until its result; zero when no handler is registered for the destination type |
 | `completedAt` | Time the relay notified the observers |
+| `skipReason` | `SkipReason` (`CLOSED` or `EXPIRED`) when the relay settled the entry as skipped without calling its handler, on the one notice that follows the skip; `null` for every other notice. A notice with a skip reason is not an attempt: `outcome` is `SUCCESS`, `disposition` is `PUBLISHED`, and `dispositionRecorded` is `false` when the repository did not confirm the skip. The record's older constructor leaves it `null` |
 
 `outcome` is how the attempt ended; `disposition` is what the relay did with the entry. They differ
 when a retryable failure uses up the last attempt: `RETRYABLE_FAILURE` with `DEAD_LETTERED`. A handler

@@ -660,6 +660,8 @@ final class ReplyGraph implements AutoCloseable {
 
         Optional<OutboxOutcomeConsumer> outcomeConsumer();
 
+        java.util.Set<dev.vertique.inboxoutbox.OutboxDestinationHandler> destinationHandlers();
+
         OutboxReplies replies();
 
         dev.vertique.workflow.ops.RelayedSignals<io.vertx.sqlclient.SqlClient> relayedSignals();

@@ -631,11 +631,12 @@ public abstract class SagaTestBase {
         }
 
         return serviceCall
-                .compose(
-                        v -> repo.markPublished(record.id(), record.claimedBy()).<Void>mapEmpty())
+                .compose(v -> repo.markPublished(record.id(), record.claimedBy(), record.claimToken())
+                        .<Void>mapEmpty())
                 .recover(err -> repo.markRetry(
                                 record.id(),
                                 record.claimedBy(),
+                                record.claimToken(),
                                 record.attempt() + 1,
                                 java.time.Instant.now().plusSeconds(5),
                                 err.getMessage(),

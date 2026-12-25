@@ -29,6 +29,7 @@ import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
 import dev.vertique.workflow.history.PendingCommand;
 import dev.vertique.workflow.history.WorkflowHistoryFailure;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
+import dev.vertique.workflow.plan.ReplySignals;
 import dev.vertique.workflow.postgresql.repository.PgWorkflowActor;
 import dev.vertique.workflow.postgresql.timer.PgTimerStore;
 import dev.vertique.workflow.postgresql.timer.WorkflowTimerCarriers;
@@ -132,8 +133,11 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
     private final String raiseOpenSignals;
     private final String lowerOpenSignals;
     private final String insertSignal;
+    private final String insertSignalBefore;
     private final String insertCompletion;
     private final String insertTimer;
+    private final String insertReplyTimer;
+    private final String selectReplyWait;
     private final String selectRearmable;
     private final String insertRearmed;
     private final String relinkTimer;
@@ -389,11 +393,15 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
                 + " SET open_signals = open_signals + 1 WHERE workflow_id = $1 AND open_signals < $2";
         this.lowerOpenSignals =
                 "UPDATE " + queues + " SET open_signals = open_signals - 1 WHERE workflow_id = $1 AND open_signals > 0";
-        this.insertSignal = "WITH recorded AS (SELECT clock_timestamp() AS at) INSERT INTO " + commands
+        String signalRow = "WITH recorded AS (SELECT clock_timestamp() AS at) INSERT INTO " + commands
                 + " (workflow_id, seq, kind, state, recorded_at, available_at, payload_json, dedup_key, target_json,"
                 + " explicit_carrier_json, context_json, " + ACTOR_COLUMN + ", provenance_json) SELECT $1, $2,"
                 + " 'SIGNAL', 'PENDING', recorded.at, recorded.at, $3::jsonb, $4, $5::jsonb, $6::jsonb, $7::jsonb, "
-                + "$8::jsonb, $9::jsonb FROM recorded RETURNING id";
+                + "$8::jsonb, $9::jsonb FROM recorded";
+        this.insertSignal = signalRow + " RETURNING id";
+        // The cutoff is compared with the same clock sample that becomes recorded_at, so the row exists only if it was
+        // recorded strictly before the cutoff; a miss inserts nothing.
+        this.insertSignalBefore = signalRow + " WHERE recorded.at < $10::timestamptz RETURNING id";
         this.insertCompletion = "WITH recorded AS (SELECT clock_timestamp() AS at) INSERT INTO " + commands
                 + " (workflow_id, seq, kind, state, recorded_at, available_at, task_id, payload_json, dedup_key,"
                 + " target_json, context_json, " + ACTOR_COLUMN + ") SELECT $1, $2, 'COMPLETION', 'PENDING',"
@@ -409,8 +417,21 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
                 + " available_at, fire_at, actor) SELECT $1, $2, 'TIMER', $3, $4,"
                 + " $5, $8::jsonb, 'PENDING', fire.at, fire.fire_at, fire.fire_at, " + TIMER_ACTOR
                 + " FROM fire RETURNING id, recorded_at, fire_at";
+        // The timeout of a bounded service reply wait keeps its exact cutoff, past or future, as the command's fire
+        // time
+        // and availability: the recording time is the real sample and is never moved to the cutoff.
+        this.insertReplyTimer = "WITH recorded AS (SELECT clock_timestamp() AS at) INSERT INTO " + commands
+                + " (workflow_id, seq, kind, timer_kind, timer_id, task_id, target_json, state, recorded_at,"
+                + " available_at, fire_at, actor) SELECT $1, $2, 'TIMER', $3, $4, $5, $7::jsonb, 'PENDING',"
+                + " recorded.at, $6::timestamptz, $6::timestamptz, " + TIMER_ACTOR
+                + " FROM recorded RETURNING id, recorded_at, fire_at";
+        this.selectReplyWait = "SELECT wait_id, signal_name FROM "
+                + PgTableNames.qualify(schemas, "workflow", "workflow_signal_waits")
+                + " WHERE instance_id = $1 AND step_id = $2 AND fork_step_id = '' AND branch_id = ''"
+                + " AND reply_expires_at = $3::timestamptz AND correlation_key = wait_id::text";
         // A timer whose last command cannot fire it any more: a failed one (the row is FAILED) or one a failed instance
-        // settled stale (the row is still SCHEDULED). The replacement keeps the original fire time.
+        // settled stale (the row is still SCHEDULED). The replacement keeps the original fire time; a bounded reply
+        // timeout, whose target names its wait, is also available at that exact time, even when it is still ahead.
         String timerTable = PgTableNames.qualify(schemas, "workflow", "workflow_timers");
         this.selectRearmable =
                 "SELECT t.timer_id, l.fire_at, t.task_id, l.timer_kind, l.target_json::text AS target_json"
@@ -423,7 +444,9 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
         this.insertRearmed = "INSERT INTO " + commands
                 + " (workflow_id, seq, kind, timer_kind, timer_id, task_id, target_json, state, recorded_at,"
                 + " available_at, fire_at, actor) VALUES ($1, $2, 'TIMER', $3,"
-                + " $4, $5, $6::jsonb, 'PENDING', clock_timestamp(), LEAST($7::timestamptz, clock_timestamp()),"
+                + " $4, $5, $6::jsonb, 'PENDING', clock_timestamp(),"
+                + " CASE WHEN jsonb_exists($6::jsonb, 'waitId') THEN $7::timestamptz"
+                + " ELSE LEAST($7::timestamptz, clock_timestamp()) END,"
                 + " $7::timestamptz, " + TIMER_ACTOR + ") RETURNING id";
         this.relinkTimer = "UPDATE " + timerTable + " SET status = 'SCHEDULED', command_id = $2, failed_at = NULL,"
                 + " failure_reason = NULL WHERE timer_id = $1";
@@ -787,7 +810,7 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
                 && "SIGNAL".equals(kind)
                 && Boolean.TRUE.equals(looked.getBoolean("correlated_signal"))
                 && signalName != null
-                && dev.vertique.workflow.plan.ReplySignals.isReserved(signalName)) {
+                && ReplySignals.isReserved(signalName)) {
             met = Optional.of(new EndedInstanceOutcomes.Outcome(
                     EndedInstanceOutcomes.Settlement.STALE,
                     CommandErrors.signalWaitEntryClosed(signalName),
@@ -1065,6 +1088,77 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
             @Nullable String provenanceJson,
             @Nullable WorkflowActor actor,
             SqlClient tx) {
+        return insertSignalRow(
+                        insertSignal,
+                        null,
+                        instance,
+                        signalName,
+                        forkStepId,
+                        branchId,
+                        waitId,
+                        dedupKey,
+                        payloadJson,
+                        explicitCarrierJson,
+                        provenanceJson,
+                        actor,
+                        tx)
+                .map(rows -> rows.iterator().next().getLong("id"))
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_commands recordSignal")));
+    }
+
+    @Override
+    public Future<Optional<Long>> recordSignalBefore(
+            WorkflowInstanceId instance,
+            String signalName,
+            @Nullable String forkStepId,
+            @Nullable String branchId,
+            @Nullable String waitId,
+            String dedupKey,
+            @Nullable String payloadJson,
+            @Nullable String explicitCarrierJson,
+            @Nullable String provenanceJson,
+            @Nullable WorkflowActor actor,
+            Instant expiresAt,
+            SqlClient tx) {
+        return insertSignalRow(
+                        insertSignalBefore,
+                        expiresAt,
+                        instance,
+                        signalName,
+                        forkStepId,
+                        branchId,
+                        waitId,
+                        dedupKey,
+                        payloadJson,
+                        explicitCarrierJson,
+                        provenanceJson,
+                        actor,
+                        tx)
+                .map(rows -> rows.iterator().hasNext()
+                        ? Optional.of(rows.iterator().next().getLong("id"))
+                        : Optional.<Long>empty())
+                .recover(
+                        t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_commands recordSignalBefore")));
+    }
+
+    /**
+     * Allocates the next queue position and runs the given signal insert; the guarded insert binds the cutoff as its
+     * last parameter and returns no row when the database clock has reached it, so the position stays unused.
+     */
+    private Future<RowSet<Row>> insertSignalRow(
+            String sql,
+            @Nullable Instant expiresAt,
+            WorkflowInstanceId instance,
+            String signalName,
+            @Nullable String forkStepId,
+            @Nullable String branchId,
+            @Nullable String waitId,
+            String dedupKey,
+            @Nullable String payloadJson,
+            @Nullable String explicitCarrierJson,
+            @Nullable String provenanceJson,
+            @Nullable WorkflowActor actor,
+            SqlClient tx) {
         JsonObject target = new JsonObject().put("name", signalName);
         if (forkStepId != null) {
             target.put("forkStepId", forkStepId);
@@ -1075,21 +1169,23 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
         if (waitId != null) {
             target.put("waitId", waitId);
         }
-        return nextQueueSequence(instance, tx)
-                .compose(seq -> tx.preparedQuery(insertSignal)
-                        .execute(withActor(
-                                        Tuple.of(
-                                                instance.value(),
-                                                seq,
-                                                jsonValue(payloadJson),
-                                                dedupKey,
-                                                target,
-                                                jsonValue(explicitCarrierJson),
-                                                capturedContext(instance, seq)),
-                                        actor)
-                                .addValue(jsonValue(provenanceJson))))
-                .map(rows -> rows.iterator().next().getLong("id"))
-                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_commands recordSignal")));
+        return nextQueueSequence(instance, tx).compose(seq -> {
+            Tuple parameters = withActor(
+                            Tuple.of(
+                                    instance.value(),
+                                    seq,
+                                    jsonValue(payloadJson),
+                                    dedupKey,
+                                    target,
+                                    jsonValue(explicitCarrierJson),
+                                    capturedContext(instance, seq)),
+                            actor)
+                    .addValue(jsonValue(provenanceJson));
+            if (expiresAt != null) {
+                parameters.addValue(expiresAt.atOffset(ZoneOffset.UTC));
+            }
+            return tx.preparedQuery(sql).execute(parameters);
+        });
     }
 
     @Override
@@ -1383,33 +1479,78 @@ public final class PgWorkflowCommandRepository implements WorkflowCommandReposit
                     parameters.addValue(target);
                     return tx.preparedQuery(insertTimer).execute(parameters);
                 })
-                .compose(rows -> {
-                    Row row = rows.iterator().next();
-                    long commandId = row.getLong("id");
-                    OffsetDateTime recordedAt = row.getOffsetDateTime("recorded_at");
-                    OffsetDateTime fireAt = row.getOffsetDateTime("fire_at");
-                    TimerRecord record = new TimerRecord(
-                            timerId,
-                            timer.workflowId(),
-                            timer.stepId(),
-                            fireAt.toInstant(),
-                            TimerStatus.SCHEDULED,
-                            recordedAt.toInstant(),
-                            null,
-                            null,
-                            null,
-                            null,
-                            timer.purpose(),
-                            timer.taskId(),
-                            timer.branchTokenId(),
-                            timer.forkStepId(),
-                            timer.branchId(),
-                            timerMetadata(timer, timerId),
-                            commandId);
-                    return timers.insertScheduled(record, tx)
-                            .map(done -> new RecordedTimer(timerId, commandId, fireAt.toInstant()));
-                })
+                .compose(
+                        rows -> scheduleRecorded(timer, timerId, rows.iterator().next(), tx))
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_commands recordTimer")));
+    }
+
+    /** Writes the timer row of a timer command just inserted, with the recording and fire times the command holds. */
+    private Future<RecordedTimer> scheduleRecorded(TimerCommandSpec timer, UUID timerId, Row row, SqlClient tx) {
+        long commandId = row.getLong("id");
+        OffsetDateTime recordedAt = row.getOffsetDateTime("recorded_at");
+        OffsetDateTime fireAt = row.getOffsetDateTime("fire_at");
+        TimerRecord record = new TimerRecord(
+                timerId,
+                timer.workflowId(),
+                timer.stepId(),
+                fireAt.toInstant(),
+                TimerStatus.SCHEDULED,
+                recordedAt.toInstant(),
+                null,
+                null,
+                null,
+                null,
+                timer.purpose(),
+                timer.taskId(),
+                timer.branchTokenId(),
+                timer.forkStepId(),
+                timer.branchId(),
+                timerMetadata(timer, timerId),
+                commandId);
+        return timers.insertScheduled(record, tx)
+                .map(done -> new RecordedTimer(timerId, commandId, fireAt.toInstant()));
+    }
+
+    @Override
+    public Future<RecordedTimer> recordReplyTimer(TimerCommandSpec timer, Instant expiresAt, SqlClient tx) {
+        JsonObject target = timeoutTarget(timer);
+        if (target == null || timer.branchTokenId() != null || timer.forkStepId() != null || timer.branchId() != null) {
+            return Future.failedFuture(
+                    new IllegalArgumentException("A bounded reply needs a main-path signal timeout"));
+        }
+        UUID timerId = UUID.randomUUID();
+        OffsetDateTime exact = expiresAt.atOffset(ZoneOffset.UTC);
+        return tx.preparedQuery(selectReplyWait)
+                .execute(Tuple.of(timer.workflowId().value(), timer.stepId(), exact))
+                .compose(waits -> {
+                    if (waits.size() != 1) {
+                        return Future.<RecordedTimer>failedFuture(new IllegalStateException(
+                                "A bounded reply timer needs exactly one wait of the step with its cutoff"));
+                    }
+                    Row wait = waits.iterator().next();
+                    UUID waitId = wait.getUUID("wait_id");
+                    String signal = wait.getString("signal_name");
+                    if (waitId.version() != 4
+                            || !signal.startsWith(ReplySignals.replyName(""))
+                            || !timer.signalNames().equals(List.of(signal, ReplySignals.failureNameFor(signal)))) {
+                        return Future.<RecordedTimer>failedFuture(
+                                new IllegalStateException("The timer does not match the bounded reply wait"));
+                    }
+                    target.put("waitId", waitId.toString());
+                    return nextQueueSequence(timer.workflowId(), tx)
+                            .compose(seq -> tx.preparedQuery(insertReplyTimer)
+                                    .execute(Tuple.of(
+                                            timer.workflowId().value(),
+                                            seq,
+                                            timerKind(timer.purpose()),
+                                            timerId,
+                                            timer.taskId(),
+                                            exact,
+                                            target)))
+                            .compose(rows -> scheduleRecorded(
+                                    timer, timerId, rows.iterator().next(), tx));
+                })
+                .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_commands recordReplyTimer")));
     }
 
     @Override

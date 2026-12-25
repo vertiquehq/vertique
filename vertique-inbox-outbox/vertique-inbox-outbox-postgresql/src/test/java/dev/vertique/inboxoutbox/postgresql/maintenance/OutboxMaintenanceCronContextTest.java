@@ -67,6 +67,7 @@ class OutboxMaintenanceCronContextTest {
 
         assertTrue(result.failed());
         verify(outbox, never()).reclaimStale(any());
+        verify(outbox, never()).sweepExpired(anyInt());
     }
 
     @Test
@@ -89,6 +90,7 @@ class OutboxMaintenanceCronContextTest {
     @DisplayName("without an installed context the operations run as a direct call")
     void noContext() {
         when(outbox.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+        when(outbox.sweepExpired(anyInt())).thenReturn(Future.succeededFuture(0));
 
         assertTrue(cron.recoverStaleLeases().succeeded());
         verify(outbox).reclaimStale(any(Duration.class));

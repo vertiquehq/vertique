@@ -2,7 +2,8 @@
 -- SPDX-License-Identifier: EUPL-1.2
 
 -- Adds the partial indexes that serve the outbox entry listing for the two states an operator works with, and the
--- purge of discarded entries. Also adds the nullable identifier that inbox processing can record for a message.
+-- purge of discarded entries. Also adds the nullable identifier that inbox processing can record for a message, and the
+-- expiry and claim columns, integrity constraints and expiry index of outbox entries that expire.
 --
 -- The listing orders by updated_at or created_at, then id. Entries enter DEAD_LETTER and DISCARDED rarely, so
 -- indexing only those two states costs the relay's insert, claim and publish path nothing. PENDING and PROCESSING
@@ -18,8 +19,10 @@
 -- installation can create the indexes concurrently before it applies this script, under the same names
 -- (CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_outbox_listing_updated ...); the statements below then find them
 -- and do nothing.
+-- The ALTER TABLE statements on outbox take a lock that blocks every read and write of outbox, and the transaction
+-- keeps it through the index builds and the constraint validation scan below; lock_timeout bounds only the wait.
 -- Run the script in one transaction (Flyway does), or SET LOCAL has no effect.
--- Every statement is IF NOT EXISTS, so the script can be rerun after a failure.
+-- Every statement is IF NOT EXISTS or guarded by a catalog check, so the script can be rerun after a failure.
 SET LOCAL lock_timeout = '30s';
 
 CREATE INDEX IF NOT EXISTS idx_outbox_listing_updated
@@ -34,6 +37,45 @@ CREATE INDEX IF NOT EXISTS idx_outbox_listing_created
 CREATE INDEX IF NOT EXISTS idx_outbox_discarded
     ON outbox (updated_at ASC)
     WHERE state = 'DISCARDED';
+
+-- Expiry and claim columns. Every column is nullable and has no default, so adding them is a catalog-only change: no
+-- row is rewritten and none is scanned. An ordinary row leaves all three NULL.
+--   expires_at    the time after which the entry is no longer delivered; any destination type may carry it
+--   claim_token   token of the claim that last took the entry, stamped by a relay that knows the token
+--   skip_reason   fixed reason an entry settled without a delivery
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS claim_token UUID;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS skip_reason VARCHAR(24);
+
+-- Serves the expiry sweep: pending entries that carry an expiry, in the order they expire, whatever their
+-- availability. Only such rows are indexed, so the insert, claim and publish path of ordinary rows pays nothing for it.
+CREATE INDEX IF NOT EXISTS idx_outbox_expiring_pending
+    ON outbox (expires_at ASC, id ASC)
+    WHERE state = 'PENDING' AND expires_at IS NOT NULL;
+
+-- Integrity of expiring entries, enforced by the table so that no writer can store a row of the wrong shape. The
+-- constraints check shape only: an entry has a finite expires_at or none, and a skip_reason that is NULL, CLOSED or
+-- EXPIRED; its claim_token is not constrained. Each expression is tested IS TRUE, so a NULL result refuses the row
+-- instead of passing the constraint.
+-- ADD CONSTRAINT validates the existing rows under a lock that blocks every read and write of outbox until the
+-- transaction ends. The guards resolve the table the way the ALTER does, through the search path, so a rerun finds
+-- exactly the constraint it added. A very large installation can add either constraint with NOT VALID and validate it
+-- afterwards before it applies this script, under the same names; the checks below then find them and do nothing.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_expiry_shape_ck') THEN
+        ALTER TABLE outbox ADD CONSTRAINT outbox_expiry_shape_ck CHECK ((
+            (expires_at IS NULL OR isfinite(expires_at))
+            AND (skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'))) IS TRUE);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'outbox'::regclass AND conname = 'outbox_skip_reason_ck') THEN
+        ALTER TABLE outbox ADD CONSTRAINT outbox_skip_reason_ck CHECK (
+            skip_reason IS NULL OR skip_reason IN ('CLOSED', 'EXPIRED'));
+    END IF;
+END
+$$;
 
 -- The identifier recorded for a processed message. NULL for rows written before this script and for messages processed
 -- without one. A nullable column without a default is a catalog-only change: no row is rewritten and no index is built.

@@ -34,6 +34,10 @@ import dev.vertique.db.postgresql.PgTableNames;
  * same branch address, a completion when it reserves the wait's task. A signal recorded before the wait's timeout
  * existed was recorded before the timeout's fire time, which is taken later, so it holds the timeout back too.
  *
+ * <p>The timeout of a bounded service reply wait also names its wait in {@code waitId}: only a signal recorded for
+ * that wait, under either of the names, holds it back, so a signal for another wait of the same instance and names does
+ * not. A timeout without {@code waitId} keeps the rule above.
+ *
  * <p>A timeout without a target, which is what the upgrade converts a previous release's wait timer into, does not know
  * its wait; it is held back while any earlier-recorded signal or completion of its instance is pending, deferred or
  * claimed.
@@ -85,7 +89,9 @@ public final class CommandEligibilitySql {
                 + o + ".kind = 'SIGNAL' AND jsonb_exists(" + c + ".target_json->'signalNames', " + o
                 + ".target_json->>'name') AND " + o + ".target_json->>'branchId' IS NOT DISTINCT FROM " + c
                 + ".target_json->>'branchId' AND " + o + ".target_json->>'forkStepId' IS NOT DISTINCT FROM " + c
-                + ".target_json->>'forkStepId') OR (" + o + ".kind = 'COMPLETION' AND " + c
+                + ".target_json->>'forkStepId' AND (" + c + ".target_json->>'waitId' IS NULL OR " + o
+                + ".target_json->>'waitId' = " + c + ".target_json->>'waitId')) OR (" + o
+                + ".kind = 'COMPLETION' AND " + c
                 + ".task_id IS NOT NULL AND " + o + ".task_id = " + c + ".task_id))))";
     }
 

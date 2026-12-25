@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.job.delayed.DelayedJobClient;
@@ -43,7 +44,7 @@ class TransactionalDelayedJobPublisherTest {
         OutboxService outbox = (client, entry) -> {
             transactions.add(client);
             recorded.add(entry);
-            return Future.succeededFuture((long) recorded.size());
+            return Future.succeededFuture(new OutboxAdmission.Admitted((long) recorded.size(), Instant.now(), null));
         };
         TransactionalDelayedJobPublisher publisher = new TransactionalDelayedJobPublisher(resolver, outbox);
         SqlClient tx = mock(SqlClient.class);

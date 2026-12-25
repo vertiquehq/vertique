@@ -12,6 +12,7 @@ import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
@@ -148,7 +149,9 @@ public class OutboxRelayIT {
                 .payload(new JsonObject().put("k", "v"))
                 .build();
 
-        pool.withTransaction(tx -> repository.insert(entry, OutboxMetadata.empty(), UUID.randomUUID(), tx))
+        pool.withTransaction(tx -> repository
+                        .insert(entry, OutboxMetadata.empty(), UUID.randomUUID(), tx)
+                        .map(OutboxAdmission::entryId))
                 .compose(entryId -> {
                     // --- Deploy the relay verticle ---
                     return vertx.deployVerticle(relay).map(did -> {
@@ -221,7 +224,9 @@ public class OutboxRelayIT {
                 .payload(new JsonObject())
                 .maxAttempts(3)
                 .build();
-        pool.withTransaction(tx -> repository.insert(entry, OutboxMetadata.empty(), UUID.randomUUID(), tx))
+        pool.withTransaction(tx -> repository
+                        .insert(entry, OutboxMetadata.empty(), UUID.randomUUID(), tx)
+                        .map(OutboxAdmission::entryId))
                 .compose(id -> vertx.deployVerticle(relay).map(deployment -> {
                     deploymentId = deployment;
                     return id;
