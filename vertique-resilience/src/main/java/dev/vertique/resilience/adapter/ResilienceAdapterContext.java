@@ -14,6 +14,8 @@ import dev.vertique.resilience.exception.ResiliencePolicyException;
 import dev.vertique.resilience.exception.ResiliencePolicyFailureReason;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -153,9 +155,11 @@ public final class ResilienceAdapterContext {
             if (!closed.compareAndSet(false, true)) {
                 return closePromise.future();
             }
-            executionsToClose = Set.copyOf(activeExecutionRegistrations);
-            activeExecutionRegistrations.clear();
         }
+        // Pairs with the fence in registerExecution: close sees a registration, or the registration sees close.
+        VarHandle.fullFence();
+        executionsToClose = Set.copyOf(activeExecutionRegistrations);
+        activeExecutionRegistrations.clear();
         executionsToClose.forEach(ExecutionRegistration::close);
         if (breakers.isEmpty() && bulkheads.isEmpty()) {
             closePromise.complete();
@@ -167,17 +171,26 @@ public final class ResilienceAdapterContext {
         return closePromise.future();
     }
 
+    /**
+     * Registers an execution's close action and returns its removal handle. Lock-free: the registration
+     * is added first and the closed flag read after a full fence, while close sets the flag before a
+     * full fence and then snapshots, so close either sees the registration or the registration sees
+     * close. A registration runs its close action at most once, and never after it was removed.
+     */
     Runnable registerExecution(Runnable closeAction) {
         Objects.requireNonNull(closeAction, "closeAction");
-        ExecutionRegistration registration = new ExecutionRegistration(closeAction);
-        synchronized (lifecycleMonitor) {
-            if (!closed.get()) {
-                activeExecutionRegistrations.add(registration);
-                return registration::remove;
-            }
+        if (closed.get()) {
+            closeAction.run();
+            return () -> {};
         }
-        closeAction.run();
-        return () -> {};
+        ExecutionRegistration registration = new ExecutionRegistration(closeAction);
+        activeExecutionRegistrations.add(registration);
+        VarHandle.fullFence();
+        if (closed.get()) {
+            registration.close();
+            return () -> {};
+        }
+        return registration;
     }
 
     boolean isOpen() {
@@ -198,28 +211,47 @@ public final class ResilienceAdapterContext {
         }
     }
 
-    private final class ExecutionRegistration {
+    /** One registered execution; the first of close and removal claims it, so neither repeats. */
+    private final class ExecutionRegistration implements Runnable {
+        private static final VarHandle CLAIMED;
+
+        static {
+            try {
+                CLAIMED = MethodHandles.lookup().findVarHandle(ExecutionRegistration.class, "claimed", boolean.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         private final Runnable closeAction;
-        private boolean removed;
+
+        @SuppressWarnings("unused") // accessed through CLAIMED
+        private volatile boolean claimed;
 
         private ExecutionRegistration(Runnable closeAction) {
             this.closeAction = closeAction;
         }
 
+        private boolean claim() {
+            return CLAIMED.compareAndSet(this, false, true);
+        }
+
         private void close() {
+            if (!claim()) {
+                return;
+            }
             try {
                 closeAction.run();
             } finally {
-                remove();
+                activeExecutionRegistrations.remove(this);
             }
         }
 
-        private void remove() {
-            synchronized (lifecycleMonitor) {
-                if (!removed) {
-                    removed = true;
-                    activeExecutionRegistrations.remove(this);
-                }
+        /** Removes the registration once its execution settled. */
+        @Override
+        public void run() {
+            if (claim()) {
+                activeExecutionRegistrations.remove(this);
             }
         }
     }

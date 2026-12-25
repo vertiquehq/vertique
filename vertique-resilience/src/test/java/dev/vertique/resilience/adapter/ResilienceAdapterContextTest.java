@@ -26,9 +26,11 @@ import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -279,6 +281,72 @@ class ResilienceAdapterContextTest {
     }
 
     @Test
+    @DisplayName("close runs each live registration's close action exactly once while registrations race it")
+    void closeRacingRegistrationsRunsEachLiveCloseActionOnce(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        int threads = 4;
+        int perThread = 64;
+        for (int round = 0; round < 200; round++) {
+            ResilienceAdapterContext context = resilience.adapterSupport().newContext();
+            AtomicInteger[] runs = new AtomicInteger[threads * perThread];
+            boolean[] removed = new boolean[runs.length];
+            CyclicBarrier start = new CyclicBarrier(threads + 1);
+            List<Thread> registrars = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int first = t * perThread;
+                Thread registrar = new Thread(() -> {
+                    await(start);
+                    for (int i = first; i < first + perThread; i++) {
+                        AtomicInteger count = new AtomicInteger();
+                        runs[i] = count;
+                        Runnable deregister = context.registerExecution(count::incrementAndGet);
+                        if (i % 2 == 0) {
+                            removed[i] = true;
+                            deregister.run();
+                        }
+                    }
+                });
+                registrars.add(registrar);
+                registrar.start();
+            }
+            start.await(5, TimeUnit.SECONDS);
+            Future<Void> closing = context.close();
+            for (Thread registrar : registrars) {
+                registrar.join(5_000);
+            }
+            await(closing);
+            for (int i = 0; i < runs.length; i++) {
+                if (removed[i]) {
+                    assertTrue(runs[i].get() <= 1, "close action of a removed registration ran twice");
+                } else {
+                    assertEquals(1, runs[i].get(), "close action of a live registration must run once");
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a registration removed while close is running never runs its close action")
+    void registrationRemovedDuringCloseIsNotClosed(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        ResilienceAdapterContext context = resilience.adapterSupport().newContext();
+        AtomicInteger runs = new AtomicInteger();
+        Runnable[] deregister = new Runnable[2];
+        deregister[0] = context.registerExecution(() -> {
+            runs.incrementAndGet();
+            deregister[1].run();
+        });
+        deregister[1] = context.registerExecution(() -> {
+            runs.incrementAndGet();
+            deregister[0].run();
+        });
+
+        await(context.close());
+
+        assertEquals(1, runs.get());
+    }
+
+    @Test
     @DisplayName("component creation and ownership registration are fenced against close")
     void componentCreationRacingWithCloseCannotEscapeOwnership(Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
@@ -384,6 +452,14 @@ class ResilienceAdapterContextTest {
             return failure.getCause() == null ? failure : failure.getCause();
         }
         throw new AssertionError("expected failure");
+    }
+
+    private static void await(CyclicBarrier barrier) {
+        try {
+            barrier.await(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static <T> T await(Future<T> future) throws Exception {
