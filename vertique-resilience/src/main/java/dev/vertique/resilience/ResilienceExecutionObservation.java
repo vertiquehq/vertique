@@ -56,10 +56,11 @@ final class ResilienceExecutionObservation {
             ResilienceCancellation cancellation) {
         this.resilience = Objects.requireNonNull(resilience, "resilience");
         this.operationKey = Objects.requireNonNull(operationKey, "operationKey");
-        this.executionId = resilience.nextExecutionId();
         this.concerns = Set.copyOf(Objects.requireNonNull(concerns, "concerns"));
         this.cancellation = cancellation;
         this.observed = resilience.observed();
+        // Ids appear only in events, so an unobserved runtime does not touch the shared counter.
+        this.executionId = observed ? resilience.nextExecutionId() : 0L;
         if (observed) {
             resilience.emit(new ExecutionStarted(operationKey, executionId, this.concerns));
         }
