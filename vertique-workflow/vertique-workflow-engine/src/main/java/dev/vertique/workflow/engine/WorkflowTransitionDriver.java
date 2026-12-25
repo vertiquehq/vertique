@@ -7,7 +7,9 @@ import dev.vertique.workflow.config.WorkflowRecordingConfig;
 import dev.vertique.workflow.engine.executor.ParkedSignals;
 import dev.vertique.workflow.engine.executor.StepLimitExceededException;
 import dev.vertique.workflow.engine.history.DecisionLog;
+import dev.vertique.workflow.engine.spi.RecordedTimer;
 import dev.vertique.workflow.engine.spi.TimerCommandSpec;
+import dev.vertique.workflow.engine.spi.TimerCommandSpec.FireTime;
 import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
 import dev.vertique.workflow.engine.spi.WorkflowHistoryRepository;
 import dev.vertique.workflow.engine.spi.WorkflowInstanceRepository;
@@ -24,10 +26,12 @@ import dev.vertique.workflow.plan.FailNode;
 import dev.vertique.workflow.plan.HumanTaskNode;
 import dev.vertique.workflow.plan.ServiceDispatchNode;
 import dev.vertique.workflow.plan.TimerNode;
+import dev.vertique.workflow.plan.TimerSpec;
 import dev.vertique.workflow.plan.WaitSignalNode;
 import dev.vertique.workflow.plan.WorkflowNode;
 import dev.vertique.workflow.registry.RuntimeWorkflow;
 import dev.vertique.workflow.registry.store.DefinitionKey;
+import dev.vertique.workflow.sideeffect.Admission;
 import dev.vertique.workflow.sideeffect.IntentKind;
 import dev.vertique.workflow.sideeffect.WorkflowSideEffectIntent;
 import dev.vertique.workflow.state.WaitType;
@@ -49,11 +53,13 @@ import jakarta.inject.Inject;
 import jakarta.inject.Provider;
 import jakarta.inject.Singleton;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -305,6 +311,12 @@ final class WorkflowTransitionDriver {
         return counter == null ? Integer.MAX_VALUE : counter.cap;
     }
 
+    /** Counts every executed node, including a reply wait entered directly by its dispatch. */
+    private @Nullable StepLimitExceededException countStep(SqlClient tx) {
+        StepCounter counter = stepCounters.get(tx);
+        return counter != null && counter.overrun() ? new StepLimitExceededException(counter.cap) : null;
+    }
+
     /**
      * Executes one step of the state machine, then recurses via {@code Future.compose} for
      * non-terminal, non-waiting transitions.
@@ -319,14 +331,19 @@ final class WorkflowTransitionDriver {
      * @return a {@link Future} that completes when the engine settles
      */
     Future<Void> driveTransitionsStep(WorkflowInstance inst, RuntimeWorkflow rw, SqlClient tx) {
-        StepCounter counter = stepCounters.get(tx);
-        if (counter != null && counter.overrun()) {
-            return Future.failedFuture(new StepLimitExceededException(counter.cap));
+        StepLimitExceededException limit = countStep(tx);
+        if (limit != null) {
+            return Future.failedFuture(limit);
         }
         WorkflowNode node = rw.nodeById().get(inst.currentStepId());
         if (node == null) {
             return Future.failedFuture(new WorkflowDefinitionException(
                     "Step '" + inst.currentStepId() + "' not found in plan '" + inst.definitionId() + "'"));
+        }
+
+        WorkflowDefinitionException refused = mainPathRefusal(node, rw);
+        if (refused != null) {
+            return Future.failedFuture(refused);
         }
 
         return switch (node) {
@@ -349,6 +366,56 @@ final class WorkflowTransitionDriver {
     }
 
     /**
+     * Refuses a node of a bounded call on the main path unless it is the call itself and the recorder that owns
+     * service intents can admit a call before its cutoff. The generated wait is never entered by a drive: the
+     * dispatch enters it directly, so any other arrival, such as an opaque decision naming it, is refused.
+     */
+    private @Nullable WorkflowDefinitionException mainPathRefusal(WorkflowNode node, RuntimeWorkflow rw) {
+        if (node instanceof ServiceDispatchNode call
+                && call.deadline() != null
+                && recorders.supportsDeadline(IntentKind.SERVICE)) {
+            return null;
+        }
+        return boundedCallRefusal(node, rw);
+    }
+
+    /**
+     * Rejects both entry points before recording anything. An opaque decision can name the
+     * generated wait directly, so checking only the dispatch would still allow an orphan timer.
+     *
+     * @param node the node about to execute
+     * @param rw the resolved runtime workflow
+     * @return the definition failure to fail the step with, or {@code null} for any other node
+     */
+    static @Nullable WorkflowDefinitionException boundedCallRefusal(WorkflowNode node, RuntimeWorkflow rw) {
+        ServiceDispatchNode call = boundedCallFor(node, rw);
+        if (call == null) {
+            return null;
+        }
+        return new WorkflowDefinitionException("Step '" + node.stepId() + "' belongs to the call '" + call.stepId()
+                + "', which requires deadline support");
+    }
+
+    /**
+     * Finds the bounded dispatch for a call or its generated reply wait in the pinned plan.
+     *
+     * @param node the node being executed
+     * @param rw the resolved runtime workflow
+     * @return the dispatch, or {@code null} if the node does not belong to a bounded call
+     */
+    static @Nullable ServiceDispatchNode boundedCallFor(WorkflowNode node, RuntimeWorkflow rw) {
+        ServiceDispatchNode call = null;
+        if (node instanceof ServiceDispatchNode dispatch) {
+            call = dispatch;
+        } else if (node instanceof WaitSignalNode wait
+                && wait.reply() != null
+                && rw.nodeById().get(wait.reply().callStepId()) instanceof ServiceDispatchNode dispatch) {
+            call = dispatch;
+        }
+        return call != null && call.deadline() != null ? call : null;
+    }
+
+    /**
      * Handles a {@link ServiceDispatchNode}: builds and routes the intent, persists history, then
      * advances {@code currentStepId} and continues the state machine.
      *
@@ -361,82 +428,219 @@ final class WorkflowTransitionDriver {
     private Future<Void> handleServiceDispatch(
             WorkflowInstance inst, ServiceDispatchNode sdn, RuntimeWorkflow rw, SqlClient tx) {
         Object stateObj = Json.decodeValue(Buffer.buffer(inst.stateJson()), rw.stateType());
+        if (sdn.deadline() != null) {
+            return handleBoundedServiceDispatch(inst, sdn, stateObj, rw, tx);
+        }
         Object payload;
         try {
-            @SuppressWarnings("unchecked")
-            var factory = (java.util.function.Function<Object, Object>)
-                    (java.util.function.Function<?, ?>) rw.callbacks().payloadFactory(sdn.payloadCallbackId());
-            payload = factory.apply(stateObj);
-        } catch (Exception e) {
-            return Future.failedFuture(new WorkflowDefinitionException(
-                    "payloadFactory threw for step '" + sdn.stepId() + "': " + e.getMessage()));
+            payload = payloadOf(sdn, stateObj, rw);
+        } catch (WorkflowDefinitionException e) {
+            return Future.failedFuture(e);
         }
 
-        var next = rw.nodeById().get(sdn.nextStepId());
-        WaitSignalNode replyWait = next instanceof WaitSignalNode wait
-                        && wait.reply() != null
-                        && wait.reply().callStepId().equals(sdn.stepId())
-                ? wait
-                : null;
+        WaitSignalNode replyWait = replyWaitFor(sdn, rw);
         java.util.UUID waitId = replyWait == null ? null : java.util.UUID.randomUUID();
         Future<Void> opened =
                 replyWait == null ? Future.succeededFuture() : signalWaits.openReply(inst, replyWait, rw, waitId, tx);
         return opened.compose(ignored -> history.nextSequence(inst.id(), tx)).compose(seq -> {
-            WorkflowSideEffectIntent intent = new WorkflowSideEffectIntent(
-                    IntentKind.SERVICE,
-                    sdn.targetId(),
-                    payload,
-                    Map.of(),
-                    new WorkflowSideEffectIntent.Correlation(
-                            inst.id(),
-                            seq,
-                            inst.definitionId(),
-                            inst.definitionScopeKey(),
-                            inst.scopeKey(),
-                            sdn.stepId(),
-                            null,
-                            null,
-                            null,
-                            replyWait == null
-                                    ? null
-                                    : new WorkflowSideEffectIntent.Correlation.Reply(
-                                            waitId, replyWait.reply().completesLater())));
+            WorkflowSideEffectIntent intent = serviceIntent(inst, sdn, payload, seq, waitId, replyWait);
 
             return recorders
                     .route(intent, tx)
-                    .compose(result -> {
-                        String histPayload =
-                                Json.encode(SideEffectRecordedHistoryPayload.of(sdn.stepId(), sdn.targetId()));
-                        return history.append(
-                                new WorkflowHistoryEntry(
-                                        inst.id(),
-                                        seq,
-                                        WorkflowEntryType.SIDE_EFFECT_RECORDED,
-                                        histPayload,
-                                        clock.instant()),
-                                tx);
-                    })
-                    .compose(v -> {
-                        long prevVersion = inst.version();
-                        WorkflowInstance advanced = inst.withVersion(prevVersion + 1)
-                                .withCurrentStepId(sdn.nextStepId())
-                                .withWait(null, null)
-                                .withError(null, null)
-                                .withUpdatedAt(clock.instant());
-                        return instances
-                                .updateOptimistic(advanced, prevVersion, tx)
-                                .compose(rowCount -> {
-                                    if (rowCount == 0) {
-                                        return Future.failedFuture(new WorkflowConflictException(
-                                                "Optimistic concurrency conflict for instance '"
-                                                        + inst.id().value() + "' at step '" + sdn.stepId() + "'"));
-                                    }
-                                    return decisions
-                                            .record(inst, advanced, sdn.stepId(), "intent", tx)
-                                            .compose(logged -> driveTransitionsStep(advanced, rw, tx));
-                                });
-                    });
+                    .compose(result -> appendSideEffectRecorded(inst, sdn, seq, tx))
+                    .compose(v -> advanceToNext(inst, sdn, rw, tx));
         });
+    }
+
+    /**
+     * Runs the payload factory of a dispatch against the decoded state.
+     *
+     * @throws WorkflowDefinitionException if the factory throws
+     */
+    private static Object payloadOf(ServiceDispatchNode sdn, Object stateObj, RuntimeWorkflow rw) {
+        try {
+            @SuppressWarnings("unchecked")
+            var factory = (java.util.function.Function<Object, Object>)
+                    (java.util.function.Function<?, ?>) rw.callbacks().payloadFactory(sdn.payloadCallbackId());
+            return factory.apply(stateObj);
+        } catch (Exception e) {
+            if (sdn.deadline() != null) {
+                throw new WorkflowDefinitionException("The payload factory of step '" + sdn.stepId() + "' failed");
+            }
+            throw new WorkflowDefinitionException(
+                    "payloadFactory threw for step '" + sdn.stepId() + "': " + e.getMessage());
+        }
+    }
+
+    private static WorkflowSideEffectIntent serviceIntent(
+            WorkflowInstance inst,
+            ServiceDispatchNode sdn,
+            Object payload,
+            long seq,
+            @Nullable UUID waitId,
+            @Nullable WaitSignalNode replyWait) {
+        return new WorkflowSideEffectIntent(
+                IntentKind.SERVICE,
+                sdn.targetId(),
+                payload,
+                Map.of(),
+                new WorkflowSideEffectIntent.Correlation(
+                        inst.id(),
+                        seq,
+                        inst.definitionId(),
+                        inst.definitionScopeKey(),
+                        inst.scopeKey(),
+                        sdn.stepId(),
+                        null,
+                        null,
+                        null,
+                        replyWait == null
+                                ? null
+                                : new WorkflowSideEffectIntent.Correlation.Reply(
+                                        waitId, replyWait.reply().completesLater())));
+    }
+
+    private Future<Void> appendSideEffectRecorded(
+            WorkflowInstance inst, ServiceDispatchNode sdn, long seq, SqlClient tx) {
+        String histPayload = Json.encode(SideEffectRecordedHistoryPayload.of(sdn.stepId(), sdn.targetId()));
+        return history.append(
+                new WorkflowHistoryEntry(
+                        inst.id(), seq, WorkflowEntryType.SIDE_EFFECT_RECORDED, histPayload, clock.instant()),
+                tx);
+    }
+
+    /** Moves the instance to the step after a recorded dispatch, logs the decision and continues the drive. */
+    private Future<Void> advanceToNext(
+            WorkflowInstance inst, ServiceDispatchNode sdn, RuntimeWorkflow rw, SqlClient tx) {
+        return advanceAfterDispatch(inst, sdn, sdn.nextStepId(), "intent", tx)
+                .compose(advanced -> driveTransitionsStep(advanced, rw, tx));
+    }
+
+    private Future<WorkflowInstance> advanceAfterDispatch(
+            WorkflowInstance inst, ServiceDispatchNode sdn, String toStepId, String decision, SqlClient tx) {
+        long prevVersion = inst.version();
+        WorkflowInstance advanced = inst.withVersion(prevVersion + 1)
+                .withCurrentStepId(toStepId)
+                .withWait(null, null)
+                .withError(null, null)
+                .withUpdatedAt(clock.instant());
+        return instances.updateOptimistic(advanced, prevVersion, tx).compose(rowCount -> {
+            if (rowCount == 0) {
+                return Future.failedFuture(
+                        new WorkflowConflictException("Optimistic concurrency conflict for instance '"
+                                + inst.id().value() + "' at step '" + sdn.stepId() + "'"));
+            }
+            return decisions.record(inst, advanced, sdn.stepId(), decision, tx).map(logged -> advanced);
+        });
+    }
+
+    /**
+     * Handles a call whose admission is decided by a cutoff: the recorder admits the intent only while the cutoff has
+     * not passed and returns the instants it fixed, and the reply wait is opened and timed from them.
+     *
+     * <p>The cutoff is read from the persisted state. When the recorder reports that the cutoff had already passed,
+     * nothing was written and the instance moves to the elapsed step with its state unchanged. Otherwise the instance
+     * opens exactly one reply wait that expires at the admitted expiry, records the intent and enters the wait with a
+     * timer that fires at that expiry.
+     */
+    private Future<Void> handleBoundedServiceDispatch(
+            WorkflowInstance inst, ServiceDispatchNode sdn, Object stateObj, RuntimeWorkflow rw, SqlClient tx) {
+        Object payload;
+        Instant deadline;
+        Duration budget;
+        WaitSignalNode replyWait;
+        try {
+            deadline = resolveDeadline(sdn, stateObj, rw);
+            replyWait = replyWaitOf(sdn, rw);
+            budget = replyBudget(sdn, replyWait);
+            payload = payloadOf(sdn, stateObj, rw);
+        } catch (WorkflowDefinitionException e) {
+            return Future.failedFuture(e);
+        }
+        UUID waitId = UUID.randomUUID();
+        return history.nextSequence(inst.id(), tx).compose(seq -> {
+            WorkflowSideEffectIntent intent = serviceIntent(inst, sdn, payload, seq, waitId, replyWait);
+            return recorders.routeBefore(intent, deadline, budget, tx).compose(admission -> {
+                // A recorder is an extension point; one that completes with no decision is refused, not trusted.
+                if (Objects.isNull(admission)) {
+                    return Future.failedFuture(new IllegalStateException(
+                            "The recorder returned no admission decision for step '" + sdn.stepId() + "'"));
+                }
+                if (!(admission instanceof Admission.Admitted admitted)) {
+                    return advanceAfterDispatch(inst, sdn, sdn.deadline().elapsedStepId(), "elapsed", tx)
+                            .compose(advanced -> driveTransitionsStep(advanced, rw, tx));
+                }
+                if (admitted.expiresAt().isAfter(deadline)) {
+                    return Future.failedFuture(new IllegalStateException(
+                            "The admission of step '" + sdn.stepId() + "' expires after its cutoff"));
+                }
+                StepLimitExceededException limit = countStep(tx);
+                if (limit != null) {
+                    return Future.failedFuture(limit);
+                }
+                return signalWaits
+                        .openReply(inst, replyWait, rw, waitId, admitted.expiresAt(), tx)
+                        .compose(opened -> appendSideEffectRecorded(inst, sdn, seq, tx))
+                        .compose(v -> advanceAfterDispatch(inst, sdn, sdn.nextStepId(), "intent", tx))
+                        .compose(advanced ->
+                                handleWaitSignalWithTimeout(advanced, replyWait, rw, admitted.expiresAt(), tx));
+            });
+        });
+    }
+
+    /**
+     * Reads the cutoff of a call from the persisted state, without rounding.
+     *
+     * @throws WorkflowDefinitionException if the resolver is missing, throws or returns nothing, or the instant is
+     *     outside the years 0001 to 9999 or has more than microsecond precision; the message carries no text of the
+     *     cause
+     */
+    private static Instant resolveDeadline(ServiceDispatchNode sdn, Object stateObj, RuntimeWorkflow rw) {
+        Instant resolved;
+        try {
+            @SuppressWarnings("unchecked")
+            var resolver = (java.util.function.Function<Object, Instant>) (java.util.function.Function<?, ?>)
+                    rw.callbacks().timerResolver(sdn.deadline().resolver());
+            resolved = resolver.apply(stateObj);
+        } catch (Exception e) {
+            throw new WorkflowDefinitionException("The cutoff resolver of step '" + sdn.stepId() + "' failed");
+        }
+        if (resolved == null
+                || resolved.isBefore(EARLIEST_CUTOFF)
+                || resolved.isAfter(LATEST_CUTOFF)
+                || resolved.getNano() % 1_000 != 0) {
+            throw new WorkflowDefinitionException("The cutoff resolver of step '" + sdn.stepId()
+                    + "' returned no instant of microsecond precision between the years 0001 and 9999");
+        }
+        return resolved;
+    }
+
+    private static final Instant EARLIEST_CUTOFF = Instant.parse("0001-01-01T00:00:00Z");
+    private static final Instant LATEST_CUTOFF = Instant.parse("9999-12-31T23:59:59.999999Z");
+
+    private static @Nullable WaitSignalNode replyWaitFor(ServiceDispatchNode sdn, RuntimeWorkflow rw) {
+        var next = rw.nodeById().get(sdn.nextStepId());
+        return next instanceof WaitSignalNode wait
+                        && wait.reply() != null
+                        && wait.reply().callStepId().equals(sdn.stepId())
+                ? wait
+                : null;
+    }
+
+    private static WaitSignalNode replyWaitOf(ServiceDispatchNode sdn, RuntimeWorkflow rw) {
+        WaitSignalNode wait = replyWaitFor(sdn, rw);
+        if (wait != null && wait.timeout() != null) {
+            return wait;
+        }
+        throw new WorkflowDefinitionException(
+                "Step '" + sdn.stepId() + "' requires its own timed reply wait as the next step");
+    }
+
+    private static Duration replyBudget(ServiceDispatchNode sdn, WaitSignalNode wait) {
+        if (wait.timeout().timeout() instanceof TimerSpec.After after) {
+            return after.delay();
+        }
+        throw new WorkflowDefinitionException("Step '" + sdn.stepId() + "' requires a relative reply timeout");
     }
 
     /**
@@ -457,7 +661,7 @@ final class WorkflowTransitionDriver {
      */
     private Future<Void> handleWaitSignal(WorkflowInstance inst, WaitSignalNode wsn, RuntimeWorkflow rw, SqlClient tx) {
         if (wsn.timeout() != null) {
-            return handleWaitSignalWithTimeout(inst, wsn, rw, tx);
+            return handleWaitSignalWithTimeout(inst, wsn, rw, null, tx);
         }
         // No timeout — simple SIGNAL wait.
         long prevVersion = inst.version();
@@ -489,11 +693,17 @@ final class WorkflowTransitionDriver {
      * @param inst the current instance
      * @param wsn the node to process; must have a non-null {@code timeout()} branch
      * @param rw the resolved runtime workflow
+     * @param replyExpiresAt the admitted expiry of a bounded service reply wait, at which the timer fires exactly;
+     *     {@code null} for an ordinary timed wait
      * @param tx the active transaction
      * @return a {@link Future} that completes after the WAITING state is persisted
      */
     private Future<Void> handleWaitSignalWithTimeout(
-            WorkflowInstance inst, WaitSignalNode wsn, RuntimeWorkflow rw, SqlClient tx) {
+            WorkflowInstance inst,
+            WaitSignalNode wsn,
+            RuntimeWorkflow rw,
+            @Nullable Instant replyExpiresAt,
+            SqlClient tx) {
         TimerCommandSpec timer = new TimerCommandSpec(
                 inst.id(),
                 TimerPurpose.SIGNAL_TIMEOUT,
@@ -502,11 +712,16 @@ final class WorkflowTransitionDriver {
                 null,
                 null,
                 null,
-                TimerFireTimes.of(wsn.timeout().timeout(), () -> timerPvd.get()
-                        .resolveFireAt(wsn.timeout().timeout(), inst, rw)),
+                replyExpiresAt == null
+                        ? TimerFireTimes.of(wsn.timeout().timeout(), () -> timerPvd.get()
+                                .resolveFireAt(wsn.timeout().timeout(), inst, rw))
+                        : new FireTime.At(replyExpiresAt),
                 wsn.acceptedSignalNames());
 
-        return commands.recordTimer(timer, tx).compose(recorded -> {
+        Future<RecordedTimer> timerRecorded = replyExpiresAt == null
+                ? commands.recordTimer(timer, tx)
+                : commands.recordReplyTimer(timer, replyExpiresAt, tx);
+        return timerRecorded.compose(recorded -> {
             UUID timerId = recorded.timerId();
             return history.nextSequence(inst.id(), tx)
                     .compose(seq -> {

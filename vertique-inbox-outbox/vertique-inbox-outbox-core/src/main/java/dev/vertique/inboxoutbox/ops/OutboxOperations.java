@@ -39,7 +39,7 @@ public interface OutboxOperations {
      *                      {@link OutboxEntryState#DISCARDED}
      * @return the transition that was made; fails with a {@link dev.vertique.core.exception.ValidationException}
      *         for a non-positive id or an {@code expectedState} that cannot be retried, with an
-     *         {@link OutboxEntryNotFoundException} when there is no such entry, and with an
+     *         {@link OutboxEntryNotFoundException} when there is no such entry, with an
      *         {@link OutboxEntryStateException} when the entry is not in {@code expectedState}
      */
     Future<OutboxTransition> retry(long entryId, OutboxEntryState expectedState);

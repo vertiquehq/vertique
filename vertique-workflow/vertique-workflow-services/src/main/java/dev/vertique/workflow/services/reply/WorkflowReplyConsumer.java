@@ -235,6 +235,7 @@ final class WorkflowReplyConsumer implements OutboxOutcomeConsumer, OutboxReplie
                 : ReplyOutcomeObserver.Outcome.RECORDED;
     }
 
+    /** Runs the action with the dispatch context installed. A cleanup failure of the binding is ignored. */
     private <T> Future<T> bound(Map<String, Object> input, Supplier<Future<T>> action) {
         ContextInternal captured = (ContextInternal) vertx.getOrCreateContext();
         Promise<T> result = captured.promise();

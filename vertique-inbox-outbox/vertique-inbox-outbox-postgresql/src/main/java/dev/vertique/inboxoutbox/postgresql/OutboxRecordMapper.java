@@ -60,6 +60,8 @@ final class OutboxRecordMapper {
     static final String COL_CREATED_AT = "created_at";
     static final String COL_UPDATED_AT = "updated_at";
     static final String COL_SCOPE_KEY = "scope_key";
+    static final String COL_EXPIRES_AT = "expires_at";
+    static final String COL_CLAIM_TOKEN = "claim_token";
 
     /**
      * Maps a single {@link Row} from the {@code outbox} table to an {@link OutboxRecord}.
@@ -92,7 +94,9 @@ final class OutboxRecordMapper {
                 row.getString(COL_ERROR_TYPE),
                 toInstant(row.getOffsetDateTime(COL_CREATED_AT)),
                 toInstant(row.getOffsetDateTime(COL_UPDATED_AT)),
-                row.getString(COL_SCOPE_KEY));
+                row.getString(COL_SCOPE_KEY),
+                row.getUUID(COL_CLAIM_TOKEN),
+                toInstant(row.getOffsetDateTime(COL_EXPIRES_AT)));
     }
 
     /**
@@ -134,7 +138,7 @@ final class OutboxRecordMapper {
      * @param odt the offset date-time to convert, or {@code null}
      * @return the corresponding {@link Instant}, or {@code null} if the input is {@code null}
      */
-    private static Instant toInstant(OffsetDateTime odt) {
+    static Instant toInstant(OffsetDateTime odt) {
         return odt != null ? odt.toInstant() : null;
     }
 }

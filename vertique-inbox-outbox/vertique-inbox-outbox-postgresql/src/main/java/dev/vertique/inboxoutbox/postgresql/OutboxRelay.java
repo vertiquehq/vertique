@@ -6,6 +6,7 @@ package dev.vertique.inboxoutbox.postgresql;
 import dev.vertique.core.extension.ObserverFailureReporter;
 import dev.vertique.core.extension.OrderedExtension;
 import dev.vertique.inboxoutbox.ClaimScope;
+import dev.vertique.inboxoutbox.ClaimStatus;
 import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxBackoff;
 import dev.vertique.inboxoutbox.OutboxDeliveryMetadata;
@@ -13,6 +14,7 @@ import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEntryDisposition;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
 import dev.vertique.inboxoutbox.OutboxMetadata;
+import dev.vertique.inboxoutbox.OutboxOutcomeConsumer;
 import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxPublishObserver;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
@@ -23,7 +25,9 @@ import dev.vertique.inboxoutbox.OutboxRelayControl;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.RelayCapabilities;
 import dev.vertique.inboxoutbox.RelayStrategy;
+import dev.vertique.inboxoutbox.SkipReason;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -39,7 +43,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -87,6 +94,19 @@ import lombok.extern.slf4j.Slf4j;
  * throws changes neither the state transition nor the relay loop. Each claim that completed is also reported
  * to every observer, on this verticle's context, with the time it took and the number of entries it returned.
  *
+ * <p><b>Delivery gate:</b> before a handler is called or an envelope is built, a claimed entry that has an expiry or
+ * a reply handle passes one gate. A reply entry with no outcome consumer bound is deferred unsent, as the service
+ * handler defers it; otherwise the consumer's {@code awaits} says whether the wait is still open, and a closed wait
+ * settles the entry as skipped with {@link SkipReason#CLOSED}. The relay then asks the repository to check the claim:
+ * a lost claim writes nothing and notifies nobody, an expired entry settles as skipped with
+ * {@link SkipReason#EXPIRED}, and a current claim is sent through the handler. A skip charges no attempt and notifies
+ * the observers once, with its reason, when the repository has recorded it. A check that throws, fails, or answers
+ * nothing sends nothing and charges one retryable attempt with the fixed text {@code "Delivery permission check
+ * failed"} and only the class of its cause; on the last attempt the entry is dead-lettered like any exhausted
+ * retryable failure. The entry's slot is held through the gate. The gate's wait (the outcome consumer's read and the
+ * claim check) is part of the in-flight attempt: a send answered after a stop still calls the handler, as other
+ * in-flight attempts are not interrupted. An entry with neither an expiry nor a reply handle skips the gate.
+ *
  * <p><b>Stale lease recovery and cleanup</b> are no longer owned by this verticle — they run as
  * cluster-singleton cron jobs in
  * {@code OutboxMaintenanceCron} (see
@@ -117,6 +137,20 @@ public class OutboxRelay extends AbstractVerticle {
     /** Unresolvable entries are backed off for 60 seconds before re-claiming. */
     private static final Duration UNRESOLVABLE_BACKOFF = Duration.ofSeconds(60);
 
+    /** The stored text of a delivery permission check that failed; never the cause's own message. */
+    private static final String GATE_FAILURE = "Delivery permission check failed";
+
+    /** The constant message of the cause recorded when a permission check answers with nothing. */
+    private static final String GATE_ANSWER_MISSING = "The delivery permission check gave no answer";
+
+    /** The result the service handler gives a reply entry when no outcome consumer is bound. */
+    private static final String NO_OUTCOME_CONSUMER = "No outcome consumer";
+
+    /** The constant refusal of a claimed entry that carries no claim token; the argument is the repository class. */
+    private static final String REFUSED_UNTOKENED_CLAIM =
+            "OutboxRelay: refused a claimed entry without a claim token from repository {}; the entry stays claimed"
+                    + " until stale-lease recovery";
+
     // --- Dependencies ---
 
     private final OutboxRelayConfig config;
@@ -125,6 +159,9 @@ public class OutboxRelay extends AbstractVerticle {
     private final RelayCapabilities capabilities;
     private final PgConnectOptions connectOptions;
     private final String nodeId;
+
+    /** The consumer that says whether a reply wait is still open; empty when none is bound. */
+    private final Optional<OutboxOutcomeConsumer> outcomeConsumer;
 
     /** Registered publish observers, sorted once at construction (observer-only). */
     private final List<OutboxPublishObserver> observers;
@@ -217,6 +254,32 @@ public class OutboxRelay extends AbstractVerticle {
             PgConnectOptions connectOptions,
             String nodeId,
             List<OutboxPublishObserver> observers) {
+        this(config, outboxRepository, handlerMap, capabilities, connectOptions, nodeId, observers, Optional.empty());
+    }
+
+    /**
+     * Creates a new outbox relay verticle that notifies the given publish observers and may consult an outcome
+     * consumer.
+     *
+     * @param config           relay configuration (polling interval, batch size, lease timeout, etc.)
+     * @param outboxRepository the outbox repository for claiming and state updates
+     * @param handlerMap       map from destination type to its handler implementation
+     * @param capabilities     describes which destination types and targets this relay can handle
+     * @param connectOptions   PostgreSQL connect options used for the LISTEN/NOTIFY connection
+     * @param nodeId           stable identity of this relay instance (used as {@code claimed_by})
+     * @param observers        the publish observers to notify after every attempt; copied and sorted
+     *                         by {@link OrderedExtension#comparator()} here, once
+     * @param outcomeConsumer  the consumer that says whether a reply wait is still open, when one is bound
+     */
+    OutboxRelay(
+            OutboxRelayConfig config,
+            OutboxRepository outboxRepository,
+            Map<DestinationType, OutboxDestinationHandler> handlerMap,
+            RelayCapabilities capabilities,
+            PgConnectOptions connectOptions,
+            String nodeId,
+            List<OutboxPublishObserver> observers,
+            Optional<OutboxOutcomeConsumer> outcomeConsumer) {
         List<OutboxPublishObserver> sorted = new ArrayList<>(observers);
         sorted.sort(OrderedExtension.comparator());
         this.observers = Collections.unmodifiableList(sorted);
@@ -226,6 +289,7 @@ public class OutboxRelay extends AbstractVerticle {
         this.capabilities = capabilities;
         this.connectOptions = connectOptions;
         this.nodeId = nodeId;
+        this.outcomeConsumer = Objects.requireNonNull(outcomeConsumer, "outcomeConsumer");
     }
 
     // --- Verticle lifecycle ---
@@ -437,8 +501,7 @@ public class OutboxRelay extends AbstractVerticle {
         for (OutboxRecord record : records) {
             try {
                 // markUnresolvable resets an owned entry to PENDING without counting an attempt.
-                outboxRepository
-                        .markUnresolvable(record.id(), nodeId, Duration.ZERO)
+                releaseAfterStop(record)
                         .onFailure(e -> log.warn(
                                 "OutboxRelay nodeId={}: could not release entryId={} after stop; stale lease recovery will: {}",
                                 nodeId,
@@ -558,18 +621,31 @@ public class OutboxRelay extends AbstractVerticle {
      *                       the slot
      */
     private void processRecord(OutboxRecord record, boolean[] slotHandedOver) {
-        final OutboxEnvelope envelope;
-        try {
-            envelope = buildEnvelope(record);
-        } catch (Exception | LinkageError | AssertionError e) {
-            // Letting the throwable out of here would leave the batch loop early: the remaining
-            // claimed entries would wait for lease recovery. The caller releases the slot.
-            log.error(
-                    "OutboxRelay: could not build the envelope for entryId={}; the entry stays claimed until"
-                            + " stale-lease recovery: {}",
-                    record.id(),
-                    e.getMessage(),
-                    e);
+        if (record.claimToken() == null) {
+            // A claim without a token cannot be settled under a fence; the entry stays claimed until stale-lease
+            // recovery returns it. The caller releases the slot.
+            log.error(REFUSED_UNTOKENED_CLAIM, outboxRepository.getClass().getSimpleName());
+            return;
+        }
+        if (needsGate(record)) {
+            // The gate owns the slot from here: it hands the entry to deliver, or settles it, or lets it go.
+            slotHandedOver[0] = true;
+            gate(record);
+            return;
+        }
+        deliver(record, slotHandedOver);
+    }
+
+    /**
+     * Builds the envelope of a claimed entry and hands it to its destination handler.
+     *
+     * @param record         the claimed outbox entry to deliver
+     * @param slotHandedOver set to {@code true} just before the outcome handling takes over the entry's in-flight
+     *                       slot
+     */
+    private void deliver(OutboxRecord record, boolean[] slotHandedOver) {
+        final OutboxEnvelope envelope = envelopeOrNull(record);
+        if (envelope == null) {
             return;
         }
 
@@ -621,6 +697,200 @@ public class OutboxRelay extends AbstractVerticle {
     }
 
     /**
+     * Builds the envelope of a claimed entry, or logs why it could not be built.
+     *
+     * @param record the claimed outbox entry
+     * @return the envelope, or {@code null} when it could not be built; the entry then stays claimed until stale-lease
+     *         recovery and the caller releases the slot
+     */
+    @Nullable
+    private OutboxEnvelope envelopeOrNull(OutboxRecord record) {
+        try {
+            return buildEnvelope(record);
+        } catch (Exception | LinkageError | AssertionError e) {
+            // Letting the throwable out of here would leave the batch loop early: the remaining
+            // claimed entries would wait for lease recovery. The caller releases the slot.
+            log.error(
+                    "OutboxRelay: could not build the envelope for entryId={}; the entry stays claimed until"
+                            + " stale-lease recovery: {}",
+                    record.id(),
+                    e.getMessage(),
+                    e);
+            return null;
+        }
+    }
+
+    // --- Delivery gate ---
+
+    /** What the gate decided for one claimed entry. */
+    private enum GateOutcome {
+        /** The entry may be handed to its handler. */
+        SEND,
+        /** The wait of a reply entry is closed; the entry is skipped. */
+        CLOSED,
+        /** The claim is no longer this relay's; nothing is written. */
+        LOST,
+        /** The entry's expiry has passed; the entry is skipped. */
+        EXPIRED,
+        /** A reply entry has no outcome consumer to ask; the entry is deferred unsent. */
+        NO_CONSUMER
+    }
+
+    /**
+     * Whether a claimed entry passes the delivery gate: it has an expiry or a reply handle. A record that cannot be
+     * read passes the gate too, so that the failure is reported there.
+     *
+     * @param record the claimed entry
+     * @return {@code true} when the gate runs before the handler
+     */
+    private static boolean needsGate(OutboxRecord record) {
+        try {
+            return record.expiresAt() != null || replyHandle(record) != null;
+        } catch (RuntimeException unreadable) {
+            // Fail closed: the gate reads the record again, and its failure takes the charged gate-failure path.
+            return true;
+        }
+    }
+
+    @Nullable
+    private static String replyHandle(OutboxRecord record) {
+        return record.metadata()
+                .delivery()
+                .reply()
+                .map(control -> control.handle())
+                .orElse(null);
+    }
+
+    /**
+     * Runs the gate for a claimed entry whose slot the gate owns, then sends, skips, defers, drops or charges it. The
+     * slot is released exactly once on every path.
+     *
+     * @param record the claimed entry
+     */
+    private void gate(OutboxRecord record) {
+        Future<GateOutcome> decided;
+        try {
+            decided = present(decideGate(record));
+        } catch (Exception | LinkageError | AssertionError | StackOverflowError e) {
+            decided = Future.failedFuture(e);
+        }
+        // The answer can settle on any thread; what follows belongs to the relay's own context.
+        decided.onComplete(ar -> runOnRelayContext(() -> afterGate(record, ar)));
+    }
+
+    /**
+     * Asks, in order, the outcome consumer whether the wait of a reply entry is open and the repository whether the
+     * claim is current and unexpired.
+     *
+     * @param record the claimed entry
+     * @return what the gate decided
+     */
+    private Future<GateOutcome> decideGate(OutboxRecord record) {
+        String handle = replyHandle(record);
+        if (handle == null) {
+            return checkClaim(record);
+        }
+        if (outcomeConsumer.isEmpty()) {
+            return Future.succeededFuture(GateOutcome.NO_CONSUMER);
+        }
+        Future<Boolean> open = present(outcomeConsumer.get().awaits(handle));
+        return open.compose(
+                isOpen -> present(isOpen) ? checkClaim(record) : Future.succeededFuture(GateOutcome.CLOSED));
+    }
+
+    private Future<GateOutcome> checkClaim(OutboxRecord record) {
+        Future<ClaimStatus> status = present(outboxRepository.checkClaim(record.id(), nodeId, record.claimToken()));
+        return status.map(checked -> switch (present(checked)) {
+            case CURRENT -> GateOutcome.SEND;
+            case EXPIRED -> GateOutcome.EXPIRED;
+            case LOST -> GateOutcome.LOST;
+        });
+    }
+
+    /**
+     * Answers a value a permission check gave, or fails with a fixed cause when it gave nothing.
+     *
+     * @param value what the check returned
+     * @param <T>   the type of the value
+     * @return the value
+     * @throws IllegalStateException if the value is {@code null}
+     */
+    private static <T> T present(@Nullable T value) {
+        if (value == null) {
+            throw new IllegalStateException(GATE_ANSWER_MISSING);
+        }
+        return value;
+    }
+
+    /**
+     * Acts on the gate's decision, on the relay's context.
+     *
+     * @param record the claimed entry
+     * @param answer the decision, or the failure of the check
+     */
+    private void afterGate(OutboxRecord record, AsyncResult<GateOutcome> answer) {
+        if (answer.failed()) {
+            // Only the class of the cause is kept: its message may carry a handle, a wait id or a callback message.
+            Throwable cause = answer.cause() != null ? answer.cause() : new IllegalStateException(GATE_ANSWER_MISSING);
+            log.warn(
+                    "OutboxRelay: the delivery permission check of entryId={} failed with {}",
+                    record.id(),
+                    cause.getClass().getName());
+            settleGated(record, () -> classify(record, OutboxPublishResult.retryable(GATE_FAILURE, cause)));
+            return;
+        }
+        switch (answer.result()) {
+            case SEND -> deliverAfterGate(record);
+            case CLOSED -> settleGated(record, () -> skipped(SkipReason.CLOSED));
+            case EXPIRED -> settleGated(record, () -> skipped(SkipReason.EXPIRED));
+            case NO_CONSUMER ->
+                settleGated(record, () -> classify(record, OutboxPublishResult.unresolvable(NO_OUTCOME_CONSUMER)));
+            case LOST -> {
+                log.debug("OutboxRelay: the claim of entryId={} is lost; nothing is written", record.id());
+                releaseSlot();
+            }
+        }
+    }
+
+    /**
+     * Hands a permitted entry to its handler, outside any transaction and without another wait in between.
+     *
+     * @param record the entry the gate permitted
+     */
+    private void deliverAfterGate(OutboxRecord record) {
+        boolean[] slotHandedOver = {false};
+        try {
+            deliver(record, slotHandedOver);
+        } finally {
+            if (!slotHandedOver[0]) {
+                releaseSlot();
+            }
+        }
+    }
+
+    /**
+     * Settles an entry the gate did not send: records the decided state change and releases the slot, whether or not
+     * the envelope for the observers can be built. The envelope is built only for the notice, after the repository
+     * call has settled.
+     *
+     * @param record the claimed entry
+     * @param decide decides what happens to the entry
+     */
+    private void settleGated(OutboxRecord record, Supplier<Transition> decide) {
+        settle(record, null, decide, Duration.ZERO);
+    }
+
+    /**
+     * The transition of an entry the gate skipped: published without an attempt, with the reason.
+     *
+     * @param reason why the entry is not delivered
+     * @return the transition to record
+     */
+    private static Transition skipped(SkipReason reason) {
+        return new Transition(OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, null, null, reason);
+    }
+
+    /**
      * Builds the delivery {@link OutboxEnvelope} for a claimed record.
      *
      * <p>The envelope {@code headers} carry only application/transport headers from the stored
@@ -640,7 +910,8 @@ public class OutboxRelay extends AbstractVerticle {
                 record.eventType(),
                 record.aggregateType(),
                 record.aggregateId(),
-                record.maxAttempts());
+                record.maxAttempts(),
+                record.expiresAt());
         OutboxDeliveryMetadata delivery = new OutboxDeliveryMetadata(
                 java.util.Optional.of(relayControl),
                 record.metadata().delivery().delayedJob(),
@@ -694,11 +965,26 @@ public class OutboxRelay extends AbstractVerticle {
      */
     private void handleResult(
             OutboxRecord record, OutboxEnvelope envelope, @Nullable OutboxPublishResult result, Duration elapsed) {
+        settle(record, envelope, () -> classify(record, result != null ? result : nullResult(record)), elapsed);
+    }
+
+    /**
+     * Records the decided state change of one attempt, releases the in-flight slot once and notifies the observers
+     * when the repository call has settled. See
+     * {@link #handleResult(OutboxRecord, OutboxEnvelope, OutboxPublishResult, Duration)}.
+     *
+     * @param record   the outbox record that was processed
+     * @param envelope the envelope built for the record, or {@code null} to build it only for the notice
+     * @param decide   decides what happens to the entry; a throw is handled as a failed repository call
+     * @param elapsed  the time the publish call took, or zero when none was made
+     */
+    private void settle(
+            OutboxRecord record, @Nullable OutboxEnvelope envelope, Supplier<Transition> decide, Duration elapsed) {
         Transition decided = null;
         Instant computedNextAttemptAt = null;
         Future<Boolean> recorded;
         try {
-            decided = classify(record, result != null ? result : nullResult(record));
+            decided = decide.get();
             computedNextAttemptAt = nextAttemptAt(record, decided.disposition());
             recorded = Objects.requireNonNull(
                     recordTransition(record, decided, computedNextAttemptAt),
@@ -721,11 +1007,39 @@ public class OutboxRelay extends AbstractVerticle {
                         ar.cause());
             }
             if (transition != null) {
+                if (transition.skipReason() != null && ar.succeeded() && Boolean.FALSE.equals(ar.result())) {
+                    // No row was updated: the claim was lost before the skip, and the entry is not this relay's to
+                    // report.
+                    log.debug("OutboxRelay: the claim of entryId={} was lost before its skip", record.id());
+                    return;
+                }
                 boolean dispositionRecorded = ar.succeeded() && Boolean.TRUE.equals(ar.result());
-                runOnRelayContext(() ->
-                        notifyObservers(record, envelope, transition, dispositionRecorded, nextAttemptAt, elapsed));
+                OutboxEnvelope notice = envelope != null ? envelope : noticeEnvelope(record);
+                if (notice == null) {
+                    return;
+                }
+                runOnRelayContext(
+                        () -> notifyObservers(record, notice, transition, dispositionRecorded, nextAttemptAt, elapsed));
             }
         });
+    }
+
+    /**
+     * Builds the envelope for an observer notice of a settlement that is already written.
+     *
+     * @param record the settled entry
+     * @return the envelope, or {@code null} when it could not be built; nobody is then notified
+     */
+    @Nullable
+    private OutboxEnvelope noticeEnvelope(OutboxRecord record) {
+        try {
+            return buildEnvelope(record);
+        } catch (Exception | LinkageError | AssertionError e) {
+            log.error(
+                    "OutboxRelay: could not build the envelope for an observer notice: {}",
+                    e.getClass().getName());
+            return null;
+        }
     }
 
     /**
@@ -752,12 +1066,23 @@ public class OutboxRelay extends AbstractVerticle {
      * @param disposition the state change to ask the repository for
      * @param lastError   the failure message to store with the entry, or {@code null}
      * @param errorType   the class name of the failure's cause, or {@code null}
+     * @param skipReason  why the delivery gate settled the entry without calling its handler, or {@code null}
      */
     private record Transition(
             OutboxPublishOutcome outcome,
             OutboxEntryDisposition disposition,
             @Nullable String lastError,
-            @Nullable String errorType) {}
+            @Nullable String errorType,
+            @Nullable SkipReason skipReason) {
+
+        Transition(
+                OutboxPublishOutcome outcome,
+                OutboxEntryDisposition disposition,
+                @Nullable String lastError,
+                @Nullable String errorType) {
+            this(outcome, disposition, lastError, errorType, null);
+        }
+    }
 
     /**
      * Builds the retryable failure that stands in for a handler future that succeeded with
@@ -789,37 +1114,40 @@ public class OutboxRelay extends AbstractVerticle {
                 yield new Transition(OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, null, null);
             }
             case OutboxPublishResult.RetryableFailure failure -> {
+                String message = failure.message();
                 boolean exhausted = OutboxRelayControl.lastAttempt(record.attempt(), record.maxAttempts());
                 if (exhausted) {
                     log.warn(
                             "OutboxRelay: entryId={} exhausted {} attempts, dead-lettering. Error: {}",
                             record.id(),
                             record.maxAttempts(),
-                            failure.message());
+                            message);
                 }
                 yield new Transition(
                         OutboxPublishOutcome.RETRYABLE_FAILURE,
                         exhausted ? OutboxEntryDisposition.DEAD_LETTERED : OutboxEntryDisposition.RETRY_SCHEDULED,
-                        failure.message(),
+                        message,
                         typeName(failure.cause()));
             }
             case OutboxPublishResult.PermanentFailure failure -> {
+                String message = failure.message();
                 log.warn(
                         "OutboxRelay: permanent failure for entryId={}, dead-lettering. Error: {}",
                         record.id(),
-                        failure.message());
+                        message);
                 yield new Transition(
                         OutboxPublishOutcome.PERMANENT_FAILURE,
                         OutboxEntryDisposition.DEAD_LETTERED,
-                        failure.message(),
+                        message,
                         typeName(failure.cause()));
             }
             case OutboxPublishResult.Unresolvable unresolvable -> {
+                String message = unresolvable.message();
                 log.warn(
                         "OutboxRelay: entryId={} is unresolvable, backing off {}s. Reason: {}",
                         record.id(),
                         UNRESOLVABLE_BACKOFF.toSeconds(),
-                        unresolvable.message());
+                        message);
                 yield new Transition(OutboxPublishOutcome.UNRESOLVABLE, OutboxEntryDisposition.DEFERRED, null, null);
             }
         };
@@ -855,8 +1183,13 @@ public class OutboxRelay extends AbstractVerticle {
      */
     private Future<Boolean> recordTransition(
             OutboxRecord record, Transition transition, @Nullable Instant nextAttemptAt) {
+        UUID token = record.claimToken();
+        if (transition.skipReason() != null) {
+            return outboxRepository.markSkipped(
+                    record.id(), nodeId, Objects.requireNonNull(token, "token"), transition.skipReason());
+        }
         return switch (transition.disposition()) {
-            case PUBLISHED -> outboxRepository.markPublished(record.id(), nodeId);
+            case PUBLISHED -> outboxRepository.markPublished(record.id(), nodeId, token);
             case RETRY_SCHEDULED -> {
                 int newAttempt = record.attempt() + 1;
                 log.debug(
@@ -866,12 +1199,34 @@ public class OutboxRelay extends AbstractVerticle {
                         record.maxAttempts(),
                         nextAttemptAt);
                 yield outboxRepository.markRetry(
-                        record.id(), nodeId, newAttempt, nextAttemptAt, transition.lastError(), transition.errorType());
+                        record.id(),
+                        nodeId,
+                        token,
+                        newAttempt,
+                        nextAttemptAt,
+                        transition.lastError(),
+                        transition.errorType());
             }
             case DEAD_LETTERED ->
-                outboxRepository.markDeadLetter(record.id(), nodeId, transition.lastError(), transition.errorType());
-            case DEFERRED -> outboxRepository.markUnresolvable(record.id(), nodeId, UNRESOLVABLE_BACKOFF);
+                outboxRepository.markDeadLetter(
+                        record.id(), nodeId, token, transition.lastError(), transition.errorType());
+            case DEFERRED -> outboxRepository.markUnresolvable(record.id(), nodeId, token, UNRESOLVABLE_BACKOFF);
         };
+    }
+
+    /**
+     * Releases a claimed entry that was never dispatched, without counting an attempt.
+     *
+     * @param record the claimed entry
+     * @return the future of the release write
+     */
+    private Future<Boolean> releaseAfterStop(OutboxRecord record) {
+        UUID token = record.claimToken();
+        if (token == null) {
+            // Nothing to settle it under: stale-lease recovery returns the entry.
+            return Future.succeededFuture(false);
+        }
+        return outboxRepository.markUnresolvable(record.id(), nodeId, token, Duration.ZERO);
     }
 
     // --- Publish observers ---
@@ -916,7 +1271,8 @@ public class OutboxRelay extends AbstractVerticle {
                     nextAttemptAt,
                     transition.errorType(),
                     elapsed,
-                    Instant.now());
+                    Instant.now(),
+                    transition.skipReason());
         } catch (RuntimeException e) {
             log.warn(
                     "OutboxRelay: could not build the publish event for entryId={}; observers are not notified: {}",

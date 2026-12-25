@@ -31,7 +31,8 @@ import org.slf4j.LoggerFactory;
  *
  * <ol>
  *   <li>{@link #recoverStaleLeases()} — resets entries stuck in {@code PROCESSING} state beyond
- *       the configured lease timeout. Idempotent UPDATE; safe under any cron cadence.</li>
+ *       the configured lease timeout, then retires up to one relay batch of expired pending entries
+ *       of any destination type. Idempotent; safe under any cron cadence.</li>
  *   <li>{@link #cleanup()} — deletes old published, dead-letter, discarded and inbox rows in batches
  *       according to the configured retention windows.</li>
  * </ol>
@@ -97,10 +98,16 @@ public final class OutboxMaintenanceService {
     }
 
     /**
-     * Resets outbox entries stuck in {@code PROCESSING} beyond the configured lease timeout.
+     * Resets outbox entries stuck in {@code PROCESSING} beyond the configured lease timeout, then retires
+     * expired pending entries of any destination type.
      *
-     * @return a future that completes when the reclaim is done; fails with the repository's cause
-     *         on error
+     * <p>Every pass runs the retirement after the reclaim, whether or not the reclaim succeeded, for at most one
+     * configured relay batch ({@link OutboxRelayConfig#batchSize()}). It does not depend on a relay, a handler, free
+     * capacity or an eligible head, so expired entries cannot keep later work waiting. Only the number of retired
+     * entries is observed.
+     *
+     * @return a future that completes when the pass is done; fails with the cause of the reclaim, or else of the
+     *         retirement, on error
      */
     public Future<Void> recoverStaleLeases() {
         return recoverStaleLeases(null);
@@ -120,11 +127,25 @@ public final class OutboxMaintenanceService {
         report(context, c -> c.progress().setTotal(1));
         return outboxRepository
                 .reclaimStale(Duration.ofMillis(relayConfig.leaseTimeoutMs()))
+                .transform(reclaimed -> sweepExpired().transform(swept -> {
+                    if (reclaimed.failed()) {
+                        return Future.<Integer>failedFuture(reclaimed.cause());
+                    }
+                    if (swept.failed()) {
+                        return Future.<Integer>failedFuture(swept.cause());
+                    }
+                    Integer count = swept.result();
+                    return Future.succeededFuture(count == null ? 0 : count);
+                }))
                 .andThen(ar -> report(context, c -> {
                     if (ar.succeeded()) {
                         c.progress().incrementSucceeded();
                         c.progress().setStatus("Stale lease recovery finished");
-                        c.logger().info("Outbox stale lease recovery finished");
+                        String message = "Outbox stale lease recovery finished";
+                        if (ar.result() > 0) {
+                            message += ", retired " + ar.result() + " expired entries";
+                        }
+                        c.logger().info(message);
                     } else {
                         c.progress().incrementFailed();
                         c.progress().setStatus("Stale lease recovery failed");
@@ -132,7 +153,20 @@ public final class OutboxMaintenanceService {
                                 .warn("Outbox stale lease recovery failed: "
                                         + ar.cause().getClass().getSimpleName());
                     }
-                }));
+                }))
+                .mapEmpty();
+    }
+
+    /** Starts the retirement of one batch of expired entries; a throw or a missing future is a failed one. */
+    private Future<Integer> sweepExpired() {
+        try {
+            Future<Integer> swept = outboxRepository.sweepExpired(relayConfig.batchSize());
+            return swept != null
+                    ? swept
+                    : Future.failedFuture(new IllegalStateException("Expired entry retirement returned no future"));
+        } catch (RuntimeException failure) {
+            return Future.failedFuture(failure);
+        }
     }
 
     /**

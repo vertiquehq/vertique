@@ -88,6 +88,7 @@ class OutboxMaintenanceJobContextTest {
     @DisplayName("no context behaves as before: the public methods ignore cancellation state entirely")
     void withoutContext() {
         when(outbox.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+        when(outbox.sweepExpired(anyInt())).thenReturn(Future.succeededFuture(0));
         stubCleanups(
                 Future.succeededFuture(1),
                 Future.succeededFuture(0),
@@ -197,6 +198,7 @@ class OutboxMaintenanceJobContextTest {
         RuntimeException boom = new RuntimeException("db down");
         Promise<Void> reclaim = Promise.promise();
         when(outbox.reclaimStale(any(Duration.class))).thenReturn(reclaim.future());
+        when(outbox.sweepExpired(anyInt())).thenReturn(Future.succeededFuture(0));
 
         Future<Void> result = service.recoverStaleLeases(context);
 
@@ -215,6 +217,7 @@ class OutboxMaintenanceJobContextTest {
     @DisplayName("stale lease recovery that succeeds counts one succeeded operation")
     void recoverySuccess() {
         when(outbox.reclaimStale(any(Duration.class))).thenReturn(Future.succeededFuture());
+        when(outbox.sweepExpired(anyInt())).thenReturn(Future.succeededFuture(0));
 
         assertTrue(service.recoverStaleLeases(context).succeeded());
 

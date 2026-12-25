@@ -13,6 +13,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.services.ResolvedServiceTarget;
@@ -27,6 +28,7 @@ import dev.vertique.workflow.sideeffect.RecorderResult;
 import dev.vertique.workflow.sideeffect.WorkflowSideEffectIntent;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -96,7 +98,8 @@ class OutboxSideEffectRecorderTest {
         lenient().when(target.targetId()).thenReturn("svc.scope.op");
         lenient().when(target.operation()).thenReturn("op");
         when(targetResolver.resolve("svc.scope.op")).thenReturn(target);
-        when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+        when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
         // When: the recorder records it
         Future<RecorderResult> result = recorder.record(intent, tx);
@@ -129,7 +132,8 @@ class OutboxSideEffectRecorderTest {
         lenient().when(target.targetId()).thenReturn("svc.scope.op");
         lenient().when(target.operation()).thenReturn("op");
         when(targetResolver.resolve("svc.scope.op")).thenReturn(target);
-        when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+        when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
         // When: the recorder records it
         Future<RecorderResult> result = recorder.record(intent, tx);
@@ -182,7 +186,8 @@ class OutboxSideEffectRecorderTest {
             when(target.operation()).thenReturn("reserve");
 
             when(targetResolver.resolve("integration.inventory.reserve")).thenReturn(target);
-            when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
             // Act
             Future<RecorderResult> result = recorder.record(intent, tx);
@@ -352,7 +357,8 @@ class OutboxSideEffectRecorderTest {
         @DisplayName("a null headers map is treated as no headers: only correlation headers are published")
         void record_nullHeadersMap_publishesCorrelationHeadersOnly() {
             stubValidTarget("svc.h.op");
-            when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+            when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                    .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
             WorkflowSideEffectIntent intent = intentWithHeaders("svc.h.op", null);
 
             Future<RecorderResult> result = org.junit.jupiter.api.Assertions.assertDoesNotThrow(
@@ -441,7 +447,8 @@ class OutboxSideEffectRecorderTest {
         lenient().when(target.targetId()).thenReturn("inventory.reserve");
         lenient().when(target.operation()).thenReturn("reserve");
         when(targetResolver.resolve("inventory.reserve")).thenReturn(target);
-        when(outboxService.publish(eq(tx), any(OutboxEntry.class))).thenReturn(Future.succeededFuture(1L));
+        when(outboxService.publish(eq(tx), any(OutboxEntry.class)))
+                .thenReturn(Future.succeededFuture(new OutboxAdmission.Admitted(1L, Instant.now(), null)));
 
         var reply = new WorkflowSideEffectIntent.Correlation(
                 id,

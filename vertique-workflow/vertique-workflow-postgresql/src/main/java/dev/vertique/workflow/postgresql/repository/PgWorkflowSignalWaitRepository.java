@@ -58,7 +58,8 @@ public final class PgWorkflowSignalWaitRepository extends PgSqlRepository
     // configured placement rather than being a compile-time constant.
 
     private static final String COLUMNS = "w.wait_id, w.instance_id, w.step_id, w.fork_step_id, w.branch_id,"
-            + " w.scope_key, w.contract_name, w.definition_id, w.signal_name, w.correlation_key, w.created_at";
+            + " w.scope_key, w.contract_name, w.definition_id, w.signal_name, w.correlation_key, w.created_at,"
+            + " w.reply_expires_at";
 
     private final String sqlWrite;
     private final String sqlDelete;
@@ -97,13 +98,13 @@ public final class PgWorkflowSignalWaitRepository extends PgSqlRepository
 
         this.sqlWrite = "INSERT INTO " + waits
                 + " (wait_id, instance_id, step_id, fork_step_id, branch_id, scope_key, contract_name,"
-                + " definition_id, signal_name, correlation_key, created_at)"
-                + " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+                + " definition_id, signal_name, correlation_key, created_at, reply_expires_at)"
+                + " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
                 + " ON CONFLICT (instance_id, step_id, fork_step_id, branch_id) DO UPDATE SET"
                 + " wait_id = EXCLUDED.wait_id, scope_key = EXCLUDED.scope_key,"
                 + " contract_name = EXCLUDED.contract_name, definition_id = EXCLUDED.definition_id,"
                 + " signal_name = EXCLUDED.signal_name, correlation_key = EXCLUDED.correlation_key,"
-                + " created_at = EXCLUDED.created_at";
+                + " created_at = EXCLUDED.created_at, reply_expires_at = EXCLUDED.reply_expires_at";
 
         this.sqlDelete = "DELETE FROM " + waits
                 + " WHERE instance_id = $1 AND step_id = $2 AND fork_step_id = $3 AND branch_id = $4";
@@ -146,7 +147,10 @@ public final class PgWorkflowSignalWaitRepository extends PgSqlRepository
                         wait.definitionId(),
                         wait.signalName(),
                         wait.correlationKey(),
-                        OffsetDateTime.ofInstant(wait.createdAt(), ZoneOffset.UTC))))
+                        OffsetDateTime.ofInstant(wait.createdAt(), ZoneOffset.UTC),
+                        wait.replyExpiresAt() == null
+                                ? null
+                                : OffsetDateTime.ofInstant(wait.replyExpiresAt(), ZoneOffset.UTC))))
                 .<Void>mapEmpty()
                 .recover(t -> Future.failedFuture(exceptionMapper.translate(t, "workflow_signal_waits write")));
     }
@@ -248,6 +252,7 @@ public final class PgWorkflowSignalWaitRepository extends PgSqlRepository
     private static List<SignalWaitRecord> mapAll(RowSet<Row> rows) {
         List<SignalWaitRecord> records = new ArrayList<>();
         for (Row row : rows) {
+            OffsetDateTime expiresAt = row.getOffsetDateTime("reply_expires_at");
             records.add(new SignalWaitRecord(
                     row.getUUID("wait_id"),
                     new WorkflowInstanceId(row.getUUID("instance_id")),
@@ -259,7 +264,8 @@ public final class PgWorkflowSignalWaitRepository extends PgSqlRepository
                     row.getString("definition_id"),
                     row.getString("signal_name"),
                     row.getString("correlation_key"),
-                    row.getOffsetDateTime("created_at").toInstant()));
+                    row.getOffsetDateTime("created_at").toInstant(),
+                    expiresAt == null ? null : expiresAt.toInstant()));
         }
         return records;
     }

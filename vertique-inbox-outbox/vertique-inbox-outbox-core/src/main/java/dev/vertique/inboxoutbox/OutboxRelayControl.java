@@ -3,6 +3,8 @@
 
 package dev.vertique.inboxoutbox;
 
+import jakarta.annotation.Nullable;
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -28,9 +30,27 @@ import java.util.UUID;
  * @param aggregateType optional domain aggregate type that produced the event, or {@code null}
  * @param aggregateId   optional identifier of the specific aggregate instance, or {@code null}
  * @param maxAttempts maximum delivery attempts
+ * @param expiresAt   the row's effective expiry, or {@code null} for a row without one
  */
 public record OutboxRelayControl(
-        long messageId, UUID carrierId, String eventType, String aggregateType, String aggregateId, int maxAttempts) {
+        long messageId,
+        UUID carrierId,
+        String eventType,
+        String aggregateType,
+        String aggregateId,
+        int maxAttempts,
+        @Nullable Instant expiresAt) {
+    /** Creates a control for a row without an expiry. */
+    public OutboxRelayControl(
+            long messageId,
+            UUID carrierId,
+            String eventType,
+            String aggregateType,
+            String aggregateId,
+            int maxAttempts) {
+        this(messageId, carrierId, eventType, aggregateType, aggregateId, maxAttempts, null);
+    }
+
     /** Returns whether this zero-based attempt exhausts the configured limit. */
     public static boolean lastAttempt(int attempt, int maxAttempts) {
         return attempt + 1 >= maxAttempts;

@@ -4,6 +4,7 @@
 package dev.vertique.workflow.services.compose;
 
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceTargetResolver;
@@ -36,6 +37,10 @@ import java.util.Set;
  *       contract drift when the plan is built rather than at the first dispatch attempt — the
  *       runtime check in {@link dev.vertique.workflow.services.recorder.OutboxSideEffectRecorder}
  *       still applies as defense in depth.</li>
+ *   <li>A {@link ServiceDispatchNode} bounded by a deadline also needs an immediate reply wait and a target
+ *       whose actual handler takes exactly one {@link DispatchDeadline} (a contract that declares it does not
+ *       count). A target that is not ready is refused even when other targets of the stack are. Such a call is an
+ *       ordinary expiring {@link DestinationType#SERVICE} row, so the check in item 1 covers its delivery.</li>
  * </ol>
  *
  * <h2>When validation runs</h2>
@@ -43,8 +48,8 @@ import java.util.Set;
  * <p>The workflow registry runs every contributed {@link WorkflowDefinitionValidator} once for each
  * plan it builds, for code definitions at startup and for definitions registered later alike. A
  * code plan that fails a check aborts application startup with an {@link IllegalStateException}
- * naming the definition, step and target; a plan registered at runtime that fails one is refused
- * and never published. The validator holds no registry reference.
+ * identifying the failed check. Bounded calls identify the definition and step without exposing the target.
+ * A failed runtime registration leaves the plan unpublished. The validator holds no registry reference.
  */
 @Singleton
 public final class WorkflowOutboxComposeValidator implements WorkflowDefinitionValidator {
@@ -113,7 +118,28 @@ public final class WorkflowOutboxComposeValidator implements WorkflowDefinitionV
                         .findFirst()
                         .orElse(null);
             }
-            validateTarget(defId, defVersion, node.stepId(), targetId, targetResolver, reply, typeNames);
+            boolean bounded = node instanceof ServiceDispatchNode dispatch && dispatch.deadline() != null;
+            ResolvedServiceTarget target = validateTarget(
+                    defId, defVersion, node.stepId(), targetId, targetResolver, reply, typeNames, bounded);
+            if (bounded) {
+                validateBounded(defId, defVersion, node.stepId(), target, reply);
+            }
+        }
+    }
+
+    private void validateBounded(
+            String defId, long defVersion, String stepId, ResolvedServiceTarget target, WaitSignalNode reply) {
+        String where =
+                "Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId + "' has a bounded call";
+        if (reply == null || reply.reply().completesLater()) {
+            throw new IllegalStateException(where + " and needs an immediate reply wait");
+        }
+        long deadlineParams = target.meta().handlerParams().stream()
+                .filter(p -> p.source() == ParamSource.DISPATCH_CONTEXT && p.type() == DispatchDeadline.class)
+                .count();
+        if (deadlineParams != 1) {
+            throw new IllegalStateException(
+                    where + ", so its handler must take exactly one DispatchDeadline; got " + deadlineParams);
         }
     }
 
@@ -128,28 +154,31 @@ public final class WorkflowOutboxComposeValidator implements WorkflowDefinitionV
         }
     }
 
-    private static void validateTarget(
+    private static ResolvedServiceTarget validateTarget(
             String defId,
             long defVersion,
             String stepId,
             String targetId,
             ServiceTargetResolver targetResolver,
             WaitSignalNode reply,
-            @Nullable WorkflowTypeNames typeNames) {
+            @Nullable WorkflowTypeNames typeNames,
+            boolean bounded) {
+        String where = "Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId + "'";
         ResolvedServiceTarget target;
         try {
             target = targetResolver.resolve(targetId);
         } catch (IllegalArgumentException ex) {
+            if (bounded) {
+                throw new IllegalStateException(where + " references an unknown service for a bounded call");
+            }
             throw new IllegalStateException(
-                    "Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId
-                            + "' references unknown service target id '" + targetId + "': " + ex.getMessage(),
-                    ex);
+                    where + " references unknown service target id '" + targetId + "': " + ex.getMessage(), ex);
         }
+        String subject =
+                bounded ? where + " has a bounded call" : where + " references service target '" + targetId + "'";
         ServiceMethodMeta meta = target.meta();
         if (meta.oneWay()) {
-            throw new IllegalStateException("Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId
-                    + "' references service target '" + targetId
-                    + "' which is @OneWay; only request/reply targets that"
+            throw new IllegalStateException(subject + " which is @OneWay; only request/reply targets that"
                     + " return Future<Void> are supported.");
         }
         Class<?> rt = meta.returnType();
@@ -161,26 +190,23 @@ public final class WorkflowOutboxComposeValidator implements WorkflowDefinitionV
         boolean matches = reply == null
                 || typeNames.find(reply.payloadTypeName()).filter(rt::equals).isPresent();
         if (reply != null && !reply.reply().completesLater() && !matches) {
-            throw new IllegalStateException(
-                    "Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId + "' reply type "
-                            + reply.payloadTypeName() + " differs from service return type " + rt.getTypeName());
+            throw new IllegalStateException(where + " reply type " + reply.payloadTypeName()
+                    + " differs from service return type " + rt.getTypeName());
         }
         if (reply != null && reply.reply().completesLater() && !isVoid) {
-            throw new IllegalStateException("Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId
-                    + "' completes later and must return Future<Void>; got " + rt.getTypeName());
+            throw new IllegalStateException(
+                    where + " completes later and must return Future<Void>; got " + rt.getTypeName());
         }
         if (reply == null && !isVoid) {
-            throw new IllegalStateException("Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId
-                    + "' references service target '" + targetId + "' which must return Future<Void>; got "
-                    + rt.getTypeName());
+            throw new IllegalStateException(subject + " which must return Future<Void>; got " + rt.getTypeName());
         }
         long payloadParams = meta.params().stream()
                 .filter(p -> p.source() == ParamSource.PAYLOAD)
                 .count();
         if (payloadParams != 1) {
-            throw new IllegalStateException("Workflow definition '" + defId + "' v" + defVersion + " step '" + stepId
-                    + "' references service target '" + targetId
-                    + "' which must have exactly one payload parameter; got " + payloadParams);
+            throw new IllegalStateException(
+                    subject + " which must have exactly one payload parameter; got " + payloadParams);
         }
+        return target;
     }
 }

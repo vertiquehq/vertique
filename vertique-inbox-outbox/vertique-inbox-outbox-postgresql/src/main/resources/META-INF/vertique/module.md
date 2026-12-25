@@ -45,16 +45,24 @@ Mapped or not, `tryInsert` and `insert` run on the `SqlClient` the caller passes
 
 The statements that write and read `inbox.result_id` are package-private and used only by `DefaultInboxService`. They address the same, possibly schema-qualified, `inbox` table.
 
-**Outbox operations.** Every `mark*` method carries a `claimed_by` owner guard and returns
-`Future<Boolean>`: `false` means this node no longer owns the row, so a node whose lease was reclaimed
-cannot complete a row another node now owns.
-- `insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx)` — inserts the outbox row in the caller's transaction; returns the assigned id. The row's `scope_key` is `entry.scopeKey()`, stored as given
-- `claimBatch(int batchSize, String claimedBy, RelayCapabilities capabilities)` — short transaction: selects eligible `PENDING` rows with `FOR UPDATE SKIP LOCKED` and marks them `PROCESSING`
-- `markPublished(long entryId, String claimedBy)` — transitions an owned row to `PUBLISHED`
-- `markRetry(long entryId, String claimedBy, int newAttempt, Instant availableAt, String lastError, String errorType)` — transitions an owned row back to `PENDING` with the incremented attempt and backoff
-- `markDeadLetter(long entryId, String claimedBy, String lastError, String errorType)` — transitions an owned row to `DEAD_LETTER`
-- `markUnresolvable(long entryId, String claimedBy, Duration delay)` — returns an owned row to `PENDING` after the delay without incrementing attempt (the `unresolvable` outcome)
+**Outbox operations.** Every `mark*` method is fenced by the row id, the `PROCESSING` state, the `claimed_by` owner
+and the claim token of the claim the caller holds, and returns `Future<Boolean>`: `false` means this claim is no
+longer the row's current one, so a callback of an earlier claim, even one of the same node, cannot settle a row that
+was reclaimed and claimed again. Every settlement ends the token.
+- `insert(OutboxEntry entry, OutboxMetadata metadata, UUID carrierId, SqlClient tx)` — inserts the outbox row in the caller's transaction and returns an `OutboxAdmission` naming it. An entry that carries `expiresAt` or `timeToLive` takes the guarded write described under [Expiring entries](#expiring-entries). The row's `scope_key` is `entry.scopeKey()`, stored as given
+- `claimBatch(int batchSize, String claimedBy, RelayCapabilities capabilities)` — short transaction: selects eligible `PENDING` rows with `FOR UPDATE SKIP LOCKED`, marks them `PROCESSING` and stamps a fresh `claim_token` on each; the token and the row's `expires_at` come back in `OutboxRecord.claimToken()` and `expiresAt()`
+- `markPublished(long entryId, String claimedBy, UUID token)` — transitions the claimed row to `PUBLISHED`
+- `checkClaim(long entryId, String claimedBy, UUID token)` — one statement, no row lock: `LOST` unless the row is `PROCESSING`, owned by `claimedBy` and holds `token`; otherwise `EXPIRED` when the row has an expiry at or before `clock_timestamp()` read in that same statement; otherwise `CURRENT`
+- `markSkipped(long entryId, String claimedBy, UUID token, SkipReason reason)` — settles a claimed row of any destination type as `PUBLISHED` with `skip_reason` (`CLOSED` or `EXPIRED`), keeping the attempt count and clearing `last_error` and `error_type`; the claim is released like an ordinary terminal row (the token ends, `claimed_by` and `claimed_at` stay); `false` means the claim was no longer current
+- `markRetry(long entryId, String claimedBy, UUID token, int newAttempt, Instant availableAt, String lastError, String errorType)` — transitions the claimed row back to `PENDING` with the incremented attempt and backoff
+- `markDeadLetter(long entryId, String claimedBy, UUID token, String lastError, String errorType)` — transitions the claimed row to `DEAD_LETTER`
+- `markUnresolvable(long entryId, String claimedBy, UUID token, Duration delay)` — returns the claimed row to `PENDING` after the delay without incrementing attempt (the `unresolvable` outcome)
+
+The settlements without a token no longer exist. An ordinary row that reaches `PUBLISHED` or `DEAD_LETTER` keeps its
+`claimed_by` and `claimed_at`; a retry and a deferral clear them. All of them clear
+`claim_token`.
 - `reclaimStale(Duration leaseTimeout)` — returns stale `PROCESSING` rows to `PENDING` without incrementing attempt; deliberately unguarded, because its job is to take rows from nodes that are gone
+- `sweepExpired(int batchSize)` settles a batch of expired pending rows of any destination type as `PUBLISHED` with `skip_reason = EXPIRED`, earliest expiry first.
 - `cleanupPublished(int retentionDays, int batchSize)` — batch-deletes `PUBLISHED` rows past retention
 - `cleanupDeadLetter(int retentionDays, int batchSize)` — batch-deletes `DEAD_LETTER` rows past retention; candidates are locked with `FOR UPDATE SKIP LOCKED` and the delete re-checks state and age, so a row an operator is retrying is skipped or kept
 - `cleanupDiscarded(int retentionDays, int batchSize)` — the same for `DISCARDED` rows, aged from the moment they were discarded
@@ -74,13 +82,13 @@ cannot complete a row another node now owns.
 | `ClaimScope.Destinations` (empty snapshot) | _(no predicate — claims nothing for that type)_ |
 | No registered scopes, or all Destinations scopes yielded empty sets | `FALSE` — zero rows claimed |
 
-All destination-type ids and target values are bound as prepared-statement parameters (`$n` / `ANY($m)`) — never concatenated into the SQL string. The fixed prefix binds `$1` (batchSize) and `$2` (claimedBy); dynamic parameters start at `$3`. The `Destinations` supplier is evaluated once per claim cycle; validation rules are enforced by `buildClaimEligibility` (see `ClaimScopeException` section below).
+All capability filter type ids and target values are bound as prepared-statement parameters (`$n` / `ANY($m)`) — never concatenated into the SQL string. The fixed prefix binds `$1` (batchSize) and `$2` (claimedBy); dynamic parameters start at `$3`. The `Destinations` supplier is evaluated once per claim cycle; validation rules are enforced by `buildClaimEligibility` (see `ClaimScopeException` section below).
 
 The read path uses `DestinationType.of(...)` (lenient factory) when mapping rows from the database — an unrecognised but well-formed `destination_type` value maps cleanly rather than throwing.
 
 **Aggregate ordering:** A row waits for every earlier `PENDING` or `PROCESSING` row of the same aggregate, except that two rows carrying reply control in delivery metadata do not block each other. Thus reply rows run together, but wait behind earlier rows without a reply handle, and later rows without a reply handle wait for all earlier reply rows. Different aggregates and null aggregates may proceed concurrently. Availability and destination eligibility do not remove a blocker.
 
-**Sharp edge — unregistered destination types:** A destination type with no registered handler/scope stays `PENDING` indefinitely. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
+**Sharp edge — unregistered destination types:** An ordinary destination type with no registered handler or scope stays `PENDING` indefinitely. Maintenance settles an expired pending row of any destination type independently of its handler. Because of the per-aggregate head-of-line subquery, an unclaimable row without a reply handle blocks younger claimable siblings of the same aggregate until that type's handler and claim scope are registered. An unclaimable reply row blocks younger rows without a reply handle, but not younger reply rows. This is intentional ordering behavior, not a bug.
 
 **Scope:** `insert` writes `OutboxEntry.scopeKey()` to `outbox.scope_key`, and every read maps it to `OutboxRecord.scopeKey()`, including the rows `claimBatch` returns after a retry or a stale-lease reclaim. The claim predicate, the claim ordering, the lease recovery and the retention cleanup do not read it, so a relay claims rows of every scope. The head-of-line ordering above keys on `aggregate_id` alone and is therefore global across scopes: two scopes that reuse an `aggregateId` order against each other. Keep aggregate ids unique across scopes, for example `<scope>:<id>`.
 
@@ -109,7 +117,7 @@ pool.withTransaction(tx ->
 
 ### `DefaultOutboxService`
 
-Default `OutboxService` implementation backed by `PgInboxOutboxRepository`. Inserts the outbox row in the caller's transaction and returns the assigned id.
+Default `OutboxService` implementation backed by `PgInboxOutboxRepository`. Inserts the outbox row in the caller's transaction and returns an `OutboxAdmission` naming it.
 
 ```java
 outboxService.publish(tx, OutboxEntry.builder()
@@ -129,6 +137,105 @@ The scope is a label, not authorization. Nothing checks the caller's right to a 
 
 A custom `OutboxRepository` must persist `scopeKey` with the row and return it on every read; a store that drops it returns rows that read `default`.
 
+### Expiring entries
+
+`DefaultOutboxService.publish` validates the entry and prepares the carrier and context as for any entry. For an entry
+with `expiresAt`, `timeToLive` or both it refuses, before any database work, a `timeToLive` that is not positive, an
+`expiresAt` outside the years 0001 to 9999 UTC, and a `scheduledAt` at or after `expiresAt`.
+`PgInboxOutboxRepository.insert` then writes the row inside a savepoint of its own, with the lock an ordinary insert
+takes: a provisional insert that always writes the row, then one conditional update of the same private row from a fresh
+database clock reading A taken after every wait of the insert. Before the effective expiry the row stays pending with
+`expires_at` set and `available_at` the latest of A, the entry's `availableAt` and `scheduled_at`, and the result is
+`Admitted(id, A, expiry)`. At or after it the same update settles the row as `PUBLISHED` with `skip_reason = EXPIRED`,
+`published_at = A` and no attempt, and the result is `Expired(id, A, expiry)`; no relay can claim it. A `scheduled_at`
+at or after the end of a `timeToLive` fails the future with an `IllegalArgumentException` and the savepoint removes the
+row. Java checks the stored times against the exact earlier of
+the absolute expiry and the admission time plus the lifetime, and any other result fails the future. A database error
+is never reported as `Expired`.
+
+**Transaction.** Given a `Pool`, an entry with expiry is written in a transaction of its own (`Pool.withTransaction`),
+which gives no atomicity with your business data; an ordinary entry on a `Pool` is inserted as before. Any other client
+is treated as the caller's transaction and is never begun or committed by the write. On a connection with no open
+transaction the savepoint fails: an entry with expiry fails with `InboxOutboxPersistenceException` and writes nothing,
+while an ordinary entry is inserted with autocommit.
+
+**Result check.** For an entry with expiry the service fails the future with an `IllegalStateException` when the
+repository returns `Admitted` with a null expiry or one later than the entry's own `expiresAt`, or `Expired` with a
+null expiry.
+
+**Notification.** The insert still fires its wake-up notification on commit, so a relay may wake and find nothing to
+claim for a row expired at the write. No publish observer is notified for such a row.
+
+**The in-tree relay and expiring rows.** The relay stamps a claim token on every claim and fences every settlement by
+it, so it claims an expiring row of any type. The relay refuses a claimed record that carries no token: it calls no
+handler, notifies no observer, writes nothing, releases the entry's slot at once and logs one `ERROR` that names only
+the repository class. The row stays `PROCESSING` until stale-lease recovery returns it without an attempt.
+
+**Rollout.** Run the release that stamps claim tokens on every relay, maintenance and administration node before any
+writer sets an expiry. A relay of an earlier release does not know about expiry and would deliver an expiring row
+unchecked, even after it expired. An old maintenance worker does not sweep expiring rows, so the sweep of a current
+worker retires the rows it left behind.
+
+**The delivery gate.** An expiring row is never sent without a check. Before it calls a handler or builds an envelope,
+the relay runs one gate for every claimed row that has an expiry or a reply handle (a row with neither is delivered as before). The relay also projects the row's expiry into
+the `expiresAt` component of the relay control handed to the handler. The gate:
+
+1. A row with a reply handle first needs an outcome consumer. With none bound the row is deferred unsent, with the same
+   60-second backoff and the same `UNRESOLVABLE` notice as before (a row with expiry is then retired by the sweep at
+   its expiry). Otherwise the relay calls the consumer's `awaits(handle)`, one unlocked read; `false` skips the row as
+   `CLOSED`.
+2. The relay then calls `checkClaim`. A lost claim writes nothing and notifies nobody; an expired row is skipped as
+   `EXPIRED`; a current claim sends the row through its handler.
+
+A skip is `markSkipped`: `PUBLISHED` with the reason, no attempt charged, no outcome reported, handler never called.
+Observers are told once, after the skip has committed, with outcome `SUCCESS`, disposition `PUBLISHED` and the reason
+in `skipReason`; `dispositionRecorded` is `false` when the skip call failed, and a skip that updates no row (the claim
+was lost) notifies nobody. A published row with a skip reason means the entry is settled, not that it was delivered.
+
+A check that throws, fails its future or answers nothing (from the consumer or the repository) grants no permission, and
+a claimed record that cannot be read at all runs the gate too, so it fails the same way:
+nothing is sent and the row is charged one retryable attempt with ordinary backoff, `last_error` the fixed text
+`Delivery permission check failed` and `error_type` the class name of the cause, never the cause's message, a handle, a
+wait id or an operation id. A check that answers nothing is recorded as an `IllegalStateException`. On the last attempt
+the row dead-letters like any exhausted retryable failure, and no outcome is reported to the consumer. The entry's slot
+is held through the gate and released exactly once. The gate's wait (the consumer's read and the claim check) is part
+of the in-flight attempt: a send answered after a stop still calls the handler, as other in-flight attempts are not
+interrupted. The settlement of a gated row is written even if the envelope for the observers cannot be built; in that
+case nobody is notified. The consumer stays optional: a stack without the services module
+binds none, and the relay then defers reply rows.
+
+**Counting skips.** The relay's counters cannot show how many rows were skipped without a send, because a skip is
+reported as one successful published attempt. To count them, read the committed rows: the query below counts settled
+expiring rows by their skip reason for a half-open window of the settlement time (`$1` start, `$2` end, exclusive) and
+within the retention of published rows (`$3` days), whatever their destination type.
+
+```sql
+SELECT skip_reason, count(*) AS settled
+  FROM outbox
+ WHERE expires_at IS NOT NULL
+   AND state = 'PUBLISHED'
+   AND skip_reason IN ('CLOSED', 'EXPIRED')
+   AND published_at >= GREATEST($1, now() - make_interval(days => $3::int))
+   AND published_at < $2
+ GROUP BY skip_reason
+ ORDER BY skip_reason
+```
+
+### Claims and recovery
+
+Every claim of every row gets a new UUID in `claim_token`. Every worker write, including the release on shutdown,
+requires the current processing row, owner and token, so a previous callback from the same node cannot settle a new
+claim. A claim that was lost writes nothing, and a failed settlement leaves recovery to the lease mechanism, which
+returns the row to `PENDING` and ends its token.
+
+Each stale-lease recovery pass also examines up to one relay batch of expired pending
+rows of any destination type in expiry and id order. It skips locked rows and rechecks expiry under lock.
+This runs even without a matching handler or a free relay slot, including for rows with
+future availability. A live processing row stays with its owner.
+
+A retry through `OutboxOperations` never renews the carrier or the expiry; a requeued row whose expiry has passed is
+retired without a delivery.
+
 ### `OutboxRelay`
 
 Vert.x `AbstractVerticle` that polls the repository and dispatches claimed rows to registered `OutboxDestinationHandler` instances. Deployed in `SERVICES` phase at priority 100.
@@ -144,22 +251,24 @@ Vert.x `AbstractVerticle` that polls the repository and dispatches claimed rows 
 
 When `LISTEN_NOTIFY` is configured but the notification channel is unavailable or disconnected, the relay falls back transparently to polling-only mode. No manual intervention required.
 
-**Relay cycle (per batch item):**
+**Relay cycle.** Claims and settlements follow the [claim rules](#claims-and-recovery).
+
 1. `claimBatch()` — short transaction selects and marks `PROCESSING` rows.
-2. For each claimed row, build `OutboxEnvelope` before the handler lookup, so a row whose destination type has no handler has an envelope too — application `headers` (app-only), durable context in `metadata.context`, and relay control projected into `metadata.delivery.outbox` from the row columns (no framework keys merged into `headers`).
+2. A claimed row with an expiry or a reply handle passes the delivery gate (see [Expiring entries](#expiring-entries)) first and is sent only on a current claim. For each row that is sent, build `OutboxEnvelope` before the handler lookup, so a row whose destination type has no handler has an envelope too — application `headers` (app-only), durable context in `metadata.context`, and relay control projected into `metadata.delivery.outbox` from the row columns (no framework keys merged into `headers`).
 3. Call `OutboxDestinationHandler.publish(envelope)` — outside the claim transaction.
-4. On success: `markPublished()`.
+4. On success: `markPublished()`, under the claim token.
 5. On retryable failure: `markRetry()` with incremented attempt and backoff-computed `availableAt`.
 6. On permanent failure or exhausted attempts: `markDeadLetter()`.
 7. On `unresolvable`: `markUnresolvable()` with a 60-second delay; attempt count unchanged.
 8. A failed future from `publish()` is treated as retryable.
 9. A handler that throws synchronously from `publish()` — an exception, an `AssertionError` or a `LinkageError` — returns `null` instead of a future, or completes its future with `null` is treated as retryable too: it costs that one entry an attempt, the rest of the claimed batch is still delivered, and polling continues.
 10. When the `mark*` call of steps 4–7 has settled — succeeded, failed, or thrown — every registered `OutboxPublishObserver` (see `dev.vertique:vertique-inbox-outbox-core`) is notified once with the attempt's facts and the envelope from step 2. The callback runs on the relay's context: when the `mark*` call settles on another context or thread, the relay hops back to its own context before it notifies. `dispositionRecorded` is `true` only when the `mark*` call returned `true`.
-11. When a claim has completed, every registered observer is also told through `onClaimCompleted` how long the claim took and how many entries it returned, on the relay's context, after the entries are dispatched. A claim that failed is not reported.
+11. A row the gate skips (step 2) is not an attempt: the observers are notified once with the skip reason when `markSkipped` has settled, as described under the gate.
+12. When a claim has completed, every registered observer is also told through `onClaimCompleted` how long the claim took and how many entries it returned, on the relay's context, after the entries are dispatched. A claim that failed is not reported.
 
 **Draining a backlog.** A claim that returns as many rows as the relay had free slots is followed by another almost at once, and so is a freed slot after a cycle that found more work than it could take: with every slot busy the relay claims nothing and waits, and the next slot to free asks for the pass. A cycle that comes back short or empty keeps the interval pacing and its backoff. A `NOTIFY` that arrives while a claim is in flight does not start a second claim; it makes that claim be followed by a pass. There is one claim in flight per relay instance, so the rate at which one instance drains is bounded by `batchSize` and handler latency, not by `pollingIntervalMs`.
 
-The relay releases the entry's in-flight slot and schedules the next poll as soon as the `mark*` call has been made; only the observer notification waits for it to settle. A `mark*` call or a backoff computation that throws is handled as a failed `mark*` call: the slot is released, polling continues, and observers are notified with `dispositionRecorded` `false`. If building the envelope throws, the slot is released, the row stays claimed until stale-lease recovery, and — with no envelope and no attempt — observers are not notified. Every poll cycle schedules the next one whatever happens in it: a `claimBatch` that throws, returns `null` or completes with a `null` list (handled as an empty batch) leaves the loop running. A handler that throws a `StackOverflowError` from `publish` is a failed attempt like any other handler throw; any other `VirtualMachineError` propagates after the slot has been released and the next poll scheduled.
+The relay releases the entry's in-flight slot and schedules the next poll as soon as the `mark*` call has been made; only the observer notification waits for it to settle. A `mark*` call or a backoff computation that throws is handled as a failed `mark*` call: the slot is released, polling continues, and observers are notified with `dispositionRecorded` `false`. A claimed entry without a token is refused before the envelope is built. If building the envelope throws, the slot is released, the row stays claimed until stale-lease recovery, and — with no envelope and no attempt — observers are not notified. Every poll cycle schedules the next one whatever happens in it: a `claimBatch` that throws, returns `null` or completes with a `null` list (handled as an empty batch) leaves the loop running. A handler that throws a `StackOverflowError` from `publish` is a failed attempt like any other handler throw; any other `VirtualMachineError` propagates after the slot has been released and the next poll scheduled.
 
 **`ClaimScopeException` (package-private, extends `InboxOutboxConfigurationException`):** When a `ClaimScope.Destinations` supplier misbehaves during `buildClaimEligibility`, the WHOLE claim cycle is aborted with a `ClaimScopeException`. The returned future is failed with zero rows claimed. Failure conditions:
 
@@ -197,7 +306,7 @@ The store implementations of the core `OutboxQueryService` and `OutboxOperations
 | Listing | One keyset-paged select through the shared `pagedQuery` of `vertique-db`, ordered by `updated_at` or `created_at` and then `id`. The state filter is written as a literal from the `OutboxEntryState` constants (never from caller text) so the partial indexes match; every other filter is a bound parameter. It selects no payload, headers or metadata, and returns `scope_key` as a label. A `PENDING` or `PROCESSING` listing has no index for its sort and reads every entry in the state (see the core reference for a measurement). Finite grants in `visibleTo` add `scope_key = ANY($n)` with one bound text array before paging. Empty grants add `FALSE`. All or omitted grants add no scope predicate or binding. No dedicated index serves this filter. |
 | Detail and payload | `getById` selects no payload, headers, metadata or `last_error`. `getPayload` measures the combined UTF-8 size of payload and headers and returns the text, together with `last_error` cut in the database at 4096 characters, in the same statement only when it fits; the cut error text is left out of the measured size. |
 | Commands | One transaction: READ COMMITTED set explicitly, `SET LOCAL lock_timeout` of 30 seconds, `SELECT state ... FOR UPDATE`, a state check against the caller's expectation, then an update that names the state again. A lock timeout is a retryable `InboxOutboxPersistenceException`. |
-| Retry | Sets `PENDING`, `attempt = 0`, clears `claimed_at`, `claimed_by`, `last_error` and `error_type`, sets `available_at` to the later of now and `scheduled_at`, and sends `pg_notify('transactional_outbox_channel', id)` inside the transaction, so the wake-up is delivered only when the retry commits. |
+| Retry | Sets `PENDING`, `attempt = 0`, clears `claimed_at`, `claimed_by`, `claim_token`, `skip_reason`, `last_error` and `error_type`, sets `available_at` to the later of now and `scheduled_at`, and sends `pg_notify('transactional_outbox_channel', id)` inside the transaction, so the wake-up is delivered only when the retry commits. |
 | Discard | Sets `DISCARDED` and clears the lease; `attempt`, `last_error` and `error_type` stay as the record of why the entry was dropped. |
 | Listener reports | `PgOutboxOperations` reports each command to the contributed `Set<OutboxOperationListener>` (contract in `dev.vertique:vertique-inbox-outbox-core`). The call id, the instant and the `SecurityContextSnapshot` of the `SecurityContext` bound in the `ContextHolder` are captured at the start of `retry` or `discard`, before any asynchronous hop; with no listener nothing is captured. The committed report is sent when `pool.withTransaction` has confirmed the commit, never before; every other ending, including a refusal before the transaction starts, a rollback and a commit that fails, is reported as failed. Each listener call is isolated and its failure is reported through `ObserverFailureReporter` by class name; the caller's result is the same with or without listeners. |
 | Races | The relay's claim uses `FOR UPDATE SKIP LOCKED`, so a locked row is skipped; a row a command has moved no longer matches the claim. A command that finds the row claimed waits for the claim to commit and then reports `OutboxEntryStateException` with the new state. |
@@ -273,6 +382,7 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 - `V1__create_inbox_outbox_tables.sql` — the `outbox` and `inbox` tables, their indexes and the `LISTEN/NOTIFY` trigger.
 - `V002__add_outbox_scope.sql` — adds `outbox.scope_key VARCHAR(255) NOT NULL DEFAULT 'default'`, so every existing row reads `default`. The default is a constant, so PostgreSQL 11 and later add the column without rewriting the table. The script sets `lock_timeout` to 30 s, which bounds only the wait for the table lock, and is safe to rerun. No index and no check constraint are added; `inbox` is unchanged.
 - `V003__add_outbox_listing_indexes.sql` — adds the nullable column `inbox.result_id VARCHAR(255)` (no default, no index, no row rewrite; its short exclusive lock on `inbox` is taken last in the script) and three partial indexes: `idx_outbox_listing_updated` on `(updated_at DESC, id DESC)` and `idx_outbox_listing_created` on `(created_at DESC, id DESC)`, both for the states `DEAD_LETTER` and `DISCARDED` only, and `idx_outbox_discarded` on `updated_at` for `DISCARDED`. Rows enter those two states rarely, so the indexes add no cost to the relay's insert, claim and publish path. `PENDING` and `PROCESSING` listings use the relay's existing indexes and a sort, and `PUBLISHED` rows are deliberately not indexed, and cannot be listed. `state` has no check constraint, so the new `DISCARDED` value needs no change to existing columns. The index builds hold a lock that blocks inserts for the duration of the scan and `lock_timeout` bounds only the wait for it; a very large installation can create the indexes concurrently, under the same names, before it applies the script. The script sets `lock_timeout` to 30 s and is safe to rerun.
+- The same `V003` script adds the expiry and claim columns of `outbox`: three nullable columns with no default (`expires_at`, `claim_token`, `skip_reason`; a catalog-only change, no row is rewritten), the partial index `idx_outbox_expiring_pending` on `(expires_at ASC, id ASC)` for pending rows that carry an expiry, and two check constraints, `outbox_expiry_shape_ck` and `outbox_skip_reason_ck`. Any row must have an `expires_at` that is `NULL` or finite and a `skip_reason` that is `NULL`, `CLOSED` or `EXPIRED`; its `claim_token` is not constrained. Table-wide, `skip_reason` is `NULL` or one of `CLOSED` and `EXPIRED`. Each condition is tested `IS TRUE`, so a missing or mistyped value refuses the row instead of passing. Adding the constraints validates every existing row under a lock that blocks every read and write of `outbox`. Once the first `ALTER TABLE` on `outbox` has run, the transaction keeps that lock through the index builds and the validation scan; `lock_timeout` bounds only the wait for it. A very large installation can add the constraints with `NOT VALID` and validate them first, under the same names; the script then finds them. The script is safe to rerun, in a fresh, a mapped and an upgraded schema.
 
 **`outbox` table** — relay rows:
 
@@ -298,11 +408,14 @@ is frozen from this Stable release.** Every later schema change ships as `V2+`, 
 | `published_at` | `TIMESTAMPTZ` | Publish timestamp |
 | `last_error` | `TEXT` | Last error message |
 | `error_type` | `VARCHAR(500)` | Last error type |
-| `scope_key` | `VARCHAR(255) NOT NULL DEFAULT 'default'` | Scope label chosen at publish; not read by claim, ordering, lease recovery or cleanup. Added by `V002` |
+| `scope_key` | `VARCHAR(255) NOT NULL DEFAULT 'default'` | Scope label chosen at publish. It does not select eligible rows or affect their order. Added by `V002` |
+| `expires_at` | `TIMESTAMPTZ` | The time after which the row is no longer delivered; `NULL` for a row without an expiry. Any destination type may carry it. Added by `V003` |
+| `claim_token` | `UUID` | Token of the claim that last took the row, stamped by every claim of a relay that knows the token and ended by every settlement and by lease recovery; `NULL` for a row no such claim took. Added by `V003` |
+| `skip_reason` | `VARCHAR(24)` | Fixed reason a row was settled without a delivery; `NULL` otherwise. Added by `V003` |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Row creation time |
 | `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Row last-modified time |
 
-Indexes: `idx_outbox_pending` (partial, `state = 'PENDING'`, on `available_at ASC, id ASC`), `idx_outbox_processing` (partial, `state = 'PROCESSING'`, on `claimed_at ASC`), `idx_outbox_aggregate` (partial, pending/processing non-null aggregates), `idx_outbox_published`, `idx_outbox_dead_letter`; `V003` adds `idx_outbox_listing_updated`, `idx_outbox_listing_created` and `idx_outbox_discarded`.
+Indexes: `idx_outbox_pending` (partial, `state = 'PENDING'`, on `available_at ASC, id ASC`), `idx_outbox_processing` (partial, `state = 'PROCESSING'`, on `claimed_at ASC`), `idx_outbox_aggregate` (partial, pending/processing non-null aggregates), `idx_outbox_published`, `idx_outbox_dead_letter`; `V003` adds `idx_outbox_listing_updated`, `idx_outbox_listing_created`, `idx_outbox_discarded` and `idx_outbox_expiring_pending` (partial, pending rows with a non-null `expires_at`, on `expires_at ASC, id ASC`).
 
 **`inbox` table** — dedup log:
 
@@ -450,7 +563,7 @@ Two modules are available:
 | `OutboxQueryConfig` | Singleton | Query configuration deserialized from `inboxOutbox.query`; an absent section yields the defaults |
 | `OutboxRelayConfig` | Singleton | Relay configuration deserialized from `inboxOutbox.relay` |
 | `InboxOutboxCleanupConfig` | Singleton | Cleanup configuration deserialized from `inboxOutbox.cleanup` |
-| `Set<VerticleDeployment>` | `@ElementsIntoSet` | `OutboxRelay` verticle; SERVICES phase, priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order |
+| `Set<VerticleDeployment>` | `@ElementsIntoSet` | `OutboxRelay` verticle; SERVICES phase, priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order. |
 | `@Services Set<Object>` | `@IntoSet` | `OutboxMaintenanceCron` — provides cluster-singleton `@CronJob` entry points for stale-lease recovery and table cleanup |
 | `Set<ComposeValidator>` | `@IntoSet` | `InboxOutboxPostgresqlComposeValidator`, the cron-wiring check described under [Configuration](#configuration) |
 

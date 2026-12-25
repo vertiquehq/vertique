@@ -417,7 +417,8 @@ public class RelayedSignalActorIT {
                         capture.get().map(c -> c.captureFrom(live)).orElse(null);
                 return pool.withTransaction(tx -> graph.outboxService()
                                 .publish(tx, entry)
-                                .compose(outboxId -> tamper ? tamperSnapshot(tx, outboxId) : Future.succeededFuture()))
+                                .compose(outboxId ->
+                                        tamper ? tamperSnapshot(tx, outboxId.entryId()) : Future.succeededFuture()))
                         .onComplete(ignored -> {
                             if (captured != null) {
                                 captured.close();

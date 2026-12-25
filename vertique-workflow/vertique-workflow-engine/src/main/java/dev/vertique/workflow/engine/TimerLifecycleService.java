@@ -509,8 +509,11 @@ final class TimerLifecycleService {
                     rw.callbacks().stateMutator(branch.onTimeoutMutatorCallbackId());
             newState = mutator.apply(stateObj);
         } catch (Exception e) {
-            return Future.failedFuture(new WorkflowDefinitionException(
-                    "onTimeoutMutator threw for step '" + wsn.stepId() + "': " + e.getMessage()));
+            String message = "onTimeoutMutator threw for step '" + wsn.stepId() + "'";
+            if (WorkflowTransitionDriver.boundedCallFor(wsn, rw) == null) {
+                message += ": " + e.getMessage();
+            }
+            return Future.failedFuture(new WorkflowDefinitionException(message));
         }
 
         Instant now = clock.instant();

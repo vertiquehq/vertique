@@ -11,7 +11,7 @@ SPDX-License-Identifier: EUPL-1.2
 > **Depends on:** `vertique-micrometer-core`, `vertique-inbox-outbox-core`, `vertique-core`, micrometer-core
 
 Provides the explicit Micrometer adapter for the transactional outbox. It contributes one
-`OutboxPublishObserver` that counts publish attempts, and a timer that reads the queue size through
+`OutboxPublishObserver` that counts publish attempts and skips, and a timer that reads the queue size through
 `OutboxQueueProbe` for three gauges: queue depth, the age of the oldest waiting entry, and the dead-letter
 count. The outbox modules stay independent of Micrometer; applications choose whether to install this adapter.
 
@@ -32,19 +32,25 @@ binding it injects. When no `MetricsConfig` binding is present, outbox metrics d
 
 ### Publish counters
 
-The observer counts every attempt the relay reports, once per attempt, through `OutboxPublishObserver`.
+The observer counts every attempt the relay reports, once per attempt, through `OutboxPublishObserver`. A notice that
+carries a skip reason is not an attempt: the relay settled the entry without calling its handler, and the observer
+counts it only on the skip counter.
 
 | Meter | Type | Tags | Counts |
 |---|---|---|---|
 | `vertique.outbox.publish.attempts` | counter | `destination.type` | every attempt |
 | `vertique.outbox.publish.failures` | counter | `destination.type`, `outcome` | attempts that did not succeed; `outcome` is `retryable-failure`, `permanent-failure` or `unresolvable` |
 | `vertique.outbox.publish.outcomes` | counter | `destination.type`, `outcome` | what the relay did with the entry: `published`, `retry-scheduled`, `dead-lettered`, `deferred`, or `unrecorded` |
+| `vertique.outbox.publish.skips` | counter | `destination.type`, `reason` | entries the relay settled without calling the handler: `reason` is `closed` (the reply wait was closed), `expired` (the entry's expiry had passed), or `unrecorded` (the skip settlement call failed or threw; a skip the repository reports as not owned notifies nobody, so it is never counted) |
 
 `outcome` means different things on the two counters: on `failures` it is how the attempt ended, on `outcomes` it
 is the relay's disposition of the entry. `unrecorded` is counted when the repository did not confirm the state
 change (the call failed, threw, or reported that this relay no longer owned the entry), so a `dead-lettered` count
 is never an unconfirmed one. A retryable failure that uses up the last attempt adds one `retryable-failure` and one
-`dead-lettered`.
+`dead-lettered`. A skip adds one to `skips` and nothing to the other three, so `attempts`, `failures` and `outcomes`
+count handler calls only. Like the other counters, `skips` counts notices, not entries: a skip that was not confirmed
+and the entry's later settlement count once each. Entries retired at their expiry by maintenance, and entries that
+were already expired when written, notify no observer and are not counted here.
 
 `destination.type` is the entry's destination type id, lower-cased with `_` replaced by `-`: `service`,
 `delayed-job`, `kafka`, or an adapter's own type. The destination, aggregate id, entry id, headers, payload,
@@ -102,7 +108,7 @@ The `metrics.outbox` settings. Unknown keys under `metrics.outbox` are ignored.
 | Type | Qualifier | Description |
 |---|---|---|
 | `MetricsConfig` | optional | Declared for adapter enablement checks |
-| `OutboxPublishObserver` | `@IntoSet` | Micrometer publish-attempt counters |
+| `OutboxPublishObserver` | `@IntoSet` | Micrometer publish-attempt and skip counters |
 | `OutboxMetricsConfig` | `@Singleton` | The `metrics.outbox` settings |
 | `ApplicationStartupStep` | `@IntoSet` | Starts the queue-size timer in `AFTER_START` |
 | `ApplicationShutdownStep` | `@IntoSet` | Stops the timer |

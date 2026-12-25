@@ -9,6 +9,7 @@ import dev.vertique.workflow.ops.WorkflowInstanceId;
 import dev.vertique.workflow.registry.store.DefinitionKey;
 import io.vertx.core.Future;
 import jakarta.annotation.Nullable;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -482,6 +483,50 @@ public interface WorkflowCommandRepository<TX> {
             TX tx);
 
     /**
+     * INTERNAL: records a {@code SIGNAL} command as {@link #recordSignal} does, only when the database clock, sampled
+     * once for the whole statement, is strictly before {@code expiresAt}; the recording instant of the command is that
+     * same sample. Everything else about the command, the queue position, the provenance, the actor and the payload
+     * bounds is as for {@link #recordSignal}.
+     *
+     * <p>The caller must hold the instance's execution lock and have raised the open-signal count. A miss writes no
+     * command but leaves the count, the queue position and any dedup claim the caller made for it to the caller to
+     * undo, so the caller runs the whole recording under a savepoint and rolls back to it on a miss.
+     *
+     * @param instance            the instance
+     * @param signalName          the signal's name
+     * @param forkStepId          the fork step of a branch-addressed signal, or {@code null}
+     * @param branchId            the branch of a branch-addressed signal, or {@code null}
+     * @param waitId              the id of the wait entry a delivery by key matched, stored in the target only when set,
+     *                            or {@code null}
+     * @param dedupKey            the caller's idempotency key, kept for display
+     * @param payloadJson         the payload as JSON, or {@code null} when the signal has none
+     * @param explicitCarrierJson the sanitized explicit durable-context carrier as JSON, or {@code null}
+     * @param provenanceJson      where a correlated signal came from, as JSON, stored in a column of its own and never
+     *                            in the target, or {@code null} to store SQL null
+     * @param actor               who sent the signal, stored on the command
+     * @param expiresAt           the instant the recording must precede; a recording at or after it is too late
+     * @param tx                  the caller's transaction handle
+     * @return a {@link Future} containing the command's row id, or empty when the command was too late and nothing was
+     *     written; it fails for a database error and with {@link UnsupportedOperationException} when the
+     *     implementation does not support bounded recordings
+     */
+    default Future<Optional<Long>> recordSignalBefore(
+            WorkflowInstanceId instance,
+            String signalName,
+            @Nullable String forkStepId,
+            @Nullable String branchId,
+            @Nullable String waitId,
+            String dedupKey,
+            @Nullable String payloadJson,
+            @Nullable String explicitCarrierJson,
+            @Nullable String provenanceJson,
+            @Nullable WorkflowActor actor,
+            Instant expiresAt,
+            TX tx) {
+        return Future.failedFuture(new UnsupportedOperationException("Bounded signal recording is not supported"));
+    }
+
+    /**
      * Records a {@code COMPLETION} command in the caller's transaction: the next position of the instance's queue,
      * state {@code PENDING}, recorded and available at the database clock now, owning the task it completes. The
      * payload is stored as the command's payload and the decision, the reviewed subject version and the completing
@@ -544,6 +589,22 @@ public interface WorkflowCommandRepository<TX> {
      * @return a {@link Future} containing the timer's id, its command's row id and its fire time
      */
     Future<RecordedTimer> recordTimer(TimerCommandSpec timer, TX tx);
+
+    /**
+     * Records the timeout timer of a bounded service reply wait that fires at an exact instant, in the caller's
+     * transaction, as {@link #recordTimer(TimerCommandSpec, Object)} records a timer otherwise.
+     *
+     * <p>The caller must hold the instance's execution lock.
+     *
+     * @param timer     the timer to record
+     * @param expiresAt the instant the timer fires
+     * @param tx        the caller's transaction handle
+     * @return a {@link Future} containing the timer's id, its command's row id and its fire time; it fails with
+     *     {@link UnsupportedOperationException} when the implementation does not support bounded reply waits
+     */
+    default Future<RecordedTimer> recordReplyTimer(TimerCommandSpec timer, Instant expiresAt, TX tx) {
+        return Future.failedFuture(new UnsupportedOperationException("Bounded reply timers are not supported"));
+    }
 
     /**
      * Offers again the timers of an instance whose command can no longer fire them: a timer whose last command failed

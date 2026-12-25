@@ -12,6 +12,7 @@ import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.Result;
 import dev.vertique.inboxoutbox.ClaimScope;
 import dev.vertique.inboxoutbox.DestinationType;
+import dev.vertique.inboxoutbox.DispatchDeadline;
 import dev.vertique.inboxoutbox.OutboxDestinationHandler;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
 import dev.vertique.inboxoutbox.OutboxOutcome;
@@ -24,10 +25,13 @@ import dev.vertique.inboxoutbox.TransactionalMessageContext;
 import dev.vertique.services.ResolvedServiceTarget;
 import dev.vertique.services.ServiceRequestSender;
 import dev.vertique.services.ServiceTargetResolver;
+import dev.vertique.services.dispatch.ServiceMethodMeta;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -80,10 +84,21 @@ import java.util.UUID;
  *       {@link OutboxPublishResult#retryable}.
  * </ul>
  *
+ * <p><strong>Expiry.</strong> The relay's delivery gate checks the wait and the claim before this handler runs, so the
+ * handler does not read the wait itself. For a row with an expiry, the handler passes
+ * {@code DispatchDeadline(expiresAt, carrierId)}, built from the relay control only, to a target whose actual handler
+ * declares exactly one such parameter. A row with an expiry and a reply handle whose target lacks the parameter is
+ * unresolvable: it is not charged and not sent. A conflicting propagated copy is refused the same way.
+ *
  * <p>Instances are registered via the {@code TransactionalMessagingServiceModule} Dagger module.
  */
 @Singleton
 public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler {
+
+    private static final String DEADLINE_UNDECLARED =
+            "A call with an expiry and a reply needs a handler that declares a DispatchDeadline";
+    private static final String DEADLINE_CONFLICT = "The propagated deadline contradicts the row's expiry";
+    private static final String DEADLINE_UNAVAILABLE = "A call with an expiry has no carrier to bound it";
 
     private static final String BOUNDARY = dev.vertique.core.context.DispatchBoundary.OUTBOX_SERVICE;
 
@@ -177,36 +192,102 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
                 .reply()
                 .map(control -> control.handle())
                 .orElse(null);
-        if (handle == null) {
-            try {
-                return deliver(outboxEnvelope, target, null);
-            } catch (RuntimeException e) {
-                return Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e));
+        // The relay's delivery gate has already checked the wait and the claim; a row with an expiry carries the
+        // relay's own copy of it, never one read from a header.
+        Instant expiresAt = outboxEnvelope
+                .metadata()
+                .delivery()
+                .outbox()
+                .map(OutboxRelayControl::expiresAt)
+                .orElse(null);
+        DispatchDeadline deadline = null;
+        if (expiresAt != null) {
+            if (takesDeadline(target.meta())) {
+                deadline = deadlineOf(outboxEnvelope, expiresAt);
+                if (deadline == null) {
+                    return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_UNAVAILABLE));
+                }
+            } else if (handle != null) {
+                return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_UNDECLARED));
             }
         }
-        if (consumer.isEmpty()) return Future.succeededFuture(OutboxPublishResult.unresolvable("No outcome consumer"));
+        if (handle != null && consumer.isEmpty()) {
+            return Future.succeededFuture(OutboxPublishResult.unresolvable("No outcome consumer"));
+        }
         try {
-            return consumer.orElseThrow()
-                    .awaits(handle)
-                    .compose(open -> open
-                            ? deliver(outboxEnvelope, target, handle)
-                            : Future.succeededFuture(OutboxPublishResult.success()))
-                    .recover(e -> Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e)));
+            return deliver(outboxEnvelope, target, handle, deadline);
         } catch (RuntimeException e) {
             return Future.succeededFuture(OutboxPublishResult.retryable(e.getMessage(), e));
         }
     }
 
+    /** The bounds of a row, built from the relay's control only; {@code null} when the control has no carrier. */
+    private static DispatchDeadline deadlineOf(OutboxEnvelope row, Instant expiresAt) {
+        UUID carrierId = row.metadata()
+                .delivery()
+                .outbox()
+                .map(OutboxRelayControl::carrierId)
+                .orElse(null);
+        return carrierId == null ? null : new DispatchDeadline(expiresAt, carrierId);
+    }
+
+    /** Whether the actual handler of the operation declares exactly one injected {@link DispatchDeadline}. */
+    private static boolean takesDeadline(ServiceMethodMeta meta) {
+        return meta.handlerParams().stream()
+                        .filter(param -> param.source() == ServiceMethodMeta.ParamSource.DISPATCH_CONTEXT
+                                && param.type() == DispatchDeadline.class)
+                        .count()
+                == 1;
+    }
+
+    /**
+     * What preparation produced: the envelope ready to send, a failure to classify, or a conflict with the row's
+     * expiry that nothing may act on.
+     *
+     * @param context  the dispatch context an outcome carries; never holds the deadline
+     * @param envelope the envelope to send, or {@code null}
+     * @param failure  the classified preparation failure, or {@code null}
+     * @param conflict whether the durable context contradicts the row's expiry
+     */
+    private record Prepared(
+            Map<String, Object> context, DispatchEnvelope<?> envelope, OutboxPublishResult failure, boolean conflict) {
+
+        static Prepared ready(Map<String, Object> context, DispatchEnvelope<?> envelope) {
+            return new Prepared(context, envelope, null, false);
+        }
+
+        static Prepared failed(OutboxPublishResult failure) {
+            return new Prepared(Map.of(), null, failure, false);
+        }
+
+        static Prepared conflicting() {
+            return new Prepared(Map.of(), null, null, true);
+        }
+    }
+
     private Future<OutboxPublishResult> deliver(
-            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle) {
+            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle, DispatchDeadline deadline) {
+        Prepared prepared = prepare(outboxEnvelope, target, handle, deadline);
+        if (prepared.conflict()) {
+            return Future.succeededFuture(OutboxPublishResult.unresolvable(DEADLINE_CONFLICT));
+        }
+        if (prepared.failure() != null) {
+            return forwardFailure(outboxEnvelope, handle, Map.of(), prepared.failure());
+        }
+        return send(outboxEnvelope, target, handle, prepared);
+    }
+
+    /**
+     * Prepares one delivery up to the built envelope, without any effect on the service.
+     *
+     * @param deadline the bounds to install for an entry with an expiry, or {@code null} for an ordinary one; an
+     *                 ordinary entry never carries a deadline, so one the durable context decoded to is removed
+     */
+    private Prepared prepare(
+            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle, DispatchDeadline deadline) {
         if (target.meta().oneWay()) {
-            return forwardFailure(
-                    outboxEnvelope,
-                    handle,
-                    Map.of(),
-                    OutboxPublishResult.permanent(
-                            "@OneWay operation cannot be used as outbox destination: " + outboxEnvelope.destination(),
-                            null));
+            return Prepared.failed(OutboxPublishResult.permanent(
+                    "@OneWay operation cannot be used as outbox destination: " + outboxEnvelope.destination(), null));
         }
 
         TransactionalMessageContext txCtx = new TransactionalMessageContext(
@@ -231,15 +312,11 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
                 deserializedPayload = outboxEnvelope.payload();
             }
         } catch (RuntimeException e) {
-            return forwardFailure(
-                    outboxEnvelope,
-                    handle,
-                    Map.of(),
-                    OutboxPublishResult.retryable(
-                            "Outbox payload cannot be decoded to "
-                                    + (payloadType != null ? payloadType.getName() : "its stored form")
-                                    + " for service target: " + outboxEnvelope.destination(),
-                            e));
+            return Prepared.failed(OutboxPublishResult.retryable(
+                    "Outbox payload cannot be decoded to "
+                            + (payloadType != null ? payloadType.getName() : "its stored form")
+                            + " for service target: " + outboxEnvelope.destination(),
+                    e));
         }
 
         // Decode the durable propagation context from the outbox metadata (not from headers) into
@@ -264,32 +341,44 @@ public class ServiceOutboxDestinationHandler implements OutboxDestinationHandler
                     .orElseGet(() -> propagator.decodeToDispatchContext(
                             outboxEnvelope.metadata().context(), BOUNDARY));
         } catch (RuntimeException e) {
-            return forwardFailure(
-                    outboxEnvelope,
-                    handle,
-                    Map.of(),
-                    OutboxPublishResult.retryable(
-                            "Outbox dispatch context cannot be decoded for service target: "
-                                    + outboxEnvelope.destination(),
-                            e));
+            return Prepared.failed(OutboxPublishResult.retryable(
+                    "Outbox dispatch context cannot be decoded for service target: " + outboxEnvelope.destination(),
+                    e));
         }
-        Map<String, Object> callerOverrides = new java.util.HashMap<>(decodedDurable.size() + 2);
-        callerOverrides.putAll(decodedDurable);
-        callerOverrides.put(TransactionalMessageContext.class.getName(), txCtx);
+        Map<String, Object> context = new HashMap<>(decodedDurable.size() + 2);
+        context.putAll(decodedDurable);
+        // The bounds come only from the relay's control: a propagated value is never installed, is refused when it
+        // contradicts the expiry of the row, and is removed from an ordinary one.
+        Object propagated = context.remove(DispatchDeadline.class.getName());
+        if (deadline != null && propagated != null && !deadline.equals(propagated)) {
+            return Prepared.conflicting();
+        }
+        context.put(TransactionalMessageContext.class.getName(), txCtx);
         // Provenance proving this is deferred (outbox relay) execution so the receive-side identity
         // reconstruction initializer may mint a bounded SYSTEM context. Keyed by FQCN like
         // the TransactionalMessageContext entry; reinstated before InboundContextInitializers run.
         // The .of factory sanitizes (blank -> OUTBOX_RELAY_TARGET_KIND, length, control chars), so
         // the strict ctor cannot throw synchronously out of this async-contract path.
-        callerOverrides.put(
+        context.put(
                 DeferredExecutionOrigin.class.getName(),
                 DeferredExecutionOrigin.of(OUTBOX_RELAY_TARGET_KIND, txCtx.eventType()));
 
-        DispatchEnvelope<?> dispatchEnvelope = envelopeBuilder.build(deserializedPayload, callerOverrides, BOUNDARY);
+        // The deadline rides only in the envelope the target receives; an outcome and any onward context lack it.
+        Map<String, Object> callerOverrides = context;
+        if (deadline != null) {
+            callerOverrides = new HashMap<>(context);
+            callerOverrides.put(DispatchDeadline.class.getName(), deadline);
+        }
+        return Prepared.ready(context, envelopeBuilder.build(deserializedPayload, callerOverrides, BOUNDARY));
+    }
 
+    /** Sends a prepared envelope and classifies what comes back. */
+    private Future<OutboxPublishResult> send(
+            OutboxEnvelope outboxEnvelope, ResolvedServiceTarget target, String handle, Prepared prepared) {
+        Map<String, Object> callerOverrides = prepared.context();
         Future<Result<?>> sent;
         try {
-            sent = sender.send(target, dispatchEnvelope);
+            sent = sender.send(target, prepared.envelope());
         } catch (RuntimeException err) {
             return forwardFailure(
                     outboxEnvelope, handle, callerOverrides, OutboxPublishResult.retryable(err.getMessage(), err));

@@ -51,6 +51,8 @@ class OutboxListingMigrationIT {
     private static final String VERSION_BEFORE = "002";
     private static final Set<String> NEW_INDEXES =
             Set.of("idx_outbox_listing_updated", "idx_outbox_listing_created", "idx_outbox_discarded");
+    /** The columns the migration adds for entries that expire; a legacy row leaves every one of them NULL. */
+    private static final List<String> EXPIRY_COLUMNS = List.of("expires_at", "claim_token", "skip_reason");
 
     static final PostgresContainer db = new PostgresContainer().withDatabaseName("outbox_listing_migration");
 
@@ -83,8 +85,9 @@ class OutboxListingMigrationIT {
 
         // Then: every row is exactly as it was, the table file is unchanged and the indexes exist
         assertEquals(OutboxEntryState.values().length, rowsBefore.size());
-        assertEquals(rowsBefore, outboxRows());
+        assertRowsKeptWithNewColumns();
         assertEquals(relfilenodeBefore, relfilenode());
+        assertExpiryColumnTypes();
         assertEquals(NEW_INDEXES, existingNewIndexes());
         assertEquals(
                 "003",
@@ -115,7 +118,7 @@ class OutboxListingMigrationIT {
 
         // Then: nothing was added or changed, and the rows are untouched
         assertEquals(objectsBefore, objectInventory());
-        assertEquals(rowsBefore, outboxRows());
+        assertRowsKeptWithNewColumns();
         assertIndexesMatchContract();
     }
 
@@ -204,6 +207,54 @@ class OutboxListingMigrationIT {
         }
     }
 
+    /**
+     * Every row read before the migration is still stored with each legacy value equal, and each column the migration
+     * adds for expiring entries is NULL.
+     */
+    private void assertRowsKeptWithNewColumns() throws SQLException {
+        List<Map<String, Object>> expected = rowsBeforeWithExpiryColumns();
+        List<Map<String, Object>> stored = outboxRows();
+        assertEquals(expected.size(), stored.size());
+        List<Map<String, Object>> seen = new ArrayList<>();
+        for (int index = 0; index < expected.size(); index++) {
+            Map<String, Object> projected = new LinkedHashMap<>();
+            for (String column : expected.get(index).keySet()) {
+                projected.put(column, stored.get(index).get(column));
+            }
+            seen.add(projected);
+        }
+        assertEquals(expected, seen);
+    }
+
+    private List<Map<String, Object>> rowsBeforeWithExpiryColumns() {
+        List<Map<String, Object>> expected = new ArrayList<>();
+        for (Map<String, Object> row : rowsBefore) {
+            Map<String, Object> widened = new LinkedHashMap<>(row);
+            for (String column : EXPIRY_COLUMNS) {
+                assertFalse(widened.containsKey(column), "version 002 has no column " + column);
+                widened.put(column, null);
+            }
+            expected.add(widened);
+        }
+        return expected;
+    }
+
+    /** Each column the migration adds for expiring entries has its type and is nullable. */
+    private static void assertExpiryColumnTypes() throws SQLException {
+        Map<String, String> expected = Map.of(
+                "expires_at", "timestamp with time zone YES",
+                "claim_token", "uuid YES",
+                "skip_reason", "character varying 24 YES");
+        for (Map.Entry<String, String> column : expected.entrySet()) {
+            assertEquals(
+                    column.getValue(),
+                    string("SELECT data_type || ' ' || COALESCE(character_maximum_length::text || ' ', '')"
+                            + " || is_nullable FROM information_schema.columns WHERE table_schema = 'public'"
+                            + " AND table_name = 'outbox' AND column_name = '" + column.getKey() + "'"),
+                    column.getKey());
+        }
+    }
+
     private static String listing(String states, String column) {
         return "SELECT id FROM outbox WHERE state IN (" + states + ") ORDER BY " + column
                 + "_at DESC, id DESC LIMIT 51";
@@ -237,6 +288,30 @@ class OutboxListingMigrationIT {
                 string("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
                         + " WHERE c.relname IN ('idx_outbox_listing_updated', 'idx_outbox_listing_created',"
                         + " 'idx_outbox_discarded') AND i.indpred IS NOT NULL AND i.indisvalid"));
+
+        // the expiry sweep: pending entries that carry an expiry, of any destination type, in expiry order
+        String deadline = string("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_outbox_expiring_pending'");
+        assertTrue(deadline.contains("USING btree (expires_at, id)"), deadline);
+        assertTrue(deadline.contains(" WHERE "), deadline);
+        assertTrue(deadline.contains("'PENDING'"), deadline);
+        assertTrue(deadline.contains("expires_at IS NOT NULL"), deadline);
+        assertFalse(deadline.contains("destination_type"), deadline);
+        for (OutboxEntryState state : OutboxEntryState.values()) {
+            if (state != OutboxEntryState.PENDING) {
+                assertFalse(deadline.contains("'" + state.name() + "'"), deadline);
+            }
+        }
+        assertEquals(
+                "1",
+                string("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+                        + " WHERE c.relname = 'idx_outbox_expiring_pending' AND i.indpred IS NOT NULL"
+                        + " AND i.indisvalid"));
+
+        // the ordinary arm of the timing constraint allows a finite expiry and skip reasons CLOSED and EXPIRED only
+        String timing = string("SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                + " WHERE conname = 'outbox_expiry_shape_ck' AND conrelid = 'outbox'::regclass");
+        assertTrue(timing.contains("isfinite(expires_at)"), timing);
+        assertTrue(timing.contains("'CLOSED'") && timing.contains("'EXPIRED'"), timing);
     }
 
     private static String plan(Statement statement, String sql) throws SQLException {

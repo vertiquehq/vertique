@@ -13,6 +13,7 @@ import dev.vertique.inboxoutbox.OutboxEntryDisposition;
 import dev.vertique.inboxoutbox.OutboxEnvelope;
 import dev.vertique.inboxoutbox.OutboxPublishCompletedEvent;
 import dev.vertique.inboxoutbox.OutboxPublishOutcome;
+import dev.vertique.inboxoutbox.SkipReason;
 import dev.vertique.micrometer.MetricsConfig;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -47,6 +48,23 @@ class OutboxPublishMetricsObserverTest {
                 "java.io.IOException",
                 Duration.ofMillis(3),
                 Instant.now());
+    }
+
+    private static OutboxPublishCompletedEvent skip(DestinationType type, boolean recorded, SkipReason reason) {
+        return new OutboxPublishCompletedEvent(
+                "42",
+                type,
+                "orders/handle-order-placed",
+                0,
+                20,
+                OutboxPublishOutcome.SUCCESS,
+                OutboxEntryDisposition.PUBLISHED,
+                recorded,
+                null,
+                null,
+                Duration.ZERO,
+                Instant.now(),
+                reason);
     }
 
     private double count(String name, String... tags) {
@@ -101,6 +119,52 @@ class OutboxPublishMetricsObserverTest {
                         "delayed-job",
                         "outcome",
                         "dead-lettered"));
+    }
+
+    @Test
+    @DisplayName("a skip counts only on the skip counter, with its reason, and a handler call is counted as before")
+    void countSkipsApart() {
+        String skips = "vertique.outbox.publish.skips";
+        OutboxPublishMetricsObserver observer = observer();
+
+        // Given: a handler call that succeeded
+        observer.onPublishCompleted(
+                event(DestinationType.KAFKA, OutboxPublishOutcome.SUCCESS, OutboxEntryDisposition.PUBLISHED, true),
+                envelope);
+
+        // Then: it is an attempt and a published outcome, and no skip
+        assertEquals(1, count(OutboxPublishMetricsObserver.ATTEMPTS, "destination.type", "kafka"));
+        assertEquals(
+                1, count(OutboxPublishMetricsObserver.OUTCOMES, "destination.type", "kafka", "outcome", "published"));
+        assertEquals(0, count(skips, "destination.type", "kafka"));
+
+        // When: a confirmed CLOSED skip, a confirmed EXPIRED skip and an unconfirmed skip are observed
+        observer.onPublishCompleted(skip(DestinationType.SERVICE, true, SkipReason.CLOSED), envelope);
+        observer.onPublishCompleted(skip(DestinationType.of("Camel_Route"), true, SkipReason.EXPIRED), envelope);
+        observer.onPublishCompleted(skip(DestinationType.KAFKA, false, SkipReason.EXPIRED), envelope);
+
+        // Then: each counts once on the skip counter, tagged with its destination type and reason
+        assertEquals(1, count(skips, "destination.type", "service", "reason", "closed"));
+        assertEquals(1, count(skips, "destination.type", "camel-route", "reason", "expired"));
+        assertEquals(1, count(skips, "destination.type", "kafka", "reason", "unrecorded"));
+
+        // And: nothing else moved for them
+        assertEquals(0, count(OutboxPublishMetricsObserver.ATTEMPTS, "destination.type", "service"));
+        assertEquals(0, count(OutboxPublishMetricsObserver.ATTEMPTS, "destination.type", "camel-route"));
+        assertEquals(1, count(OutboxPublishMetricsObserver.ATTEMPTS, "destination.type", "kafka"));
+        assertEquals(
+                0, count(OutboxPublishMetricsObserver.OUTCOMES, "destination.type", "service", "outcome", "published"));
+        assertEquals(
+                0,
+                count(
+                        OutboxPublishMetricsObserver.OUTCOMES,
+                        "destination.type",
+                        "camel-route",
+                        "outcome",
+                        "published"));
+        assertEquals(
+                0, count(OutboxPublishMetricsObserver.OUTCOMES, "destination.type", "kafka", "outcome", "unrecorded"));
+        assertNull(registry.find(OutboxPublishMetricsObserver.FAILURES).counter());
     }
 
     @Test

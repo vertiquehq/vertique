@@ -44,6 +44,25 @@ Recorder behavior:
 
 The recorder must never make a live downstream call. The outbox row is the durable handoff.
 
+### Bounded calls
+
+For a bounded call the engine uses `DeadlineRecorder.recordBefore`. The service
+recorder writes an ordinary `SERVICE` entry with `expiresAt` set to the
+deadline and `timeToLive` set to the reply budget, through `OutboxService.publish`
+on the caller's transaction. It keeps the same target, correlation, scope, actor
+headers and reply handle as ordinary delivery. A header cannot select this route.
+
+Use an immediate reply and a request/reply target with one payload parameter
+in `ServiceMethodMeta.params()`. The actual handler must declare exactly one
+injected `DispatchDeadline` in `handlerParams()`. For a split implementation,
+declaring it only on the contract is insufficient.
+
+The recorder forwards the precise admission time and expiry supplied by the
+outbox. An `Admission.Elapsed` result means the cutoff was reached at the write:
+the row is stored already settled as expired and is never sent. A failed write
+fails the segment. The target receives `DispatchDeadline(expiresAt, operationId)`
+only when its actual handler declares it. Ordinary `record` continues to work with a plain `OutboxService`.
+
 ---
 
 ## Signal Ingress
@@ -199,7 +218,20 @@ public interface AppComponent {
 
 `TransactionalMessagingServiceModule` is required for the `SERVICE` outbox destination handler. Without it, service-dispatch intents cannot be delivered after commit.
 
-`WorkflowOutboxComposeValidator` is a per-plan `WorkflowDefinitionValidator` that `WorkflowServicesModule` contributes into the registry's validator set, so the registry runs it once for every plan it builds, at startup and for a definition loaded or published later. A plan that dispatches to a service (a service-dispatch or compensation step) is refused when no `SERVICE` outbox handler is bound, or when a target id does not resolve or has the wrong shape (`@OneWay`, a return type other than `Future<Void>` for an ordinary dispatch or a return type that differs from a reply wait, other than one payload parameter). A graph whose plans dispatch to no service starts without a `SERVICE` handler. A code plan that fails a check aborts startup with an `IllegalStateException` naming the definition, step and target; a document that fails one is refused at publication with the same text. The validator is no longer a `ComposeValidator`, no accessor is needed on the component, and `OutboxSideEffectRecorder` no longer takes it as a constructor dependency. Its two-argument constructor takes the outbox destination handlers and the `ServiceTargetResolver` and supports plans without replies. For reply plans, use its constructor that also takes the shared `WorkflowTypeNames` index; the application graph supplies it automatically.
+`WorkflowOutboxComposeValidator` is a per-plan `WorkflowDefinitionValidator` that `WorkflowServicesModule` contributes into the registry's validator set, so the registry runs it once for every plan it builds, at startup and for a definition loaded or published later. A plan that dispatches to a service (a service-dispatch or compensation step) is refused when no `SERVICE` outbox handler is bound, or when a target id does not resolve or has the wrong shape (`@OneWay`, a return type other than `Future<Void>` for an ordinary dispatch or a return type that differs from a reply wait, other than one payload parameter).
+
+For a bounded call the validator also checks the immediate reply and the actual
+handler's deadline parameter. Other ready targets cannot satisfy that check. A
+bounded call is an ordinary expiring `SERVICE` row, so it needs the same `SERVICE`
+handler as any other dispatch.
+
+A graph whose plans dispatch to no service starts without a `SERVICE` handler.
+A failed check aborts startup for a code plan or refuses publication for a document.
+The `IllegalStateException` identifies the failed rule. For a bounded call, locate
+the target using the definition, version and step. Deadline-specific diagnostics
+omit the target id.
+
+The validator is no longer a `ComposeValidator`, no accessor is needed on the component, and `OutboxSideEffectRecorder` no longer takes it as a constructor dependency. Its two-argument constructor takes the outbox destination handlers and the `ServiceTargetResolver` and supports plans without replies. For reply plans, use its constructor that also takes the shared `WorkflowTypeNames` index; the application graph supplies it automatically.
 
 ---
 
@@ -234,6 +266,12 @@ Applications normally provide service contracts and destination handlers; this m
 When a service intent names a reply wait, the outbox recorder accepts a value-returning target, writes its opaque wait handle in the row’s delivery metadata, never in or forwarded as a header, and uses the workflow instance ID as its aggregate ID. A call that completes later also carries its completion mode. An ordinary dispatch continues to require a void target. Reply rows of an instance run alongside each other, wait behind earlier rows without a reply handle, and hold later rows without a reply handle until they settle. Rows without a reply handle include ordinary dispatches, compensations and workflow events; an earlier event row held by a broker outage delays reply calls. A reply row deferred because no node has the consumer also holds later rows without a reply handle. This is a delivery barrier, not proof of business completion: a `completesLater` call releases it when accepted.
 
 A reply call is recorded by the in-process reply consumer in a separate transaction under the internal system identity, with the outbox correlation and provenance. A closed wait settles its row without another service call; a duplicate also settles without recording again. A reply that cannot be recorded as a payload takes the failure route with `REPLY_REFUSED`.
+
+For a row with an expiry, the outbox relay's delivery gate asks the reply consumer whether the wait is still open
+(`awaits`, one unlocked read in a short transaction under the internal system identity) and then checks the claim in
+the outbox. A closed wait settles the row as skipped without a service call; an expired row settles the same way. A
+failed check sends nothing and charges one retryable attempt. Ordinary replies and completions keep their existing
+behavior.
 
 A call marked `completesLater()` must target a `Future<Void>` service and declare a timeout; its reply type is independent of the service return type. The service stores the latest `TransactionalMessageContext.replyHandle()` and completes it through `OutboxReplies`. Completions run in their own transaction on a fresh context, under the caller's non-anonymous identity or the internal system identity when none is present, and return to the caller's context. A caller's degraded identity marker is retained. They require no outbox row and can run after restart. The handle is a bearer value and must be protected.
 
