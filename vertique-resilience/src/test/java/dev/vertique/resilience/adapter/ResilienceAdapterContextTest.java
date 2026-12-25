@@ -6,6 +6,7 @@ package dev.vertique.resilience.adapter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,11 +16,13 @@ import dev.vertique.resilience.CircuitBreakerConfig;
 import dev.vertique.resilience.Resilience;
 import dev.vertique.resilience.ResiliencePipeline;
 import dev.vertique.resilience.ResolvedResiliencePolicy;
+import dev.vertique.resilience.RetryConfig;
 import dev.vertique.resilience.TimeoutConfig;
 import dev.vertique.resilience.exception.BulkheadRejectedException;
 import dev.vertique.resilience.exception.CircuitOpenException;
 import dev.vertique.resilience.exception.ResilienceClosedException;
 import dev.vertique.resilience.exception.ResiliencePolicyException;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -39,6 +42,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Proof for explicit adapter-context and prebuilt-component ownership. */
 @ExtendWith(VertxExtension.class)
@@ -221,6 +226,33 @@ class ResilienceAdapterContextTest {
         await(context.close());
         assertInstanceOf(ResilienceClosedException.class, awaitFailure(active));
         pending.complete("late");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"plain", "timeout", "retry", "circuit-breaker", "bulkhead", "circuit-breaker-timeout"})
+    @DisplayName("context close from another thread fails an in-flight call on its execution context")
+    void contextCloseFailsInFlightCallOnItsContext(String shape, Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        ResilienceAdapterContext context = resilience.adapterSupport().newContext();
+        ResolvedResiliencePolicy policy = policy(shape);
+        ResiliencePipeline pipeline = policy.circuitBreaker().isPresent()
+                ? context.pipeline(operation("in-flight-" + shape), policy, failure -> true)
+                : context.pipeline(operation("in-flight-" + shape), policy);
+        Context executionContext = vertx.getOrCreateContext();
+        Promise<Future<String>> started = Promise.promise();
+        Promise<Context> failedOn = Promise.promise();
+        executionContext.runOnContext(ignored -> {
+            Future<String> active =
+                    pipeline.execute(() -> Promise.<String>promise().future());
+            active.onComplete(result -> failedOn.complete(Vertx.currentContext()));
+            started.complete(active);
+        });
+        Future<String> active = await(started.future());
+
+        await(context.close());
+
+        assertInstanceOf(ResilienceClosedException.class, awaitFailure(active));
+        assertSame(executionContext, await(failedOn.future()));
     }
 
     @Test
@@ -435,6 +467,21 @@ class ResilienceAdapterContextTest {
     private static ResolvedResiliencePolicy timeoutPolicy() {
         return new ResolvedResiliencePolicy(
                 Optional.of(TimeoutConfig.ofMillis(500)), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    private static ResolvedResiliencePolicy policy(String shape) {
+        Optional<TimeoutConfig> timeout = shape.endsWith("timeout")
+                ? Optional.of(TimeoutConfig.ofMillis(Duration.ofHours(1).toMillis()))
+                : Optional.empty();
+        Optional<RetryConfig> retry = shape.equals("retry")
+                ? Optional.of(RetryConfig.builder().maxRetries(1).build())
+                : Optional.empty();
+        Optional<CircuitBreakerConfig> breaker = shape.startsWith("circuit-breaker")
+                ? Optional.of(CircuitBreakerConfig.builder().maxFailures(1).build())
+                : Optional.empty();
+        Optional<BulkheadConfig> bulkhead =
+                shape.equals("bulkhead") ? Optional.of(BulkheadConfig.reject(1)) : Optional.empty();
+        return new ResolvedResiliencePolicy(timeout, retry, breaker, bulkhead);
     }
 
     private static ResolvedResiliencePolicy longTimeoutPolicy() {

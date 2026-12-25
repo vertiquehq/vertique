@@ -298,7 +298,8 @@ Framework adapters should obtain `ResilienceAdapterContext` from
 `ResilienceAdapterSupport.newContext()`. The context creates structured-identity breakers and
 explicitly tracks same-owner prebuilt reuse. Its classifier overload sets the failure classification for
 adapter-final failures and takes precedence over a breaker's `countsAsFailure` predicate. `close()` is idempotent, closes owned
-breakers, and fences active timeout/retry/breaker pipeline futures with `ResilienceClosedException`.
+breakers, and fences active adapter pipeline futures with `ResilienceClosedException`. Each fenced
+future fails on its call's execution context, whichever thread calls `close()`.
 
 ### Bulkhead execution
 

@@ -12,6 +12,7 @@ import io.vertx.circuitbreaker.CircuitBreakerOptions;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -480,9 +481,14 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
             deregistration = () -> {};
         }
 
+        /** Settles closed on the execution context, wherever the close comes from. */
         @Override
         public void requestClose() {
-            settleClosed();
+            if (Vertx.currentContext() == context) {
+                settleClosed();
+            } else {
+                context.runOnContext(ignored -> settleClosed());
+            }
         }
 
         private boolean isFatal(Throwable failure) {

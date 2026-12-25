@@ -271,7 +271,10 @@ public final class ResiliencePipeline {
             return finish(observation, protectedOperation.get());
         }
         Future<T> outcome = retryOrTimeout.get();
-        Future<T> fenced = executionRegistrar == null ? outcome : fenceContext(outcome);
+        // A timeout or retry execution registers itself and settles closed on its context; only a
+        // plain attempt needs the fence.
+        boolean selfFenced = timeoutConfiguration != null || retryConfiguration != null;
+        Future<T> fenced = executionRegistrar == null || selfFenced ? outcome : fenceContext(outcome);
         return finish(observation, fenced);
     }
 
@@ -315,8 +318,8 @@ public final class ResiliencePipeline {
     private <T> Future<T> fenceContext(Future<T> outcome) {
         io.vertx.core.Promise<T> result = io.vertx.core.Promise.promise();
         io.vertx.core.Context context = resilience.executionContext();
-        Runnable deregister = executionRegistrar.apply(
-                () -> result.tryFail(new dev.vertique.resilience.exception.ResilienceClosedException(operationKey)));
+        Runnable deregister = executionRegistrar.apply(() -> context.runOnContext(closed ->
+                result.tryFail(new dev.vertique.resilience.exception.ResilienceClosedException(operationKey))));
         outcome.onComplete(ignored -> {
             deregister.run();
             context.runOnContext(done -> {

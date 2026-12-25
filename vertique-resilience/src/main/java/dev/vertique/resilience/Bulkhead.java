@@ -11,6 +11,7 @@ import dev.vertique.resilience.spi.event.BulkheadMode;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashSet;
@@ -355,10 +356,12 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
         @Override
         public void requestClose() {
             Throwable failure = null;
+            Context executionContext;
             synchronized (stateMonitor) {
                 if (state == ExecutionState.TERMINAL) {
                     return;
                 }
+                executionContext = context;
                 if (state == ExecutionState.WAITING) {
                     waiting.remove(this);
                     cancelQueueTimer();
@@ -371,7 +374,14 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                 failure = new ResilienceClosedException(operationKey);
             }
             onTerminal();
-            publishFailure(failure);
+            terminal.set(true);
+            // Fail on the execution context, wherever the close comes from
+            Throwable closed = failure;
+            if (Vertx.currentContext() == executionContext) {
+                result.tryFail(closed);
+            } else {
+                executionContext.runOnContext(ignored -> result.tryFail(closed));
+            }
         }
 
         private void bindCancellation() {
