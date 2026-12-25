@@ -7,6 +7,7 @@ import dev.vertique.codegen.RegisterIntoSet;
 import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.workflow.ops.ReplyOutcomeObserver;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -22,14 +23,14 @@ public final class ReplyOutcomeMetricsObserver implements ReplyOutcomeObserver {
     /** Tag value per outcome, computed once instead of on every event. */
     private static final Map<Outcome, String> OUTCOME_TAGS = outcomeTags();
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Counter> outcomes;
 
     /** Creates an observer with optional metrics configuration. */
     @Inject
     public ReplyOutcomeMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> config) {
-        this.registry = registry;
         this.enabled = config.map(MetricsConfig::enabled).orElse(true);
+        this.outcomes = Counter.builder("vertique.workflow.reply.outcomes").withRegistry(registry);
     }
 
     /** Creates an observer with explicit metrics configuration. */
@@ -41,10 +42,7 @@ public final class ReplyOutcomeMetricsObserver implements ReplyOutcomeObserver {
     public void onOutcome(Outcome outcome) {
         if (!enabled) return;
         try {
-            Counter.builder("vertique.workflow.reply.outcomes")
-                    .tag("outcome", OUTCOME_TAGS.get(outcome))
-                    .register(registry)
-                    .increment();
+            outcomes.withTag("outcome", OUTCOME_TAGS.get(outcome)).increment();
         } catch (Throwable failure) {
             if (isFatal(failure)) {
                 throw (Error) failure;

@@ -160,6 +160,20 @@ class ResilienceMetricsObserverTest {
     }
 
     @Test
+    @DisplayName("a meter removed from the registry is registered again by the next event")
+    void removedMeterIsRegisteredAgain() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        ResilienceMetricsObserver observer = new ResilienceMetricsObserver(registry, Optional.empty());
+        observer.onEvent(new ExecutionCompleted(OPERATION, 1, ResilienceOutcomeCategory.SUCCESS, 5));
+
+        registry.remove(registry.get(ResilienceMetricsObserver.EXECUTION_METER).timer());
+        observer.onEvent(new ExecutionCompleted(OPERATION, 2, ResilienceOutcomeCategory.SUCCESS, 7));
+
+        assertTimer(
+                registry, ResilienceMetricsObserver.EXECUTION_METER, 7, "operation", OPERATION, "outcome", "success");
+    }
+
+    @Test
     @DisplayName("disabled configuration records no meters")
     void disabledDoesNothing() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();

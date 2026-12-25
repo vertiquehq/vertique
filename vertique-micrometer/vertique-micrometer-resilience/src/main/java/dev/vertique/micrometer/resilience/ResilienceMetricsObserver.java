@@ -17,8 +17,8 @@ import dev.vertique.resilience.spi.event.ResilienceEvent;
 import dev.vertique.resilience.spi.event.RetryScheduled;
 import dev.vertique.resilience.spi.event.TimeoutTriggered;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -62,13 +62,27 @@ final class ResilienceMetricsObserver implements ResilienceObserver {
         }
     };
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Timer> executions;
+    private final Meter.MeterProvider<Timer> attempts;
+    private final Meter.MeterProvider<Counter> retries;
+    private final Meter.MeterProvider<Counter> timeouts;
+    private final Meter.MeterProvider<Counter> circuitTransitions;
+    private final Meter.MeterProvider<Counter> circuitRejections;
+    private final Meter.MeterProvider<Counter> bulkheadRejections;
+    private final Meter.MeterProvider<Timer> bulkheadQueueWait;
 
     @Inject
     ResilienceMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.executions = Timer.builder(EXECUTION_METER).withRegistry(registry);
+        this.attempts = Timer.builder(ATTEMPT_METER).withRegistry(registry);
+        this.retries = Counter.builder(RETRIES_METER).withRegistry(registry);
+        this.timeouts = Counter.builder(TIMEOUTS_METER).withRegistry(registry);
+        this.circuitTransitions = Counter.builder(CIRCUIT_TRANSITIONS_METER).withRegistry(registry);
+        this.circuitRejections = Counter.builder(CIRCUIT_REJECTIONS_METER).withRegistry(registry);
+        this.bulkheadRejections = Counter.builder(BULKHEAD_REJECTIONS_METER).withRegistry(registry);
+        this.bulkheadQueueWait = Timer.builder(BULKHEAD_QUEUE_WAIT_METER).withRegistry(registry);
     }
 
     @Override
@@ -79,61 +93,56 @@ final class ResilienceMetricsObserver implements ResilienceObserver {
         try {
             switch (event) {
                 case ExecutionCompleted completed ->
-                    recordTimer(
-                            EXECUTION_METER,
-                            Tags.of(
+                    executions
+                            .withTags(
                                     OPERATION_TAG,
                                     completed.operationKey(),
                                     OUTCOME_TAG,
-                                    enumValue(completed.outcome())),
-                            completed.elapsedMs());
+                                    enumValue(completed.outcome()))
+                            .record(Duration.ofMillis(completed.elapsedMs()));
                 case AttemptCompleted completed ->
-                    recordTimer(
-                            ATTEMPT_METER,
-                            Tags.of(
+                    attempts.withTags(
                                     OPERATION_TAG,
                                     completed.operationKey(),
                                     OUTCOME_TAG,
-                                    enumValue(completed.outcome())),
-                            completed.elapsedMs());
+                                    enumValue(completed.outcome()))
+                            .record(Duration.ofMillis(completed.elapsedMs()));
                 case RetryScheduled scheduled ->
-                    increment(RETRIES_METER, Tags.of(OPERATION_TAG, scheduled.operationKey()));
+                    retries.withTag(OPERATION_TAG, scheduled.operationKey()).increment();
                 case TimeoutTriggered timeout ->
-                    increment(TIMEOUTS_METER, Tags.of(OPERATION_TAG, timeout.operationKey()));
+                    timeouts.withTag(OPERATION_TAG, timeout.operationKey()).increment();
                 case CircuitStateChanged transition ->
-                    increment(
-                            CIRCUIT_TRANSITIONS_METER,
-                            Tags.of(
+                    circuitTransitions
+                            .withTags(
                                     CIRCUIT_TAG,
                                     transition.stateKey(),
                                     FROM_TAG,
                                     enumValue(transition.oldState()),
                                     TO_TAG,
-                                    enumValue(transition.newState())));
+                                    enumValue(transition.newState()))
+                            .increment();
                 case CircuitCallRejected rejection ->
-                    increment(
-                            CIRCUIT_REJECTIONS_METER,
-                            Tags.of(
+                    circuitRejections
+                            .withTags(
                                     OPERATION_TAG,
                                     rejection.operationKey(),
                                     CIRCUIT_TAG,
                                     rejection.stateKey(),
                                     STATE_TAG,
-                                    enumValue(rejection.currentState())));
+                                    enumValue(rejection.currentState()))
+                            .increment();
                 case BulkheadRejected rejection ->
-                    increment(
-                            BULKHEAD_REJECTIONS_METER,
-                            Tags.of(OPERATION_TAG, rejection.operationKey(), MODE_TAG, enumValue(rejection.mode())));
+                    bulkheadRejections
+                            .withTags(OPERATION_TAG, rejection.operationKey(), MODE_TAG, enumValue(rejection.mode()))
+                            .increment();
                 case BulkheadAdmitted admitted ->
-                    recordTimer(
-                            BULKHEAD_QUEUE_WAIT_METER,
-                            Tags.of(OPERATION_TAG, admitted.operationKey(), OUTCOME_TAG, "admitted"),
-                            admitted.queueWaitMs());
+                    bulkheadQueueWait
+                            .withTags(OPERATION_TAG, admitted.operationKey(), OUTCOME_TAG, "admitted")
+                            .record(Duration.ofMillis(admitted.queueWaitMs()));
                 case BulkheadQueueTimedOut timedOut ->
-                    recordTimer(
-                            BULKHEAD_QUEUE_WAIT_METER,
-                            Tags.of(OPERATION_TAG, timedOut.operationKey(), OUTCOME_TAG, "timed-out"),
-                            timedOut.queueWaitMs());
+                    bulkheadQueueWait
+                            .withTags(OPERATION_TAG, timedOut.operationKey(), OUTCOME_TAG, "timed-out")
+                            .record(Duration.ofMillis(timedOut.queueWaitMs()));
                 default -> {
                     // Events without a frozen meter mapping are intentionally ignored.
                 }
@@ -141,14 +150,6 @@ final class ResilienceMetricsObserver implements ResilienceObserver {
         } catch (Exception e) {
             log.warn("ResilienceMetricsObserver failed: {}", e.getClass().getName());
         }
-    }
-
-    private void recordTimer(String name, Tags tags, long elapsedMs) {
-        Timer.builder(name).tags(tags).register(registry).record(Duration.ofMillis(elapsedMs));
-    }
-
-    private void increment(String name, Tags tags) {
-        Counter.builder(name).tags(tags).register(registry).increment();
     }
 
     private static String enumValue(Enum<?> value) {

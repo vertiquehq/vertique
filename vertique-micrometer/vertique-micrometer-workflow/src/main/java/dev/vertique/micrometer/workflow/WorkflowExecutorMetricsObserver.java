@@ -16,6 +16,7 @@ import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import jakarta.inject.Inject;
@@ -61,6 +62,12 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
 
     private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Counter> settledCommands;
+    private final Meter.MeterProvider<Timer> commandDuration;
+    private final Meter.MeterProvider<Counter> deferredCommands;
+    private final Meter.MeterProvider<Counter> transientRetries;
+    private final Meter.MeterProvider<Counter> leaseExpirations;
+    private final Meter.MeterProvider<Counter> absentActors;
 
     // Strong references: the registry holds gauge state weakly.
     private final AtomicLong available = new AtomicLong();
@@ -82,6 +89,12 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
     public WorkflowExecutorMetricsObserver(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
         this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.settledCommands = Counter.builder(SETTLED_COUNTER).withRegistry(registry);
+        this.commandDuration = Timer.builder(DURATION_TIMER).withRegistry(registry);
+        this.deferredCommands = Counter.builder(DEFERRED_COUNTER).withRegistry(registry);
+        this.transientRetries = Counter.builder(TRANSIENT_RETRIES_COUNTER).withRegistry(registry);
+        this.leaseExpirations = Counter.builder(LEASE_EXPIRED_COUNTER).withRegistry(registry);
+        this.absentActors = Counter.builder(ACTOR_ABSENT_COUNTER).withRegistry(registry);
     }
 
     /**
@@ -103,10 +116,10 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
             // Exhaustive on purpose: a new event variant must fail compilation here.
             switch (event) {
                 case CommandSettled settled -> settled(settled);
-                case CommandDeferred deferred -> count(DEFERRED_COUNTER, deferred.kind());
-                case TransientRetry retry -> count(TRANSIENT_RETRIES_COUNTER, retry.kind());
-                case LeaseExpired expired -> count(LEASE_EXPIRED_COUNTER, expired.kind());
-                case ActorAbsent absent -> count(ACTOR_ABSENT_COUNTER, absent.kind());
+                case CommandDeferred deferred -> count(deferredCommands, deferred.kind());
+                case TransientRetry retry -> count(transientRetries, retry.kind());
+                case LeaseExpired expired -> count(leaseExpirations, expired.kind());
+                case ActorAbsent absent -> count(absentActors, absent.kind());
                 case QueueSnapshot snapshot -> snapshot(snapshot);
                 case IntakePressureChanged ignoredChange -> {
                     // A transition of the intake limit has no meter: it is reported by the event and a warn log.
@@ -130,20 +143,12 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
     private void settled(CommandSettled settled) {
         String kind = tag(settled.kind());
         String outcome = tag(settled.outcome());
-        Counter.builder(SETTLED_COUNTER)
-                .tag("kind", kind)
-                .tag("outcome", outcome)
-                .register(registry)
-                .increment();
-        Timer.builder(DURATION_TIMER)
-                .tag("kind", kind)
-                .tag("outcome", outcome)
-                .register(registry)
-                .record(settled.elapsed());
+        settledCommands.withTags("kind", kind, "outcome", outcome).increment();
+        commandDuration.withTags("kind", kind, "outcome", outcome).record(settled.elapsed());
     }
 
-    private void count(String name, String kind) {
-        Counter.builder(name).tag("kind", tag(kind)).register(registry).increment();
+    private static void count(Meter.MeterProvider<Counter> counter, String kind) {
+        counter.withTag("kind", tag(kind)).increment();
     }
 
     private void snapshot(QueueSnapshot snapshot) {

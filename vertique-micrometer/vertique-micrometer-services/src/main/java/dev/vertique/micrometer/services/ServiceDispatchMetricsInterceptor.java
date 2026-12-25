@@ -8,6 +8,7 @@ import dev.vertique.core.eventbus.Result;
 import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.services.interceptor.ServiceDispatchContext;
 import dev.vertique.services.interceptor.ServiceInterceptor;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
@@ -83,8 +84,8 @@ public final class ServiceDispatchMetricsInterceptor implements ServiceIntercept
     /** Outcome tag value for a failed terminal result. */
     static final String OUTCOME_ERROR = "ERROR";
 
-    private final MeterRegistry registry;
     private final boolean enabled;
+    private final Meter.MeterProvider<Timer> dispatches;
 
     /**
      * Creates the interceptor with the given meter registry and optional metrics configuration.
@@ -96,8 +97,10 @@ public final class ServiceDispatchMetricsInterceptor implements ServiceIntercept
      */
     @Inject
     public ServiceDispatchMetricsInterceptor(MeterRegistry registry, Optional<MetricsConfig> metricsConfig) {
-        this.registry = registry;
         this.enabled = metricsConfig.map(MetricsConfig::enabled).orElse(true);
+        this.dispatches = Timer.builder(METER_NAME)
+                .description("Per-dispatch service timer")
+                .withRegistry(registry);
     }
 
     /**
@@ -137,11 +140,7 @@ public final class ServiceDispatchMetricsInterceptor implements ServiceIntercept
                 duration = Duration.ZERO;
             }
 
-            Timer.builder(METER_NAME)
-                    .description("Per-dispatch service timer")
-                    .tags(tags)
-                    .register(registry)
-                    .record(duration);
+            dispatches.withTags(tags).record(duration);
         } catch (Exception e) {
             log.warn(
                     "ServiceDispatchMetricsInterceptor failed: {}", e.getClass().getName());
