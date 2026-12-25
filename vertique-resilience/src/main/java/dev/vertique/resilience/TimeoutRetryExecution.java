@@ -202,21 +202,25 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
                     timeoutConfiguration.timeoutMs(),
                     ignored -> onContext(overall, () -> {
                         attemptTimer = -1L;
-                        if (!finished() && attempt.timeout()) {
-                            retryOrFinish(
-                                    new ResilienceTimeoutException(operationKey, timeoutConfiguration.timeoutMs()),
-                                    ordinal,
-                                    overall);
+                        if (!finished() && !attempt.ended) {
+                            ResilienceTimeoutException timedOut = timeoutFailure();
+                            attempt.timeout(timedOut);
+                            retryOrFinish(timedOut, ordinal, overall);
                         }
                     }));
         }
         // An attempt that ends after the execution settled still reports its end, but nothing follows it
         supplied.onComplete(outcome -> onContext(overall, () -> {
-            Throwable failure = outcome.succeeded() ? null : outcome.cause();
-            boolean ended =
-                    timeoutConfiguration != null && isTimeout(failure) ? attempt.timeout() : attempt.complete(failure);
-            if (!ended) {
+            if (attempt.ended) {
                 return;
+            }
+            Throwable failure = outcome.succeeded() ? null : outcome.cause();
+            if (timeoutConfiguration != null && isTimeout(failure)) {
+                ResilienceTimeoutException timedOut = timeoutFailure();
+                attempt.timeout(timedOut);
+                failure = timedOut;
+            } else {
+                attempt.complete(failure);
             }
             cancelAttemptTimer();
             if (failure == null) {
@@ -395,9 +399,13 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
 
     private Throwable normalizeTimeout(Throwable failure) {
         if (isTimeout(failure) && timeoutConfiguration != null) {
-            return new ResilienceTimeoutException(operationKey, timeoutConfiguration.timeoutMs());
+            return timeoutFailure();
         }
         return failure;
+    }
+
+    private ResilienceTimeoutException timeoutFailure() {
+        return new ResilienceTimeoutException(operationKey, timeoutConfiguration.timeoutMs());
     }
 
     private static boolean isTimeout(Throwable failure) {
@@ -465,7 +473,10 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
         }
     }
 
-    /** One attempt; it ends once, by completion or by its timeout. Confined to the execution context. */
+    /**
+     * One attempt; it ends once, by completion or by its timeout, and callers check {@code ended} first.
+     * Confined to the execution context.
+     */
     private final class Attempt {
         private final int ordinal;
         private boolean ended;
@@ -474,31 +485,21 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
             this.ordinal = ordinal;
         }
 
-        /** Ends the attempt with the operation's outcome; returns false when it had already ended. */
-        private boolean complete(Throwable failure) {
-            if (ended) {
-                return false;
-            }
+        /** Ends the open attempt with the operation's outcome. */
+        private void complete(Throwable failure) {
             ended = true;
             if (observation != null) {
                 observation.attemptEnded(ordinal, failure);
             }
-            return true;
         }
 
-        /** Ends the attempt by its timeout; returns false when it had already ended. */
-        private boolean timeout() {
-            if (ended) {
-                return false;
-            }
+        /** Ends the open attempt by its timeout, reporting the given failure. */
+        private void timeout(ResilienceTimeoutException failure) {
             ended = true;
             if (observation != null) {
-                long timeoutMs = timeoutConfiguration.timeoutMs();
-                ResilienceTimeoutException failure = new ResilienceTimeoutException(operationKey, timeoutMs);
-                observation.timeoutTriggered(ordinal, timeoutMs);
+                observation.timeoutTriggered(ordinal, failure.timeoutMs());
                 observation.attemptCompleted(ordinal, failure);
             }
-            return true;
         }
     }
 }

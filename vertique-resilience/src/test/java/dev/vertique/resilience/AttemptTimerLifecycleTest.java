@@ -358,6 +358,29 @@ class AttemptTimerLifecycleTest {
     }
 
     @Test
+    @DisplayName("an operation that throws a timeout under a timeout concern fails with the pipeline's timeout")
+    void thrownSupplierTimeoutFailsWithThePipelinesTimeout(Vertx vertx) throws Exception {
+        // Given a timeout pipeline whose own timer the test never fires
+        ManualTimerScheduler timers = new ManualTimerScheduler();
+        resilience = new Resilience(vertx, timers, () -> 0.5d, Set.of(recorder));
+        ResiliencePipeline pipeline = resilience
+                .pipeline("thrown-supplier-timeout")
+                .timeout(timeout -> timeout.duration(Duration.ofSeconds(1)))
+                .build();
+        Context context = vertx.getOrCreateContext();
+
+        // When the operation throws a timeout instead of returning a future
+        Future<String> result = executeOn(
+                context,
+                () -> pipeline.execute(() -> {
+                    throw io.vertx.circuitbreaker.TimeoutException.INSTANCE;
+                }));
+
+        // Then the execution fails with the pipeline's timeout
+        assertInstanceOf(ResilienceTimeoutException.class, awaitFailure(result));
+    }
+
+    @Test
     @DisplayName("cancelling an execution cancels the running attempt's timeout")
     void cancellationCancelsTheRunningAttemptsTimeout(Vertx vertx) throws Exception {
         // Given a timeout pipeline whose operation never completes
