@@ -14,6 +14,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.internal.ContextInternal;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.Set;
@@ -485,9 +486,14 @@ public final class Resilience {
             this.vertx = vertx;
         }
 
+        /**
+         * Schedules the timer on the current context, or a new one, without tying it to that context's
+         * deployment: {@code Vertx.setTimer} would cancel it when the calling verticle is undeployed,
+         * stranding the execution or shared state that waits for it.
+         */
         @Override
         public long setTimer(long delayMs, Handler<Long> handler) {
-            return vertx.setTimer(delayMs, handler);
+            return ((ContextInternal) vertx.getOrCreateContext()).setTimer(delayMs, handler);
         }
 
         @Override
