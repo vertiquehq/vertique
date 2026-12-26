@@ -4,6 +4,7 @@
 package dev.vertique.inboxoutbox.query;
 
 import dev.vertique.core.exception.ValidationException;
+import dev.vertique.core.scope.ScopeKey;
 import java.time.Instant;
 import java.util.Map;
 
@@ -76,6 +77,15 @@ final class QueryChecks {
             throw new ValidationException(name + " must be at most " + max + " characters");
         }
         return value;
+    }
+
+    /** Requires a valid scope key; {@code null} is invalid. */
+    static String scopeKey(String value) {
+        try {
+            return ScopeKey.requireValid(value);
+        } catch (IllegalArgumentException e) {
+            throw new ValidationException("scope key is not valid");
+        }
     }
 
     /** Requires an instant, when present, to lie within {@link #MIN_INSTANT} and {@link #MAX_INSTANT}. */

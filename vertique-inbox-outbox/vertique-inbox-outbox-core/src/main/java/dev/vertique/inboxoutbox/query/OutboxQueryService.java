@@ -14,7 +14,9 @@ import java.util.Optional;
  * state and other filters, read one entry, and read its stored content.
  *
  * <p>The service performs no authorization and takes no caller. It filters on an entry's scope key only when
- * {@link OutboxQuery#visibleTo()} is set, and an implementation of {@code list} must honour it; {@code getById},
+ * {@link OutboxQuery#visibleTo()} is set, whether from caller grants or from a selection made with
+ * {@link OutboxQuery#withScopeKey(String)} or {@link OutboxQuery#withScopeKeys(java.util.Set)}, and an
+ * implementation of {@code list} must honour it; {@code getById},
  * {@code getPayload} and the operations do not check scope, so an adapter checks an entry with
  * {@link ScopeGrants#permits(String)} before it reads or changes it. Stored
  * carrier, security and context metadata are never returned. Retrying and discarding entries is
