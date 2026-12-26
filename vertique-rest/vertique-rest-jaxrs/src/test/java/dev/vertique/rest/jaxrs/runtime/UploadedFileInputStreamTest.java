@@ -19,7 +19,6 @@ import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Promise;
 import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
-import io.vertx.core.VertxOptions;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import java.io.ByteArrayOutputStream;
@@ -30,8 +29,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Random;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -118,63 +115,33 @@ class UploadedFileInputStreamTest {
     }
 
     @Test
-    @DisplayName("a held reader never blocks the event loop, and the content arrives intact")
-    void heldReaderDoesNotBlockTheEventLoop() throws Exception {
-        // Given a single event loop, so every callback below shares the thread that serves the file,
-        // and a file many times larger than any internal buffer
-        Vertx singleLoop = Vertx.vertx(new VertxOptions().setEventLoopPoolSize(1));
+    @DisplayName("a reader that pauses after its first read still receives every byte in order")
+    void pausedReaderReceivesTheWholeFile() throws Exception {
+        // Given a file many times larger than any read
+        Path file = tempDir.resolve("paused.bin");
+        byte[] expected = new byte[256 * 1024];
+        new Random(7).nextBytes(expected);
+        Files.write(file, expected);
+
+        // When a reader reads 1 KiB, hands the stream to another thread, and that thread reads the rest
         ExecutorService readers = Executors.newSingleThreadExecutor();
-        CountDownLatch firstReadDone = new CountDownLatch(1);
-        CountDownLatch releaseReader = new CountDownLatch(1);
-        try {
-            Path file = tempDir.resolve("held.bin");
-            byte[] expected = new byte[256 * 1024];
-            new Random(7).nextBytes(expected);
-            Files.write(file, expected);
+        try (InputStream in = new UploadedFileInputStream(file.toString())) {
+            byte[] first = in.readNBytes(1024);
+            Future<byte[]> rest = readers.submit(in::readAllBytes);
 
-            // When a reader outside the event loop reads 1 KiB and then holds
-            Future<byte[]> content = readers.submit(() -> {
-                try (InputStream in = new UploadedFileInputStream(file.toString())) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    byte[] buffer = new byte[1024];
-                    int n = in.readNBytes(buffer, 0, buffer.length);
-                    out.write(buffer, 0, n);
-                    firstReadDone.countDown();
-                    if (!releaseReader.await(30, TimeUnit.SECONDS)) {
-                        throw new IllegalStateException("The reader was never released");
-                    }
-                    while ((n = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, n);
-                    }
-                    return out.toByteArray();
-                }
-            });
-            assertTrue(firstReadDone.await(10, TimeUnit.SECONDS), "the first read must complete");
-            Thread.sleep(200);
-
-            // Then callbacks on that event loop still run while the reader is held
-            for (int i = 0; i < 3; i++) {
-                CompletableFuture<Void> probe = new CompletableFuture<>();
-                singleLoop.runOnContext(v -> probe.complete(null));
-                assertDoesNotThrow(
-                        () -> probe.get(2, TimeUnit.SECONDS), "the event loop must not wait for the held reader");
-                Thread.sleep(50);
-            }
-            assertFalse(content.isDone(), "the reader must still be held while the event loop is probed");
-
-            // And the released reader receives every byte in order
-            releaseReader.countDown();
-            assertArrayEquals(expected, content.get(30, TimeUnit.SECONDS));
+            // Then the two parts are the file
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(first);
+            out.write(rest.get(30, TimeUnit.SECONDS));
+            assertArrayEquals(expected, out.toByteArray());
         } finally {
-            releaseReader.countDown();
             readers.shutdownNow();
-            singleLoop.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         }
     }
 
     @Test
-    @DisplayName("close() while a reader is mid-file stops the read and releases the file")
-    void closeMidReadStopsTheStream() throws Exception {
+    @DisplayName("close() part-way through the file stops further reads and releases the file")
+    void closePartWayStopsTheStream() throws Exception {
         // Given a stream part-way through a large file
         Path file = tempDir.resolve("cancel.bin");
         Files.write(file, new byte[512 * 1024]);
@@ -318,6 +285,24 @@ class UploadedFileInputStreamTest {
                         assertEquals(List.of(), warnings(), "Blocking is what worker threads are for — no warning");
                         testContext.completeNow();
                     })));
+        }
+
+        @Test
+        @DisplayName("A read inside executeBlocking from an event-loop context must not warn")
+        void shouldNotWarnInsideExecuteBlocking(Vertx vertx, VertxTestContext testContext) throws Exception {
+            Path file = tempDir.resolve("execute-blocking.txt");
+            Files.writeString(file, "eb");
+
+            vertx.getOrCreateContext().runOnContext(v -> vertx.executeBlocking(() -> {
+                        try (InputStream in = new UploadedFileInputStream(file.toString())) {
+                            return in.readAllBytes().length;
+                        }
+                    })
+                    .onComplete(testContext.succeeding(length -> testContext.verify(() -> {
+                        assertEquals(2, length);
+                        assertEquals(List.of(), warnings(), "executeBlocking runs on a worker thread — no warning");
+                        testContext.completeNow();
+                    }))));
         }
 
         /**

@@ -4,7 +4,6 @@
 package dev.vertique.rest.jaxrs.runtime;
 
 import io.vertx.core.Context;
-import io.vertx.core.Vertx;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -48,11 +47,9 @@ public final class UploadedFileInputStream extends InputStream {
             throw new IOException("Stream closed");
         }
         if (file == null) {
-            // Vertx.currentContext(), not vertx.getOrCreateContext(): the latter creates an event-loop context for a
-            // caller on no Vert.x thread at all, so the warning would fire precisely for correct usage. A worker
-            // context is allowed: blocking is what worker threads are for.
-            Context context = Vertx.currentContext();
-            if (context != null && context.isEventLoopContext()) {
+            // Keyed on the thread, not the context: blocking code run by executeBlocking from an event-loop context
+            // still sees that event-loop context as current, and it is exactly the usage this class asks for.
+            if (Context.isOnEventLoopThread()) {
                 LOG.warn(
                         "UploadedFileInputStream read on an event loop thread; the read blocks the event loop. "
                                 + "Use a worker thread or executeBlocking(). File: {}",

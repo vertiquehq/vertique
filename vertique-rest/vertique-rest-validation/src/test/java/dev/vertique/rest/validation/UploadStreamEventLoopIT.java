@@ -118,6 +118,7 @@ class UploadStreamEventLoopIT {
         assertFalse(upload.isComplete(), "the upload must still be held while the probes complete");
 
         // And the released reader sees every byte, and the request removes its temporary file
+        assertEquals(1, uploadCount(), "the held upload must be spooled while it is read");
         gate.release.countDown();
         HttpResponse<Buffer> response = await(upload);
         assertEquals(200, response.statusCode());
@@ -218,25 +219,29 @@ class UploadStreamEventLoopIT {
         @Produces(MediaType.TEXT_PLAIN)
         @Operation(operationId = "digestHeldUpload")
         public Future<String> digest(@FormParam("file") EntityPart part) {
-            return Vertx.currentContext().owner().executeBlocking(() -> {
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                long total = 0;
-                try (InputStream in = part.getContent()) {
-                    byte[] buffer = new byte[1024];
-                    int n = in.readNBytes(buffer, 0, buffer.length);
-                    digest.update(buffer, 0, n);
-                    total += n;
-                    gate.firstRead.countDown();
-                    if (!gate.release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                        throw new IllegalStateException("The reader was never released");
-                    }
-                    while ((n = in.read(buffer)) != -1) {
-                        digest.update(buffer, 0, n);
-                        total += n;
-                    }
-                }
-                return HexFormat.of().formatHex(digest.digest()) + ":" + total;
-            });
+            return Vertx.currentContext()
+                    .owner()
+                    .executeBlocking(
+                            () -> {
+                                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                                long total = 0;
+                                try (InputStream in = part.getContent()) {
+                                    byte[] buffer = new byte[1024];
+                                    int n = in.readNBytes(buffer, 0, buffer.length);
+                                    digest.update(buffer, 0, n);
+                                    total += n;
+                                    gate.firstRead.countDown();
+                                    if (!gate.release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                                        throw new IllegalStateException("The reader was never released");
+                                    }
+                                    while ((n = in.read(buffer)) != -1) {
+                                        digest.update(buffer, 0, n);
+                                        total += n;
+                                    }
+                                }
+                                return HexFormat.of().formatHex(digest.digest()) + ":" + total;
+                            },
+                            false);
         }
 
         @POST
@@ -245,17 +250,21 @@ class UploadStreamEventLoopIT {
         @Produces(MediaType.TEXT_PLAIN)
         @Operation(operationId = "closeUploadEarly")
         public Future<String> cancel(@FormParam("file") EntityPart part) {
-            return Vertx.currentContext().owner().executeBlocking(() -> {
-                InputStream in = part.getContent();
-                int read = in.readNBytes(1024).length;
-                in.close();
-                try {
-                    in.read();
-                    return read + ":open";
-                } catch (java.io.IOException expected) {
-                    return read + ":closed";
-                }
-            });
+            return Vertx.currentContext()
+                    .owner()
+                    .executeBlocking(
+                            () -> {
+                                InputStream in = part.getContent();
+                                int read = in.readNBytes(1024).length;
+                                in.close();
+                                try {
+                                    in.read();
+                                    return read + ":open";
+                                } catch (java.io.IOException expected) {
+                                    return read + ":closed";
+                                }
+                            },
+                            false);
         }
 
         @GET

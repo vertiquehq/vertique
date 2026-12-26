@@ -1335,7 +1335,8 @@ loop. The two implementations behind it, `VertxFileUploadEntityPart` (over a spo
 `getContentAsync()` are single-use. For an uploaded file, `getContent()` returns a stream that opens the file
 on its first read and reads it on the calling thread: read and close it on a worker, never on the event
 loop, and finish before the response completes. A slow reader holds only its own thread, never the event
-loop.
+loop. Pass `ordered = false` to `executeBlocking`: ordered blocking tasks of one context run one at a time,
+so one slow upload would hold every other request's ordered blocking work behind it.
 
 ### Example resources
 
@@ -1512,12 +1513,13 @@ public class UploadResource {
     @Path("/part")
     @Operation(operationId = "uploadPart")
     public Future<UploadResult> uploadPart(@FormParam("file") EntityPart part) {
-        // getContent() blocks: read the stream on a worker and close it there, once it is consumed.
+        // getContent() blocks: read the stream on a worker, unordered, and close it there once it is consumed.
+        // processStream reads the stream synchronously and returns an UploadResult.
         return Vertx.currentContext().owner().executeBlocking(() -> {
             try (InputStream in = part.getContent()) {
                 return processStream(part.getFileName().orElse("unknown"), in);
             }
-        });
+        }, false);
     }
 
     @POST
@@ -2303,8 +2305,8 @@ late failure is observed.
   file first. Holding the `FileUpload` or `EntityPart` does not extend its lifetime.
 - **Calling `EntityPart.getContent()` twice.** Both adapters are single-use.
 - **Reading `EntityPart.getContent()` on the event loop, or after the method returns its future.** The
-  stream blocks the thread that reads it, so read it inside `executeBlocking` and close it there; a
-  `try` block that returns a future closes the stream before asynchronous work could read it.
+  stream blocks the thread that reads it, so read it inside `executeBlocking(..., false)` and close it
+  there; a `try` block that returns a future closes the stream before asynchronous work could read it.
 - **Putting `@FilePart` on `EntityPart` or `List<EntityPart>`.** It is rejected at startup: an
   `EntityPart` may be text-backed while the gate observes only file uploads, so accepting it would
   create a text-part bypass.
