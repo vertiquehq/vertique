@@ -3,9 +3,6 @@
 
 package dev.vertique.resilience;
 
-import static dev.vertique.resilience.ResilienceTestSupport.await;
-import static dev.vertique.resilience.ResilienceTestSupport.awaitCondition;
-import static dev.vertique.resilience.ResilienceTestSupport.awaitFailure;
 import static dev.vertique.resilience.ResilienceTestSupport.flush;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -28,8 +25,11 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -46,6 +46,9 @@ class UndeployedCallerTimersTest {
 
     private static final Duration SHORT = Duration.ofMillis(500);
 
+    /** Several times {@link #SHORT}; kept well below the shared deadline so a broken timer fails fast. */
+    private static final Duration DEADLINE = Duration.ofSeconds(3);
+
     private Resilience resilience;
 
     @AfterEach
@@ -55,8 +58,8 @@ class UndeployedCallerTimersTest {
         }
     }
 
-    /** How the verticle that opens the breaker is deployed, and whether it is undeployed. */
-    enum Opener {
+    /** How the calling verticle is deployed, and whether it is undeployed. */
+    enum Caller {
         KEPT(new DeploymentOptions(), false),
         EVENT_LOOP(new DeploymentOptions(), true),
         WORKER(new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER), true),
@@ -67,16 +70,16 @@ class UndeployedCallerTimersTest {
         private final DeploymentOptions options;
         private final boolean undeployed;
 
-        Opener(DeploymentOptions options, boolean undeployed) {
+        Caller(DeploymentOptions options, boolean undeployed) {
             this.options = options;
             this.undeployed = undeployed;
         }
     }
 
     @ParameterizedTest(name = "opener: {0}")
-    @EnumSource(Opener.class)
+    @EnumSource(Caller.class)
     @DisplayName("a breaker opened by a call in a verticle half-opens after the reset timeout")
-    void breakerHalfOpensAfterItsOpenerIsUndeployed(Opener opener, Vertx vertx) throws Exception {
+    void breakerHalfOpensAfterItsOpenerIsUndeployed(Caller opener, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         CircuitBreaker breaker = CircuitBreaker.builder(resilience, "shared-breaker")
                 .maxFailures(1)
@@ -98,10 +101,10 @@ class UndeployedCallerTimersTest {
 
     @ParameterizedTest(name = "caller: {0}")
     @EnumSource(
-            value = Opener.class,
+            value = Caller.class,
             names = {"EVENT_LOOP", "WORKER", "NAMED_WORKER_POOL"})
     @DisplayName("an attempt started by an undeployed verticle still times out")
-    void attemptOfAnUndeployedVerticleTimesOut(Opener callerDeployment, Vertx vertx) throws Exception {
+    void attemptOfAnUndeployedVerticleTimesOut(Caller callerDeployment, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         dev.vertique.resilience.Timeout timeout = dev.vertique.resilience.Timeout.builder(resilience, "shared-timeout")
                 .duration(SHORT)
@@ -142,10 +145,10 @@ class UndeployedCallerTimersTest {
 
     @ParameterizedTest(name = "queuer: {0}")
     @EnumSource(
-            value = Opener.class,
+            value = Caller.class,
             names = {"EVENT_LOOP", "WORKER", "NAMED_WORKER_POOL"})
     @DisplayName("a call queued by an undeployed verticle still leaves the bulkhead queue on its queue timeout")
-    void queuedCallOfAnUndeployedVerticleTimesOut(Opener queuerDeployment, Vertx vertx) throws Exception {
+    void queuedCallOfAnUndeployedVerticleTimesOut(Caller queuerDeployment, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         Bulkhead bulkhead = Bulkhead.builder(resilience, "shared-bulkhead")
                 .maxConcurrentCalls(1)
@@ -218,6 +221,40 @@ class UndeployedCallerTimersTest {
         assertEquals(
                 List.of(CircuitState.OPEN),
                 changes.stream().map(CircuitStateChanged::newState).toList());
+    }
+
+    @Test
+    @DisplayName("a runtime timer set outside any Vert.x context fires")
+    void runtimeTimerSetOutsideAContextFires(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        CountDownLatch fired = new CountDownLatch(1);
+
+        resilience.setTimer(1L, ignored -> fired.countDown());
+
+        assertTrue(fired.await(DEADLINE.toMillis(), TimeUnit.MILLISECONDS));
+    }
+
+    private static <T> T await(Future<T> future) throws Exception {
+        return future.toCompletionStage().toCompletableFuture().get(DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static Throwable awaitFailure(Future<?> future) throws Exception {
+        try {
+            await(future);
+        } catch (ExecutionException failure) {
+            return failure.getCause();
+        }
+        throw new AssertionError("expected failure");
+    }
+
+    private static void awaitCondition(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + DEADLINE.toNanos();
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("condition not reached within " + DEADLINE);
+            }
+            Thread.sleep(2L);
+        }
     }
 
     /** One deployed verticle whose context runs the test's calls. */
