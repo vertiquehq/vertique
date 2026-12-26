@@ -23,14 +23,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link EntityPart} adapter wrapping a Vert.x {@link FileUpload}.
  *
  * <p>Provides access to the uploaded file's metadata and content through the
- * standard JAX-RS {@code EntityPart} interface. The file content is streamed
- * asynchronously via {@link AsyncFileInputStream} using Vert.x's non-blocking
- * file I/O — no blocking {@code FileInputStream} is used.
+ * standard JAX-RS {@code EntityPart} interface. {@link #getContent()} streams the file
+ * through an {@link UploadedFileInputStream}, which reads on the caller's thread and never
+ * involves the event loop; {@link #getContentAsync()} reads it with Vert.x file I/O.
  *
  * <p><strong>Threading:</strong> {@link #getContent()} and typed content accessors
- * must be called from a worker thread (e.g., via {@code vertx.executeBlocking()}),
- * not from the Vert.x event loop, because the underlying stream blocks while
- * waiting for async I/O to deliver data.
+ * block on file I/O and must be called from a thread that may block (e.g., via
+ * {@code vertx.executeBlocking()}), not from the Vert.x event loop.
  *
  * <p>Per the {@code EntityPart} contract, {@link #getContent()} may only be
  * called once; subsequent calls throw {@link IllegalStateException}.
@@ -73,8 +72,8 @@ public class VertxFileUploadEntityPart implements VertxEntityPart {
     /**
      * {@inheritDoc}
      *
-     * <p><strong>Warning:</strong> The returned stream uses blocking I/O via
-     * {@link AsyncFileInputStream}. Do not call this method on the Vert.x event loop thread;
+     * <p><strong>Warning:</strong> The returned stream uses blocking file I/O via
+     * {@link UploadedFileInputStream}. Do not read it on the Vert.x event loop thread;
      * use a worker thread or {@code vertx.executeBlocking()}. Prefer {@link #getContentAsync()}
      * for non-blocking access.
      *
@@ -83,7 +82,7 @@ public class VertxFileUploadEntityPart implements VertxEntityPart {
     @Override
     public InputStream getContent() {
         markConsumed();
-        return new AsyncFileInputStream(vertx, fileUpload.uploadedFileName());
+        return new UploadedFileInputStream(fileUpload.uploadedFileName());
     }
 
     /**
@@ -106,7 +105,7 @@ public class VertxFileUploadEntityPart implements VertxEntityPart {
         }
         if (type == String.class) {
             markConsumed();
-            try (InputStream in = new AsyncFileInputStream(vertx, fileUpload.uploadedFileName())) {
+            try (InputStream in = new UploadedFileInputStream(fileUpload.uploadedFileName())) {
                 return (T) new String(in.readAllBytes(), StandardCharsets.UTF_8);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -114,7 +113,7 @@ public class VertxFileUploadEntityPart implements VertxEntityPart {
         }
         if (type == byte[].class) {
             markConsumed();
-            try (InputStream in = new AsyncFileInputStream(vertx, fileUpload.uploadedFileName())) {
+            try (InputStream in = new UploadedFileInputStream(fileUpload.uploadedFileName())) {
                 return (T) in.readAllBytes();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);

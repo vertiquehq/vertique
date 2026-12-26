@@ -1332,7 +1332,10 @@ Resource code receives `jakarta.ws.rs.core.EntityPart`. Every instance also impl
 (`dev.vertique:vertique-rest-core`), whose `getContentAsync()` reads the content without blocking the event
 loop. The two implementations behind it, `VertxFileUploadEntityPart` (over a spooled `FileUpload`) and
 `FormFieldEntityPart` (over a text field value), are INTERNAL: do not name them. `getContent()` and
-`getContentAsync()` are single-use.
+`getContentAsync()` are single-use. For an uploaded file, `getContent()` returns a stream that opens the file
+on its first read and reads it on the calling thread: read and close it on a worker, never on the event
+loop, and finish before the response completes. A slow reader holds only its own thread, never the event
+loop.
 
 ### Example resources
 
@@ -1508,10 +1511,13 @@ public class UploadResource {
     @POST
     @Path("/part")
     @Operation(operationId = "uploadPart")
-    public Future<UploadResult> uploadPart(@FormParam("file") EntityPart part) throws IOException {
-        try (InputStream in = part.getContent()) {
-            return processStream(part.getFileName().orElse("unknown"), in);
-        }
+    public Future<UploadResult> uploadPart(@FormParam("file") EntityPart part) {
+        // getContent() blocks: read the stream on a worker and close it there, once it is consumed.
+        return Vertx.currentContext().owner().executeBlocking(() -> {
+            try (InputStream in = part.getContent()) {
+                return processStream(part.getFileName().orElse("unknown"), in);
+            }
+        });
     }
 
     @POST
@@ -2296,6 +2302,9 @@ late failure is observed.
 - **Using a temp upload file after the response completes.** Cleanup is unconditional; move or copy the
   file first. Holding the `FileUpload` or `EntityPart` does not extend its lifetime.
 - **Calling `EntityPart.getContent()` twice.** Both adapters are single-use.
+- **Reading `EntityPart.getContent()` on the event loop, or after the method returns its future.** The
+  stream blocks the thread that reads it, so read it inside `executeBlocking` and close it there; a
+  `try` block that returns a future closes the stream before asynchronous work could read it.
 - **Putting `@FilePart` on `EntityPart` or `List<EntityPart>`.** It is rejected at startup: an
   `EntityPart` may be text-backed while the gate observes only file uploads, so accepting it would
   create a text-part bypass.
