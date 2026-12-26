@@ -9,6 +9,7 @@ import static dev.vertique.resilience.ResilienceTestSupport.awaitFailure;
 import static dev.vertique.resilience.ResilienceTestSupport.flush;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.BulkheadQueueTimeoutException;
 import dev.vertique.resilience.exception.BulkheadRejectedException;
@@ -128,6 +129,21 @@ class UndeployedCallerTimersTest {
         assertInstanceOf(BulkheadQueueTimeoutException.class, lastFailure.get());
         occupant.complete("done");
         assertEquals("done", await(active));
+    }
+
+    @Test
+    @DisplayName("runtime timers set in a verticle can still be cancelled by their ids after it is undeployed")
+    void runtimeTimersOfAnUndeployedVerticleAreCancelledByTheirIds(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        Deployment owner = Deployment.deploy(vertx);
+        long[] timerIds = await(owner.call(() -> Future.succeededFuture(
+                new long[] {resilience.setTimer(60_000L, ignored -> {}), resilience.setTimer(60_000L, ignored -> {})
+                })));
+
+        owner.undeploy();
+
+        assertTrue(resilience.cancelTimer(timerIds[0]));
+        assertTrue(resilience.cancelTimer(timerIds[1]));
     }
 
     /** One deployed verticle whose context runs the test's calls. */
