@@ -496,8 +496,9 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
     private record EngineOutcome<T>(T value, Throwable failure) {}
 
     /**
-     * The engine's view of Vert.x: its open-to-half-open reset timer runs on the runtime's timers, so it
-     * still fires after the verticle whose call opened the breaker is undeployed.
+     * The engine's view of Vert.x: its open-to-half-open reset timer runs on the runtime's timers rather
+     * than on the context of the call that opened the breaker, so it still fires after that call's
+     * verticle is undeployed.
      */
     private static final class RuntimeTimers extends VertxWrapper {
         private final Resilience resilience;

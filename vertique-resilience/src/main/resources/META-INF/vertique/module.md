@@ -55,9 +55,12 @@ counts its final result once, disables Vert.x's own timeout and retry behavior f
 breaker, and admits one
 no-retry half-open probe after reset. A bulkhead admits whole logical executions with either
 immediate rejection or a FIFO bounded queue. Stateful components never share state by equal names.
-The attempt-timeout, retry-delay, bulkhead queue-timeout, and breaker reset timers belong to the
-runtime, not to the verticle whose call scheduled them: undeploying that verticle does not cancel
-them, so a breaker opened by its call still moves to half-open after the reset timeout.
+The attempt-timeout, retry-delay, bulkhead queue-timeout, and breaker reset timers run on an
+event-loop context the runtime owns, not on the context of the call that scheduled them:
+undeploying that call's verticle does not cancel them, so a breaker opened by its call still moves
+to half-open after the reset timeout. Timer callbacks for an execution run on that execution's
+context; the breaker's move to half-open, and its `CircuitStateChanged` event, run on the runtime's
+timer context.
 
 Resilience observation is opt-in through the `ResilienceObserver` SPI. Observers receive immutable,
 redacted events synchronously on the current Vert.x context. Each observer is isolated from the
