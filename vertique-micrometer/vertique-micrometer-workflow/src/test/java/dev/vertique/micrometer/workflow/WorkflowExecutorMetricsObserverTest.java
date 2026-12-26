@@ -181,10 +181,10 @@ class WorkflowExecutorMetricsObserverTest {
         CountDownLatch start = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            // When the reporter counts down to zero while the listener counts its usage down to zero
+            // When the reporter counts down to one while the listener counts its usage down to zero
             Future<?> reporter = pool.submit(() -> {
                 await(start);
-                for (int i = rounds; i >= 0; i--) {
+                for (int i = rounds; i >= 1; i--) {
                     counts(observer, i, i, i, i);
                 }
             });
@@ -201,10 +201,12 @@ class WorkflowExecutorMetricsObserverTest {
             pool.shutdownNow();
         }
 
-        // Then every gauge reads its own sampler's last reading
-        assertGauges(0, 0, 0, 0, 0);
+        // Then every gauge reads its own sampler's last reading: an idle notification queue cleared no count
+        assertGauges(1, 1, 1, 1, 0);
 
-        // And a later sample of one source changes only its own gauges
+        // And a later sample of one source changes only its own gauges, a drain to zero included
+        counts(observer, 0, 0, 0, 0);
+        assertGauges(0, 0, 0, 0, 0);
         counts(observer, 5, 4, 3, 2);
         assertGauges(5, 4, 3, 2, 0);
         usage(observer, 0.7);

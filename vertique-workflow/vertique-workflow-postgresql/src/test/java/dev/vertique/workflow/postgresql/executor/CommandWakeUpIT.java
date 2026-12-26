@@ -483,10 +483,14 @@ class CommandWakeUpIT {
                 });
 
                 // And the standalone listener reports each reading as a usage sample, then as a usage-only snapshot
+                // The listener keeps reading, so a copy may end between the two events of its latest reading.
                 List<WorkflowExecutorEvent> listenerEvents = instrumentedRecording.events();
-                assertThat(listenerEvents).hasSizeGreaterThanOrEqualTo(2);
-                assertThat(listenerEvents.size() % 2).isZero();
-                for (int i = 0; i < listenerEvents.size(); i += 2) {
+                int paired = listenerEvents.size() - listenerEvents.size() % 2;
+                assertThat(paired).isGreaterThanOrEqualTo(2);
+                if (paired < listenerEvents.size()) {
+                    assertThat(listenerEvents.get(paired)).isInstanceOf(NotificationQueueSampled.class);
+                }
+                for (int i = 0; i < paired; i += 2) {
                     assertThat(listenerEvents.get(i)).isInstanceOf(NotificationQueueSampled.class);
                     double sampled = ((NotificationQueueSampled) listenerEvents.get(i)).usage();
                     assertThat(listenerEvents.get(i + 1)).isEqualTo(new QueueSnapshot(0, 0, 0, 0, sampled));

@@ -41,11 +41,11 @@ not added.
 | `vertique.workflow.commands.lease.expired` | counter | `kind` | `LeaseExpired` |
 | `vertique.workflow.recordings.actor.absent` | counter | `kind` | `ActorAbsent` |
 | `vertique.workflow.source.outcomes` | counter | `transport`, `contract`, `signal`, `definition`, `outcome` | `SignalSourceEvent` (see below) |
-| `vertique.workflow.commands.available` | gauge | none | `QueueSnapshot` |
-| `vertique.workflow.commands.stuck` | gauge | none | `QueueSnapshot` |
-| `vertique.workflow.commands.parked` | gauge | none | `QueueSnapshot` |
-| `vertique.workflow.commands.dead` | gauge | none | `QueueSnapshot` |
-| `vertique.workflow.notification.queue.usage` | gauge | none | `QueueSnapshot` |
+| `vertique.workflow.commands.available` | gauge | none | `CommandQueueSampled` |
+| `vertique.workflow.commands.stuck` | gauge | none | `CommandQueueSampled` |
+| `vertique.workflow.commands.parked` | gauge | none | `CommandQueueSampled` |
+| `vertique.workflow.commands.dead` | gauge | none | `CommandQueueSampled` |
+| `vertique.workflow.notification.queue.usage` | gauge | none | `NotificationQueueSampled` |
 
 `IntakePressureChanged`, which a node emits when it starts or stops refusing new starts and signals, has no meter: it is reported by the event
 and a warning in the log.
