@@ -7,23 +7,22 @@ import dev.vertique.resilience.exception.ResilienceClosedException;
 import dev.vertique.resilience.exception.ResiliencePolicyException;
 import dev.vertique.resilience.exception.ResilienceTimeoutException;
 import dev.vertique.resilience.spi.event.ResilienceConcern;
-import io.vertx.circuitbreaker.CircuitBreakerOptions;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Executes timeout and retry policies through isolated Vert.x circuit-breaker engines. */
-final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecution {
+/** Executes timeout and retry policies on the runtime timer scheduler. */
+final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
 
     private final Resilience resilience;
     private final Context context;
@@ -34,21 +33,20 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
     private final ResilienceExecutionObservation observation;
     private final BooleanSupplier contextOpen;
     private final Function<Runnable, Runnable> executionRegistrar;
-    private final io.vertx.circuitbreaker.CircuitBreaker retryEngine;
-    private final io.vertx.circuitbreaker.CircuitBreaker timeoutEngine;
     private final Promise<T> result = Promise.promise();
     private final AtomicBoolean settled = new AtomicBoolean();
     private final AtomicBoolean closeRequested = new AtomicBoolean();
     private final AtomicBoolean startClaimed = new AtomicBoolean();
     private final AtomicBoolean policyCallbackFailed = new AtomicBoolean();
     private final AtomicInteger lastAttemptOrdinal = new AtomicInteger();
-    private final AtomicReference<RetryDecision> retryDecision = new AtomicReference<>();
-    private final AtomicReference<Attempt> currentAttempt = new AtomicReference<>();
     private final ResilienceCancellation cancellation;
     private Runnable deregistration = () -> {};
     private Runnable cancellationRegistration = () -> {};
+    // Confined to the execution context.
+    private long attemptTimer = -1L;
+    private long retryTimer = -1L;
 
-    private CircuitBreakerPolicyExecution(
+    private TimeoutRetryExecution(
             Resilience resilience,
             Context context,
             String operationKey,
@@ -68,18 +66,6 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         this.cancellation = observation == null ? null : observation.cancellation();
         this.contextOpen = Objects.requireNonNull(contextOpen, "contextOpen");
         this.executionRegistrar = executionRegistrar == null ? ignored -> () -> {} : executionRegistrar;
-        this.retryEngine = io.vertx.circuitbreaker.CircuitBreaker.create(
-                operationKey + ":retry", resilience.vertx(), options(-1L, retryConfiguration));
-        if (retryConfiguration != null) {
-            retryEngine.retryPolicy((failure, retryCount) -> {
-                RetryDecision decision = retryDecision.getAndSet(null);
-                return decision == null ? 0L : decision.delayMs();
-            });
-        }
-        this.timeoutEngine = timeoutConfiguration == null
-                ? null
-                : io.vertx.circuitbreaker.CircuitBreaker.create(
-                        operationKey + ":timeout", resilience.vertx(), options(timeoutConfiguration.timeoutMs(), null));
     }
 
     static <T> Future<T> execute(
@@ -92,7 +78,7 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
             BooleanSupplier contextOpen,
             Function<Runnable, Runnable> executionRegistrar) {
         Context context = resilience.executionContext();
-        CircuitBreakerPolicyExecution<T> execution = new CircuitBreakerPolicyExecution<>(
+        TimeoutRetryExecution<T> execution = new TimeoutRetryExecution<>(
                 resilience,
                 context,
                 operationKey,
@@ -107,14 +93,6 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         }
         context.runOnContext(ignored -> execution.start());
         return execution.result.future();
-    }
-
-    private static CircuitBreakerOptions options(long timeoutMs, RetryConfig retryConfiguration) {
-        return new CircuitBreakerOptions()
-                .setMaxFailures(Integer.MAX_VALUE)
-                .setTimeout(timeoutMs)
-                .setResetTimeout(-1L)
-                .setMaxRetries(retryConfiguration == null ? 0 : retryConfiguration.maxRetries());
     }
 
     private void start() {
@@ -143,7 +121,7 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         }
         Future<AttemptResult<T>> outcome;
         try {
-            outcome = resilience.startIfOpen(this, () -> retryEngine.execute(this::invokeAttempt));
+            outcome = resilience.startIfOpen(this, this::runAttempts);
             if (outcome == null) {
                 settleClosed();
                 return;
@@ -155,79 +133,179 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         outcome.onComplete(ignored -> context.runOnContext(done -> handle(outcome)));
     }
 
-    private Future<AttemptResult<T>> invokeAttempt() {
+    /** Runs attempts until one yields a final result; the outcome completes exactly once. */
+    private Future<AttemptResult<T>> runAttempts() {
+        Promise<AttemptResult<T>> overall = Promise.promise();
+        runAttempt(overall);
+        return overall.future();
+    }
+
+    /**
+     * Starts one attempt on the execution context. An attempt starts only while the execution is
+     * unsettled and still admitted. Callers run inside a failure boundary: {@link #start()} or a
+     * callback passed to {@link #onContext}.
+     */
+    private void runAttempt(Promise<AttemptResult<T>> overall) {
+        if (settled.get()) {
+            return;
+        }
+        if (closeRequested.get() || resilience.isClosed() || !contextOpen.getAsBoolean()) {
+            settleClosed();
+            return;
+        }
+        invokeAttempt(overall);
+    }
+
+    /** Runs a timer or completion callback on the execution context; a failure inside it ends the execution. */
+    private void onContext(Promise<AttemptResult<T>> overall, Runnable callback) {
+        Runnable guarded = () -> {
+            try {
+                callback.run();
+            } catch (Throwable failure) {
+                overall.tryComplete(AttemptResult.failure(failure));
+            }
+        };
+        if (Vertx.currentContext() == context) {
+            guarded.run();
+        } else {
+            context.runOnContext(ignored -> guarded.run());
+        }
+    }
+
+    /** Returns whether the execution settled or close was requested, so no further attempt work may run. */
+    private boolean finished() {
+        return settled.get() || closeRequested.get();
+    }
+
+    private void invokeAttempt(Promise<AttemptResult<T>> overall) {
         if (cancellation != null && cancellation.isCancelled()) {
-            return Future.succeededFuture(AttemptResult.failure(cancellation.reason()));
+            overall.tryComplete(AttemptResult.failure(cancellation.reason()));
+            return;
         }
         int ordinal = observation == null ? lastAttemptOrdinal.incrementAndGet() : observation.attemptStarted();
         lastAttemptOrdinal.set(ordinal);
         Attempt attempt = new Attempt(ordinal);
-        currentAttempt.set(attempt);
         Future<T> supplied;
         try {
             supplied = Objects.requireNonNull(operation.get(), "operation returned null future");
         } catch (Exception failure) {
             attempt.complete(failure);
-            return resolveFailure(failure, ordinal);
+            retryOrFinish(failure, ordinal, overall);
+            return;
         } catch (Error fatal) {
             attempt.complete(fatal);
-            return Future.succeededFuture(AttemptResult.failure(fatal));
+            overall.tryComplete(AttemptResult.failure(fatal));
+            return;
         }
-        if (timeoutEngine == null) {
-            supplied.onComplete(outcome -> attempt.complete(outcome.succeeded() ? null : outcome.cause()));
-            return supplied.map(value -> AttemptResult.success(value))
-                    .recover(failure -> resolveFailure(failure, ordinal));
+        if (timeoutConfiguration != null && !finished()) {
+            attemptTimer = resilience.setTimer(
+                    timeoutConfiguration.timeoutMs(),
+                    ignored -> onContext(overall, () -> {
+                        attemptTimer = -1L;
+                        if (!finished() && attempt.timeout()) {
+                            retryOrFinish(
+                                    new ResilienceTimeoutException(operationKey, timeoutConfiguration.timeoutMs()),
+                                    ordinal,
+                                    overall);
+                        }
+                    }));
         }
-        Future<T> timed = timeoutEngine.execute(() -> supplied);
-        timed.onComplete(outcome -> {
-            if (isTimeout(outcome.cause())) {
-                attempt.timeout();
-            } else {
-                attempt.complete(outcome.succeeded() ? null : outcome.cause());
+        // An attempt that ends after the execution settled still reports its end, but nothing follows it
+        supplied.onComplete(outcome -> onContext(overall, () -> {
+            Throwable failure = outcome.succeeded() ? null : outcome.cause();
+            boolean ended =
+                    timeoutConfiguration != null && isTimeout(failure) ? attempt.timeout() : attempt.complete(failure);
+            if (!ended) {
+                return;
             }
-        });
-        return timed.map(value -> AttemptResult.success(value)).recover(failure -> resolveFailure(failure, ordinal));
+            cancelAttemptTimer();
+            if (failure == null) {
+                overall.tryComplete(AttemptResult.success(outcome.result()));
+            } else {
+                retryOrFinish(failure, ordinal, overall);
+            }
+        }));
     }
 
-    private Future<AttemptResult<T>> resolveFailure(Throwable failure, int ordinal) {
+    private void cancelAttemptTimer() {
+        if (attemptTimer != -1L) {
+            resilience.cancelTimer(attemptTimer);
+            attemptTimer = -1L;
+        }
+    }
+
+    private void cancelTimers() {
+        cancelAttemptTimer();
+        if (retryTimer != -1L) {
+            resilience.cancelTimer(retryTimer);
+            retryTimer = -1L;
+        }
+    }
+
+    /**
+     * Schedules the next attempt when the failed one is retryable, otherwise completes the outcome.
+     * Once the execution settled or is closing, a failed attempt leads to no retry decision.
+     */
+    private void retryOrFinish(Throwable failure, int ordinal, Promise<AttemptResult<T>> overall) {
+        if (finished()) {
+            return;
+        }
+        long delay = retryDelay(failure, ordinal, overall);
+        if (delay < 0L || finished()) {
+            return;
+        }
+        if (delay == 0L) {
+            runAttempt(overall);
+            return;
+        }
+        retryTimer = resilience.setTimer(
+                delay,
+                ignored -> onContext(overall, () -> {
+                    retryTimer = -1L;
+                    runAttempt(overall);
+                }));
+    }
+
+    /**
+     * Returns the delay before the next attempt, or -1 after completing the outcome with the final
+     * failure. A fatal error from a retry callback propagates to the caller's failure boundary.
+     */
+    private long retryDelay(Throwable failure, int ordinal, Promise<AttemptResult<T>> overall) {
         if (cancellation != null && cancellation.isCancelled()) {
-            return Future.succeededFuture(AttemptResult.failure(failure));
+            overall.tryComplete(AttemptResult.failure(failure));
+            return -1L;
         }
         Throwable normalized = normalizeTimeout(failure);
-        if (isFatal(normalized)) {
-            return Future.succeededFuture(AttemptResult.failure(normalized));
-        }
-        if (retryConfiguration == null || ordinal > retryConfiguration.maxRetries()) {
-            return Future.succeededFuture(AttemptResult.failure(normalized));
+        if (isFatal(normalized) || retryConfiguration == null || ordinal > retryConfiguration.maxRetries()) {
+            overall.tryComplete(AttemptResult.failure(normalized));
+            return -1L;
         }
         try {
-            if (retryConfiguration.abortOn().stream().anyMatch(type -> type.isInstance(normalized))) {
-                return Future.succeededFuture(AttemptResult.failure(normalized));
-            }
-            if (!retryConfiguration.retryOn().isEmpty()
-                    && retryConfiguration.retryOn().stream().noneMatch(type -> type.isInstance(normalized))) {
-                return Future.succeededFuture(AttemptResult.failure(normalized));
-            }
-            if (retryConfiguration.retryOn().isEmpty()
-                    && !retryConfiguration.fallbackPolicy().shouldRetry(normalized, ordinal - 1)) {
-                return Future.succeededFuture(AttemptResult.failure(normalized));
+            if (retryConfiguration.abortOn().stream().anyMatch(type -> type.isInstance(normalized))
+                    || (!retryConfiguration.retryOn().isEmpty()
+                            && retryConfiguration.retryOn().stream().noneMatch(type -> type.isInstance(normalized)))
+                    || (retryConfiguration.retryOn().isEmpty()
+                            && !retryConfiguration.fallbackPolicy().shouldRetry(normalized, ordinal - 1))) {
+                overall.tryComplete(AttemptResult.failure(normalized));
+                return -1L;
             }
             long delay = delay(retryConfiguration.backoff(), ordinal - 1);
             if (delay < 0L) {
-                return Future.succeededFuture(AttemptResult.failure(normalized));
+                overall.tryComplete(AttemptResult.failure(normalized));
+                return -1L;
             }
             if (retryConfiguration.retryAfterMaxMs() > 0L) {
                 long hintMs = retryDelayHintMs(normalized);
                 if (hintMs > retryConfiguration.retryAfterMaxMs()) {
-                    return Future.succeededFuture(AttemptResult.failure(normalized));
+                    overall.tryComplete(AttemptResult.failure(normalized));
+                    return -1L;
                 }
                 delay = Math.max(delay, hintMs);
             }
-            retryDecision.set(new RetryDecision(delay));
             if (observation != null) {
                 observation.retryScheduled(ordinal, ordinal + 1, delay, normalized);
             }
-            return Future.failedFuture(normalized);
+            return delay;
         } catch (Throwable callbackFailure) {
             if (isFatal(callbackFailure)) {
                 throw (Error) callbackFailure;
@@ -241,8 +319,9 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
             if (observation != null) {
                 observation.policyEvaluationFailed(ResilienceConcern.RETRY, callbackKind, metadataFailure);
             }
-            return Future.succeededFuture(AttemptResult.failure(new ResiliencePolicyException(
+            overall.tryComplete(AttemptResult.failure(new ResiliencePolicyException(
                     operationKey, callbackKind, metadataFailure.getClass(), Optional.of(normalized.getClass()))));
+            return -1L;
         }
     }
 
@@ -307,19 +386,10 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
             }
             return;
         }
-        Throwable failure = normalizeTimeout(outcome.cause());
-        Attempt attempt = currentAttempt.get();
-        if (isTimeout(outcome.cause()) && attempt != null) {
-            attempt.timeout();
-        }
-        if (retryConfiguration != null && !policyCallbackFailed.get() && observation != null) {
-            observation.retryExhausted(lastAttemptOrdinal.get(), failure);
-        }
+        Throwable failure = outcome.cause();
         settleFailure(failure);
         if (isFatal(failure)) {
-            context.runOnContext(ignored -> {
-                throw (Error) failure;
-            });
+            rethrowFatal((Error) failure);
         }
     }
 
@@ -337,7 +407,6 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
     private void settleSuccess(T value) {
         if (settled.compareAndSet(false, true)) {
             cancellationRegistration.run();
-            closeEngines();
             result.tryComplete(value);
             resilience.remove(this);
             deregistration.run();
@@ -347,7 +416,7 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
     private void settleFailure(Throwable failure) {
         if (settled.compareAndSet(false, true)) {
             cancellationRegistration.run();
-            closeEngines();
+            cancelTimers();
             result.tryFail(Objects.requireNonNull(failure, "failure"));
             resilience.remove(this);
             deregistration.run();
@@ -364,18 +433,10 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         });
     }
 
-    private void closeEngines() {
-        retryEngine.close();
-        if (timeoutEngine != null) {
-            timeoutEngine.close();
-        }
-    }
-
     @Override
     public void requestClose() {
         if (closeRequested.compareAndSet(false, true)) {
             startClaimed.compareAndSet(false, true);
-            closeEngines();
             context.runOnContext(ignored -> settleClosed());
         }
     }
@@ -394,8 +455,6 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         }
     }
 
-    private record RetryDecision(long delayMs) {}
-
     private static final class BackoffFailure extends RuntimeException {
         private BackoffFailure(Throwable cause) {
             super(cause);
@@ -406,27 +465,40 @@ final class CircuitBreakerPolicyExecution<T> implements Resilience.RuntimeExecut
         }
     }
 
+    /** One attempt; it ends once, by completion or by its timeout. Confined to the execution context. */
     private final class Attempt {
         private final int ordinal;
-        private final AtomicBoolean completed = new AtomicBoolean();
+        private boolean ended;
 
         private Attempt(int ordinal) {
             this.ordinal = ordinal;
         }
 
-        private void complete(Throwable failure) {
-            if (completed.compareAndSet(false, true) && observation != null) {
+        /** Ends the attempt with the operation's outcome; returns false when it had already ended. */
+        private boolean complete(Throwable failure) {
+            if (ended) {
+                return false;
+            }
+            ended = true;
+            if (observation != null) {
                 observation.attemptEnded(ordinal, failure);
             }
+            return true;
         }
 
-        private void timeout() {
-            if (completed.compareAndSet(false, true) && observation != null) {
+        /** Ends the attempt by its timeout; returns false when it had already ended. */
+        private boolean timeout() {
+            if (ended) {
+                return false;
+            }
+            ended = true;
+            if (observation != null) {
                 long timeoutMs = timeoutConfiguration.timeoutMs();
                 ResilienceTimeoutException failure = new ResilienceTimeoutException(operationKey, timeoutMs);
                 observation.timeoutTriggered(ordinal, timeoutMs);
                 observation.attemptCompleted(ordinal, failure);
             }
+            return true;
         }
     }
 }
