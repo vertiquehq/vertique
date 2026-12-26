@@ -44,7 +44,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class UndeployedCallerTimersTest {
 
-    private static final Duration SHORT = Duration.ofMillis(500);
+    private static final Duration SHORT = Duration.ofMillis(100);
 
     /** Several times {@link #SHORT}; kept well below the shared deadline so a broken timer fails fast. */
     private static final Duration DEADLINE = Duration.ofSeconds(3);
