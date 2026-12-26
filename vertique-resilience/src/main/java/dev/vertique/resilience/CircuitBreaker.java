@@ -11,7 +11,10 @@ import dev.vertique.resilience.spi.event.CircuitState;
 import io.vertx.circuitbreaker.CircuitBreakerOptions;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.VertxWrapper;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,7 +53,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
                 .setTimeout(-1L)
                 .setResetTimeout(configuration.resetTimeoutMs())
                 .setMaxRetries(0);
-        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, resilience.vertx(), options);
+        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, new RuntimeTimers(resilience), options);
         this.engine.openHandler(ignored -> publishState(CircuitState.OPEN));
         this.engine.halfOpenHandler(ignored -> publishState(CircuitState.HALF_OPEN));
         this.engine.closeHandler(ignored -> publishState(CircuitState.CLOSED));
@@ -491,6 +494,24 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
     }
 
     private record EngineOutcome<T>(T value, Throwable failure) {}
+
+    /**
+     * The engine's view of Vert.x: its open-to-half-open reset timer runs on the runtime's timers, so it
+     * still fires after the verticle whose call opened the breaker is undeployed.
+     */
+    private static final class RuntimeTimers extends VertxWrapper {
+        private final Resilience resilience;
+
+        private RuntimeTimers(Resilience resilience) {
+            super((VertxInternal) resilience.vertx());
+            this.resilience = resilience;
+        }
+
+        @Override
+        public long setTimer(long delay, Handler<Long> handler) {
+            return resilience.setTimer(delay, handler);
+        }
+    }
 
     private void publishState(CircuitState newState) {
         CircuitState oldState = lastObservedState.getAndSet(newState);
