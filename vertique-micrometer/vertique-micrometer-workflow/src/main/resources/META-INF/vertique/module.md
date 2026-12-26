@@ -62,13 +62,11 @@ characters, and a value the event does not carry (a null contract, signal or def
 name, a key, a header and a payload are never tags. It follows `metrics.enabled` and is fail-open like the
 executor observer.
 
-The gauges read the latest queue snapshot; the observer holds their state and registers them on the
-first snapshot. The executor emits snapshots from two places and each fills only part of the record:
-the stuck-command reporter fills the four counts with a usage of `0`, and the notification listener
-fills the usage with all counts `0`. A snapshot with four zero counts and a positive usage updates the
-usage gauge only; a snapshot with any non-zero count and a usage of `0` updates the four count gauges
-only; any other snapshot updates all five. A queue that has just drained to zero therefore keeps its
-last reported counts until a snapshot with a non-zero count or a positive usage arrives.
+The gauges read the latest queue samples; the observer holds their state and registers them on the first
+sample. The four command gauges follow `CommandQueueSampled`, which the stuck-command reporter emits, and the usage
+gauge follows `NotificationQueueSampled`, which the notification listener emits. Each sample sets only its own
+gauges, a zero included: a queue that drains to zero reads zero at the next count sample, and an idle notification
+queue never clears the counts. `QueueSnapshot` repeats the same readings for compatibility and sets no gauge.
 
 ## Key Classes
 

@@ -22,6 +22,7 @@ import dev.vertique.workflow.engine.spi.CommandWakeups.WakeupSink;
 import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
 import dev.vertique.workflow.engine.spi.WorkflowTransactionRunner;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import dev.vertique.workflow.history.PendingCommand;
@@ -481,6 +482,16 @@ class CommandWakeUpIT {
                             .isEqualTo(transactionsWhileHeld);
                 });
 
+                // And the standalone listener reports each reading as a usage sample, then as a usage-only snapshot
+                List<WorkflowExecutorEvent> listenerEvents = instrumentedRecording.events();
+                assertThat(listenerEvents).hasSizeGreaterThanOrEqualTo(2);
+                assertThat(listenerEvents.size() % 2).isZero();
+                for (int i = 0; i < listenerEvents.size(); i += 2) {
+                    assertThat(listenerEvents.get(i)).isInstanceOf(NotificationQueueSampled.class);
+                    double sampled = ((NotificationQueueSampled) listenerEvents.get(i)).usage();
+                    assertThat(listenerEvents.get(i + 1)).isEqualTo(new QueueSnapshot(0, 0, 0, 0, sampled));
+                }
+
                 // And the command settles after the held transaction is released
                 transactions.releaseHeldTransaction();
                 await(node.engine.executionProbe().awaitIdle(id, WOKEN));
@@ -751,6 +762,10 @@ class CommandWakeUpIT {
 
         List<ObservedQueueSnapshot> observations() {
             return observations;
+        }
+
+        List<WorkflowExecutorEvent> events() {
+            return List.copyOf(events);
         }
     }
 

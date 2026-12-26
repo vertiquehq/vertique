@@ -8,9 +8,11 @@ import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.ActorAbsent;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandDeferred;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandSettled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.IntakePressureChanged;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.LeaseExpired;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
@@ -31,14 +33,13 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Every counter and the settle timer carry only the lower-cased {@code kind} (and, for settled
  * commands, {@code outcome}) tags, bounded to 64 characters. The five queue gauges are untagged and
- * read the latest queue snapshot; the observer holds their state and registers them on the first
- * snapshot.
+ * read the latest queue samples; the observer holds their state and registers them on the first
+ * sample.
  *
- * <p>The executor emits queue snapshots from two places and each fills only part of the record: the
- * stuck-command reporter fills the four counts with a usage of {@code 0}, and the notification
- * listener fills the usage with all counts {@code 0}. A snapshot whose four counts are all {@code 0}
- * and whose usage is positive therefore updates the usage only; a snapshot with any non-zero count and
- * a usage of {@code 0} updates the four counts only; any other snapshot updates all five gauges.
+ * <p>The four command gauges follow {@link CommandQueueSampled} and the usage gauge follows
+ * {@link NotificationQueueSampled}, so each sampler sets only the gauges it measured, a zero included.
+ * {@link QueueSnapshot} repeats the same readings for compatibility and is not recorded: alone it
+ * cannot say which of its fields were measured.
  *
  * <p>The observer is fail-open: nothing recorded here can change command execution, and no exception
  * leaves {@link #onEvent}.
@@ -120,7 +121,11 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
                 case TransientRetry retry -> count(transientRetries, retry.kind());
                 case LeaseExpired expired -> count(leaseExpirations, expired.kind());
                 case ActorAbsent absent -> count(absentActors, absent.kind());
-                case QueueSnapshot snapshot -> snapshot(snapshot);
+                case CommandQueueSampled sample -> commandQueue(sample);
+                case NotificationQueueSampled sample -> notificationQueue(sample);
+                case QueueSnapshot ignoredSnapshot -> {
+                    // The same readings arrive as the two sampled events, which say what was measured.
+                }
                 case IntakePressureChanged ignoredChange -> {
                     // A transition of the intake limit has no meter: it is reported by the event and a warn log.
                 }
@@ -151,23 +156,16 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
         counter.withTag("kind", tag(kind)).increment();
     }
 
-    private void snapshot(QueueSnapshot snapshot) {
-        boolean countsAreZero = snapshot.available() == 0
-                && snapshot.stuck() == 0
-                && snapshot.parked() == 0
-                && snapshot.deadLettered() == 0;
-        double snapshotUsage = snapshot.notificationQueueUsage();
-        boolean usageOnly = countsAreZero && snapshotUsage > 0;
-        boolean countsOnly = !countsAreZero && snapshotUsage == 0;
-        if (!usageOnly) {
-            available.set(snapshot.available());
-            stuck.set(snapshot.stuck());
-            parked.set(snapshot.parked());
-            deadLettered.set(snapshot.deadLettered());
-        }
-        if (!countsOnly) {
-            usage.set(snapshotUsage);
-        }
+    private void commandQueue(CommandQueueSampled sample) {
+        available.set(sample.available());
+        stuck.set(sample.stuck());
+        parked.set(sample.parked());
+        deadLettered.set(sample.deadLettered());
+        registerGauges();
+    }
+
+    private void notificationQueue(NotificationQueueSampled sample) {
+        usage.set(sample.usage());
         registerGauges();
     }
 
