@@ -1237,7 +1237,7 @@ and a new signal with `WorkflowIntakeRefusedException` and writes nothing.
 
 **Commands no executor can claim.** They stay counted, so they can hold refusal on after the executors are idle: a `DEFERRED` head
 that no node can run blocks the commands behind it, which stay counted, and deferral has no limit. When `IntakePressureChanged`
-reports `refusing` and the executors are not busy, compare the `available` count of `QueueSnapshot` with the due count; a large gap
+reports `refusing` and the executors are not busy, compare the `available` count of `CommandQueueSampled` with the due count; a large gap
 means commands that are due but not claimable. Then:
 
 1. read the report of the execution probe (`awaitAllIdle`): the `deferred` list names the instances and the commands that cannot run,
@@ -1336,8 +1336,12 @@ public interface WorkflowExecutorObserver {
 `WorkflowExecutorEvent` is sealed. Its events carry the command kind, an outcome, counts and durations, never an instance id or
 a payload: `CommandSettled(kind, outcome, elapsed)` (outcome `COMPLETE`, `REJECTED`, `FAILED`, `DEAD_LETTERED` and the other
 settled states), `TransientRetry(kind, transientCount)`, `LeaseExpired(kind)` (a claim ended by a crash or a lease overrun and the
-command was claimed again), `QueueSnapshot(available, stuck, parked, deadLettered, notificationQueueUsage)` (sampled at most once a
-second per executor instance, and only while an observer is registered), `CommandDeferred(kind, deferralCount)` (a command this node holds no plan for was deferred; the count includes this deferral), `ActorAbsent(kind)` (a command was recorded with no actor) and `IntakePressureChanged(refusing, due, readFailed)` (a node began or stopped refusing new starts and signals; see Intake Limit; emitted by every node, including a recording-only one). **The set of event types grows additively in later releases, so an
+command was claimed again), `CommandQueueSampled(available, stuck, parked, deadLettered)` (sampled at most once a second per executor instance, and only
+while an observer is registered), `NotificationQueueSampled(usage)` (the fill of the PostgreSQL wake-up notification queue, from 0
+to 1, read by the notification listener once per queue-usage interval while an observer is registered),
+`QueueSnapshot(available, stuck, parked, deadLettered, notificationQueueUsage)` (each of those two samples again, reported right
+after it with the other sampler's fields `0`; a snapshot alone cannot say which fields were measured, so read the two sampled
+events instead), `CommandDeferred(kind, deferralCount)` (a command this node holds no plan for was deferred; the count includes this deferral), `ActorAbsent(kind)` (a command was recorded with no actor) and `IntakePressureChanged(refusing, due, readFailed)` (a node began or stopped refusing new starts and signals; see Intake Limit; emitted by every node, including a recording-only one). **The set of event types grows additively in later releases, so an
 observer must tolerate an event type it does not know: give its `switch` a `default` arm that ignores the event.**
 
 `onEvent` runs on an event loop outside any database transaction and must not block. The executor calls each observer in its own

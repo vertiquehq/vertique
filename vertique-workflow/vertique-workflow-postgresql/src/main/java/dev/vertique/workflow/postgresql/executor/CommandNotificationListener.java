@@ -4,6 +4,8 @@
 package dev.vertique.workflow.postgresql.executor;
 
 import dev.vertique.workflow.engine.spi.CommandWakeups;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import io.vertx.core.Context;
@@ -36,9 +38,10 @@ import org.slf4j.LoggerFactory;
  * the outage, without connection details, and tries to open the connection again once per reconnect interval.
  *
  * <p>While at least one executor observer is bound, the listener also reads {@code pg_notification_queue_usage()} on
- * a pooled connection once per queue-usage interval, outside any transaction, and reports it to the observers as
- * {@link QueueSnapshot#notificationQueueUsage()}. The other fields of that snapshot are zero: they are reported by
- * the executor instances. An exception an observer throws is caught and never affects the listener.
+ * a pooled connection once per queue-usage interval, outside any transaction, and reports it to the observers as a
+ * {@link NotificationQueueSampled}, then as {@link QueueSnapshot#notificationQueueUsage()}. The other fields of that
+ * snapshot are zero: they are reported by the executor instances. An exception an observer throws is caught and never
+ * affects the listener.
  */
 public final class CommandNotificationListener implements CommandWakeups {
 
@@ -348,6 +351,7 @@ public final class CommandNotificationListener implements CommandWakeups {
             if (result.succeeded() && current(generation)) {
                 double usage = usage(result.result());
                 if (usage >= 0) {
+                    emit(new NotificationQueueSampled(usage));
                     emit(new QueueSnapshot(0, 0, 0, 0, usage));
                 }
             } else if (result.failed()) {
@@ -367,17 +371,18 @@ public final class CommandNotificationListener implements CommandWakeups {
         return -1;
     }
 
-    private void emit(QueueSnapshot snapshot) {
+    private void emit(WorkflowExecutorEvent event) {
         for (WorkflowExecutorObserver observer : observers) {
             try {
-                observer.onEvent(snapshot);
+                observer.onEvent(event);
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError error) {
                     throw error;
                 }
                 log.warn(
-                        "Executor observer {} threw while handling a QueueSnapshot event: {}",
+                        "Executor observer {} threw while handling a {} event: {}",
                         observer.getClass().getName(),
+                        event.getClass().getSimpleName(),
                         t.getClass().getName());
                 log.debug("Executor observer failure", t);
             }

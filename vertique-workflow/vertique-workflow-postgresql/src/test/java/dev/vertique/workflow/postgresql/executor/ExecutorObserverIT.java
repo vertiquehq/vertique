@@ -15,6 +15,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandSettled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
@@ -111,6 +112,9 @@ class ExecutorObserverIT {
                     .isEqualTo(1);
             assertThat(events.stream()
                             .filter(event -> event instanceof QueueSnapshot snapshot && snapshot.deadLettered() == 1))
+                    .isNotEmpty();
+            assertThat(events.stream()
+                            .filter(event -> event instanceof CommandQueueSampled sample && sample.deadLettered() == 1))
                     .isNotEmpty();
 
             // And no event carries an instance id or a payload

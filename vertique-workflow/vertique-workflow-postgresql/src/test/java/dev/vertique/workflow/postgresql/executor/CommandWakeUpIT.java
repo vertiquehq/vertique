@@ -22,6 +22,7 @@ import dev.vertique.workflow.engine.spi.CommandWakeups.WakeupSink;
 import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
 import dev.vertique.workflow.engine.spi.WorkflowTransactionRunner;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import dev.vertique.workflow.history.PendingCommand;
@@ -481,6 +482,20 @@ class CommandWakeUpIT {
                             .isEqualTo(transactionsWhileHeld);
                 });
 
+                // And the standalone listener reports each reading as a usage sample, then as a usage-only snapshot
+                // The listener keeps reading, so a copy may end between the two events of its latest reading.
+                List<WorkflowExecutorEvent> listenerEvents = instrumentedRecording.events();
+                int paired = listenerEvents.size() - listenerEvents.size() % 2;
+                assertThat(paired).isGreaterThanOrEqualTo(2);
+                if (paired < listenerEvents.size()) {
+                    assertThat(listenerEvents.get(paired)).isInstanceOf(NotificationQueueSampled.class);
+                }
+                for (int i = 0; i < paired; i += 2) {
+                    assertThat(listenerEvents.get(i)).isInstanceOf(NotificationQueueSampled.class);
+                    double sampled = ((NotificationQueueSampled) listenerEvents.get(i)).usage();
+                    assertThat(listenerEvents.get(i + 1)).isEqualTo(new QueueSnapshot(0, 0, 0, 0, sampled));
+                }
+
                 // And the command settles after the held transaction is released
                 transactions.releaseHeldTransaction();
                 await(node.engine.executionProbe().awaitIdle(id, WOKEN));
@@ -751,6 +766,10 @@ class CommandWakeUpIT {
 
         List<ObservedQueueSnapshot> observations() {
             return observations;
+        }
+
+        List<WorkflowExecutorEvent> events() {
+            return List.copyOf(events);
         }
     }
 

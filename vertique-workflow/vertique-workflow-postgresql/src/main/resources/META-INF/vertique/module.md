@@ -495,8 +495,9 @@ instance of the node, whether deployed by the deployer or started with `Workflow
   `pollIntervalMs`. The listener logs one warning for the outage, with the exception class only and no connection details, and
   tries again once per `pollIntervalMs`. There is no liveness check and no restart logic.
 - **Queue usage.** While at least one `WorkflowExecutorObserver` is bound, the listener reads `pg_notification_queue_usage()` on
-  a pooled connection every five seconds, outside any transaction, and reports it as `QueueSnapshot.notificationQueueUsage`
-  (a value from 0 to 1). The other fields of that snapshot are zero; the executor instances report the queue counts. A usage
+  a pooled connection every five seconds, outside any transaction, and reports it as a `NotificationQueueSampled` (a value
+  from 0 to 1), then as `QueueSnapshot.notificationQueueUsage` with the other fields of that snapshot zero; the executor
+  instances report the queue counts. A usage
   near 1 means a session that listens is not consuming notifications, and new notifications then fail at commit.
 - **Factory-built engines** construct the listener with the Vert.x instance, the pool's connect options, the pool, the observers
   and the two intervals, and pass it to `WorkflowEngineParts.Builder.commandWakeups`.

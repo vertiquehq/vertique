@@ -1362,12 +1362,13 @@ the claim spends an attempt. A peek routes a command whose instance has ended to
 The command's `last_error` is built by `CommandErrors` (`<REASON_CODE>: <message>`, at most 4000 characters, framework-composed
 text that names only the kind, the cap or the counts); exception text and payloads go to the log only.
 
-**Observers.** The executor reports `CommandSettled` (outcome `COMPLETE`, `REJECTED`, `STALE`, `CANCELLED`, `PARKED`, `FAILED` or `DEAD_LETTERED`), `CommandDeferred`, `TransientRetry`, `LeaseExpired` and `QueueSnapshot` events, and a recording reports `ActorAbsent` (see "Who asked for a command"), to the
+**Observers.** The executor reports `CommandSettled` (outcome `COMPLETE`, `REJECTED`, `STALE`, `CANCELLED`, `PARKED`, `FAILED` or `DEAD_LETTERED`), `CommandDeferred`, `TransientRetry`, `LeaseExpired`, `CommandQueueSampled` and `QueueSnapshot` events, and a recording reports `ActorAbsent` (see "Who asked for a command"), to the
 `Set<WorkflowExecutorObserver>` it is built with (empty unless contributed; see `vertique-workflow-core`). Each observer runs in its
-own `try`, and a throwing observer is logged at warn level and affects nothing. A `QueueSnapshot` with the queue counts is read at most once per second
-per executor instance and only while an observer is registered. The PostgreSQL wake-up source also reports the notification
-queue usage as `QueueSnapshot.notificationQueueUsage` (the other fields of that snapshot are zero); the executor's own snapshots
-carry usage `0`.
+own `try`, and a throwing observer is logged at warn level and affects nothing. The queue counts are read at most once per second
+per executor instance and only while an observer is registered, and reported as a `CommandQueueSampled`, then as a
+`QueueSnapshot` with usage `0`. The PostgreSQL wake-up source also reports the notification queue usage as a
+`NotificationQueueSampled`, then as `QueueSnapshot.notificationQueueUsage` with the other fields zero. A snapshot alone cannot
+say which fields were measured; read the two sampled events to tell them apart.
 
 The deployment has no supervision and no liveness check: a crashed process leaves its claims to lease recovery, and process
 health comes from the platform's database liveness check and the runtime's restart policy.
