@@ -13,11 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.BulkheadQueueTimeoutException;
 import dev.vertique.resilience.exception.BulkheadRejectedException;
+import dev.vertique.resilience.exception.ResilienceTimeoutException;
 import dev.vertique.resilience.spi.event.CircuitState;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.time.Duration;
@@ -30,7 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** Proof that runtime timers outlive the verticle whose call scheduled them. */
 @ExtendWith(VertxExtension.class)
@@ -48,27 +51,62 @@ class UndeployedCallerTimersTest {
         }
     }
 
-    @ParameterizedTest(name = "undeploy opener: {0}")
-    @ValueSource(booleans = {false, true})
+    /** How the verticle that opens the breaker is deployed, and whether it is undeployed. */
+    enum Opener {
+        KEPT(new DeploymentOptions(), false),
+        EVENT_LOOP(new DeploymentOptions(), true),
+        WORKER(new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER), true),
+        NAMED_WORKER_POOL(
+                new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER).setWorkerPoolName("opener-pool"),
+                true);
+
+        private final DeploymentOptions options;
+        private final boolean undeployed;
+
+        Opener(DeploymentOptions options, boolean undeployed) {
+            this.options = options;
+            this.undeployed = undeployed;
+        }
+    }
+
+    @ParameterizedTest(name = "opener: {0}")
+    @EnumSource(Opener.class)
     @DisplayName("a breaker opened by a call in a verticle half-opens after the reset timeout")
-    void breakerHalfOpensAfterItsOpenerIsUndeployed(boolean undeployOpener, Vertx vertx) throws Exception {
+    void breakerHalfOpensAfterItsOpenerIsUndeployed(Opener opener, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         CircuitBreaker breaker = CircuitBreaker.builder(resilience, "shared-breaker")
                 .maxFailures(1)
                 .resetTimeout(SHORT)
                 .build();
-        Deployment opener = Deployment.deploy(vertx);
+        Deployment opening = Deployment.deploy(vertx, opener.options);
 
-        awaitFailure(opener.call(() -> breaker.execute(() -> Future.failedFuture(new IllegalStateException("down")))));
+        awaitFailure(opening.call(() -> breaker.execute(() -> Future.failedFuture(new IllegalStateException("down")))));
         assertEquals(CircuitState.OPEN, breaker.currentState());
-        if (undeployOpener) {
-            opener.undeploy();
+        if (opener.undeployed) {
+            opening.undeploy();
         }
 
         awaitCondition(() -> breaker.currentState() == CircuitState.HALF_OPEN);
         Deployment prober = Deployment.deploy(vertx);
         assertEquals("up", await(prober.call(() -> breaker.execute(() -> Future.succeededFuture("up")))));
         assertEquals(CircuitState.CLOSED, breaker.currentState());
+    }
+
+    @Test
+    @DisplayName("an attempt started by an undeployed verticle still times out")
+    void attemptOfAnUndeployedVerticleTimesOut(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        dev.vertique.resilience.Timeout timeout = dev.vertique.resilience.Timeout.builder(resilience, "shared-timeout")
+                .duration(SHORT)
+                .build();
+        Deployment caller = Deployment.deploy(vertx);
+        Future<String> attempt = caller.call(
+                () -> timeout.execute(() -> Promise.<String>promise().future()));
+        flush(caller.context());
+
+        caller.undeploy();
+
+        assertInstanceOf(ResilienceTimeoutException.class, awaitFailure(attempt));
     }
 
     @Test
@@ -95,9 +133,12 @@ class UndeployedCallerTimersTest {
         assertEquals("up", await(prober.call(() -> breaker.execute(() -> Future.succeededFuture("up")))));
     }
 
-    @Test
+    @ParameterizedTest(name = "queuer: {0}")
+    @EnumSource(
+            value = Opener.class,
+            names = {"EVENT_LOOP", "WORKER", "NAMED_WORKER_POOL"})
     @DisplayName("a call queued by an undeployed verticle still leaves the bulkhead queue on its queue timeout")
-    void queuedCallOfAnUndeployedVerticleTimesOut(Vertx vertx) throws Exception {
+    void queuedCallOfAnUndeployedVerticleTimesOut(Opener queuerDeployment, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         Bulkhead bulkhead = Bulkhead.builder(resilience, "shared-bulkhead")
                 .maxConcurrentCalls(1)
@@ -105,7 +146,7 @@ class UndeployedCallerTimersTest {
                 .build();
         Promise<String> occupant = Promise.promise();
         Future<String> active = bulkhead.execute(occupant::future);
-        Deployment queuer = Deployment.deploy(vertx);
+        Deployment queuer = Deployment.deploy(vertx, queuerDeployment.options);
         queuer.call(() -> bulkhead.execute(() -> Future.succeededFuture("queued")));
         // The call runs on the queuer's context and queues its admission there; let both run.
         flush(queuer.context());
@@ -150,13 +191,19 @@ class UndeployedCallerTimersTest {
     private record Deployment(Vertx vertx, String id, Context context) {
 
         static Deployment deploy(Vertx vertx) throws Exception {
+            return deploy(vertx, new DeploymentOptions());
+        }
+
+        static Deployment deploy(Vertx vertx, DeploymentOptions options) throws Exception {
             AtomicReference<Context> deployed = new AtomicReference<>();
-            String id = await(vertx.deployVerticle(new AbstractVerticle() {
-                @Override
-                public void start() {
-                    deployed.set(context);
-                }
-            }));
+            String id = await(vertx.deployVerticle(
+                    new AbstractVerticle() {
+                        @Override
+                        public void start() {
+                            deployed.set(context);
+                        }
+                    },
+                    new DeploymentOptions(options)));
             return new Deployment(vertx, id, deployed.get());
         }
 

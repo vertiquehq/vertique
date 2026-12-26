@@ -15,6 +15,7 @@ import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.Set;
@@ -478,22 +479,26 @@ public final class Resilience {
         boolean cancelTimer(long timerId);
     }
 
+    /**
+     * Schedules every runtime timer on one event-loop context the runtime creates for itself. A timer
+     * set on the caller's context would be cancelled when the calling verticle is undeployed, and
+     * would fire into a closed worker pool after a worker verticle with a named pool is undeployed,
+     * stranding the execution or shared breaker and bulkhead state that waits for it. Timer
+     * callbacks hop to the context of the execution they belong to.
+     */
     private static final class VertxTimerScheduler implements TimerScheduler {
 
         private final Vertx vertx;
+        private final ContextInternal timerContext;
 
         private VertxTimerScheduler(Vertx vertx) {
             this.vertx = vertx;
+            this.timerContext = ((VertxInternal) vertx).createEventLoopContext();
         }
 
-        /**
-         * Schedules the timer on the current context, or a new one, without tying it to that context's
-         * deployment: {@code Vertx.setTimer} would cancel it when the calling verticle is undeployed,
-         * stranding the execution or shared state that waits for it.
-         */
         @Override
         public long setTimer(long delayMs, Handler<Long> handler) {
-            return ((ContextInternal) vertx.getOrCreateContext()).setTimer(delayMs, handler);
+            return timerContext.setTimer(delayMs, handler);
         }
 
         @Override
