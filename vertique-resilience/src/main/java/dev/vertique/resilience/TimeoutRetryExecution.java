@@ -14,6 +14,7 @@ import io.vertx.core.Vertx;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -116,8 +117,7 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
                 settleFailure(cancelled);
                 return;
             }
-            cancellationRegistration =
-                    cancellation.onCancel(reason -> context.runOnContext(ignored -> settleFailure(reason)));
+            cancellationRegistration = cancellation.onCancel(reason -> onExecutionContext(() -> settleFailure(reason)));
         }
         Future<AttemptResult<T>> outcome;
         try {
@@ -130,7 +130,7 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
             handle(Future.failedFuture(failure));
             return;
         }
-        outcome.onComplete(ignored -> context.runOnContext(done -> handle(outcome)));
+        outcome.onComplete(ignored -> onExecutionContext(() -> handle(outcome)));
     }
 
     /** Runs attempts until one yields a final result; the outcome completes exactly once. */
@@ -168,7 +168,20 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
         if (Vertx.currentContext() == context) {
             guarded.run();
         } else {
-            context.runOnContext(ignored -> guarded.run());
+            onExecutionContext(guarded);
+        }
+    }
+
+    /**
+     * Runs a task on the execution context. The worker pool of an undeployed worker verticle with a
+     * named pool is closed and rejects the task; the task then runs here, so a timeout, a cancellation
+     * or a close still settles the execution.
+     */
+    private void onExecutionContext(Runnable task) {
+        try {
+            context.runOnContext(ignored -> task.run());
+        } catch (RejectedExecutionException closedContext) {
+            task.run();
         }
     }
 
@@ -437,7 +450,7 @@ final class TimeoutRetryExecution<T> implements Resilience.RuntimeExecution {
     public void requestClose() {
         if (closeRequested.compareAndSet(false, true)) {
             startClaimed.compareAndSet(false, true);
-            context.runOnContext(ignored -> settleClosed());
+            onExecutionContext(this::settleClosed);
         }
     }
 
