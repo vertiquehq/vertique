@@ -9,12 +9,17 @@ import dev.vertique.resilience.adapter.ResilienceAdapterSupport;
 import dev.vertique.resilience.exception.ResilienceClosedException;
 import dev.vertique.resilience.spi.ResilienceObserver;
 import dev.vertique.resilience.spi.event.ResilienceEvent;
+import io.netty.channel.EventLoop;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import java.lang.invoke.VarHandle;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -477,22 +482,40 @@ public final class Resilience {
         boolean cancelTimer(long timerId);
     }
 
+    /**
+     * Schedules runtime timers on event-loop contexts the runtime owns, one per Netty event loop, so a
+     * timer stays on the caller's event loop without belonging to the caller's context. A timer on the
+     * caller's context would be cancelled when the calling verticle is undeployed, and would fire into
+     * a closed worker pool after a worker verticle with a named pool is undeployed, stranding the
+     * execution or shared breaker and bulkhead state that waits for it. Timer callbacks hop to the
+     * context of the execution they belong to.
+     */
     private static final class VertxTimerScheduler implements TimerScheduler {
 
-        private final Vertx vertx;
+        private final VertxInternal vertx;
+        private final Map<EventLoop, ContextInternal> timerContexts = new ConcurrentHashMap<>();
 
         private VertxTimerScheduler(Vertx vertx) {
-            this.vertx = vertx;
+            this.vertx = (VertxInternal) Objects.requireNonNull(vertx, "vertx");
         }
 
         @Override
         public long setTimer(long delayMs, Handler<Long> handler) {
-            return vertx.setTimer(delayMs, handler);
+            ContextInternal caller = ContextInternal.current();
+            EventLoop eventLoop = caller == null ? vertx.nettyEventLoopGroup().next() : caller.nettyEventLoop();
+            return timerContexts.computeIfAbsent(eventLoop, this::timerContext).setTimer(delayMs, handler);
         }
 
         @Override
         public boolean cancelTimer(long timerId) {
             return vertx.cancelTimer(timerId);
+        }
+
+        private ContextInternal timerContext(EventLoop eventLoop) {
+            return vertx.contextBuilder()
+                    .withThreadingModel(ThreadingModel.EVENT_LOOP)
+                    .withEventLoop(eventLoop)
+                    .build();
         }
     }
 }

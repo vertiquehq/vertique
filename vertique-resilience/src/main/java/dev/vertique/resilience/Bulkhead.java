@@ -16,6 +16,7 @@ import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -330,12 +331,7 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                         if (observation != null) {
                             observation.bulkheadQueued(waiting.size(), queue.maxQueueSize());
                         }
-                        queueTimerId = resilience.setTimer(queue.queueTimeoutMs(), ignored -> {
-                            Context queuedContext = context;
-                            if (queuedContext != null) {
-                                queuedContext.runOnContext(ignoredContext -> timeoutInQueue());
-                            }
-                        });
+                        queueTimerId = resilience.setTimer(queue.queueTimeoutMs(), ignored -> onQueueTimer());
                     }
                 }
             }
@@ -408,6 +404,26 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             }
             onTerminal();
             executionContext.runOnContext(ignored -> result.tryFail(reason));
+        }
+
+        /**
+         * Times the execution out on its own context. A worker verticle with a named pool that was
+         * undeployed while its call waited has a closed pool that rejects the task; the call then times
+         * out here, so it still leaves the shared queue.
+         */
+        private void onQueueTimer() {
+            Context queuedContext;
+            synchronized (stateMonitor) {
+                queuedContext = context;
+            }
+            if (queuedContext == null) {
+                return;
+            }
+            try {
+                queuedContext.runOnContext(ignored -> timeoutInQueue());
+            } catch (RejectedExecutionException closedContext) {
+                timeoutInQueue();
+            }
         }
 
         private void timeoutInQueue() {
