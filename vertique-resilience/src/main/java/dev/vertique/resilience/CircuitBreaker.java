@@ -34,6 +34,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
     private final AtomicBoolean closeStarted = new AtomicBoolean();
     private final Promise<Void> closePromise = Promise.promise();
     private final AtomicReference<CircuitState> lastObservedState = new AtomicReference<>(CircuitState.CLOSED);
+    private final Object stateEventMonitor = new Object();
     private final CircuitFailureClassifier failureClassifier;
 
     private CircuitBreaker(Resilience resilience, String stateKey, CircuitBreakerConfig configuration) {
@@ -514,7 +515,22 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
         }
     }
 
+    /**
+     * Emits a state change the engine reported, unless the engine has already moved on or the breaker
+     * is closed. The engine runs its handlers outside its own lock, and the reset runs on a runtime
+     * timer thread while calls finish on their own contexts, so a late half-open report must not
+     * follow the close that a probe already caused.
+     */
     private void publishState(CircuitState newState) {
+        synchronized (stateEventMonitor) {
+            if (closed.get() || currentState() != newState) {
+                return;
+            }
+            emitStateChange(newState);
+        }
+    }
+
+    private void emitStateChange(CircuitState newState) {
         CircuitState oldState = lastObservedState.getAndSet(newState);
         if (oldState != newState) {
             resilience.emit(new dev.vertique.resilience.spi.event.CircuitStateChanged(

@@ -15,6 +15,7 @@ import dev.vertique.resilience.exception.BulkheadQueueTimeoutException;
 import dev.vertique.resilience.exception.BulkheadRejectedException;
 import dev.vertique.resilience.exception.ResilienceTimeoutException;
 import dev.vertique.resilience.spi.event.CircuitState;
+import dev.vertique.resilience.spi.event.CircuitStateChanged;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
@@ -24,6 +25,9 @@ import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import java.time.Duration;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -40,7 +44,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class UndeployedCallerTimersTest {
 
-    private static final Duration SHORT = Duration.ofMillis(100);
+    private static final Duration SHORT = Duration.ofMillis(500);
 
     private Resilience resilience;
 
@@ -92,14 +96,17 @@ class UndeployedCallerTimersTest {
         assertEquals(CircuitState.CLOSED, breaker.currentState());
     }
 
-    @Test
+    @ParameterizedTest(name = "caller: {0}")
+    @EnumSource(
+            value = Opener.class,
+            names = {"EVENT_LOOP", "WORKER", "NAMED_WORKER_POOL"})
     @DisplayName("an attempt started by an undeployed verticle still times out")
-    void attemptOfAnUndeployedVerticleTimesOut(Vertx vertx) throws Exception {
+    void attemptOfAnUndeployedVerticleTimesOut(Opener callerDeployment, Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
         dev.vertique.resilience.Timeout timeout = dev.vertique.resilience.Timeout.builder(resilience, "shared-timeout")
                 .duration(SHORT)
                 .build();
-        Deployment caller = Deployment.deploy(vertx);
+        Deployment caller = Deployment.deploy(vertx, callerDeployment.options);
         Future<String> attempt = caller.call(
                 () -> timeout.execute(() -> Promise.<String>promise().future()));
         flush(caller.context());
@@ -185,6 +192,32 @@ class UndeployedCallerTimersTest {
 
         assertTrue(resilience.cancelTimer(timerIds[0]));
         assertTrue(resilience.cancelTimer(timerIds[1]));
+    }
+
+    @Test
+    @DisplayName("a closed breaker reports no state change when its pending reset fires")
+    void closedBreakerReportsNoResetEvent(Vertx vertx) throws Exception {
+        List<CircuitStateChanged> changes = new CopyOnWriteArrayList<>();
+        resilience = Resilience.create(vertx, Set.of(event -> {
+            if (event instanceof CircuitStateChanged change) {
+                changes.add(change);
+            }
+        }));
+        CircuitBreaker breaker = CircuitBreaker.builder(resilience, "closed-breaker")
+                .maxFailures(1)
+                .resetTimeout(SHORT)
+                .build();
+        awaitFailure(breaker.execute(() -> Future.failedFuture(new IllegalStateException("down"))));
+        assertEquals(
+                List.of(CircuitState.OPEN),
+                changes.stream().map(CircuitStateChanged::newState).toList());
+
+        await(breaker.close());
+
+        awaitCondition(() -> breaker.currentState() == CircuitState.HALF_OPEN);
+        assertEquals(
+                List.of(CircuitState.OPEN),
+                changes.stream().map(CircuitStateChanged::newState).toList());
     }
 
     /** One deployed verticle whose context runs the test's calls. */
