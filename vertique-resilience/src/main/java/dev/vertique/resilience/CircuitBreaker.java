@@ -538,9 +538,9 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
 
     /**
      * Emits a state change the engine reported, unless the engine has already moved on or the breaker
-     * is closed. The engine runs its handlers outside its own lock, and the reset runs on a runtime
-     * timer thread while calls finish on their own contexts, so a late half-open report must not
-     * follow the close that a probe already caused.
+     * is closed. The engine runs its handlers outside its own lock, and the reset and each call's
+     * outcome run on runtime contexts that may be on different event loops, so a late half-open report
+     * must not follow the close that a probe already caused.
      */
     private void publishState(CircuitState newState) {
         synchronized (stateEventMonitor) {

@@ -286,9 +286,12 @@ directly or a prebuilt breaker can be placed in a pipeline. Inline pipeline cons
 pipeline-local breaker. A pipeline uses its own operation key in `CircuitOpenException`, while the
 breaker contributes only its state key; direct breaker execution uses the state key for both. The
 operation runs on the calling context and the call's result is delivered there. When the caller is a
-worker verticle whose named pool has since closed, the call's completion, cancellation, or fatal error
-is handled on the thread that completes or cancels it, so the call still settles and the breaker
-still counts it.
+worker verticle whose named pool has since closed, the call still settles and the breaker still counts
+it: its result is delivered on a runtime-owned event-loop context (so continuations chained on it must
+not block), and a cancellation is handled on the cancelling thread. A future the operation returns that
+is bound to the closed context never notifies the breaker; such a call stays pending until it is
+cancelled or the breaker or runtime closes, and while it is the half-open probe the breaker rejects
+every other call.
 
 By default every final failure counts against the breaker. `CircuitBreaker.Builder.countsAsFailure(Predicate<?
 super Throwable>)` narrows that: a failure the predicate rejects still surfaces to the caller unchanged, but
