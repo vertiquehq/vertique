@@ -15,9 +15,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import dev.vertique.db.test.DatabaseExtension;
 import dev.vertique.db.test.PostgresContainer;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandCountsSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandSettled;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
@@ -79,9 +78,9 @@ class ExecutorObserverIT {
                             && fixture.commandOf(flaky).state().equals("COMPLETE")
                             && fixture.commandOf(crashes).state().equals("DEAD"));
             awaitCondition(
-                    "a queue snapshot that counts the dead-lettered command", IDLE, () -> recording.events().stream()
-                            .anyMatch(
-                                    event -> event instanceof QueueSnapshot snapshot && snapshot.deadLettered() == 1));
+                    "a count sample that counts the dead-lettered command", IDLE, () -> recording.events().stream()
+                            .anyMatch(event ->
+                                    event instanceof CommandCountsSampled sample && sample.deadLettered() == 1));
             node.stopExecutor();
             sleep(300);
 
@@ -111,10 +110,8 @@ class ExecutorObserverIT {
                             .count())
                     .isEqualTo(1);
             assertThat(events.stream()
-                            .filter(event -> event instanceof QueueSnapshot snapshot && snapshot.deadLettered() == 1))
-                    .isNotEmpty();
-            assertThat(events.stream()
-                            .filter(event -> event instanceof CommandQueueSampled sample && sample.deadLettered() == 1))
+                            .filter(event ->
+                                    event instanceof CommandCountsSampled sample && sample.deadLettered() == 1))
                     .isNotEmpty();
 
             // And no event carries an instance id or a payload

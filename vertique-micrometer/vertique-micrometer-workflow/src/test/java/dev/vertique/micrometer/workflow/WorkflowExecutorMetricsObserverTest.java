@@ -10,12 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.ActorAbsent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandCountsSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandDeferred;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandSettled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.LeaseExpired;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueUsageSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -152,28 +151,6 @@ class WorkflowExecutorMetricsObserverTest {
     }
 
     @Test
-    void aSnapshotAloneSetsNoGauge() {
-        // Given an observer whose gauges hold a sample of each source
-        WorkflowExecutorMetricsObserver observer = observer();
-        counts(observer, 7, 2, 3, 1);
-        usage(observer, 0.4);
-
-        // When a queue snapshot arrives without a sampled event, with zeros and with values
-        observer.onEvent(new QueueSnapshot(0, 0, 0, 0, 0));
-        observer.onEvent(new QueueSnapshot(9, 9, 9, 9, 0.9));
-
-        // Then no gauge changes, and a snapshot alone registers none
-        assertGauges(7, 2, 3, 1, 0.4);
-        SimpleMeterRegistry fresh = new SimpleMeterRegistry();
-        new WorkflowExecutorMetricsObserver(fresh, MetricsConfig.builder().build())
-                .onEvent(new QueueSnapshot(1, 1, 1, 1, 0.1));
-        assertEquals(
-                List.of(),
-                fresh.find("vertique.workflow.commands.available").gauges().stream()
-                        .toList());
-    }
-
-    @Test
     void interleavedSamplersEachKeepTheirLatestReading() throws Exception {
         // Given an observer and two threads, one per sampler, released together
         WorkflowExecutorMetricsObserver observer = observer();
@@ -280,17 +257,15 @@ class WorkflowExecutorMetricsObserverTest {
                 .collect(Collectors.toSet());
     }
 
-    /** Delivers a count sample as the stuck-command reporter does: the sampled event, then the snapshot. */
+    /** Delivers a count sample as the stuck-command reporter does. */
     private static void counts(
             WorkflowExecutorMetricsObserver observer, long available, long stuck, long parked, long dead) {
-        observer.onEvent(new CommandQueueSampled(available, stuck, parked, dead));
-        observer.onEvent(new QueueSnapshot(available, stuck, parked, dead, 0));
+        observer.onEvent(new CommandCountsSampled(available, stuck, parked, dead));
     }
 
-    /** Delivers a usage sample as the notification listener does: the sampled event, then the snapshot. */
+    /** Delivers a usage sample as the notification listener does. */
     private static void usage(WorkflowExecutorMetricsObserver observer, double usage) {
-        observer.onEvent(new NotificationQueueSampled(usage));
-        observer.onEvent(new QueueSnapshot(0, 0, 0, 0, usage));
+        observer.onEvent(new NotificationQueueUsageSampled(usage));
     }
 
     private void assertGauges(long available, long stuck, long parked, long dead, double usage) {
@@ -318,9 +293,8 @@ class WorkflowExecutorMetricsObserverTest {
                 new CommandDeferred("START", 1),
                 new TransientRetry("START", 1),
                 new LeaseExpired("START"),
-                new QueueSnapshot(1, 2, 3, 4, 0.5),
-                new CommandQueueSampled(1, 2, 3, 4),
-                new NotificationQueueSampled(0.5),
+                new CommandCountsSampled(1, 2, 3, 4),
+                new NotificationQueueUsageSampled(0.5),
                 new ActorAbsent("START"));
     }
 }

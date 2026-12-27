@@ -5,8 +5,7 @@ package dev.vertique.workflow.postgresql.executor;
 
 import dev.vertique.workflow.engine.spi.CommandWakeups;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueUsageSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
@@ -39,9 +38,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>While at least one executor observer is bound, the listener also reads {@code pg_notification_queue_usage()} on
  * a pooled connection once per queue-usage interval, outside any transaction, and reports it to the observers as a
- * {@link NotificationQueueSampled}, then as {@link QueueSnapshot#notificationQueueUsage()}. The other fields of that
- * snapshot are zero: they are reported by the executor instances. An exception an observer throws is caught and never
- * affects the listener.
+ * {@link NotificationQueueUsageSampled}. The command counts are reported by the executor instances. An exception an
+ * observer throws is caught and never affects the listener.
  */
 public final class CommandNotificationListener implements CommandWakeups {
 
@@ -351,8 +349,7 @@ public final class CommandNotificationListener implements CommandWakeups {
             if (result.succeeded() && current(generation)) {
                 double usage = usage(result.result());
                 if (usage >= 0) {
-                    emit(new NotificationQueueSampled(usage));
-                    emit(new QueueSnapshot(0, 0, 0, 0, usage));
+                    emit(new NotificationQueueUsageSampled(usage));
                 }
             } else if (result.failed()) {
                 log.debug("The notification queue usage could not be read", result.cause());

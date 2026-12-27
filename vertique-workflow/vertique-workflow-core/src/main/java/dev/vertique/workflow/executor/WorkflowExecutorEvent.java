@@ -48,42 +48,22 @@ public sealed interface WorkflowExecutorEvent {
     record LeaseExpired(String kind) implements WorkflowExecutorEvent {}
 
     /**
-     * The state of the command queue, sampled periodically.
-     *
-     * <p>Two samplers report this event and each fills only its own part: the command counts come with a
-     * {@code notificationQueueUsage} of {@code 0}, and the notification queue usage comes with all four counts
-     * {@code 0}. A snapshot alone therefore cannot say which part it measured, least of all when every field is
-     * {@code 0}. Each sampler reports the same reading first as a {@link CommandQueueSampled} or a
-     * {@link NotificationQueueSampled}, which carry only what was measured; read those to tell the two apart.
-     *
-     * @param available              the commands an executor could claim now
-     * @param stuck                  the commands reported stuck
-     * @param parked                 the parked commands
-     * @param deadLettered           the dead-lettered commands
-     * @param notificationQueueUsage the fill of the wake-up notification queue, from 0 to 1
-     */
-    record QueueSnapshot(long available, long stuck, long parked, long deadLettered, double notificationQueueUsage)
-            implements WorkflowExecutorEvent {}
-
-    /**
-     * The command counts of the queue, sampled periodically by an executor. The same reading is then also reported
-     * as a {@link QueueSnapshot} with a {@code notificationQueueUsage} of {@code 0}.
+     * The command counts of the queue, sampled periodically by an executor.
      *
      * @param available    the commands an executor could claim now
      * @param stuck        the commands reported stuck
      * @param parked       the parked commands
      * @param deadLettered the dead-lettered commands
      */
-    record CommandQueueSampled(long available, long stuck, long parked, long deadLettered)
+    record CommandCountsSampled(long available, long stuck, long parked, long deadLettered)
             implements WorkflowExecutorEvent {}
 
     /**
-     * The fill of the wake-up notification queue, sampled periodically by the notification listener. The same
-     * reading is then also reported as a {@link QueueSnapshot} with all four counts {@code 0}.
+     * The fill of the wake-up notification queue, sampled periodically by the notification listener.
      *
      * @param usage the fill of the wake-up notification queue, from 0 to 1
      */
-    record NotificationQueueSampled(double usage) implements WorkflowExecutorEvent {}
+    record NotificationQueueUsageSampled(double usage) implements WorkflowExecutorEvent {}
 
     /**
      * A recording found no actor to attribute it to.

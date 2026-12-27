@@ -5,8 +5,7 @@ package dev.vertique.workflow.engine.executor;
 
 import dev.vertique.workflow.engine.spi.QueueCounts;
 import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandCountsSampled;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlClient;
 import java.util.Objects;
@@ -72,10 +71,8 @@ final class StuckReporter {
                 return Future.succeededFuture();
             }
             QueueCounts sample = result.result();
-            events.emit(new CommandQueueSampled(
+            events.emit(new CommandCountsSampled(
                     sample.available(), sample.stuck(), sample.parked(), sample.deadLettered()));
-            events.emit(
-                    new QueueSnapshot(sample.available(), sample.stuck(), sample.parked(), sample.deadLettered(), 0));
             return Future.succeededFuture();
         });
     }

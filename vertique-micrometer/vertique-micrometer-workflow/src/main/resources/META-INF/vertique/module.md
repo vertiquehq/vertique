@@ -41,11 +41,11 @@ not added.
 | `vertique.workflow.commands.lease.expired` | counter | `kind` | `LeaseExpired` |
 | `vertique.workflow.recordings.actor.absent` | counter | `kind` | `ActorAbsent` |
 | `vertique.workflow.source.outcomes` | counter | `transport`, `contract`, `signal`, `definition`, `outcome` | `SignalSourceEvent` (see below) |
-| `vertique.workflow.commands.available` | gauge | none | `CommandQueueSampled` |
-| `vertique.workflow.commands.stuck` | gauge | none | `CommandQueueSampled` |
-| `vertique.workflow.commands.parked` | gauge | none | `CommandQueueSampled` |
-| `vertique.workflow.commands.dead` | gauge | none | `CommandQueueSampled` |
-| `vertique.workflow.notification.queue.usage` | gauge | none | `NotificationQueueSampled` |
+| `vertique.workflow.commands.available` | gauge | none | `CommandCountsSampled` |
+| `vertique.workflow.commands.stuck` | gauge | none | `CommandCountsSampled` |
+| `vertique.workflow.commands.parked` | gauge | none | `CommandCountsSampled` |
+| `vertique.workflow.commands.dead` | gauge | none | `CommandCountsSampled` |
+| `vertique.workflow.notification.queue.usage` | gauge | none | `NotificationQueueUsageSampled` |
 
 `IntakePressureChanged`, which a node emits when it starts or stops refusing new starts and signals, has no meter: it is reported by the event
 and a warning in the log.
@@ -63,10 +63,10 @@ name, a key, a header and a payload are never tags. It follows `metrics.enabled`
 executor observer.
 
 The gauges read the latest queue samples; the observer holds their state and registers them on the first
-sample. The four command gauges follow `CommandQueueSampled`, which the stuck-command reporter emits, and the usage
-gauge follows `NotificationQueueSampled`, which the notification listener emits. Each sample sets only its own
+sample. The four command gauges follow `CommandCountsSampled`, which the stuck-command reporter emits, and the usage
+gauge follows `NotificationQueueUsageSampled`, which the notification listener emits. Each sample sets only its own
 gauges, a zero included: a queue that drains to zero reads zero at the next count sample, and an idle notification
-queue never clears the counts. `QueueSnapshot` repeats the same readings for compatibility and sets no gauge.
+queue never clears the counts.
 
 ## Key Classes
 

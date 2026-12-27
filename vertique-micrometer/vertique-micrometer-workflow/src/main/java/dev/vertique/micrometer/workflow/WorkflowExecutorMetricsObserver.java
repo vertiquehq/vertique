@@ -7,13 +7,12 @@ import dev.vertique.codegen.RegisterIntoSet;
 import dev.vertique.micrometer.MetricsConfig;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.ActorAbsent;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandCountsSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandDeferred;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandQueueSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.CommandSettled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.IntakePressureChanged;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.LeaseExpired;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueSampled;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueUsageSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent.TransientRetry;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import io.micrometer.core.instrument.Counter;
@@ -36,10 +35,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * read the latest queue samples; the observer holds their state and registers them on the first
  * sample.
  *
- * <p>The four command gauges follow {@link CommandQueueSampled} and the usage gauge follows
- * {@link NotificationQueueSampled}, so each sampler sets only the gauges it measured, a zero included.
- * {@link QueueSnapshot} repeats the same readings for compatibility and is not recorded: alone it
- * cannot say which of its fields were measured.
+ * <p>The four command gauges follow {@link CommandCountsSampled} and the usage gauge follows
+ * {@link NotificationQueueUsageSampled}, so each sampler sets only the gauges it measured, a zero included.
  *
  * <p>The observer is fail-open: nothing recorded here can change command execution, and no exception
  * leaves {@link #onEvent}.
@@ -121,11 +118,8 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
                 case TransientRetry retry -> count(transientRetries, retry.kind());
                 case LeaseExpired expired -> count(leaseExpirations, expired.kind());
                 case ActorAbsent absent -> count(absentActors, absent.kind());
-                case CommandQueueSampled sample -> commandQueue(sample);
-                case NotificationQueueSampled sample -> notificationQueue(sample);
-                case QueueSnapshot ignoredSnapshot -> {
-                    // The same readings arrive as the two sampled events, which say what was measured.
-                }
+                case CommandCountsSampled sample -> commandQueue(sample);
+                case NotificationQueueUsageSampled sample -> notificationQueue(sample);
                 case IntakePressureChanged ignoredChange -> {
                     // A transition of the intake limit has no meter: it is reported by the event and a warn log.
                 }
@@ -156,7 +150,7 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
         counter.withTag("kind", tag(kind)).increment();
     }
 
-    private void commandQueue(CommandQueueSampled sample) {
+    private void commandQueue(CommandCountsSampled sample) {
         available.set(sample.available());
         stuck.set(sample.stuck());
         parked.set(sample.parked());
@@ -164,7 +158,7 @@ public final class WorkflowExecutorMetricsObserver implements WorkflowExecutorOb
         registerGauges();
     }
 
-    private void notificationQueue(NotificationQueueSampled sample) {
+    private void notificationQueue(NotificationQueueUsageSampled sample) {
         usage.set(sample.usage());
         registerGauges();
     }
