@@ -10,6 +10,7 @@ import static dev.vertique.resilience.ResilienceTestSupport.flush;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.BulkheadRejectedException;
@@ -310,6 +311,58 @@ class BulkheadPermitHandoffTest {
         assertEquals(0, starts.get());
         assertEquals("fresh", await(bulkhead.execute(() -> Future.succeededFuture("fresh"))));
         await(bulkhead.close());
+    }
+
+    @Test
+    @DisplayName("an active call whose named-pool verticle is undeployed still completes and frees its permit")
+    void activeCallFromAnUndeployedNamedPoolVerticleCompletes(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        Bulkhead bulkhead = Bulkhead.builder(resilience, "closed-pool-active")
+                .maxConcurrentCalls(1)
+                .reject()
+                .build();
+        Deployment host = Deployment.deploy(vertx, Caller.NAMED_WORKER_POOL.options);
+        Promise<String> operation = Promise.promise();
+        AtomicBoolean started = new AtomicBoolean();
+        Future<String> call = host.call(() -> bulkhead.execute(() -> {
+            started.set(true);
+            return operation.future();
+        }));
+        awaitCondition(started::get);
+        host.undeploy();
+
+        operation.complete("done");
+
+        assertEquals("done", await(call));
+        assertEquals("fresh", await(bulkhead.execute(() -> Future.succeededFuture("fresh"))));
+        await(bulkhead.close());
+    }
+
+    @Test
+    @DisplayName("cancelling an active call whose named-pool verticle is undeployed fails it and frees its permit")
+    void cancellingAnActiveCallFromAnUndeployedNamedPoolVerticle(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        ResiliencePipeline pipeline = resilience
+                .pipeline("closed-pool-cancel")
+                .bulkhead(bulkhead -> bulkhead.maxConcurrentCalls(1).reject())
+                .build();
+        ResilienceCancellation cancellation = ResilienceCancellation.create();
+        Deployment host = Deployment.deploy(vertx, Caller.NAMED_WORKER_POOL.options);
+        AtomicBoolean started = new AtomicBoolean();
+        Future<String> call = host.call(() -> pipeline.execute(
+                () -> {
+                    started.set(true);
+                    return Promise.<String>promise().future();
+                },
+                cancellation));
+        awaitCondition(started::get);
+        host.undeploy();
+        IllegalStateException reason = new IllegalStateException("stop");
+
+        assertDoesNotThrow(() -> cancellation.cancel(reason));
+
+        assertSame(reason, awaitFailure(call));
+        assertEquals("fresh", await(pipeline.execute(() -> Future.succeededFuture("fresh"))));
     }
 
     /** Starts a call that holds the bulkhead's only permit until it is closed. */
