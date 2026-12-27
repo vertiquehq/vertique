@@ -8,8 +8,11 @@ import static dev.vertique.resilience.ResilienceTestSupport.awaitCondition;
 import static dev.vertique.resilience.ResilienceTestSupport.awaitFailure;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import dev.vertique.resilience.exception.CircuitOpenException;
+import dev.vertique.resilience.spi.event.CircuitState;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
 import io.vertx.core.DeploymentOptions;
@@ -31,8 +34,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Proof that a breaker call made by a worker verticle with a named pool settles after that verticle
- * is undeployed and its pool has closed: when the operation completes, when it fails with a fatal
- * error (which still reaches the Vert.x exception handler), and when the call is cancelled.
+ * is undeployed and its pool has closed, and that the breaker still counts it: when the operation
+ * completes or fails, when it is the half-open probe, when it fails with a fatal error (which still
+ * reaches the Vert.x exception handler), and when the call is cancelled.
  */
 @ExtendWith(VertxExtension.class)
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
@@ -72,6 +76,46 @@ class CircuitBreakerClosedPoolTest {
     }
 
     @Test
+    @DisplayName("a failure from a call whose named-pool verticle is undeployed opens the breaker")
+    void failureFromAnUndeployedNamedPoolVerticleOpensTheBreaker(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        CircuitBreaker breaker = breaker("closed-pool-failure");
+        Deployment host = Deployment.deploy(vertx);
+        Promise<String> operation = Promise.promise();
+        Future<String> call = startCall(host, () -> breaker.execute(operation::future));
+        host.undeploy();
+        IllegalStateException failure = new IllegalStateException("down");
+
+        operation.fail(failure);
+
+        assertSame(failure, awaitFailure(call));
+        assertInstanceOf(
+                CircuitOpenException.class, awaitFailure(breaker.execute(() -> Future.succeededFuture("rejected"))));
+    }
+
+    @Test
+    @DisplayName("a half-open probe whose named-pool verticle is undeployed still closes the breaker")
+    void halfOpenProbeFromAnUndeployedNamedPoolVerticleClosesTheBreaker(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        CircuitBreaker breaker = CircuitBreaker.builder(resilience, "closed-pool-probe")
+                .maxFailures(1)
+                .resetTimeout(Duration.ofMillis(100))
+                .build();
+        awaitFailure(breaker.execute(() -> Future.failedFuture(new IllegalStateException("down"))));
+        awaitCondition(() -> breaker.currentState() == CircuitState.HALF_OPEN);
+        Deployment host = Deployment.deploy(vertx);
+        Promise<String> probe = Promise.promise();
+        Future<String> call = startCall(host, () -> breaker.execute(probe::future));
+        host.undeploy();
+
+        probe.complete("recovered");
+
+        assertEquals("recovered", await(call));
+        assertEquals(CircuitState.CLOSED, breaker.currentState());
+        assertEquals("fresh", await(breaker.execute(() -> Future.succeededFuture("fresh"))));
+    }
+
+    @Test
     @DisplayName("a fatal error from a call whose named-pool verticle is undeployed fails it and is still reported")
     void fatalErrorFromAnUndeployedNamedPoolVerticleFailsTheCall(Vertx vertx) throws Exception {
         resilience = Resilience.create(vertx);
@@ -89,7 +133,7 @@ class CircuitBreakerClosedPoolTest {
         host.undeploy();
         FatalFailure fatal = new FatalFailure();
 
-        assertDoesNotThrow(() -> operation.fail(fatal));
+        operation.fail(fatal);
 
         assertSame(fatal, awaitFailure(call));
         awaitCondition(() -> reported.get() != null);
@@ -121,6 +165,18 @@ class CircuitBreakerClosedPoolTest {
 
         assertSame(reason, awaitFailure(call));
         assertEquals("fresh", await(pipeline.execute(() -> Future.succeededFuture("fresh"))));
+    }
+
+    /** Starts a call on the host's context and returns once its operation has been invoked. */
+    private static Future<String> startCall(Deployment host, Supplier<Future<String>> call) throws Exception {
+        AtomicBoolean started = new AtomicBoolean();
+        Future<String> result = host.call(() -> {
+            Future<String> pending = call.get();
+            started.set(true);
+            return pending;
+        });
+        awaitCondition(started::get);
+        return result;
     }
 
     private CircuitBreaker breaker(String name) {
