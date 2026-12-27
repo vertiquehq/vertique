@@ -11,7 +11,10 @@ import dev.vertique.resilience.spi.event.CircuitState;
 import io.vertx.circuitbreaker.CircuitBreakerOptions;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.VertxWrapper;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -31,6 +34,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
     private final AtomicBoolean closeStarted = new AtomicBoolean();
     private final Promise<Void> closePromise = Promise.promise();
     private final AtomicReference<CircuitState> lastObservedState = new AtomicReference<>(CircuitState.CLOSED);
+    private final Object stateEventMonitor = new Object();
     private final CircuitFailureClassifier failureClassifier;
 
     private CircuitBreaker(Resilience resilience, String stateKey, CircuitBreakerConfig configuration) {
@@ -50,7 +54,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
                 .setTimeout(-1L)
                 .setResetTimeout(configuration.resetTimeoutMs())
                 .setMaxRetries(0);
-        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, resilience.vertx(), options);
+        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, new RuntimeTimers(resilience), options);
         this.engine.openHandler(ignored -> publishState(CircuitState.OPEN));
         this.engine.halfOpenHandler(ignored -> publishState(CircuitState.HALF_OPEN));
         this.engine.closeHandler(ignored -> publishState(CircuitState.CLOSED));
@@ -492,7 +496,41 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
 
     private record EngineOutcome<T>(T value, Throwable failure) {}
 
+    /**
+     * The engine's view of Vert.x: its open-to-half-open reset timer runs on the runtime's timers rather
+     * than on the context of the call that opened the breaker, so it still fires after that call's
+     * verticle is undeployed.
+     */
+    private static final class RuntimeTimers extends VertxWrapper {
+        private final Resilience resilience;
+
+        private RuntimeTimers(Resilience resilience) {
+            super((VertxInternal) resilience.vertx());
+            this.resilience = resilience;
+        }
+
+        @Override
+        public long setTimer(long delay, Handler<Long> handler) {
+            return resilience.setTimer(delay, handler);
+        }
+    }
+
+    /**
+     * Emits a state change the engine reported, unless the engine has already moved on or the breaker
+     * is closed. The engine runs its handlers outside its own lock, and the reset runs on a runtime
+     * timer thread while calls finish on their own contexts, so a late half-open report must not
+     * follow the close that a probe already caused.
+     */
     private void publishState(CircuitState newState) {
+        synchronized (stateEventMonitor) {
+            if (closed.get() || currentState() != newState) {
+                return;
+            }
+            emitStateChange(newState);
+        }
+    }
+
+    private void emitStateChange(CircuitState newState) {
         CircuitState oldState = lastObservedState.getAndSet(newState);
         if (oldState != newState) {
             resilience.emit(new dev.vertique.resilience.spi.event.CircuitStateChanged(
