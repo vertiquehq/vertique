@@ -16,6 +16,7 @@ import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -298,7 +299,7 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                 if (state != ExecutionState.NEW) {
                     return;
                 }
-                if (closeStarted.get() || !contextOpen.getAsBoolean()) {
+                if (closeStarted.get() || resilience.isClosed() || !contextOpen.getAsBoolean()) {
                     state = ExecutionState.TERMINAL;
                     clearReferences();
                     admissionFailure = new ResilienceClosedException(operationKey);
@@ -364,7 +365,6 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                     cancelQueueTimer();
                 } else if (state == ExecutionState.ACTIVE) {
                     activeCalls--;
-                    admitNextLocked();
                 }
                 state = ExecutionState.TERMINAL;
                 clearReferences();
@@ -528,6 +528,11 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             }
         }
 
+        /**
+         * Starts the admitted execution on its own context. A worker verticle with a named pool that was
+         * undeployed while its call waited has a closed pool that rejects the task; the execution then
+         * closes, which gives its permit to the next queued call.
+         */
         private void scheduleAdmittedSupplier() {
             Context admittedContext;
             synchronized (stateMonitor) {
@@ -537,12 +542,17 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                 if (observation != null) {
                     observation.bulkheadAdmitted(elapsedQueueMs(), activeCount());
                 }
-                admittedContext.runOnContext(ignored -> startAdmittedSupplier());
+                try {
+                    admittedContext.runOnContext(ignored -> startAdmittedSupplier());
+                } catch (RejectedExecutionException closedContext) {
+                    requestClose();
+                }
             }
         }
 
+        /** Admits the next queued call, unless this bulkhead or its runtime is closing. */
         private Execution<?> admitNextLocked() {
-            if (closeStarted.get() || activeCalls >= maxConcurrentCalls()) {
+            if (closeStarted.get() || resilience.isClosed() || activeCalls >= maxConcurrentCalls()) {
                 return null;
             }
             Execution<?> next = waiting.pollFirst();
