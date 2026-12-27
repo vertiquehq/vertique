@@ -122,13 +122,16 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
         }
         boolean accepted;
         synchronized (stateMonitor) {
-            accepted = !closeStarted.get() && !execution.isTerminal();
+            accepted = !closeStarted.get() && execution.state == ExecutionState.NEW;
             if (accepted) {
                 executions.add(execution);
             }
         }
         if (!accepted) {
             execution.requestClose();
+            // A call closed before it was accepted, by its registration or by a racing close, may have
+            // settled before it registered with the runtime; nothing else would remove it.
+            resilience.remove(execution);
         } else {
             execution.bindCancellation();
             context.runOnContext(ignored -> execution.admit());
@@ -288,10 +291,6 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             return result.future();
         }
 
-        private boolean isTerminal() {
-            return terminal.get();
-        }
-
         private void admit() {
             Supplier<Future<T>> supplier = null;
             Throwable admissionFailure = null;
@@ -407,7 +406,7 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                 clearReferences();
             }
             onTerminal();
-            executionContext.runOnContext(ignored -> result.tryFail(reason));
+            onContext(executionContext, () -> result.tryFail(reason));
         }
 
         private void timeoutInQueue() {
@@ -437,7 +436,7 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             }
             try {
                 Future<T> supplied = Objects.requireNonNull(supplier.get(), "operation returned null future");
-                supplied.onComplete(outcome -> capturedContext.runOnContext(ignored -> complete(outcome)));
+                supplied.onComplete(outcome -> onContext(capturedContext, () -> complete(outcome)));
             } catch (Exception failure) {
                 completeFailure(failure);
             } catch (Error fatal) {
@@ -446,6 +445,19 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                     throw fatal;
                 }
                 completeFailure(fatal);
+            }
+        }
+
+        /**
+         * Runs a task on the execution's context. A worker verticle with a named pool that was undeployed
+         * while its call ran has a closed pool that rejects the task; the task then runs here, so the call
+         * still settles and gives its permit back.
+         */
+        private void onContext(Context target, Runnable task) {
+            try {
+                target.runOnContext(ignored -> task.run());
+            } catch (RejectedExecutionException closedContext) {
+                task.run();
             }
         }
 

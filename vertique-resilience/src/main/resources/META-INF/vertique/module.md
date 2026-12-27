@@ -312,7 +312,11 @@ queued call was made by a worker verticle with a named pool and that pool has si
 pool is shared by name and closes once no deployment or shared worker executor uses the name), the
 call does not start: when its turn comes it fails with `ResilienceClosedException` on the thread
 that freed the permit rather than on its own context, and the permit passes to the next queued call.
-Inline bulkheads are pipeline-local; only explicitly reusing a same-owner prebuilt instance shares
+Likewise, when the pool closes while a call runs, a cancellation, or completion of the future the
+bulkhead received, is delivered on the thread that cancels or completes it, so the call still
+settles and gives its permit back. A future bound to the closed context never notifies the bulkhead;
+such a call keeps its permit until it is cancelled or the bulkhead or runtime closes. Inline
+bulkheads are pipeline-local; only explicitly reusing a same-owner prebuilt instance shares
 capacity. The pipeline performs the fast breaker-open check before bulkhead admission and the
 authoritative breaker recheck after a queued call is admitted.
 
