@@ -13,10 +13,12 @@ import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.internal.VertxWrapper;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -54,7 +56,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
                 .setTimeout(-1L)
                 .setResetTimeout(configuration.resetTimeoutMs())
                 .setMaxRetries(0);
-        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, new RuntimeTimers(resilience), options);
+        this.engine = io.vertx.circuitbreaker.CircuitBreaker.create(stateKey, new EngineVertx(resilience), options);
         this.engine.openHandler(ignored -> publishState(CircuitState.OPEN));
         this.engine.halfOpenHandler(ignored -> publishState(CircuitState.HALF_OPEN));
         this.engine.closeHandler(ignored -> publishState(CircuitState.CLOSED));
@@ -322,7 +324,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
                 handle(Future.failedFuture(failure));
                 return;
             }
-            outcome.onComplete(ignored -> context.runOnContext(done -> handle(outcome)));
+            outcome.onComplete(ignored -> onContext(() -> handle(outcome)));
         }
 
         private Future<EngineOutcome<T>> invokeOperation() {
@@ -348,8 +350,7 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
         private Future<EngineOutcome<T>> invokeCancellable() {
             Future<EngineOutcome<T>> attempt = invokeOperation();
             Promise<EngineOutcome<T>> gate = Promise.promise();
-            cancellationRegistration =
-                    cancellation.onCancel(reason -> context.runOnContext(ignored -> recordCancelled(gate, reason)));
+            cancellationRegistration = cancellation.onCancel(reason -> onContext(() -> recordCancelled(gate, reason)));
             attempt.onComplete(outcome -> {
                 cancellationRegistration.run();
                 // A cancel that already happened wins over the operation's own late result, even when the
@@ -472,10 +473,23 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
                 } finally {
                     resilience.remove(this);
                     deregistration.run();
-                    context.runOnContext(ignored -> {
+                    onContext(() -> {
                         throw fatal;
                     });
                 }
+            }
+        }
+
+        /**
+         * Runs a task on the execution's context. A worker verticle with a named pool that was undeployed
+         * while its call ran has a closed pool that rejects the task; the task then runs here, so the call
+         * still settles.
+         */
+        private void onContext(Runnable task) {
+            try {
+                context.runOnContext(ignored -> task.run());
+            } catch (RejectedExecutionException closedContext) {
+                task.run();
             }
         }
 
@@ -497,14 +511,16 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
     private record EngineOutcome<T>(T value, Throwable failure) {}
 
     /**
-     * The engine's view of Vert.x: its open-to-half-open reset timer runs on the runtime's timers rather
-     * than on the context of the call that opened the breaker, so it still fires after that call's
-     * verticle is undeployed.
+     * The engine's view of Vert.x. Its open-to-half-open reset timer runs on the runtime's timers, and
+     * the context it binds each call's outcome to is a runtime-owned event-loop context rather than the
+     * caller's, so the reset still fires, and a call still reports its outcome to the engine, after the
+     * caller's verticle is undeployed and a named worker pool it ran on is closed. The engine invokes the
+     * operation on the calling thread; the execution hops back to the caller's context itself.
      */
-    private static final class RuntimeTimers extends VertxWrapper {
+    private static final class EngineVertx extends VertxWrapper {
         private final Resilience resilience;
 
-        private RuntimeTimers(Resilience resilience) {
+        private EngineVertx(Resilience resilience) {
             super((VertxInternal) resilience.vertx());
             this.resilience = resilience;
         }
@@ -512,6 +528,11 @@ public final class CircuitBreaker implements Resilience.RuntimeExecution {
         @Override
         public long setTimer(long delay, Handler<Long> handler) {
             return resilience.setTimer(delay, handler);
+        }
+
+        @Override
+        public ContextInternal getOrCreateContext() {
+            return resilience.runtimeContext();
         }
     }
 

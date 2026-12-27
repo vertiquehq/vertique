@@ -46,6 +46,7 @@ public final class Resilience {
     private final Vertx vertx;
     private final Context fallbackContext;
     private final TimerScheduler timerScheduler;
+    private final EventLoopContexts runtimeContexts;
     private final DoubleSupplier randomSource;
     private final ResilienceAdapterSupport adapterSupport;
     private final ResiliencePolicyResolver policyResolver;
@@ -71,6 +72,7 @@ public final class Resilience {
             Set<ResilienceObserver> observers) {
         this.vertx = Objects.requireNonNull(vertx, "vertx");
         this.timerScheduler = Objects.requireNonNull(timerScheduler, "timerScheduler");
+        this.runtimeContexts = new EventLoopContexts(vertx);
         this.randomSource = Objects.requireNonNull(randomSource, "randomSource");
         this.observers = Set.copyOf(Objects.requireNonNull(observers, "observers"));
         this.fallbackContext = vertx.getOrCreateContext();
@@ -410,6 +412,11 @@ public final class Resilience {
         return timerScheduler.cancelTimer(timerId);
     }
 
+    /** Returns the runtime-owned event-loop context for the caller's event loop. */
+    ContextInternal runtimeContext() {
+        return runtimeContexts.current();
+    }
+
     double randomDouble() {
         double value = randomSource.getAsDouble();
         if (!Double.isFinite(value) || value < 0.0d || value >= 1.0d) {
@@ -492,26 +499,46 @@ public final class Resilience {
      */
     private static final class VertxTimerScheduler implements TimerScheduler {
 
-        private final VertxInternal vertx;
-        private final Map<EventLoop, ContextInternal> timerContexts = new ConcurrentHashMap<>();
+        private final Vertx vertx;
+        private final EventLoopContexts timerContexts;
 
         private VertxTimerScheduler(Vertx vertx) {
-            this.vertx = (VertxInternal) Objects.requireNonNull(vertx, "vertx");
+            this.vertx = Objects.requireNonNull(vertx, "vertx");
+            this.timerContexts = new EventLoopContexts(vertx);
         }
 
         @Override
         public long setTimer(long delayMs, Handler<Long> handler) {
-            ContextInternal caller = ContextInternal.current();
-            EventLoop eventLoop = caller == null ? vertx.nettyEventLoopGroup().next() : caller.nettyEventLoop();
-            return timerContexts.computeIfAbsent(eventLoop, this::timerContext).setTimer(delayMs, handler);
+            return timerContexts.current().setTimer(delayMs, handler);
         }
 
         @Override
         public boolean cancelTimer(long timerId) {
             return vertx.cancelTimer(timerId);
         }
+    }
 
-        private ContextInternal timerContext(EventLoop eventLoop) {
+    /**
+     * Event-loop contexts the runtime owns, one per Netty event loop and built on first use. The
+     * current one is on the caller's event loop, or on any loop for a caller outside Vert.x; it belongs
+     * to no deployment, so undeploying the caller neither closes it nor cancels its timers.
+     */
+    private static final class EventLoopContexts {
+
+        private final VertxInternal vertx;
+        private final Map<EventLoop, ContextInternal> contexts = new ConcurrentHashMap<>();
+
+        private EventLoopContexts(Vertx vertx) {
+            this.vertx = (VertxInternal) vertx;
+        }
+
+        private ContextInternal current() {
+            ContextInternal caller = ContextInternal.current();
+            EventLoop eventLoop = caller == null ? vertx.nettyEventLoopGroup().next() : caller.nettyEventLoop();
+            return contexts.computeIfAbsent(eventLoop, this::create);
+        }
+
+        private ContextInternal create(EventLoop eventLoop) {
             return vertx.contextBuilder()
                     .withThreadingModel(ThreadingModel.EVENT_LOOP)
                     .withEventLoop(eventLoop)
