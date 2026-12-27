@@ -287,6 +287,31 @@ class BulkheadPermitHandoffTest {
         }
     }
 
+    @Test
+    @DisplayName("a call whose adapter context closed before admission takes no permit and does not start")
+    void callFromAClosedContextIsNotAdmitted(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        Bulkhead bulkhead = Bulkhead.builder(resilience, "closed-context")
+                .maxConcurrentCalls(1)
+                .queue(1, QUEUE_TIMEOUT)
+                .build();
+        AtomicInteger starts = new AtomicInteger();
+
+        Future<String> call = bulkhead.execute(
+                bulkhead.stateKey(),
+                () -> {
+                    starts.incrementAndGet();
+                    return Future.succeededFuture("started");
+                },
+                () -> false,
+                action -> () -> {});
+
+        assertInstanceOf(ResilienceClosedException.class, awaitFailure(call));
+        assertEquals(0, starts.get());
+        assertEquals("fresh", await(bulkhead.execute(() -> Future.succeededFuture("fresh"))));
+        await(bulkhead.close());
+    }
+
     /** Starts a call that holds the bulkhead's only permit until it is closed. */
     private static Future<String> occupy(Bulkhead bulkhead, Function<Runnable, Runnable> registrar)
             throws InterruptedException {
