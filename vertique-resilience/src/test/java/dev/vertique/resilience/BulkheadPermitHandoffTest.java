@@ -365,6 +365,36 @@ class BulkheadPermitHandoffTest {
         assertEquals("fresh", await(pipeline.execute(() -> Future.succeededFuture("fresh"))));
     }
 
+    @Test
+    @DisplayName("a call closed by its registration before the bulkhead accepts it leaves nothing behind")
+    void callClosedBeforeAcceptanceLeavesNothingBehind(Vertx vertx) throws Exception {
+        resilience = Resilience.create(vertx);
+        Bulkhead bulkhead = Bulkhead.builder(resilience, "closed-before-acceptance")
+                .maxConcurrentCalls(1)
+                .queue(1, QUEUE_TIMEOUT)
+                .build();
+        AtomicInteger starts = new AtomicInteger();
+
+        // An adapter context that closed after the pipeline's open check closes the call as it registers.
+        Future<String> call = bulkhead.execute(
+                bulkhead.stateKey(),
+                () -> {
+                    starts.incrementAndGet();
+                    return Future.succeededFuture("started");
+                },
+                () -> true,
+                closeAction -> {
+                    closeAction.run();
+                    return () -> {};
+                });
+
+        assertInstanceOf(ResilienceClosedException.class, awaitFailure(call));
+        assertEquals(0, starts.get());
+        assertEquals("fresh", await(bulkhead.execute(() -> Future.succeededFuture("fresh"))));
+        await(bulkhead.close());
+        await(resilience.close());
+    }
+
     /** Starts a call that holds the bulkhead's only permit until it is closed. */
     private static Future<String> occupy(Bulkhead bulkhead, Function<Runnable, Runnable> registrar)
             throws InterruptedException {
