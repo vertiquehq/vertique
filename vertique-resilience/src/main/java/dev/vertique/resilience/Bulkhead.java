@@ -122,13 +122,16 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
         }
         boolean accepted;
         synchronized (stateMonitor) {
-            accepted = !closeStarted.get() && !execution.isTerminal();
+            accepted = !closeStarted.get() && execution.state == ExecutionState.NEW;
             if (accepted) {
                 executions.add(execution);
             }
         }
         if (!accepted) {
             execution.requestClose();
+            // A call closed before it was accepted, by its registration or by a racing close, may have
+            // settled before it registered with the runtime; nothing else would remove it.
+            resilience.remove(execution);
         } else {
             execution.bindCancellation();
             context.runOnContext(ignored -> execution.admit());
@@ -286,10 +289,6 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
 
         private Future<T> future() {
             return result.future();
-        }
-
-        private boolean isTerminal() {
-            return terminal.get();
         }
 
         private void admit() {
