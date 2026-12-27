@@ -72,7 +72,9 @@ public final class Resilience {
             Set<ResilienceObserver> observers) {
         this.vertx = Objects.requireNonNull(vertx, "vertx");
         this.timerScheduler = Objects.requireNonNull(timerScheduler, "timerScheduler");
-        this.runtimeContexts = new EventLoopContexts(vertx);
+        this.runtimeContexts = timerScheduler instanceof VertxTimerScheduler scheduler
+                ? scheduler.timerContexts
+                : new EventLoopContexts(vertx);
         this.randomSource = Objects.requireNonNull(randomSource, "randomSource");
         this.observers = Set.copyOf(Objects.requireNonNull(observers, "observers"));
         this.fallbackContext = vertx.getOrCreateContext();
