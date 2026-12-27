@@ -62,6 +62,9 @@ class BulkheadPermitHandoffTest {
     /** How long the closing thread waits for a wrongly admitted queued call to start. */
     private static final long HANDOFF_WINDOW_MS = 100;
 
+    /** Upper bound for an event-loop task that waits for close to begin; close begins at once. */
+    private static final long CLOSE_BEGIN_TIMEOUT_MS = 1_000;
+
     private Resilience resilience;
 
     @AfterEach
@@ -243,6 +246,46 @@ class BulkheadPermitHandoffTest {
         }
     }
 
+    @Test
+    @DisplayName("closing the runtime does not start a call whose admission was still pending")
+    void runtimeCloseDoesNotStartACallAwaitingAdmission(Vertx vertx) throws Exception {
+        for (int round = 0; round < CLOSE_ROUNDS; round++) {
+            resilience = Resilience.create(vertx);
+            Bulkhead bulkhead = Bulkhead.builder(resilience, "runtime-close-pending")
+                    .maxConcurrentCalls(1)
+                    .queue(1, QUEUE_TIMEOUT)
+                    .build();
+            CountDownLatch closeBegan = new CountDownLatch(1);
+            CountDownLatch pendingStarted = new CountDownLatch(1);
+            // The active call's deregistration runs inside close: it lets the caller's event loop run
+            // the pending admission, then holds the closing thread while that call would start.
+            Future<String> active = occupy(bulkhead, action -> () -> {
+                closeBegan.countDown();
+                awaitQuietly(pendingStarted);
+            });
+            Deployment caller = Deployment.deploy(vertx);
+            AtomicReference<Future<String>> pending = new AtomicReference<>();
+            CountDownLatch executed = new CountDownLatch(1);
+            caller.context().runOnContext(ignored -> {
+                pending.set(bulkhead.execute(() -> {
+                    pendingStarted.countDown();
+                    return Future.succeededFuture("pending");
+                }));
+                executed.countDown();
+                // Keep the admission hop queued behind this task until close has begun.
+                awaitQuietly(closeBegan, CLOSE_BEGIN_TIMEOUT_MS);
+            });
+            executed.await(CLOSE_BEGIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+            await(resilience.close());
+
+            assertEquals(1, pendingStarted.getCount(), "round " + round + ": a pending call started after close");
+            assertInstanceOf(ResilienceClosedException.class, awaitFailure(active));
+            assertInstanceOf(ResilienceClosedException.class, awaitFailure(pending.get()));
+            caller.undeploy();
+        }
+    }
+
     /** Starts a call that holds the bulkhead's only permit until it is closed. */
     private static Future<String> occupy(Bulkhead bulkhead, Function<Runnable, Runnable> registrar)
             throws InterruptedException {
@@ -268,8 +311,12 @@ class BulkheadPermitHandoffTest {
     }
 
     private static void awaitQuietly(CountDownLatch latch) {
+        awaitQuietly(latch, HANDOFF_WINDOW_MS);
+    }
+
+    private static void awaitQuietly(CountDownLatch latch, long timeoutMs) {
         try {
-            latch.await(HANDOFF_WINDOW_MS, TimeUnit.MILLISECONDS);
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }

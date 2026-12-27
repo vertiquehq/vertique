@@ -308,11 +308,11 @@ waiting. A permit covers the complete logical execution, including retries and b
 capacity counts waiting calls only; `maxQueueSize` is limited to `1..1024` and queue timeout to
 `1..60_000` milliseconds. Queued suppliers run on the context captured at `execute`, and every
 terminal path cancels its timer, releases its permit, and ignores late supplier completion. When a
-queued call was made by a worker verticle with a named pool, and every deployment using that pool
-name has since been undeployed, the pool is closed and the call does not start: when its turn comes
-it fails with `ResilienceClosedException` on the thread that freed the permit, and the permit passes
-to the next queued call. Inline
-bulkheads are pipeline-local; only explicitly reusing a same-owner prebuilt instance shares
+queued call was made by a worker verticle with a named pool and that pool has since closed (a named
+pool is shared by name and closes once no deployment or shared worker executor uses the name), the
+call does not start: when its turn comes it fails with `ResilienceClosedException` on the thread
+that freed the permit rather than on its own context, and the permit passes to the next queued call.
+Inline bulkheads are pipeline-local; only explicitly reusing a same-owner prebuilt instance shares
 capacity. The pipeline performs the fast breaker-open check before bulkhead admission and the
 authoritative breaker recheck after a queued call is admitted.
 

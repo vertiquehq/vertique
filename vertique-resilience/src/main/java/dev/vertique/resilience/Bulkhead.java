@@ -299,7 +299,7 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
                 if (state != ExecutionState.NEW) {
                     return;
                 }
-                if (closeStarted.get() || !contextOpen.getAsBoolean()) {
+                if (closeStarted.get() || resilience.isClosed() || !contextOpen.getAsBoolean()) {
                     state = ExecutionState.TERMINAL;
                     clearReferences();
                     admissionFailure = new ResilienceClosedException(operationKey);
