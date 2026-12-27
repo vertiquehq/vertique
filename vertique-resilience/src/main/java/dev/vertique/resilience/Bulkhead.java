@@ -414,13 +414,8 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             synchronized (stateMonitor) {
                 queuedContext = context;
             }
-            if (queuedContext == null) {
-                return;
-            }
-            try {
-                queuedContext.runOnContext(ignored -> timeoutInQueue());
-            } catch (RejectedExecutionException closedContext) {
-                timeoutInQueue();
+            if (queuedContext != null) {
+                onContext(queuedContext, this::timeoutInQueue);
             }
         }
 

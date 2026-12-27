@@ -59,9 +59,9 @@ The attempt-timeout, retry-delay, bulkhead queue-timeout, and breaker reset time
 event-loop contexts the runtime owns, on the caller's event loop but not on the caller's context:
 undeploying the calling verticle does not cancel them, so a breaker opened by its call still moves
 to half-open after the reset timeout. Timer callbacks for an execution run on that execution's
-context. When that context belongs to an undeployed worker verticle with a named pool, whose pool
-is closed, the callback runs on the timer's context instead, so the execution still times out or
-leaves the bulkhead queue. The breaker's move to half-open, and its `CircuitStateChanged` event,
+context. When that context belongs to a worker verticle whose named pool has since closed, the
+callback runs on the timer's context instead, so the execution still times out or leaves the
+bulkhead queue. The breaker's move to half-open, and its `CircuitStateChanged` event,
 run on a runtime timer context; a closed breaker reports no further state changes.
 
 Resilience observation is opt-in through the `ResilienceObserver` SPI. Observers receive immutable,
