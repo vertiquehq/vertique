@@ -24,6 +24,7 @@ import io.vertx.junit5.VertxExtension;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,9 +40,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
- * Proof that a bulkhead permit given up by one call always reaches the next queued call: when a
- * single active call is closed through its registration, and when the next queued call belongs to a
- * verticle whose context no longer accepts tasks.
+ * Proof that a bulkhead permit given up by one call reaches the next queued call: when a single
+ * active call is closed through its registration, and when the next queued call belongs to a
+ * verticle whose context no longer accepts tasks. Closing the runtime hands the permit to no one.
  */
 @ExtendWith(VertxExtension.class)
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -51,6 +52,15 @@ class BulkheadPermitHandoffTest {
     private static final Duration QUEUE_TIMEOUT = Duration.ofSeconds(60);
 
     private static final int MAX_QUEUE_SIZE = 1024;
+
+    /**
+     * Runtime close takes its executions in no fixed order, and the race needs the active call first
+     * (one order in three), so enough rounds make missing it on a broken build all but impossible.
+     */
+    private static final int CLOSE_ROUNDS = 40;
+
+    /** How long the closing thread waits for a wrongly admitted queued call to start. */
+    private static final long HANDOFF_WINDOW_MS = 100;
 
     private Resilience resilience;
 
@@ -205,6 +215,34 @@ class BulkheadPermitHandoffTest {
         await(bulkhead.close());
     }
 
+    @Test
+    @DisplayName("closing the runtime does not start a call that was still queued")
+    void runtimeCloseDoesNotStartAQueuedCall(Vertx vertx) throws Exception {
+        for (int round = 0; round < CLOSE_ROUNDS; round++) {
+            resilience = Resilience.create(vertx);
+            Bulkhead bulkhead = Bulkhead.builder(resilience, "runtime-close")
+                    .maxConcurrentCalls(1)
+                    .queue(1, QUEUE_TIMEOUT)
+                    .build();
+            CountDownLatch queuedStarted = new CountDownLatch(1);
+            // When the active call closes first, its deregistration holds the closing thread while a
+            // wrongly admitted queued call would start on its own event loop.
+            Future<String> active = occupy(bulkhead, action -> () -> awaitQuietly(queuedStarted));
+            Deployment waiterHost = Deployment.deploy(vertx);
+            Future<String> queued = queue(waiterHost, bulkhead, () -> {
+                queuedStarted.countDown();
+                return Future.succeededFuture("queued");
+            });
+
+            await(resilience.close());
+
+            assertEquals(1, queuedStarted.getCount(), "round " + round + ": a queued call started after close");
+            assertInstanceOf(ResilienceClosedException.class, awaitFailure(active));
+            assertInstanceOf(ResilienceClosedException.class, awaitFailure(queued));
+            waiterHost.undeploy();
+        }
+    }
+
     /** Starts a call that holds the bulkhead's only permit until it is closed. */
     private static Future<String> occupy(Bulkhead bulkhead, Function<Runnable, Runnable> registrar)
             throws InterruptedException {
@@ -227,6 +265,14 @@ class BulkheadPermitHandoffTest {
             closeAction.set(action);
             return () -> {};
         };
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(HANDOFF_WINDOW_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static Future<String> queue(Deployment caller, Bulkhead bulkhead, String value) throws Exception {

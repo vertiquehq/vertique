@@ -550,8 +550,9 @@ public final class Bulkhead implements Resilience.RuntimeExecution {
             }
         }
 
+        /** Admits the next queued call, unless this bulkhead or its runtime is closing. */
         private Execution<?> admitNextLocked() {
-            if (closeStarted.get() || activeCalls >= maxConcurrentCalls()) {
+            if (closeStarted.get() || resilience.isClosed() || activeCalls >= maxConcurrentCalls()) {
                 return null;
             }
             Execution<?> next = waiting.pollFirst();
