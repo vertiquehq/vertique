@@ -61,8 +61,9 @@ undeploying the calling verticle does not cancel them, so a breaker opened by it
 to half-open after the reset timeout. Timer callbacks for an execution run on that execution's
 context. When that context belongs to a worker verticle whose named pool has since closed, the
 callback runs on the timer's context instead, so the execution still times out or leaves the
-bulkhead queue. The breaker's move to half-open, and its `CircuitStateChanged` event,
-run on a runtime timer context; a closed breaker reports no further state changes.
+bulkhead queue. The breaker records each call's outcome, changes state, and emits
+`CircuitStateChanged` on a runtime-owned event-loop context on the caller's event loop, not on the
+caller's context; a closed breaker reports no further state changes.
 
 Resilience observation is opt-in through the `ResilienceObserver` SPI. Observers receive immutable,
 redacted events synchronously on the current Vert.x context. Each observer is isolated from the
@@ -283,7 +284,14 @@ is provided.
 builder accepts a positive failure threshold and `Duration` reset timeout. `execute` can be used
 directly or a prebuilt breaker can be placed in a pipeline. Inline pipeline construction creates a
 pipeline-local breaker. A pipeline uses its own operation key in `CircuitOpenException`, while the
-breaker contributes only its state key; direct breaker execution uses the state key for both.
+breaker contributes only its state key; direct breaker execution uses the state key for both. The
+operation runs on the calling context and the call's result is delivered there. When the caller is a
+worker verticle whose named pool has since closed, the call still settles and the breaker still counts
+it: its result is delivered on a runtime-owned event-loop context (so continuations chained on it must
+not block), and a cancellation is handled on the cancelling thread. A future the operation returns that
+is bound to the closed context never notifies the breaker; such a call stays pending until it is
+cancelled or the breaker or runtime closes, and while it is the half-open probe the breaker rejects
+every other call.
 
 By default every final failure counts against the breaker. `CircuitBreaker.Builder.countsAsFailure(Predicate<?
 super Throwable>)` narrows that: a failure the predicate rejects still surfaces to the caller unchanged, but
