@@ -10,6 +10,7 @@ import static dev.vertique.resilience.ResilienceTestSupport.flush;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vertique.resilience.exception.BulkheadRejectedException;
 import dev.vertique.resilience.exception.ResilienceClosedException;
@@ -275,7 +276,7 @@ class BulkheadPermitHandoffTest {
                 // Keep the admission hop queued behind this task until close has begun.
                 awaitQuietly(closeBegan, CLOSE_BEGIN_TIMEOUT_MS);
             });
-            executed.await(CLOSE_BEGIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            assertTrue(executed.await(CLOSE_BEGIN_TIMEOUT_MS, TimeUnit.MILLISECONDS), "the call was not made");
 
             await(resilience.close());
 
