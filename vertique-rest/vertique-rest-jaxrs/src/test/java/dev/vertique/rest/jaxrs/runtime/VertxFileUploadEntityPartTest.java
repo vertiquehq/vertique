@@ -31,8 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * Unit tests for {@link VertxFileUploadEntityPart}.
  *
- * <p>Uses a real {@link Vertx} instance so that {@link AsyncFileInputStream} can perform
- * async file I/O. Test content is written to a temp file; the mock {@link FileUpload}
+ * <p>Uses a real {@link Vertx} instance for {@code getContentAsync()}'s file I/O. Test content is written to a temp file; the mock {@link FileUpload}
  * provides metadata and points to that file.
  */
 @ExtendWith(VertxExtension.class)
