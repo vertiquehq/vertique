@@ -48,16 +48,22 @@ public sealed interface WorkflowExecutorEvent {
     record LeaseExpired(String kind) implements WorkflowExecutorEvent {}
 
     /**
-     * The state of the command queue, sampled periodically.
+     * The command counts of the queue, sampled periodically by an executor.
      *
-     * @param available              the commands an executor could claim now
-     * @param stuck                  the commands reported stuck
-     * @param parked                 the parked commands
-     * @param deadLettered           the dead-lettered commands
-     * @param notificationQueueUsage the fill of the wake-up notification queue, from 0 to 1
+     * @param available    the commands an executor could claim now
+     * @param stuck        the commands reported stuck
+     * @param parked       the parked commands
+     * @param deadLettered the dead-lettered commands
      */
-    record QueueSnapshot(long available, long stuck, long parked, long deadLettered, double notificationQueueUsage)
+    record CommandCountsSampled(long available, long stuck, long parked, long deadLettered)
             implements WorkflowExecutorEvent {}
+
+    /**
+     * The fill of the wake-up notification queue, sampled periodically by the notification listener.
+     *
+     * @param usage the fill of the wake-up notification queue, from 0 to 1
+     */
+    record NotificationQueueUsageSampled(double usage) implements WorkflowExecutorEvent {}
 
     /**
      * A recording found no actor to attribute it to.

@@ -22,7 +22,7 @@ import dev.vertique.workflow.engine.spi.CommandWakeups.WakeupSink;
 import dev.vertique.workflow.engine.spi.WorkflowCommandRepository;
 import dev.vertique.workflow.engine.spi.WorkflowTransactionRunner;
 import dev.vertique.workflow.executor.WorkflowExecutorEvent;
-import dev.vertique.workflow.executor.WorkflowExecutorEvent.QueueSnapshot;
+import dev.vertique.workflow.executor.WorkflowExecutorEvent.NotificationQueueUsageSampled;
 import dev.vertique.workflow.executor.WorkflowExecutorObserver;
 import dev.vertique.workflow.history.PendingCommand;
 import dev.vertique.workflow.ops.WorkflowInstanceId;
@@ -432,8 +432,8 @@ class CommandWakeUpIT {
                 instrumentedListenerRegistration = instrumentedListener.register(listenerContext, ignored -> {});
 
                 // And queue usage is reported before workflow work starts
-                awaitCondition("a queue snapshot that reports the usage", WOKEN, () -> recording.snapshots().stream()
-                        .anyMatch(snapshot -> snapshot.notificationQueueUsage() > 0));
+                awaitCondition("a usage sample above zero", WOKEN, () -> recording.usageSamples().stream()
+                        .anyMatch(sample -> sample.usage() > 0));
 
                 // And the second executor holds its workflow transaction open after the segment body completes
                 WorkflowInstanceId id = node.record(startOf("queue-usage"));
@@ -447,28 +447,28 @@ class CommandWakeUpIT {
                         WOKEN,
                         () -> recording.observations().stream()
                                         .anyMatch(observation ->
-                                                observation.snapshot().notificationQueueUsage() > 0
+                                                observation.sample().usage() > 0
                                                         && observation.anyWorkflowTransactionActive())
                                 && instrumentedRecording.observations().stream()
                                         .anyMatch(observation ->
-                                                observation.snapshot().notificationQueueUsage() > 0
+                                                observation.sample().usage() > 0
                                                         && observation.anyWorkflowTransactionActive()));
 
                 // And that callback's pool read used no workflow transaction runner call or explicit pool transaction
-                List<QueueSnapshot> snapshots = recording.snapshots();
-                assertThat(snapshots).isNotEmpty();
-                assertThat(snapshots).allSatisfy(snapshot -> assertThat(snapshot.notificationQueueUsage())
-                        .isBetween(0.0, 1.0));
-                assertThat(snapshots.stream().anyMatch(snapshot -> snapshot.notificationQueueUsage() > 0))
+                List<NotificationQueueUsageSampled> samples = recording.usageSamples();
+                assertThat(samples).isNotEmpty();
+                assertThat(samples)
+                        .allSatisfy(sample -> assertThat(sample.usage()).isBetween(0.0, 1.0));
+                assertThat(samples.stream().anyMatch(sample -> sample.usage() > 0))
                         .isTrue();
-                List<ObservedQueueSnapshot> duringWorkflowTransaction = recording.observations().stream()
-                        .filter(observation -> observation.snapshot().notificationQueueUsage() > 0
-                                && observation.anyWorkflowTransactionActive())
+                List<ObservedUsageSample> duringWorkflowTransaction = recording.observations().stream()
+                        .filter(observation ->
+                                observation.sample().usage() > 0 && observation.anyWorkflowTransactionActive())
                         .toList();
-                List<ObservedQueueSnapshot> instrumentedDuringWorkflowTransaction =
+                List<ObservedUsageSample> instrumentedDuringWorkflowTransaction =
                         instrumentedRecording.observations().stream()
-                                .filter(observation -> observation.snapshot().notificationQueueUsage() > 0
-                                        && observation.anyWorkflowTransactionActive())
+                                .filter(observation ->
+                                        observation.sample().usage() > 0 && observation.anyWorkflowTransactionActive())
                                 .toList();
                 assertThat(duringWorkflowTransaction).isNotEmpty();
                 assertThat(instrumentedDuringWorkflowTransaction).isNotEmpty();
@@ -480,6 +480,10 @@ class CommandWakeUpIT {
                     assertThat(observation.workflowRunnerTransactionStartsAtCallback())
                             .isEqualTo(transactionsWhileHeld);
                 });
+
+                // And the standalone listener reports each reading as a usage sample only
+                assertThat(instrumentedRecording.events()).isNotEmpty().allSatisfy(event -> assertThat(event)
+                        .isInstanceOf(NotificationQueueUsageSampled.class));
 
                 // And the command settles after the held transaction is released
                 transactions.releaseHeldTransaction();
@@ -707,17 +711,17 @@ class CommandWakeUpIT {
         }
     }
 
-    /** Whether a queue snapshot callback ran while an executor transaction was active. */
-    private record ObservedQueueSnapshot(
-            QueueSnapshot snapshot,
+    /** Whether a queue usage callback ran while an executor transaction was active. */
+    private record ObservedUsageSample(
+            NotificationQueueUsageSampled sample,
             boolean anyWorkflowTransactionActive,
             int poolQueueUsageReadsAtCallback,
             int workflowRunnerTransactionStartsAtCallback) {}
 
-    /** Collects the queue snapshots and their transaction-context relation. */
+    /** Collects the queue usage samples and their transaction-context relation. */
     private static final class RecordingExecutorObserver implements WorkflowExecutorObserver {
         private final List<WorkflowExecutorEvent> events = new CopyOnWriteArrayList<>();
-        private final List<ObservedQueueSnapshot> observations = new CopyOnWriteArrayList<>();
+        private final List<ObservedUsageSample> observations = new CopyOnWriteArrayList<>();
         private final WorkflowTransactionContextTracker transactions;
         private final PoolAccessRecorder poolAccess;
 
@@ -733,24 +737,28 @@ class CommandWakeUpIT {
         @Override
         public void onEvent(WorkflowExecutorEvent event) {
             events.add(event);
-            if (event instanceof QueueSnapshot snapshot) {
-                observations.add(new ObservedQueueSnapshot(
-                        snapshot,
+            if (event instanceof NotificationQueueUsageSampled sample) {
+                observations.add(new ObservedUsageSample(
+                        sample,
                         transactions.hasActiveTransaction(),
                         poolAccess == null ? -1 : poolAccess.queueUsageReads(),
                         transactions.transactionStarts()));
             }
         }
 
-        List<QueueSnapshot> snapshots() {
+        List<NotificationQueueUsageSampled> usageSamples() {
             return events.stream()
-                    .filter(QueueSnapshot.class::isInstance)
-                    .map(QueueSnapshot.class::cast)
+                    .filter(NotificationQueueUsageSampled.class::isInstance)
+                    .map(NotificationQueueUsageSampled.class::cast)
                     .toList();
         }
 
-        List<ObservedQueueSnapshot> observations() {
+        List<ObservedUsageSample> observations() {
             return observations;
+        }
+
+        List<WorkflowExecutorEvent> events() {
+            return List.copyOf(events);
         }
     }
 

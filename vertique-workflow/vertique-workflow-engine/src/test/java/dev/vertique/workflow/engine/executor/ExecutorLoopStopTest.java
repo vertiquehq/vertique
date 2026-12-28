@@ -188,8 +188,8 @@ class ExecutorLoopStopTest {
     }
 
     @Test
-    @DisplayName("no queue snapshot starts after the stop has completed")
-    void noQueueSnapshotStartsAfterTheStop() throws Exception {
+    @DisplayName("no queue sample starts after the stop has completed")
+    void noQueueSampleStartsAfterTheStop() throws Exception {
         // Given a loop with an observer, whose pass claims a head and waits for the claim's answer
         AtomicInteger snapshots = new AtomicInteger();
         when(commands.countQueue(anyLong())).thenAnswer(invocation -> {
