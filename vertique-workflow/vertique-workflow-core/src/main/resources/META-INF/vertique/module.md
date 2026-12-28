@@ -1340,9 +1340,7 @@ command was claimed again), `CommandCountsSampled(available, stuck, parked, dead
 while an observer is registered), `NotificationQueueUsageSampled(usage)` (the fill of the PostgreSQL wake-up notification queue, from 0
 to 1, read by the notification listener every five seconds while an observer is registered),
 `CommandDeferred(kind, deferralCount)` (a command this node holds no plan for was deferred; the count includes this deferral), `ActorAbsent(kind)` (a command was recorded with no actor) and `IntakePressureChanged(refusing, due, readFailed)` (a node began or stopped refusing new starts and signals; see Intake Limit; emitted by every node, including a recording-only one). **The set of event types grows additively in later releases, so an
-observer must tolerate an event type it does not know: give its `switch` a `default` arm that ignores the event.** The
-`QueueSnapshot` event was removed in `0.4.0`, with no deprecation: read the command counts from `CommandCountsSampled` and the
-notification queue usage from `NotificationQueueUsageSampled`.
+observer must tolerate an event type it does not know: give its `switch` a `default` arm that ignores the event.**
 
 `onEvent` runs on an event loop outside any database transaction and must not block. The executor calls each observer in its own
 `try`: an exception it throws is caught and logged at warn level with the observer class and the event type, the other observers
