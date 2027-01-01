@@ -25,6 +25,7 @@ SPDX-License-Identifier: EUPL-1.2
         <module>vertique-job-core</module>
         <module>vertique-job-cron</module>
         <module>vertique-job-postgresql</module>
+        <module>vertique-job-postgresql-integration-tests</module>
         <module>vertique-job-delayed</module>
     </modules>
 </project>

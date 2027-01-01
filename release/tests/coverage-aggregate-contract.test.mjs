@@ -5,12 +5,9 @@
  * Coverage aggregate inventory.
  *
  * vertique-coverage-report produces the one merged JaCoCo XML that the CI
- * diff-coverage gate and the coverage trend consume. Its dependency list IS
- * the set of modules that coverage measures, so — exactly like the
- * publication inventory — it must be derived from the BOM, never curated ad
- * hoc: adding a module to the BOM without adding it here would silently drop
- * that module out of every coverage number, and this test exists to make that
- * a red build instead.
+ * diff-coverage gate and the coverage trend consume. Its compile dependencies
+ * must match the BOM. Test dependencies contribute execution data from the
+ * separate integration suites without adding classes to the report.
  */
 
 import { describe, it } from 'node:test';
@@ -38,7 +35,8 @@ describe('CoverageAggregateContractTest', () => {
       .map((d) => `${d.groupId}:${d.artifactId}`)
       .sort();
     const aggregateKeys = readPom(AGGREGATE_POM)
-      .dependencies.map((d) => `${d.groupId}:${d.artifactId}`)
+      .dependencies.filter((d) => d.scope === 'compile')
+      .map((d) => `${d.groupId}:${d.artifactId}`)
       .sort();
 
     assert.deepEqual(
@@ -52,7 +50,16 @@ describe('CoverageAggregateContractTest', () => {
   it('aggregateDependencyCountMatchesTheDeclaredLiteral', () => {
     // Deliberately a literal, mirroring expectedPublishableGavCount: a BOM
     // edit cannot move the coverage inventory without touching this number.
-    assert.equal(readPom(AGGREGATE_POM).dependencies.length, 120);
+    const deps = readPom(AGGREGATE_POM).dependencies;
+    assert.equal(deps.filter((d) => d.scope === 'compile').length, 120);
+    const suites = deps.filter((d) => d.scope === 'test').map((d) => `${d.groupId}:${d.artifactId}`).sort();
+    assert.equal(deps.length, 120 + suites.length);
+    assert.deepEqual(suites, [
+      'dev.vertique:vertique-inbox-outbox-postgresql-integration-tests',
+      'dev.vertique:vertique-job-postgresql-integration-tests',
+      'dev.vertique:vertique-workflow-kafka-integration-tests',
+      'dev.vertique:vertique-workflow-postgresql-integration-tests',
+    ]);
   });
 
   it('aggregateIsAReactorModuleAndStaysUnpublishable', () => {

@@ -23,12 +23,16 @@ SPDX-License-Identifier: EUPL-1.2
     <build>
         <plugins>
             <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-failsafe-plugin</artifactId>
-                <configuration>
-                    <!-- Lets the recording-only test restore the process-wide JSON codec profile it installs. -->
-                    <argLine>@{argLine} -Dvertique.json.codec.allowReset=true</argLine>
-                </configuration>
+                <!-- Share the unit test fixtures with the separate integration suite. -->
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>test-jar</id>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

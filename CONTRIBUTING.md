@@ -44,6 +44,23 @@ Before submitting a change, run:
 
 Use `./mvnw -ntp spotless:apply` to apply the project formatter.
 
+## Running integration suites
+
+The Job PostgreSQL, Inbox Outbox PostgreSQL, Workflow PostgreSQL and Workflow
+Kafka integration tests run in separate Maven modules. This lets Maven compile
+downstream modules while those tests run. A full `clean verify` runs all four.
+For a focused build, select the integration module with `-am` to include the
+production module and its unit tests. For example, run
+
+```bash
+./mvnw -ntp -pl :vertique-workflow-postgresql-integration-tests -am verify
+```
+
+The other suite IDs are `vertique-job-postgresql-integration-tests`,
+`vertique-inbox-outbox-postgresql-integration-tests` and
+`vertique-workflow-kafka-integration-tests`. Selecting just the production
+module with `-am` omits its downstream integration suite.
+
 ## Mutation testing (advisory)
 
 Pull requests that change production Java get a non-required "Mutation

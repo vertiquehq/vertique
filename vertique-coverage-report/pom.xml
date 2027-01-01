@@ -26,7 +26,7 @@ SPDX-License-Identifier: EUPL-1.2
         module it reports on. Not publishable: packaging is pom and it is not
         BOM-managed, so the publication inventory classifies it as an aggregator.
         release/tests/coverage-aggregate-contract.test.mjs asserts this dependency
-        list stays in lockstep with the BOM.
+        list covers the BOM and the separate integration suites.
     </description>
 
     <dependencies>
@@ -509,6 +509,31 @@ SPDX-License-Identifier: EUPL-1.2
         <dependency>
             <groupId>dev.vertique</groupId>
             <artifactId>vertique-starter-postgresql</artifactId>
+        </dependency>
+        <!-- Test scope contributes execution data without adding classes to the report. -->
+        <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-workflow-postgresql-integration-tests</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-workflow-kafka-integration-tests</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-job-postgresql-integration-tests</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vertique</groupId>
+            <artifactId>vertique-inbox-outbox-postgresql-integration-tests</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 

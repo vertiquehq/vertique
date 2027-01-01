@@ -110,7 +110,7 @@ function childText(node, name) {
 /**
  * Reads one POM's coordinates and structure.
  * @param {string} pomPath absolute path to a `pom.xml`
- * @returns {{artifactId: string, groupId: string|undefined, packaging: string, modules: string[], managed: {groupId: string, artifactId: string}[]}}
+ * @returns {{artifactId: string, groupId: string|undefined, packaging: string, modules: string[], managed: {groupId: string, artifactId: string}[], dependencies: {groupId: string, artifactId: string, scope: string}[]}}
  */
 export function readPom(pomPath) {
   const project = parseXml(readFileSync(pomPath, 'utf8'));
@@ -134,7 +134,11 @@ export function readPom(pomPath) {
 
   const dependencies = childrenNamed(project, 'dependencies')
     .flatMap((ds) => childrenNamed(ds, 'dependency'))
-    .map((d) => ({ groupId: childText(d, 'groupId'), artifactId: childText(d, 'artifactId') }))
+    .map((d) => ({
+      groupId: childText(d, 'groupId'),
+      artifactId: childText(d, 'artifactId'),
+      scope: childText(d, 'scope') ?? 'compile',
+    }))
     .filter((d) => d.groupId && d.artifactId);
 
   // Only project-level declarations are read, because a profile's modules and
