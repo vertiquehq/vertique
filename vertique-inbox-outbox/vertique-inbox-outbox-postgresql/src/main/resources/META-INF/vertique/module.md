@@ -315,13 +315,12 @@ The store implementations of the core `OutboxQueryService` and `OutboxOperations
 ### `OutboxRelayConfig` (owned by `dev.vertique:vertique-inbox-outbox-core`)
 
 This module provides its Dagger binding, deserialized from the `inboxOutbox.relay` section; the type
-itself belongs to the core artifact.
-
-
-Deserialized from `inboxOutbox.relay`.
+itself belongs to the core artifact. The PostgreSQL module reads `enabled` separately from
+the same section. The `OutboxRelayConfig` builder and its delivery settings are unchanged.
 
 | Field | Default | Description |
 |-------|---------|-------------|
+| `enabled` | `true` | Deploy the relay on this node at startup |
 | `strategy` | `LISTEN_NOTIFY` | `POLLING` or `LISTEN_NOTIFY` |
 | `pollingIntervalMs` | `1000` | Milliseconds between poll cycles. An empty cycle backs this off — doubling up to 4×, capped at 60 s. A cycle that claims as many rows as the relay had free slots is followed by another almost at once, so this interval no longer caps how fast a backlog drains |
 | `batchSize` | `50` | Maximum rows to claim per cycle |
@@ -563,7 +562,7 @@ Two modules are available:
 | `OutboxQueryConfig` | Singleton | Query configuration deserialized from `inboxOutbox.query`; an absent section yields the defaults |
 | `OutboxRelayConfig` | Singleton | Relay configuration deserialized from `inboxOutbox.relay` |
 | `InboxOutboxCleanupConfig` | Singleton | Cleanup configuration deserialized from `inboxOutbox.cleanup` |
-| `Set<VerticleDeployment>` | `@ElementsIntoSet` | `OutboxRelay` verticle; SERVICES phase, priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order. |
+| `Set<VerticleDeployment>` | `@ElementsIntoSet` | When enabled, one `OutboxRelay` deployment in SERVICES at priority 100. Every relay instance is given the contributed `Set<OutboxPublishObserver>`, sorted once per instance by `OrderedExtension` order. |
 | `@Services Set<Object>` | `@IntoSet` | `OutboxMaintenanceCron` — provides cluster-singleton `@CronJob` entry points for stale-lease recovery and table cleanup |
 | `Set<ComposeValidator>` | `@IntoSet` | `InboxOutboxPostgresqlComposeValidator`, the cron-wiring check described under [Configuration](#configuration) |
 
@@ -591,10 +590,23 @@ public interface AppComponent { ... }
 
 ## Configuration
 
+Set `inboxOutbox.relay.enabled` to `false` on a publishing node and restart it. Neither strategy
+will poll, claim or open a relay notification connection there. The publisher still writes through
+the caller’s transaction and applies `maxAttempts`. Keep the local resolvers for typed targets and
+valid destination handlers. The module checks handler uniqueness and claim scopes even with delivery off.
+
+Leave the setting at its default on workers. Each committed entry needs a worker whose handler
+supports that destination. Applications may share workers and tables. Check the deployment list
+after restart because older versions can ignore the setting.
+
+Persistent cron remains required. Place `outbox-stale-lease-recovery` and `outbox-cleanup`
+independently using their cron settings. Keep at least one eligible host for each maintenance job.
+
 ```json
 {
   "inboxOutbox": {
     "relay": {
+      "enabled": true,
       "strategy": "LISTEN_NOTIFY",
       "pollingIntervalMs": 1000,
       "batchSize": 50,

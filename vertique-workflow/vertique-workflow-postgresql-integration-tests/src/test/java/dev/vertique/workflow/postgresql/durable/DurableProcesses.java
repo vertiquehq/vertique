@@ -43,6 +43,8 @@ final class DurableProcesses implements AutoCloseable {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final String JOB_EXECUTIONS =
             PgTableNames.qualify(DbSchemas.empty(), "job", "job_executions").toLowerCase(Locale.ROOT);
+    private static final String OUTBOX =
+            PgTableNames.qualify(DbSchemas.empty(), "inbox-outbox", "outbox").toLowerCase(Locale.ROOT);
     private static final String OBSERVER_APPLICATION_NAME = "durable-test-observer";
 
     private final PostgresContainer database;
@@ -53,6 +55,29 @@ final class DurableProcesses implements AutoCloseable {
     }
 
     Child start(String mode, String applicationName, JsonObject config, boolean assertDefaultSupplier)
+            throws IOException, InterruptedException {
+        return startInternal(mode, applicationName, config, assertDefaultSupplier, null, null);
+    }
+
+    Child startRelay(
+            String mode,
+            String applicationName,
+            JsonObject config,
+            String destination,
+            boolean assertRelayDefaults,
+            Integer expectedMaxAttempts)
+            throws IOException, InterruptedException {
+        return startInternal(
+                mode, applicationName, config, false, destination, assertRelayDefaults ? expectedMaxAttempts : null);
+    }
+
+    private Child startInternal(
+            String mode,
+            String applicationName,
+            JsonObject config,
+            boolean assertDefaultSupplier,
+            String destination,
+            Integer expectedMaxAttempts)
             throws IOException, InterruptedException {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -69,6 +94,14 @@ final class DurableProcesses implements AutoCloseable {
         environment.put("DURABLE_DB_USER", database.toPoolConfig().user());
         environment.put("DURABLE_DB_PASSWORD", database.toPoolConfig().password());
         environment.put("DURABLE_ASSERT_DEFAULTS", Boolean.toString(assertDefaultSupplier));
+        if (destination != null) {
+            environment.put("DURABLE_RELAY_GRAPH", "true");
+            environment.put("DURABLE_DESTINATION", destination);
+            environment.put("DURABLE_ASSERT_RELAY_DEFAULTS", Boolean.toString(expectedMaxAttempts != null));
+            if (expectedMaxAttempts != null) {
+                environment.put("DURABLE_EXPECT_RELAY_MAX_ATTEMPTS", Integer.toString(expectedMaxAttempts));
+            }
+        }
 
         Child child = new Child(applicationName, builder.start());
         children.add(child);
@@ -116,6 +149,87 @@ final class DurableProcesses implements AutoCloseable {
         }
         throw new AssertionError("The PostgreSQL statement observer did not reach its shutdown barrier");
     }
+
+    long outboxClaimCount(String applicationName) {
+        return operationCount(applicationName, "OUTBOX_CLAIM");
+    }
+
+    long outboxListenCount(String applicationName) {
+        return operationCount(applicationName, "OUTBOX_LISTEN");
+    }
+
+    void awaitOutboxClaimCount(String applicationName, long expected, Duration timeout) throws InterruptedException {
+        awaitOperationCount(applicationName, "OUTBOX_CLAIM", expected, timeout);
+    }
+
+    void awaitOutboxListenCount(String applicationName, long expected, Duration timeout) throws InterruptedException {
+        awaitOperationCount(applicationName, "OUTBOX_LISTEN", expected, timeout);
+    }
+
+    long businessRowCount(String aggregateId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query =
+                        connection.prepareStatement("SELECT count(*) FROM durable_business_rows WHERE id = ?")) {
+            query.setString(1, aggregateId);
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        }
+    }
+
+    OutboxSnapshot outboxSnapshot(String aggregateId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query =
+                        connection.prepareStatement("SELECT state, max_attempts, destination, scope_key FROM " + OUTBOX
+                                + " WHERE aggregate_id = ?")) {
+            query.setString(1, aggregateId);
+            try (ResultSet result = query.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                return new OutboxSnapshot(
+                        result.getString("state"),
+                        result.getInt("max_attempts"),
+                        result.getString("destination"),
+                        result.getString("scope_key"));
+            }
+        }
+    }
+
+    OutboxSnapshot awaitOutboxState(String aggregateId, String expectedState, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            OutboxSnapshot snapshot = outboxSnapshot(aggregateId);
+            if (snapshot != null && snapshot.state().equals(expectedState)) {
+                return snapshot;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The outbox entry did not reach the expected committed state");
+    }
+
+    private long operationCount(String applicationName, String operation) {
+        return statementObservations().stream()
+                .filter(event -> event.applicationName().equals(applicationName))
+                .filter(event -> event.operation().equals(operation))
+                .count();
+    }
+
+    private void awaitOperationCount(String applicationName, String operation, long expected, Duration timeout)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (operationCount(applicationName, operation) >= expected) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("The enabled outbox worker did not submit the expected operation");
+    }
+
+    record OutboxSnapshot(String state, int maxAttempts, String destination, String scopeKey) {}
 
     void awaitJobSucceeded(String executionId, Duration timeout) throws SQLException, InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -221,6 +335,10 @@ final class DurableProcesses implements AutoCloseable {
         String sql = statement.toString();
         if (isClaimSelect(sql)) {
             observations.add(new StatementObservation(applicationName, "CLAIM_SELECT"));
+        } else if (isOutboxClaim(sql)) {
+            observations.add(new StatementObservation(applicationName, "OUTBOX_CLAIM"));
+        } else if (isOutboxListen(sql)) {
+            observations.add(new StatementObservation(applicationName, "OUTBOX_LISTEN"));
         } else {
             String barrierId = shutdownBarrierId(sql);
             if (barrierId != null) {
@@ -259,6 +377,22 @@ final class DurableProcesses implements AutoCloseable {
         return normalized.startsWith("select ")
                 && normalized.contains(" from " + JOB_EXECUTIONS + " ")
                 && normalized.contains(" where queue = $1 and state = 'enqueued' and scheduled_at <= now()");
+    }
+
+    private static boolean isOutboxClaim(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("with eligible as (")
+                && normalized.contains("select o.id from " + OUTBOX + " o")
+                && normalized.contains("update " + OUTBOX + " ")
+                && normalized.contains("set state = 'processing'")
+                && normalized.contains("returning outbox.*");
+    }
+
+    private static boolean isOutboxListen(String sql) {
+        String normalized =
+                WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
+        return normalized.equals("listen transactional_outbox_channel")
+                || normalized.equals("listen transactional_outbox_channel;");
     }
 
     private static String shutdownBarrierId(String sql) {
@@ -314,6 +448,89 @@ final class DurableProcesses implements AutoCloseable {
         boolean hasDefaultSupplierEvidence() {
             String[] fields = statusLine.split("\\|", -1);
             return fields.length > 5 && fields[5].equals("DEFAULTS_OK");
+        }
+
+        boolean hasRelayDefaultsEvidence() {
+            String[] fields = statusLine.split("\\|", -1);
+            return fields.length > 6 && fields[6].equals("RELAY_DEFAULTS_OK");
+        }
+
+        String publishPending(String aggregateId, String destination, String scopeKey)
+                throws IOException, InterruptedException {
+            send("PUBLISH_PENDING|" + aggregateId + "|" + destination + "|" + scopeKey);
+            String result = awaitLine(
+                    line -> line.startsWith("PUBLISH_PENDING|" + aggregateId + "|")
+                            || line.startsWith("PUBLISH_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("PUBLISH_PENDING|")) {
+                throw new AssertionError("The API child did not stage the transactional outbox entry");
+            }
+            return result.split("\\|", -1)[2];
+        }
+
+        void publishPair(
+                String firstAggregateId,
+                String secondAggregateId,
+                String destination,
+                String scopeKey,
+                Integer firstMaxAttempts,
+                Integer secondMaxAttempts)
+                throws IOException, InterruptedException {
+            send("PUBLISH_PAIR|" + firstAggregateId + "|" + secondAggregateId + "|" + destination + "|" + scopeKey
+                    + "|" + (firstMaxAttempts == null ? "-" : firstMaxAttempts) + "|"
+                    + (secondMaxAttempts == null ? "-" : secondMaxAttempts));
+            String first = awaitLine(
+                    line -> line.startsWith("PUBLISH_COMMITTED|" + firstAggregateId + "|")
+                            || line.startsWith("PUBLISH_FAILED|" + firstAggregateId),
+                    STARTUP_TIMEOUT);
+            String second = awaitLine(
+                    line -> line.startsWith("PUBLISH_COMMITTED|" + secondAggregateId + "|")
+                            || line.startsWith("PUBLISH_FAILED|" + secondAggregateId),
+                    STARTUP_TIMEOUT);
+            if (!first.startsWith("PUBLISH_COMMITTED|") || !second.startsWith("PUBLISH_COMMITTED|")) {
+                throw new AssertionError("The API child did not commit both entries in one transaction");
+            }
+        }
+
+        String publish(String aggregateId, String destination, String scopeKey, Integer maxAttempts)
+                throws IOException, InterruptedException {
+            send("PUBLISH|" + aggregateId + "|" + destination + "|" + scopeKey + "|"
+                    + (maxAttempts == null ? "-" : maxAttempts));
+            String result = awaitLine(
+                    line -> line.startsWith("PUBLISH_COMMITTED|" + aggregateId + "|")
+                            || line.startsWith("PUBLISH_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("PUBLISH_COMMITTED|")) {
+                throw new AssertionError("The API child did not commit the transactional outbox entry");
+            }
+            return result.split("\\|", -1)[2];
+        }
+
+        void commitPublish(String aggregateId) throws IOException, InterruptedException {
+            send("COMMIT|" + aggregateId);
+            String result = awaitLine(
+                    line -> line.startsWith("PUBLISH_COMMITTED|" + aggregateId + "|")
+                            || line.startsWith("PUBLISH_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("PUBLISH_COMMITTED|")) {
+                throw new AssertionError("The API child did not commit the staged business and outbox rows");
+            }
+        }
+
+        void assertReceipt(String aggregateId) throws IOException, InterruptedException {
+            assertReceiptState(aggregateId, true);
+        }
+
+        void assertNoReceipt(String aggregateId) throws IOException, InterruptedException {
+            assertReceiptState(aggregateId, false);
+        }
+
+        private void assertReceiptState(String aggregateId, boolean expected) throws IOException, InterruptedException {
+            send("CHECK_RECEIPT|" + aggregateId);
+            String result = awaitLine(line -> line.startsWith("RECEIPT|" + aggregateId + "|"), STARTUP_TIMEOUT);
+            if (!result.equals("RECEIPT|" + aggregateId + "|" + expected)) {
+                throw new AssertionError("The child's real service handler receipt did not match the node attribution");
+            }
         }
 
         String enqueue(String receiptId, String queue) throws IOException, InterruptedException {

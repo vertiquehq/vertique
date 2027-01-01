@@ -3,6 +3,8 @@
 
 package dev.vertique.inboxoutbox.postgresql;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
@@ -12,6 +14,7 @@ import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
 import dev.vertique.core.config.JsonConfigPaths;
 import dev.vertique.core.context.ContextHolder;
+import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.lifecycle.ComposeValidator;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.db.DbSchemas;
@@ -44,6 +47,7 @@ import io.vertx.core.DeploymentOptions;
 import io.vertx.core.json.JsonObject;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
+import jakarta.annotation.Nullable;
 import jakarta.inject.Qualifier;
 import jakarta.inject.Singleton;
 import java.lang.annotation.Retention;
@@ -61,7 +65,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Includes {@link InboxPostgresqlModule} for the inbox service and the shared repository, binds
  * the outbox repository interface to the same {@link PgInboxOutboxRepository}, registers the service
  * implementations, and contributes a set of {@link VerticleDeployment} descriptors for the
- * {@link OutboxRelay} verticle.
+ * {@link OutboxRelay} verticle when local delivery is enabled. Setting
+ * {@code inboxOutbox.relay.enabled=false} keeps publishing and maintenance available.
  *
  * <p>The repository is built with the optional {@link DbSchemas} placement, so the inbox and outbox
  * tables are read and written in the schema mapped for the {@code inbox-outbox} instance and resolve
@@ -327,6 +332,29 @@ public abstract class TransactionalMessagingPostgresqlModule {
         return impl;
     }
 
+    record RelayExecutionConfig(boolean enabled) {
+        @JsonCreator
+        static RelayExecutionConfig fromJson(@JsonProperty("enabled") @Nullable Boolean enabled) {
+            return enabled == null ? defaults() : new RelayExecutionConfig(enabled);
+        }
+
+        static RelayExecutionConfig defaults() {
+            return new RelayExecutionConfig(true);
+        }
+    }
+
+    @Provides
+    @Singleton
+    static RelayExecutionConfig relayExecutionConfig(@VertxConfig JsonObject config, ConfigParser parser) {
+        JsonObject section = JsonConfigPaths.navigateObject(config, "inboxOutbox", "relay");
+        try {
+            return parser.parse(section, RelayExecutionConfig.class);
+        } catch (ConfigurationException invalid) {
+            // Mapper causes can contain the rejected value.
+            throw new ConfigurationException("Invalid configuration at inboxOutbox.relay.enabled");
+        }
+    }
+
     /**
      * Provides the set of {@link VerticleDeployment} descriptors for outbox relay instances.
      *
@@ -358,7 +386,8 @@ public abstract class TransactionalMessagingPostgresqlModule {
      *                         Dagger to construct the validator (and the cron bindings it depends
      *                         on) during graph construction, providing the manual-path guarantee
      *                         for applications that still deploy the relay themselves
-     * @return a singleton set containing the relay verticle deployment descriptor
+     * @param executionConfig whether this node runs the relay
+     * @return the relay deployment descriptor, or an empty set when local delivery is disabled
      */
     @Provides
     @Singleton
@@ -370,9 +399,14 @@ public abstract class TransactionalMessagingPostgresqlModule {
             Set<OutboxPublishObserver> observers,
             Optional<OutboxOutcomeConsumer> outcomeConsumer,
             PgConnectOptions connectOptions,
-            @SuppressWarnings("unused") InboxOutboxPostgresqlComposeValidator composeValidator) {
+            @SuppressWarnings("unused") InboxOutboxPostgresqlComposeValidator composeValidator,
+            RelayExecutionConfig executionConfig) {
         Map<DestinationType, OutboxDestinationHandler> handlerMap = OutboxRelay.buildHandlerMap(handlers);
         RelayCapabilities capabilities = OutboxRelay.deriveCapabilities(handlerMap);
+        if (!executionConfig.enabled()) {
+            return Set.of();
+        }
+
         List<OutboxPublishObserver> observerList = List.copyOf(observers);
 
         String baseNodeId = pgRepository.nodeId();
