@@ -32,7 +32,8 @@ import java.util.Optional;
  *
  * <p>Include this module in your application's Dagger {@code @Component} instead of
  * {@link AuthModule} and {@link SecurityModule} directly — it includes both automatically.
- * The application must provide a {@link JWTAuth} binding (typically in the app's own module).
+ * Include {@link JwtJwksModule} or supply your own {@link JWTAuth} binding. Optionally install
+ * {@link JwtClaimMappingModule} to select authority and attribute paths.
  *
  * <p>Provided bindings:
  * <ul>

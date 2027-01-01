@@ -60,10 +60,8 @@ no later handler can un-reject it. Every `JwtAuthFactory` method therefore appli
 so the documented 30-second default reaches Vert.x instead of Vert.x's own leeway of `0`. The
 refreshing provider applies its config to the initial key set and to every refreshed one.
 
-What the framework cannot do is *choose* the value for you: the application, not this module,
-constructs the `JWTAuth`, so `jwt.validation.clockSkewSeconds` on its own changes nothing. Keep the
-two in one place by injecting `@JwtEffective JwtAuthConfig` and passing its `validation()` to the
-factory:
+With `JwtJwksModule`, the provider uses the effective configuration automatically. If you supply
+your own provider, inject `@JwtEffective JwtAuthConfig` and pass its `validation()` to the factory:
 
 ```java
 @Provides
@@ -133,6 +131,61 @@ emission is what makes authentication failures observable to security-event obse
 ---
 
 ## Getting Started
+
+### Managed public keys and claim mapping
+
+For a server that runs Vertique startup and shutdown steps, include `JwtAuthModule`,
+`JwtJwksModule` and `JwtClaimMappingModule` in the Dagger component. The last two modules
+are independent. Each supplies a binding that your application can otherwise provide itself.
+
+```json
+{
+  "jwt": {
+    "validation": {
+      "issuer": "https://id.example.org/realms/shop",
+      "audience": ["shop-api"],
+      "clockSkewSeconds": 30
+    },
+    "jwks": {
+      "url": "https://id.example.org/realms/shop/protocol/openid-connect/certs",
+      "refreshSeconds": 300
+    },
+    "claims": {
+      "roles": "realm_access.roles",
+      "groups": "groups",
+      "scopes": "scope",
+      "attributes": { "username": "preferred_username" }
+    }
+  }
+}
+```
+
+**Keys.** `JwtJwksModule` supplies one verification-only `JWTAuth`. Both settings are required.
+Use an HTTPS URL without user information, a query or a fragment. Plain HTTP is supported for
+local development with a warning. The interval is a positive integer in seconds. The provider
+loads the keys during the infrastructure phase, before HTTP starts. Each response must arrive
+within ten seconds, fit in 1 MiB and contain a usable public verification key. Startup fails
+without one. A failed refresh keeps the last working verifier. Shutdown cancels the timer.
+
+All JWKS factories skip encryption keys and keys whose `key_ops` exclude `verify`.
+The managed provider excludes symmetric and private keys. Existing factory methods still accept
+symmetric JWKS material for trusted sources. Never expose a shared secret in a public feed.
+
+**Claims.** `JwtClaimMappingModule` binds the application's `SecurityClaimMapper`. It applies
+to every principal in the REST pipeline. Use it when all authentication methods share those
+claim conventions. Paths traverse object members separated by dots. The example reads roles
+from a nested object, group names from an array and a single display name from a string.
+Output attribute names are literal, including dots.
+
+Configure only the authority kinds you trust. `roles`, `groups`, `permissions` and `scopes`
+read arrays of nonblank strings. Only `scopes` also accepts space-separated text. The mapper
+keeps the issuer from `iss`. Optional `roleSource` and `groupSource` label the corresponding
+authorities. Unmapped and malformed claims grant nothing. This replaces the default mapper,
+so an omitted `permissions` path ignores even a top-level permissions claim. Omit the module
+to keep the default mapper or to provide your own. The separate Vert.x authorization provider
+is unchanged.
+
+### Application-provided keys
 
 ```java
 @Singleton
@@ -211,7 +264,7 @@ public class ItemResource {
 public abstract class JwtAuthModule { ... }
 ```
 
-The application must supply exactly one thing: a `JWTAuth` binding. Everything else is provided.
+Supply exactly one `JWTAuth` binding through `JwtJwksModule` or your own provider.
 
 | Binding | Kind | What it is |
 |---|---|---|
@@ -540,8 +593,7 @@ which the `SecurityClaimMapper` already preserves when mapping the same claims i
 ## Module Dagger Bindings
 
 `JwtAuthModule` includes `AuthModule` and `SecurityModule` from `vertique-rest-security`. The
-application supplies exactly one `JWTAuth` binding; everything else below is provided by this
-module.
+application selects exactly one `JWTAuth` binding, either from `JwtJwksModule` or from its own provider.
 
 | Binding | Kind | What it is |
 |---|---|---|
@@ -618,7 +670,7 @@ all contributions.
 
 ### Scheme name and validation override
 
-Bind a `JwtAuthConfig` to replace the parsed `jwt` section entirely:
+Bind a `JwtAuthConfig` to replace the scheme, validation and session settings together:
 
 ```java
 @Provides
@@ -633,14 +685,14 @@ static JwtAuthConfig jwtAuthConfig() {
 }
 ```
 
-The override wins over configuration wholesale — it is not merged field by field.
+The override replaces all three settings together. The optional modules still read `jwt.jwks` and `jwt.claims` independently.
 
 ---
 
 ## Configuration
 
 Parsed from the `jwt` section of the application configuration into `JwtAuthConfig` at the
-`JwtAuthModule` boundary. Every key is optional.
+`JwtAuthModule` boundary. Every base setting below is optional. See [managed public keys and claim mapping](#managed-public-keys-and-claim-mapping) for the separate settings required by each optional module.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
