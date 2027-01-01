@@ -405,6 +405,17 @@ annotation-based handler resolves to the framework defaults (`"default"` queue, 
 
 ## Configuration
 
+### Local polling — `delayedJob.poller.enabled`
+
+Polling defaults to `true`. Set `delayedJob.poller.enabled` to `false` on an API node and restart it
+to omit all local pollers, including the implicit default poller. The same build can run as a worker
+with the setting omitted. Check the deployment list after restart. Older versions can ignore this key.
+
+Keep the local handler implementations needed to resolve enqueue addresses. Queue validation,
+transactional enqueue and job coordination still run. A committed job waits until an eligible worker
+polls its queue. Workers sharing a queue across applications must understand the same handler addresses
+and payloads. Ensure every queue has a worker before disabling polling elsewhere.
+
 ### Queues — `delayedJob.queues.{name}`
 
 | Field | Default | Description |
@@ -417,8 +428,8 @@ annotation-based handler resolves to the framework defaults (`"default"` queue, 
 | `instances` | `1` | Poller verticles deployed for this queue |
 
 Every numeric field must be `> 0` and `backoffStrategy` must name a known strategy; a violation fails
-startup with a message naming the offending queue. If no queues are configured, a single `"default"`
-queue is created with the defaults above.
+startup with a message naming the offending queue. When polling is enabled with no configured queues,
+the poller uses the `"default"` queue with the defaults above.
 
 ```json
 {
@@ -508,12 +519,12 @@ public interface AppComponent { ... }
 | `DelayedJobHandlerRegistrar` | `@Singleton` | Handler scan; **already scanned** when injected |
 | `JobCompletionHandler` | `@Singleton` | Shared completion handling, wired to `JobRepository` |
 | `ServiceContractContributor` | `@IntoSet` | Registers typed executors as service contracts |
-| `Set<VerticleDeployment>` | `@ElementsIntoSet` | One poller deployment per queue, `SERVICES` phase, priority 100 |
+| `Set<VerticleDeployment>` | `@ElementsIntoSet` | When polling is enabled, one poller deployment per queue, `SERVICES` phase, priority 100 |
 | `Set<Object>` | `@Multibinds @DelayedJobs` | Empty executor set, so contributing zero executors is valid |
 
-Handler registration runs eagerly inside the `DelayedJobHandlerRegistrar` provider — application code
-does **not** call `scan()`. A registration violation therefore fails Dagger graph construction at
-startup, before any poller is deployed.
+The `DelayedJobHandlerRegistrar` provider calls `scan()` when Dagger first resolves the registrar.
+Collecting deployment descriptors leaves it lazy. Constructing the enqueue service requires a successful
+scan even when the node has no pollers.
 
 ### Registering a typed job
 
