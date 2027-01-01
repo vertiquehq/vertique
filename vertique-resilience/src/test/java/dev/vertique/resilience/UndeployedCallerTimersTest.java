@@ -279,7 +279,13 @@ class UndeployedCallerTimersTest {
 
         <T> Future<T> call(Supplier<Future<T>> call) {
             Promise<T> result = Promise.promise();
-            context.runOnContext(ignored -> call.get().onComplete(result));
+            context.runOnContext(ignored -> {
+                try {
+                    call.get().onComplete(result);
+                } catch (RuntimeException | AssertionError failure) {
+                    result.fail(failure);
+                }
+            });
             return result.future();
         }
 
