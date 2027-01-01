@@ -48,8 +48,8 @@ Use `./mvnw -ntp spotless:apply` to apply the project formatter.
 
 Pull requests that change production Java get a non-required "Mutation
 (advisory)" check. For classes in the pilot modules (listed in
-`scripts/pit-pr-scope.mjs`) it runs [PIT](https://pitest.org) on the changed
-classes and lists the mutants on added lines that no unit test detects. It never
+`scripts/pit-pr-scope.mjs`) it runs [PIT](https://pitest.org) on added lines in
+production classes and lists the mutants that no unit test detects. It never
 blocks a merge. Each pilot
 module the change touches runs as its own job with its own time limit and class
 budget. For each listed
@@ -59,16 +59,19 @@ in the review why the mutant cannot change behavior.
 Run the same analysis locally before pushing:
 
 ```bash
-bash scripts/pit-pr-scope.sh
+bash scripts/pit-pr-scope.sh --sandbox
 ```
 
 It compares against `origin/main`; from a fork, pass `--base upstream/main`.
 Add `--module <module>` to mutate one pilot module only, as CI does.
 
-PIT executes mutated code for real, including code that deletes files. With
-Docker available, add `--sandbox` to run it in a throwaway container against a
-snapshot of your checkout. Otherwise run it only in a checkout you can restore
-from git, and never as root.
+The advisory job and Docker sandbox filter mutations before running tests.
+Set `PIT_CHANGED_LINES=false` for a whole-class report including unchanged lines.
+
+PIT executes mutated code for real, including code that deletes files. The
+sandbox runs it in a throwaway Docker container against a snapshot of your
+checkout. Without Docker, omit `--sandbox` to run whole classes only in a
+disposable checkout, never as root.
 
 ## Change scope
 

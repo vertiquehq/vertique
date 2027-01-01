@@ -3,7 +3,7 @@
 #
 # Mutation testing (advisory) — the PR-scoped PIT pilot.
 #
-# Mutates only the production classes a pull request adds lines to in the pilot
+# Mutates lines added to production classes by a pull request in the pilot
 # modules and lists, in the job summary, the mutants on those lines that no
 # unit test detects. Deliberately NOT a required check and not part of ci.yml:
 # a slow or flaky advisory run must never touch the required result, and
@@ -27,6 +27,7 @@ on:
     paths:
       - "**/src/main/java/**"
       - "scripts/pit-pr-scope.*"
+      - "scripts/pit-lines/**"
       - ".github/workflows/mutation.yml"
       - "pom.xml"
 
@@ -76,6 +77,7 @@ jobs:
       matrix: ${{ fromJSON(needs.modules.outputs.matrix) }}
     env:
       PIT_MODULE: ${{ matrix.module }}
+      PIT_CHANGED_LINES: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -104,11 +106,10 @@ jobs:
             maven-${{ runner.os }}-${{ steps.pom-hash.outputs.value }}-
             maven-${{ runner.os }}-
 
-      - name: Mutate changed pilot classes
+      - name: Mutate added lines in pilot classes
         run: bash scripts/pit-pr-scope.sh --base HEAD^1 --module "$PIT_MODULE"
 
-      # Kept on failure too: the HTML report shows every mutant of the changed
-      # classes, not only those on added lines.
+      # Keep partial reports on failure to help diagnose the run.
       - name: Upload mutation reports
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

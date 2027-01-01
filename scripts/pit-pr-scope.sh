@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 # SPDX-License-Identifier: EUPL-1.2
 #
-# PR-scoped mutation testing (advisory). Mutates only the production classes a
-# change adds lines to in the pilot modules (scripts/pit-pr-scope.mjs), runs
-# PIT on them, and reports the mutants on added lines that no unit test
-# detects. Locally runnable with the exact CI semantics:
+# PR-scoped mutation testing (advisory). Reports undetected mutations on
+# added production lines in the pilot modules. CI and --sandbox filter these
+# lines before running tests. A plain local run mutates whole changed classes.
 #
 #   bash scripts/pit-pr-scope.sh                  # against origin/main
 #   bash scripts/pit-pr-scope.sh --base <ref>     # against another base
@@ -30,9 +29,10 @@
 # a snapshot of the working tree (scripts/pit-sandbox.sh).
 #
 # Environment:
+#   PIT_CHANGED_LINES  set false for whole-class reports in the sandbox
 #   PIT_MAX_CLASSES   class budget; larger changes are skipped (default 25); with
 #                     --module it counts that module's classes only
-#   PIT_MVN           Maven launcher (default ./mvnw, or scripts/pit-sandbox.sh with --sandbox)
+#   PIT_MVN           override the selected Maven launcher
 #   PIT_ALLOW_ROOT=1  run as root anyway
 #   PIT_EFFECTIVE_UID test seam replacing `id -u`
 
@@ -66,18 +66,26 @@ if [[ "$sandbox" != true && "${PIT_EFFECTIVE_UID:-$(id -u)}" == 0 && "${PIT_ALLO
   exit 1
 fi
 
+export PIT_CHANGED_LINES="${PIT_CHANGED_LINES:-$sandbox}"
+if [[ $PIT_CHANGED_LINES == true && "$sandbox" != true && ${GITHUB_ACTIONS:-} != true ]]; then
+  echo 'pit-pr-scope: use --sandbox for changed-line filtering outside GitHub Actions' >&2
+  exit 1
+fi
+
 cd "$(git rev-parse --show-toplevel)"
 
 max_classes="${PIT_MAX_CLASSES:-25}"
 if [[ "$sandbox" == true ]]; then
   mvn="${PIT_MVN:-$SCRIPT_DIR/pit-sandbox.sh}"
+elif [[ $PIT_CHANGED_LINES == true ]]; then
+  mvn="${PIT_MVN:-$SCRIPT_DIR/pit-lines/run.sh}"
 else
   mvn="${PIT_MVN:-./mvnw}"
 fi
 out_dir="target/pit-pr"
 mkdir -p "$out_dir"
 # Nothing from an earlier run may stand in for this one.
-rm -f "$out_dir/changes.diff" "$out_dir/selection.json" "$out_dir/summary.md" "$out_dir/summary.json"
+rm -f "$out_dir/lines.txt" "$out_dir/changes.diff" "$out_dir/selection.json" "$out_dir/summary.md" "$out_dir/summary.json"
 
 # The base must exist locally; fetch only when it is missing (a CI checkout
 # with fetch-depth 0 already has it and may hold no credential to fetch with).
@@ -123,6 +131,7 @@ if [[ "$run" == true ]]; then
     -Dpitest.skip=false "-DtargetClasses=$target_classes")
   if [[ "$dry_run" == true ]]; then
     # Shell-quoted, so a pasted command cannot expand the `$*` class patterns.
+    if [[ "$sandbox" == true ]]; then printf 'PIT_CHANGED_LINES=%q ' "$PIT_CHANGED_LINES"; fi
     printf '%q ' "${command[@]}"
     echo
     exit 0

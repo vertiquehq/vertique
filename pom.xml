@@ -1622,6 +1622,27 @@ SPDX-License-Identifier: EUPL-1.2
     </build>
 
     <profiles>
+        <!-- The PR mutation launcher installs this extension in a disposable repository. -->
+        <profile>
+            <id>pit-lines</id>
+            <build>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.pitest</groupId>
+                            <artifactId>pitest-maven</artifactId>
+                            <dependencies>
+                                <dependency>
+                                    <groupId>dev.vertique.build</groupId>
+                                    <artifactId>pit-lines</artifactId>
+                                    <version>1</version>
+                                </dependency>
+                            </dependencies>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
+        </profile>
         <!--
           Release-shaped artifacts.
 

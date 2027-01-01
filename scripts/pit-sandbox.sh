@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Koivisto Capital Oy
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Runs one Maven invocation inside a disposable Docker container; a drop-in
+# Runs Maven inside a disposable Docker container; a drop-in
 # for ./mvnw that `scripts/pit-pr-scope.sh --sandbox` uses:
 #
 #   bash scripts/pit-sandbox.sh -ntp -pl <modules> -am process-test-classes ...
@@ -58,10 +58,14 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 GIT_INDEX_FILE="$work/index" git read-tree HEAD
 GIT_INDEX_FILE="$work/index" git add -A
+if [[ ${PIT_CHANGED_LINES:-false} == true ]]; then
+  GIT_INDEX_FILE="$work/index" git add -f -- target/pit-pr/lines.txt
+fi
 tree="$(GIT_INDEX_FILE="$work/index" git write-tree)"
 
 # shellcheck disable=SC2016 # the inner script expands its own variables
 git archive --format=tar "$tree" | docker run --rm -i \
+  --cpus 2 --env PIT_CHANGED_LINES \
   --network "$network" \
   --cap-drop ALL --security-opt no-new-privileges \
   --memory "$memory" --pids-limit 4096 \
@@ -72,7 +76,11 @@ git archive --format=tar "$tree" | docker run --rm -i \
     set -euo pipefail
     modules="$1"; shift
     tar -xf - -C /work
-    ./mvnw "$@" -Dmaven.repo.local.tail=/host-m2 >&2
+    if [[ ${PIT_CHANGED_LINES:-false} == true ]]; then
+      PIT_HOST_CACHE=/host-m2 scripts/pit-lines/run.sh "$@" >&2
+    else
+      ./mvnw "$@" -Dmaven.repo.local.tail=/host-m2 >&2
+    fi
     paths=()
     IFS=, read -r -a selected <<< "$modules"
     for module in "${selected[@]}"; do

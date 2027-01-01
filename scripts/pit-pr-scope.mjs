@@ -9,6 +9,7 @@
  *
  *   select  reads `git diff -U0` output, picks the production classes of the
  *           pilot modules that gained lines, and applies the class budget.
+ *           In filtered mode it writes the same lines for the PIT interceptor.
  *   report  reads each selected module's target/pit-reports/mutations.xml and
  *           keeps only the mutants on lines the change added.
  *
@@ -206,7 +207,7 @@ export function buildReport({ selection, changedLines, xmlByModule }) {
   }
   changed.undetected.sort((a, b) => a.file.localeCompare(b.file) || a.lineNumber - b.lineNumber);
   report.changed = changed;
-  report.wholeClass = wholeClass;
+  report.wholeClass = selection.changedLinesOnly ? null : wholeClass;
   return report;
 }
 
@@ -222,11 +223,13 @@ export function renderMarkdown(report) {
   if (selection.skipped) {
     out.push(
       `Skipped: ${selection.skipped.classes} changed classes exceed the budget of ${selection.skipped.maxClasses} (\`PIT_MAX_CLASSES\`).`,
-      `Run \`PIT_MAX_CLASSES=${selection.skipped.classes} bash scripts/pit-pr-scope.sh\` locally to mutate them.`
+      `Run \`PIT_MAX_CLASSES=${selection.skipped.classes} bash scripts/pit-pr-scope.sh --sandbox\` locally to mutate them.`
     );
   } else if (!selection.run) {
     out.push('No production classes changed in the pilot modules, so nothing was mutated.');
-  } else if (wholeClass.total === 0) {
+  } else if (selection.changedLinesOnly && changed.total === 0) {
+    out.push('No mutations reported on the selected lines. Check the Maven log for empty selections.');
+  } else if (wholeClass?.total === 0) {
     out.push('PIT reported no mutations for the changed classes (see the Maven log). Classes without logic, such as interfaces and plain records, produce none.');
   } else if (changed.total === 0) {
     out.push('No mutants fall on lines this change added (declarations, comments or formatting only).');
@@ -289,6 +292,14 @@ function main([command, ...rest]) {
     const maxClasses = Number(requireArg(args, 'max-classes'));
     if (!Number.isInteger(maxClasses) || maxClasses < 1) throw new Error('--max-classes must be a positive integer');
     const selection = selectTargets([...changedLines.keys()], { maxClasses, module: args.module ?? null });
+    if (selection.run && process.env.PIT_CHANGED_LINES === 'true') {
+      selection.changedLinesOnly = true;
+      const lines = selection.files.flatMap(file => {
+        const [, , classPath] = PRODUCTION_SOURCE.exec(file);
+        return [...changedLines.get(file)].map(line => `${classPath}.java:${line}`);
+      });
+      writeFileSync(path.join(path.dirname(requireArg(args, 'out')), 'lines.txt'), lines.join('\n') + '\n');
+    }
     writeFileSync(requireArg(args, 'out'), `${JSON.stringify(selection, null, 2)}\n`);
     process.stdout.write(`run=${selection.run}\nmodules=${selection.modules.join(',')}\ntargetClasses=${selection.targetClasses}\n`);
   } else if (command === 'modules') {
