@@ -208,10 +208,8 @@ jobs:
 
       # Per-module HTML reports are skipped: the vertique-coverage-report
       # aggregate XML produced by this same invocation is the only coverage
-      # output CI consumes. Reactor execution mode comes from
-      # .mvn/maven.config so local and CI builds share one setting. The
-      # OpenAPI plugin guards swagger-core's shared registry initialization,
-      # so unrelated modules remain parallel.
+      # output CI consumes. The CI launcher sets four reactor threads on
+      # this two-vCPU runner while local builds default to one per CPU.
       - name: Build and test
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

@@ -177,6 +177,13 @@ class ManagedCronAdministrationTest {
     @AfterEach
     void tearDown() throws Exception {
         if (scheduler != null) {
+            // Release work the test deliberately held open. Tests of the shutdown
+            // deadline call stop themselves while the handler is still blocked.
+            for (int i = 0; i < dispatched.size(); i++) {
+                if (work.get(i).tryComplete("done")) {
+                    replyFor(i);
+                }
+            }
             await(scheduler.stop());
         }
         if (handler != null) {

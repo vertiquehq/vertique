@@ -145,7 +145,8 @@ class CircuitBreakerCancellationTest {
                     return gate.future();
                 },
                 cancellation);
-        awaitCondition(() -> started.get() == 1);
+        awaitCondition(() -> started.get() == 1 || result.isComplete());
+        assertEquals(1, started.get(), "execution completed before the operation started");
         // And the breaker's listener is registered behind the first one
         flush(resilience.executionContext());
 

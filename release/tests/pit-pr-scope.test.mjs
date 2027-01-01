@@ -454,7 +454,10 @@ function runScript(repo, args, env = {}) {
   const result = spawnSync('bash', [SCRIPT, ...args], {
     cwd: repo,
     encoding: 'utf8',
-    env: { ...process.env, GITHUB_STEP_SUMMARY: '', PIT_ALLOW_ROOT: '', PIT_EFFECTIVE_UID: '1000', ...env },
+    env: {
+      ...process.env, GITHUB_STEP_SUMMARY: '', GITHUB_ACTIONS: '', PIT_CHANGED_LINES: '', PIT_MVN: '',
+      PIT_ALLOW_ROOT: '', PIT_EFFECTIVE_UID: '1000', ...env,
+    },
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -499,11 +502,13 @@ describe('pit-pr-scope.sh', () => {
     );
   });
 
-  it('runs Maven and reports only the undetected mutant on the added line', () => {
+  it('keeps whole-class totals but lists only added-line survivors when filtering is disabled', () => {
     const r = repo('pilot-run', { [RETRY_BACKOFF]: CHANGED_SOURCE });
     const stub = stubMaven(r);
     const summary = path.join(r, 'step-summary.md');
-    const result = runScript(r, ['--base', 'main'], { PIT_MVN: stub, GITHUB_STEP_SUMMARY: summary });
+    const result = runScript(r, ['--base', 'main', '--sandbox'], {
+      PIT_MVN: stub, PIT_CHANGED_LINES: 'false', GITHUB_STEP_SUMMARY: summary,
+    });
     assert.equal(result.status, 0, result.stderr);
     const args = readFileSync(path.join(r, 'mvn-args.txt'), 'utf8').split('\n');
     assert.deepEqual(args.slice(0, 10), [
@@ -514,6 +519,8 @@ describe('pit-pr-scope.sh', () => {
     assert.match(result.stdout, /1 of 1 mutants on added lines were not detected/);
     assert.match(result.stdout, /RetryBackoff\.java:5/);
     assert.doesNotMatch(result.stdout, /RetryBackoff\.java:4/);
+    const report = JSON.parse(readFileSync(path.join(r, 'target', 'pit-pr', 'summary.json'), 'utf8'));
+    assert.deepEqual(report.wholeClass, { total: 2, undetected: 2 });
     assert.equal(readFileSync(summary, 'utf8'), readFileSync(path.join(r, 'target', 'pit-pr', 'summary.md'), 'utf8'));
   });
 
@@ -559,10 +566,13 @@ describe('pit-pr-scope.sh', () => {
     const r = repo('select-fails', { [RETRY_BACKOFF]: CHANGED_SOURCE });
     const stub = stubMaven(r);
     assert.equal(runScript(r, ['--base', 'main'], { PIT_MVN: stub }).status, 0);
+    const lines = path.join(r, 'target', 'pit-pr', 'lines.txt');
+    writeFileSync(lines, 'dev/vertique/resilience/RetryBackoff.java:4\n');
     const result = runScript(r, ['--base', 'main'], { PIT_MVN: stub, PIT_MAX_CLASSES: 'abc' });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /--max-classes must be a positive integer/);
     assert.doesNotMatch(result.stdout, /not detected/);
+    assert.equal(existsSync(lines), false);
   });
 
   it('diffs from the merge base, not from a base that moved on', () => {
@@ -603,6 +613,8 @@ describe('pit-pr-scope.sh', () => {
     const result = runScript(r, ['--base', 'main', '--sandbox', '--dry-run'], { PIT_EFFECTIVE_UID: '0' });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /scripts\/pit-sandbox\.sh -ntp -T 1 -pl vertique-resilience /);
+    const lines = readFileSync(path.join(r, 'target', 'pit-pr', 'lines.txt'), 'utf8');
+    assert.equal(lines.trim(), 'dev/vertique/resilience/RetryBackoff.java:5');
   });
 
   it('refuses to run as root unless explicitly allowed', () => {
@@ -616,17 +628,61 @@ describe('pit-pr-scope.sh', () => {
 
   it('runs one module only and counts the budget per module with --module', () => {
     const r = repo('per-module', {
-      [RETRY_BACKOFF]: CHANGED_SOURCE,
+      [RETRY_BACKOFF]: CHANGED_SOURCE.replace('return 2;', 'int value = 2;\n        return value;'),
       'vertique-rest/vertique-rest-security/src/main/java/dev/vertique/rest/security/SecurityPolicyEnforcer.java': 'class SecurityPolicyEnforcer {}\n',
     });
     const stub = stubMaven(r);
-    const result = runScript(r, ['--base', 'main', '--module', 'vertique-resilience'], { PIT_MVN: stub, PIT_MAX_CLASSES: '1' });
+    const result = runScript(r, ['--base', 'main', '--module', 'vertique-resilience'], {
+      PIT_MVN: stub, PIT_MAX_CLASSES: '1', GITHUB_ACTIONS: 'true', PIT_CHANGED_LINES: 'true',
+    });
     assert.equal(result.status, 0, result.stderr);
     const args = readFileSync(path.join(r, 'mvn-args.txt'), 'utf8').split('\n');
     assert.deepEqual(args.slice(0, 5), ['-ntp', '-T', '1', '-pl', 'vertique-resilience']);
     assert.match(args.join('\n'), /-DtargetClasses=dev\.vertique\.resilience\.RetryBackoff,/);
     assert.doesNotMatch(args.join('\n'), /SecurityPolicyEnforcer/);
     assert.match(result.stdout, /## Mutation testing \(advisory\): `vertique-resilience`/);
+    const out = path.join(r, 'target', 'pit-pr');
+    assert.deepEqual(readFileSync(path.join(out, 'lines.txt'), 'utf8').trim().split('\n').sort(), [
+      'dev/vertique/resilience/RetryBackoff.java:5',
+      'dev/vertique/resilience/RetryBackoff.java:6',
+    ]);
+    const report = JSON.parse(readFileSync(path.join(out, 'summary.json'), 'utf8'));
+    assert.equal(report.changed.total, 1);
+    assert.equal(report.wholeClass, null);
+    assert.doesNotMatch(result.stdout, /Whole changed classes/);
+  });
+
+  it('installs the line filter in a disposable repository shared with PIT and stops on install failure', () => {
+    const r = repo('ci-filter', { [RETRY_BACKOFF]: CHANGED_SOURCE }, { 'pom.xml': '<pitest.version>1.30.0</pitest.version>\n' });
+    stubMaven(r);
+    writeFileSync(path.join(r, 'mvnw'), [
+      '#!/usr/bin/env bash',
+      'for arg; do [[ "$arg" == -Dmaven.repo.local=* ]] && cache="${arg#*=}"; done',
+      '[[ -d "$cache" && "$cache" == "$TMPDIR"/* ]] || exit 1',
+      'echo "$cache" >> repositories.txt',
+      'if [[ " $* " == *" install "* ]]; then exit "$INSTALL_EXIT"; fi',
+      'cat "$PIT_LINE_FILE" > filter-input.txt || exit 1',
+      'exec ./stub-mvnw.sh "$@"',
+    ].join('\n'), { mode: 0o755 });
+    const env = { GITHUB_ACTIONS: 'true', PIT_CHANGED_LINES: 'true', TMPDIR: r };
+    const args = ['--base', 'main', '--module', 'vertique-resilience'];
+
+    const failed = runScript(r, args, { ...env, INSTALL_EXIT: '1' });
+    assert.notEqual(failed.status, 0);
+    assert.equal(existsSync(path.join(r, 'mvn-args.txt')), false);
+
+    const result = runScript(r, args, { ...env, INSTALL_EXIT: '0' });
+    assert.equal(result.status, 0, result.stderr);
+    const repositories = readFileSync(path.join(r, 'repositories.txt'), 'utf8').trim().split('\n');
+    assert.equal(repositories.length, 3);
+    const [failedInstall, install, mutationRun] = repositories;
+    assert.notEqual(failedInstall, install);
+    assert.equal(install, mutationRun);
+    assert.ok(repositories.every(dir => !existsSync(dir)));
+    const pit = readFileSync(path.join(r, 'mvn-args.txt'), 'utf8').split('\n');
+    assert.ok(pit.includes('org.pitest:pitest-maven:mutationCoverage'));
+    assert.ok(pit.includes('-Ppit-lines'));
+    assert.equal(readFileSync(path.join(r, 'filter-input.txt'), 'utf8').trim(), 'dev/vertique/resilience/RetryBackoff.java:5');
   });
 
   it('prints the changed pilot modules as a job matrix with --list-modules and runs nothing', () => {
@@ -711,7 +767,7 @@ describe('MutationWorkflowContractTest', () => {
     const yaml = workflow();
     assert.match(
       yaml,
-      /^on:\n  pull_request:\n    branches: \[main\]\n    paths:\n      - "\*\*\/src\/main\/java\/\*\*"\n      - "scripts\/pit-pr-scope\.\*"\n      - "\.github\/workflows\/mutation\.yml"\n      - "pom\.xml"\n\n/m,
+      /^on:\n  pull_request:\n    branches: \[main\]\n    paths:\n      - "\*\*\/src\/main\/java\/\*\*"\n      - "scripts\/pit-pr-scope\.\*"\n      - "scripts\/pit-lines\/\*\*"\n      - "\.github\/workflows\/mutation\.yml"\n      - "pom\.xml"\n\n/m,
       'mutation.yml must run on pull requests to main that touch production Java or the tooling'
     );
     assert.doesNotMatch(yaml, /^\s*(push|pull_request_target|workflow_run|schedule):/m, 'mutation.yml must run on nothing but pull_request');
@@ -756,6 +812,7 @@ describe('MutationWorkflowContractTest', () => {
     assert.match(yaml, /if: \$\{\{ needs\.modules\.outputs\.any == 'true' \}\}/, 'an empty matrix must skip the job instead of failing it');
     assert.match(yaml, /strategy:\n(?:\s+#.*\n)*\s+fail-fast: false\n\s+matrix: \$\{\{ fromJSON\(needs\.modules\.outputs\.matrix\) \}\}/);
     assert.match(yaml, /env:\n\s+PIT_MODULE: \$\{\{ matrix\.module \}\}/, 'the module reaches the script through the environment, never through the shell text');
+    assert.match(yaml, /^  mutation:\n(?:.*\n)*?    env:\n(?:      .*\n)*?      PIT_CHANGED_LINES: "true"$/m);
     assert.match(yaml, /^concurrency:\n  group: mutation-\$\{\{ github\.event\.pull_request\.number \}\}\n  cancel-in-progress: true$/m);
   });
 
