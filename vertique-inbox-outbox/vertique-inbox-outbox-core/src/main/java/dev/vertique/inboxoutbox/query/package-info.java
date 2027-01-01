@@ -11,6 +11,7 @@
  * {@link dev.vertique.inboxoutbox.ops.OutboxOperations}.
  *
  * <p>The service performs no authorization. It filters on an entry's scope key only when
- * {@link dev.vertique.inboxoutbox.query.OutboxQuery#visibleTo()} is set and returns it as a label. Stored carrier, security and context metadata are never returned.
+ * {@link dev.vertique.inboxoutbox.query.OutboxQuery#visibleTo()} is set, directly or through a scope selection on the
+ * query, and returns it as a label. Stored carrier, security and context metadata are never returned.
  */
 package dev.vertique.inboxoutbox.query;

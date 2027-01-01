@@ -24,9 +24,11 @@ import lombok.Builder;
  * they are the largest set and no index serves their listing; {@code OutboxQueryService#getById} still reads one. Time ranges are inclusive at the start and exclusive at the end. A text
  * filter matches the whole stored value exactly.
  *
- * <p>The query filters on an entry's scope key only through {@link #visibleTo()}; results carry the scope key
- * as a label. {@code visibleTo} is a filter built from the caller's authenticated context, and a caller that has not
- * resolved its scopes must not pass {@code null} expecting scoping.
+ * <p>The query filters on an entry's scope key only through its {@link #visibleTo()} restriction; results carry the
+ * scope key as a label. Code that acts for a caller sets {@code visibleTo} from the caller's resolved grants, and a
+ * caller that has not resolved its scopes must not pass {@code null} expecting scoping. Code that needs no caller
+ * grants selects scopes with {@link #withScopeKey(String)} or {@link #withScopeKeys(Set)}, which read and write the
+ * same restriction.
  *
  * @param states          the states to list; at least one, never {@link OutboxEntryState#PUBLISHED}, held as an
  *                        unmodifiable set
@@ -40,8 +42,9 @@ import lombok.Builder;
  * @param updatedFrom     only entries last changed at or after this instant, or {@code null}
  * @param updatedBefore   only entries last changed before this instant, or {@code null}
  * @param sort            the order; {@code null} reads as {@link OutboxSort#UPDATED_AT_DESC}
- * @param visibleTo       resolved grants for listing. Empty grants match nothing. Explicit all or an omitted
- *                        restriction matches every scope. Never derive grants from request parameters.
+ * @param visibleTo       the scope restriction of the listing: resolved grants or an in-process scope selection.
+ *                        Empty grants match nothing. Explicit all or an omitted restriction matches every scope. A
+ *                        request value may narrow resolved grants and must never add a scope to them.
  */
 @Builder(toBuilder = true)
 public record OutboxQuery(
@@ -161,5 +164,56 @@ public record OutboxQuery(
                 null,
                 null,
                 null);
+    }
+
+    /**
+     * Returns a copy of this query restricted to one exact scope. Every other component is unchanged.
+     *
+     * <p><b>This replaces the current restriction and does not intersect with it.</b> Grants set earlier through
+     * {@link #visibleTo()} are discarded, and {@code null} removes them, so the copy can list scopes the original
+     * could not. Code that holds caller grants must compute the effective selection first and set that result;
+     * it must never apply this method with client input to a query that carries grants.
+     *
+     * @param scopeKey the exact, case-sensitive scope key, or {@code null} to remove the scope restriction
+     * @return the restricted copy
+     * @throws ValidationException if {@code scopeKey} is not a valid scope key; the message does not repeat it
+     */
+    public OutboxQuery withScopeKey(@Nullable String scopeKey) {
+        return toBuilder()
+                .visibleTo(scopeKey == null ? null : ScopeGrants.of(Set.of(QueryChecks.scopeKey(scopeKey))))
+                .build();
+    }
+
+    /**
+     * Returns a copy of this query restricted to the given exact scopes. Every other component is unchanged, and
+     * later changes to the given set do not reach the copy.
+     *
+     * <p><b>This replaces the current restriction and does not intersect with it.</b> Grants set earlier through
+     * {@link #visibleTo()} are discarded, and {@code null} removes them, so the copy can list scopes the original
+     * could not. Code that holds caller grants must compute the effective selection first and set that result;
+     * it must never apply this method with client input to a query that carries grants.
+     *
+     * @param scopeKeys the exact, case-sensitive scope keys; empty matches nothing, and {@code null} removes the
+     *                  scope restriction
+     * @return the restricted copy
+     * @throws ValidationException if a member is {@code null} or not a valid scope key; the message does not repeat it
+     */
+    public OutboxQuery withScopeKeys(@Nullable Set<String> scopeKeys) {
+        if (scopeKeys == null) {
+            return toBuilder().visibleTo(null).build();
+        }
+        Set<String> snapshot = new LinkedHashSet<>(scopeKeys);
+        snapshot.forEach(QueryChecks::scopeKey);
+        return toBuilder().visibleTo(ScopeGrants.of(snapshot)).build();
+    }
+
+    /**
+     * Returns the finite scope restriction of this query, whether it was set as a selection or as grants.
+     *
+     * @return the exact scope keys as an unmodifiable set, empty when nothing matches, or {@code null} when every
+     *     scope matches because the restriction is absent or grants all scopes
+     */
+    public @Nullable Set<String> scopeKeys() {
+        return visibleTo instanceof ScopeGrants.Only only ? only.scopeKeys() : null;
     }
 }
