@@ -82,7 +82,8 @@ class CronPersistenceModuleNodeIdentityTest {
                 coordinator,
                 DispatchEnvelopeBuilder.forTesting(),
                 "node-a-1234abcd",
-                Optional.empty());
+                Optional.empty(),
+                new CronBaseModule.LocalExecution(Set.of(ExecutionMode.EVERY_INSTANCE, ExecutionMode.SINGLE_INSTANCE)));
         try {
             scheduler.register(new CronJobDefinition(
                     "node-identity-job",

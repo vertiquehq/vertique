@@ -45,6 +45,10 @@ final class DurableProcesses implements AutoCloseable {
             PgTableNames.qualify(DbSchemas.empty(), "job", "job_executions").toLowerCase(Locale.ROOT);
     private static final String OUTBOX =
             PgTableNames.qualify(DbSchemas.empty(), "inbox-outbox", "outbox").toLowerCase(Locale.ROOT);
+    private static final String JOB_SCHEDULES =
+            PgTableNames.qualify(DbSchemas.empty(), "job", "job_schedules").toLowerCase(Locale.ROOT);
+    private static final String CRON_OWNERS =
+            PgTableNames.qualify(DbSchemas.empty(), "job", "job_cron_owners").toLowerCase(Locale.ROOT);
     private static final String OBSERVER_APPLICATION_NAME = "durable-test-observer";
 
     private final PostgresContainer database;
@@ -56,7 +60,7 @@ final class DurableProcesses implements AutoCloseable {
 
     Child start(String mode, String applicationName, JsonObject config, boolean assertDefaultSupplier)
             throws IOException, InterruptedException {
-        return startInternal(mode, applicationName, config, assertDefaultSupplier, null, null);
+        return startInternal(mode, applicationName, config, assertDefaultSupplier, null, null, false);
     }
 
     Child startRelay(
@@ -68,7 +72,12 @@ final class DurableProcesses implements AutoCloseable {
             Integer expectedMaxAttempts)
             throws IOException, InterruptedException {
         return startInternal(
-                mode, applicationName, config, false, destination, assertRelayDefaults ? expectedMaxAttempts : null);
+                mode, applicationName, config, false, destination, assertRelayDefaults ? expectedMaxAttempts : null, false);
+    }
+
+    Child startCron(String mode, String applicationName, JsonObject config, boolean directRegistration)
+            throws IOException, InterruptedException {
+        return startInternal(mode, applicationName, config, false, "red", null, directRegistration);
     }
 
     private Child startInternal(
@@ -77,7 +86,8 @@ final class DurableProcesses implements AutoCloseable {
             JsonObject config,
             boolean assertDefaultSupplier,
             String destination,
-            Integer expectedMaxAttempts)
+            Integer expectedMaxAttempts,
+            boolean directRegistration)
             throws IOException, InterruptedException {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -94,9 +104,12 @@ final class DurableProcesses implements AutoCloseable {
         environment.put("DURABLE_DB_USER", database.toPoolConfig().user());
         environment.put("DURABLE_DB_PASSWORD", database.toPoolConfig().password());
         environment.put("DURABLE_ASSERT_DEFAULTS", Boolean.toString(assertDefaultSupplier));
+        environment.put(
+                "DURABLE_CRON_HOLD_TIMERS", Boolean.toString(config.getBoolean("durableCronHoldTimers", false)));
         if (destination != null) {
             environment.put("DURABLE_RELAY_GRAPH", "true");
             environment.put("DURABLE_DESTINATION", destination);
+            environment.put("DURABLE_CRON_DIRECT", Boolean.toString(directRegistration));
             environment.put("DURABLE_ASSERT_RELAY_DEFAULTS", Boolean.toString(expectedMaxAttempts != null));
             if (expectedMaxAttempts != null) {
                 environment.put("DURABLE_EXPECT_RELAY_MAX_ATTEMPTS", Integer.toString(expectedMaxAttempts));
@@ -156,6 +169,75 @@ final class DurableProcesses implements AutoCloseable {
 
     long outboxListenCount(String applicationName) {
         return operationCount(applicationName, "OUTBOX_LISTEN");
+    }
+
+    long cronScheduleReadCount(String applicationName) {
+        return operationCount(applicationName, "CRON_SCHEDULE_READ");
+    }
+
+    long cronExecutionInsertCount(String applicationName) {
+        return operationCount(applicationName, "CRON_EXECUTION_INSERT");
+    }
+
+    long plainExecutionInsertCount(String applicationName) {
+        return operationCount(applicationName, "PLAIN_EXECUTION_INSERT");
+    }
+
+    void awaitPlainExecutionInsertAfter(String applicationName, long baseline, Duration timeout)
+            throws InterruptedException {
+        awaitOperationCount(applicationName, "PLAIN_EXECUTION_INSERT", baseline + 1, timeout);
+    }
+
+    long cronOwnerReservationCount(String applicationName) {
+        return operationCount(applicationName, "CRON_OWNER_RESERVATION");
+    }
+
+    void setLastFiredAt(String jobId, java.time.Instant lastFiredAt) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement update = connection.prepareStatement(
+                        "UPDATE " + JOB_SCHEDULES + " SET last_fired_at = ? WHERE job_id = ?")) {
+            update.setObject(1, lastFiredAt.atOffset(java.time.ZoneOffset.UTC));
+            update.setString(2, jobId);
+            if (update.executeUpdate() != 1) {
+                throw new AssertionError("Expected the persistent cron registration before seeding last_fired_at");
+            }
+        }
+    }
+
+    List<CronExecutionSnapshot> cronExecutions(String jobId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement("SELECT id, scheduled_at, state, locked_by FROM "
+                        + JOB_EXECUTIONS + " WHERE job_id = ? ORDER BY scheduled_at, id")) {
+            query.setString(1, jobId);
+            try (ResultSet result = query.executeQuery()) {
+                List<CronExecutionSnapshot> snapshots = new ArrayList<>();
+                while (result.next()) {
+                    java.sql.Timestamp scheduled = result.getTimestamp("scheduled_at");
+                    snapshots.add(new CronExecutionSnapshot(
+                            result.getObject("id").toString(),
+                            scheduled == null ? null : scheduled.toInstant(),
+                            result.getString("state"),
+                            result.getString("locked_by")));
+                }
+                return List.copyOf(snapshots);
+            }
+        }
+    }
+
+    void awaitCronExecutionsAt(String jobId, List<java.time.Instant> scheduledAts, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            List<CronExecutionSnapshot> matching = cronExecutions(jobId).stream()
+                    .filter(row -> scheduledAts.contains(row.scheduledAt()))
+                    .toList();
+            if (matching.size() == scheduledAts.size()
+                    && matching.stream().noneMatch(row -> row.state().equals("RUNNING"))) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The selected cron tick rows did not reach a terminal state");
     }
 
     void awaitOutboxClaimCount(String applicationName, long expected, Duration timeout) throws InterruptedException {
@@ -231,6 +313,8 @@ final class DurableProcesses implements AutoCloseable {
 
     record OutboxSnapshot(String state, int maxAttempts, String destination, String scopeKey) {}
 
+    record CronExecutionSnapshot(String id, java.time.Instant scheduledAt, String state, String lockedBy) {}
+
     void awaitJobSucceeded(String executionId, Duration timeout) throws SQLException, InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         try (Connection connection = observerConnection();
@@ -293,6 +377,8 @@ final class DurableProcesses implements AutoCloseable {
         }
     }
 
+    record CronStatus(boolean freshHeartbeat, int registeredJobs, String activeTimers) {}
+
     private Connection observerConnection() throws SQLException {
         Properties properties = new Properties();
         properties.setProperty("user", database.username());
@@ -335,6 +421,15 @@ final class DurableProcesses implements AutoCloseable {
         String sql = statement.toString();
         if (isClaimSelect(sql)) {
             observations.add(new StatementObservation(applicationName, "CLAIM_SELECT"));
+        } else if (isCronScheduleRead(sql)) {
+            observations.add(new StatementObservation(applicationName, "CRON_SCHEDULE_READ"));
+        } else if (isCronExecutionInsert(sql)) {
+            observations.add(new StatementObservation(applicationName, "CRON_EXECUTION_INSERT"));
+            if (isPlainExecutionInsert(sql)) {
+                observations.add(new StatementObservation(applicationName, "PLAIN_EXECUTION_INSERT"));
+            }
+        } else if (isCronOwnerReservation(sql)) {
+            observations.add(new StatementObservation(applicationName, "CRON_OWNER_RESERVATION"));
         } else if (isOutboxClaim(sql)) {
             observations.add(new StatementObservation(applicationName, "OUTBOX_CLAIM"));
         } else if (isOutboxListen(sql)) {
@@ -379,6 +474,28 @@ final class DurableProcesses implements AutoCloseable {
                 && normalized.contains(" where queue = $1 and state = 'enqueued' and scheduled_at <= now()");
     }
 
+    private static boolean isCronScheduleRead(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("select ")
+                && normalized.contains(" from " + JOB_SCHEDULES + " where \"job_id\" = $1");
+    }
+
+    private static boolean isCronExecutionInsert(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.contains("insert into " + JOB_EXECUTIONS + " ");
+    }
+
+    private static boolean isPlainExecutionInsert(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("insert into " + JOB_EXECUTIONS + " ")
+                && !normalized.contains("on conflict (job_id, scheduled_at)");
+    }
+
+    private static boolean isCronOwnerReservation(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.contains("insert into " + CRON_OWNERS + " ");
+    }
+
     private static boolean isOutboxClaim(String sql) {
         String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
         return normalized.startsWith("with eligible as (")
@@ -414,6 +531,7 @@ final class DurableProcesses implements AutoCloseable {
         private final BlockingQueue<String> pendingLines = new LinkedBlockingQueue<>();
         private final BlockingQueue<String> deferredLines = new LinkedBlockingQueue<>();
         private final List<String> transcript = new CopyOnWriteArrayList<>();
+        private volatile long cronReleaseAtMs;
         private String statusLine;
 
         private Child(String applicationName, Process process) {
@@ -437,6 +555,14 @@ final class DurableProcesses implements AutoCloseable {
             return statusLine.split("\\|", -1)[3];
         }
 
+        String applicationName() {
+            return applicationName;
+        }
+
+        List<String> transcript() {
+            return List.copyOf(transcript);
+        }
+
         List<String> deployments() {
             String descriptors = statusLine.split("\\|", -1)[4];
             if (descriptors.isEmpty()) {
@@ -454,6 +580,149 @@ final class DurableProcesses implements AutoCloseable {
             String[] fields = statusLine.split("\\|", -1);
             return fields.length > 6 && fields[6].equals("RELAY_DEFAULTS_OK");
         }
+
+        CronStatus cronStatus() throws IOException, InterruptedException {
+            send("CRON_STATUS");
+            String line = awaitLine(value -> value.startsWith("CRON_STATUS|"), STARTUP_TIMEOUT);
+            String[] fields = line.split("\\|", -1);
+            return new CronStatus(Boolean.parseBoolean(fields[1]), Integer.parseInt(fields[2]), fields[3]);
+        }
+
+        void awaitFreshHeartbeat(Duration timeout) throws IOException, InterruptedException {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (System.nanoTime() < deadline) {
+                if (cronStatus().freshHeartbeat()) {
+                    return;
+                }
+                Thread.sleep(100);
+            }
+            throw new AssertionError("The child coordinator never confirmed a fresh heartbeat");
+        }
+
+        void awaitHeldCronTimer(Duration timeout) throws InterruptedException {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (System.nanoTime() < deadline) {
+                if (transcript.stream().anyMatch(line -> line.startsWith("CRON_TIMER_HELD|"))) {
+                    return;
+                }
+                Thread.sleep(25);
+            }
+            throw new AssertionError("The real cron timer was not held before the release barrier");
+        }
+
+        void releaseCronTimers() throws IOException, InterruptedException {
+            send("CRON_RELEASE");
+            String line = awaitLine(value -> value.startsWith("CRON_RELEASED|"), STARTUP_TIMEOUT);
+            String[] fields = line.split("\\|", -1);
+            if (Integer.parseInt(fields[1]) < 1) {
+                throw new AssertionError("The forwarding timer spy did not hold a real cron timer callback");
+            }
+            cronReleaseAtMs = Long.parseLong(fields[2]);
+        }
+
+        String cronStoppingSnapshot() throws IOException, InterruptedException {
+            send("CRON_STOPPING");
+            return awaitLine(value -> value.startsWith("CRON_STOPPING|"), STARTUP_TIMEOUT)
+                    .substring("CRON_STOPPING|".length());
+        }
+
+        List<String> cronEffects(String jobId) {
+            String prefix = "CRON_EFFECT|" + jobId + "|";
+            return transcript.stream().filter(line -> line.startsWith(prefix)).map(line -> line.substring(prefix.length()))
+                    .toList();
+        }
+
+        List<String> cronCompletions(String jobId) {
+            String prefix = "CRON_COMPLETE|" + jobId + "|";
+            return transcript.stream().filter(line -> line.startsWith(prefix)).map(line -> line.substring(prefix.length()))
+                    .toList();
+        }
+
+        void awaitCronEffects(String jobId, int expected, Duration timeout) throws InterruptedException {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (System.nanoTime() < deadline) {
+                if (cronEffects(jobId).size() >= expected) {
+                    return;
+                }
+                Thread.sleep(50);
+            }
+            throw new AssertionError("The cron target did not complete the expected number of effects");
+        }
+
+        boolean hasCronTimer(String jobId) throws IOException, InterruptedException {
+            return java.util.Arrays.stream(cronStatus().activeTimers().split(","))
+                    .anyMatch(timer -> timer.startsWith(jobId + "="));
+        }
+
+        boolean timerFiredAt(String jobId, java.time.Instant scheduledAt) {
+            return timerEvents(jobId, scheduledAt, "CRON_TIMER_FIRED|").stream().findAny().isPresent();
+        }
+
+        boolean timerRearmedAt(String jobId, java.time.Instant scheduledAt, boolean beforeEffect) {
+            List<String> lines = transcript;
+            for (TimerEvent fired : timerEvents(jobId, scheduledAt, "CRON_TIMER_FIRED|")) {
+                for (int index = 0; index < lines.size(); index++) {
+                    String[] fields = lines.get(index).split("\\|", -1);
+                    if (fields.length < 4 || !fields[0].equals("CRON_TIMER_RETURNED") || !fields[1].equals(fired.id())) {
+                        continue;
+                    }
+                    if (!hasReplacementTimer(fields[3], jobId, fired.id())) {
+                        continue;
+                    }
+                    if (!beforeEffect) {
+                        return true;
+                    }
+                    int effectIndex = indexOfPrefix(lines, "CRON_EFFECT|" + jobId + "|" + scheduledAt);
+                    if (effectIndex >= 0 && index < effectIndex) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private List<TimerEvent> timerEvents(String jobId, java.time.Instant scheduledAt, String marker) {
+            List<TimerEvent> events = new ArrayList<>();
+            for (String line : transcript) {
+                String[] fields = line.split("\\|", -1);
+                if (fields.length < 4 || !fields[0].equals(marker.substring(0, marker.length() - 1))) {
+                    continue;
+                }
+                long id = Long.parseLong(fields[1]);
+                long firedAtMs = Long.parseLong(fields[2]);
+                if (!hasTimer(fields[3], jobId, id)) {
+                    continue;
+                }
+                if (scheduledAt.getEpochSecond() * 1_000L <= cronReleaseAtMs) {
+                    continue;
+                }
+                if (firedAtMs / 1_000L == scheduledAt.getEpochSecond()) {
+                    events.add(new TimerEvent(Long.toString(id)));
+                }
+            }
+            return events;
+        }
+
+        private static boolean hasTimer(String snapshot, String jobId, long id) {
+            return java.util.Arrays.stream(snapshot.split(","))
+                    .anyMatch(timer -> timer.equals(jobId + "=" + id));
+        }
+
+        private static boolean hasReplacementTimer(String snapshot, String jobId, String previousId) {
+            return java.util.Arrays.stream(snapshot.split(","))
+                    .anyMatch(timer -> timer.startsWith(jobId + "=") && !timer.equals(jobId + "=" + previousId));
+        }
+
+        private static int indexOfPrefix(List<String> lines, String prefix) {
+            for (int index = 0; index < lines.size(); index++) {
+                if (lines.get(index).startsWith(prefix)) {
+                    return index;
+                }
+            }
+            return -1;
+        }
+
+        private record TimerEvent(String id) {}
 
         String publishPending(String aggregateId, String destination, String scopeKey)
                 throws IOException, InterruptedException {
@@ -636,6 +905,9 @@ final class DurableProcesses implements AutoCloseable {
             }
             try {
                 if (statusLine != null && statusLine.startsWith("READY|")) {
+                    if (transcript.stream().anyMatch(line -> line.startsWith("CRON_READY|"))) {
+                        cronStoppingSnapshot();
+                    }
                     send("STOP");
                     String stopped =
                             awaitLine(line -> line.equals("STOPPED") || line.equals("CLEANUP_FAILED"), STOP_TIMEOUT);

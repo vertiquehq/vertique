@@ -146,7 +146,8 @@ final class ManagedCronControl implements CronAdministration {
                 violations.add("Managed cron job '" + label + "' must use SINGLE_INSTANCE mode");
             } else if (!job.tracked()) {
                 violations.add("Managed cron job '" + label + "' must be tracked");
-            } else if (managed.put(id, new Managed(job, selection.allowTrigger())) != null) {
+            } else if (managed.put(id, new Managed(job, selection.allowTrigger() && scheduler.isLocallyEligible(job)))
+                    != null) {
                 violations.add("Cron job '" + label + "' is selected for administration more than once");
             }
         }

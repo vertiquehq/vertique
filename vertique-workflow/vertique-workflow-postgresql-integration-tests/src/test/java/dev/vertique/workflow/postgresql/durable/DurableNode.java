@@ -6,12 +6,14 @@ package dev.vertique.workflow.postgresql.durable;
 import dagger.Component;
 import dagger.Module;
 import dagger.Provides;
+import dagger.multibindings.ElementsIntoSet;
 import dagger.multibindings.IntoSet;
 import dev.vertique.application.VertiqueApplicationBootstrap;
 import dev.vertique.application.VertiqueApplicationComponent;
 import dev.vertique.application.VertiqueApplicationHandle;
 import dev.vertique.application.VertiqueRuntime;
 import dev.vertique.config.parser.ConfigParsingModule;
+import dev.vertique.core.VertxConfig;
 import dev.vertique.core.VertxModule;
 import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.lifecycle.CoreLifecycleStepsModule;
@@ -26,6 +28,17 @@ import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.inboxoutbox.postgresql.TransactionalMessagingPostgresqlModule;
 import dev.vertique.inboxoutbox.services.TransactionalMessagingServiceModule;
 import dev.vertique.job.JobContext;
+import dev.vertique.job.JobCoordinator;
+import dev.vertique.job.JobDispatchContext;
+import dev.vertique.job.cron.CronExpression;
+import dev.vertique.job.cron.CronJob;
+import dev.vertique.job.cron.CronJobDefinition;
+import dev.vertique.job.cron.CronScheduler;
+import dev.vertique.job.cron.admin.ManagedCronJob;
+import dev.vertique.job.cron.CronTargetReference;
+import dev.vertique.job.cron.ExecutionMode;
+import dev.vertique.job.cron.MisfirePolicy;
+import dev.vertique.job.cron.OverlapPolicy;
 import dev.vertique.job.JobNodeId;
 import dev.vertique.job.cron.dagger.CronPersistenceModule;
 import dev.vertique.job.delayed.DelayedJob;
@@ -40,11 +53,14 @@ import dev.vertique.job.delayed.dagger.DelayedJobs;
 import dev.vertique.job.postgresql.JobPostgresqlModule;
 import dev.vertique.services.DispatchModule;
 import dev.vertique.services.ServiceContractContributor;
+import dev.vertique.services.ServiceContract;
+import dev.vertique.services.ServiceOperation;
 import dev.vertique.services.ServiceContractEntries;
 import dev.vertique.services.ServiceContractRegistry;
 import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
 import dev.vertique.workflow.postgresql.engine.BillingProbe;
 import dev.vertique.workflow.postgresql.engine.BillingService;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -60,14 +76,19 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.time.ZoneId;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import org.mockito.Mockito;
 import java.util.stream.Collectors;
 
 /** Child-JVM application used by {@link DelayedDeploymentIT} to exercise real delayed-job wiring. */
@@ -202,6 +223,118 @@ public final class DurableNode {
         }
     }
 
+    /** Forwards real Vert.x timers and can hold their first callback until every child is ready. */
+    private static final class CronTimerSpy {
+        private final Vertx delegate;
+        private final boolean holdUntilReleased;
+        private final AtomicReference<CronScheduler> scheduler = new AtomicReference<>();
+        private final Set<Long> observedTimerIds = ConcurrentHashMap.newKeySet();
+        private final List<HeldTimer> heldTimers = new ArrayList<>();
+        private final AtomicReference<Boolean> released;
+        private final AtomicReference<Long> releasedAtMs = new AtomicReference<>(0L);
+        private final Vertx forwardingVertx;
+
+        private CronTimerSpy(Vertx delegate, boolean holdUntilReleased) {
+            this.delegate = delegate;
+            this.holdUntilReleased = holdUntilReleased;
+            this.released = new AtomicReference<>(!holdUntilReleased);
+            this.forwardingVertx = Mockito.spy(delegate);
+            Mockito.doAnswer(invocation -> {
+                        if (!isCronTickRegistration()) {
+                            return invocation.callRealMethod();
+                        }
+                        long delayMs = invocation.getArgument(0);
+                        @SuppressWarnings("unchecked")
+                        io.vertx.core.Handler<Long> callback = invocation.getArgument(1);
+                        Context owner = delegate.getOrCreateContext();
+                        io.vertx.core.Handler<Long> observed = id -> {
+                            long timerFiredAtMs = System.currentTimeMillis();
+                            if (holdUntilReleased && !released.get()) {
+                                synchronized (heldTimers) {
+                                    heldTimers.add(new HeldTimer(id, callback, owner, timerFiredAtMs));
+                                }
+                                emit("CRON_TIMER_HELD|" + id + "|" + timerFiredAtMs);
+                            } else {
+                                fire(id, callback, timerFiredAtMs);
+                            }
+                        };
+                        long timerId = delegate.setTimer(delayMs, observed);
+                        observedTimerIds.add(timerId);
+                        emit("CRON_TIMER_SET|" + timerId + "|" + delayMs);
+                        return timerId;
+                    })
+                    .when(forwardingVertx)
+                    .setTimer(Mockito.anyLong(), Mockito.any());
+            Mockito.doAnswer(invocation -> {
+                        long timerId = invocation.getArgument(0);
+                        boolean cancelled = (boolean) invocation.callRealMethod();
+                        if (observedTimerIds.contains(timerId)) {
+                            emit("CRON_TIMER_CANCELLED|" + timerId + "|" + cancelled);
+                        }
+                        return cancelled;
+                    })
+                    .when(forwardingVertx)
+                    .cancelTimer(Mockito.anyLong());
+        }
+
+        private Vertx forwardingVertx() {
+            return forwardingVertx;
+        }
+
+        private void scheduler(CronScheduler value) {
+            scheduler.set(value);
+        }
+
+        private int releaseHeld() {
+            releasedAtMs.set(System.currentTimeMillis());
+            released.set(true);
+            List<HeldTimer> releasing;
+            synchronized (heldTimers) {
+                releasing = List.copyOf(heldTimers);
+                heldTimers.clear();
+            }
+            releasing.forEach(timer -> timer.context().runOnContext(ignored ->
+                    fire(timer.id(), timer.handler(), timer.firedAtMs())));
+            return releasing.size();
+        }
+
+        private long releasedAtMs() {
+            return releasedAtMs.get();
+        }
+
+        private static boolean isCronTickRegistration() {
+            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().equals(CronScheduler.class.getName()) && frame.getMethodName().equals("scheduleNext")));
+        }
+
+        private void fire(Long id, io.vertx.core.Handler<Long> callback, long timerFiredAtMs) {
+            emit("CRON_TIMER_FIRED|" + id + "|" + timerFiredAtMs + "|"
+                    + activeTimerSnapshot(scheduler.get()));
+            callback.handle(id);
+            emit("CRON_TIMER_RETURNED|" + id + "|" + System.currentTimeMillis() + "|"
+                    + activeTimerSnapshot(scheduler.get()));
+        }
+
+        private record HeldTimer(Long id, io.vertx.core.Handler<Long> handler, Context context, long firedAtMs) {}
+    }
+
+    private static String activeTimerSnapshot(CronScheduler scheduler) {
+        if (scheduler == null) {
+            return "";
+        }
+        try {
+            Field activeTimers = CronScheduler.class.getDeclaredField("activeTimers");
+            activeTimers.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, Long> timers = (Map<String, Long>) activeTimers.get(scheduler);
+            return new TreeMap<>(timers).entrySet().stream()
+                    .map(entry -> entry.getKey() + "=" + entry.getValue())
+                    .collect(Collectors.joining(","));
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not inspect active cron timer identities", failure);
+        }
+    }
+
     /** A real Dagger graph with delayed jobs, persistent cron, and transactional service messaging. */
     @Singleton
     @Component(
@@ -218,7 +351,9 @@ public final class DurableNode {
                 CronPersistenceModule.class,
                 JobPostgresqlModule.class,
                 RelayInfrastructure.class,
-                RelayDestinationModule.class
+                RelayDestinationModule.class,
+                CronFixtureModule.class,
+                dev.vertique.job.cron.dagger.CronAdministrationModule.class
             })
     interface RelayApplication extends VertiqueApplicationComponent {
         DelayedJobService delayedJobService();
@@ -228,6 +363,12 @@ public final class DurableNode {
         OutboxRelayConfig relayConfig();
 
         BillingProbe billingProbe();
+
+        CronScheduler cronScheduler();
+
+        JobCoordinator jobCoordinator();
+
+        CronTickProbe cronTickProbe();
 
         Pool pool();
 
@@ -245,6 +386,143 @@ public final class DurableNode {
             Builder relayDestinationModule(RelayDestinationModule module);
 
             RelayApplication build();
+        }
+    }
+
+    @ServiceContract(value = "cron-tick-service", namespace = "durable")
+    interface CronTickService {
+        @ServiceOperation("pulse")
+        Future<Void> pulse(JobDispatchContext context);
+
+        @ServiceOperation("sweep")
+        Future<Void> sweep(JobDispatchContext context);
+
+        @ServiceOperation("configured")
+        Future<Void> configured(JobDispatchContext context);
+
+        @ServiceOperation("annotatedDisabled")
+        Future<Void> annotatedDisabled(JobDispatchContext context);
+
+        @ServiceOperation("configDisabled")
+        Future<Void> configDisabled(JobDispatchContext context);
+
+        @ServiceOperation("direct")
+        Future<Void> direct(JobDispatchContext context);
+    }
+
+    /** Test-only cron targets expose the nominal fire instant and synchronous completion marker. */
+    static final class CronTickProbe implements CronTickService {
+        @Override
+        @CronJob(id = "pulse", cron = "* * * * * *", mode = ExecutionMode.EVERY_INSTANCE)
+        public Future<Void> pulse(JobDispatchContext context) {
+            return complete("pulse", context);
+        }
+
+        @Override
+        @CronJob(id = "sweep", cron = "* * * * * *", mode = ExecutionMode.SINGLE_INSTANCE)
+        public Future<Void> sweep(JobDispatchContext context) {
+            return complete("sweep", context);
+        }
+
+        @Override
+        @CronJob(id = "annotated-disabled", cron = "* * * * * *", mode = ExecutionMode.EVERY_INSTANCE)
+        public Future<Void> annotatedDisabled(JobDispatchContext context) {
+            return complete("annotated-disabled", context);
+        }
+
+        @Override
+        public Future<Void> configured(JobDispatchContext context) {
+            return complete("configured", context);
+        }
+
+        @Override
+        public Future<Void> configDisabled(JobDispatchContext context) {
+            return complete("config-disabled", context);
+        }
+
+        @Override
+        public Future<Void> direct(JobDispatchContext context) {
+            return complete("direct-every", context);
+        }
+
+        private Future<Void> complete(String jobId, JobDispatchContext context) {
+            emit("CRON_EFFECT|" + jobId + "|" + context.scheduledAt());
+            emit("CRON_COMPLETE|" + jobId + "|" + context.scheduledAt());
+            return Future.succeededFuture();
+        }
+    }
+
+    @Module
+    static final class CronFixtureModule {
+        @Provides
+        @Singleton
+        static CronTickProbe cronTickProbe() {
+            return new CronTickProbe();
+        }
+
+        private static java.lang.reflect.Method method(String name) {
+            try {
+                return CronTickService.class.getMethod(name, JobDispatchContext.class);
+            } catch (NoSuchMethodException failure) {
+                throw new ExceptionInInitializerError(failure);
+            }
+        }
+
+        @Provides
+        @ElementsIntoSet
+        static Set<ManagedCronJob> missingManagedSelection(@VertxConfig JsonObject config) {
+            JsonObject fixture = config.getJsonObject("durableCron");
+            return fixture != null && fixture.getBoolean("managedMissing", false)
+                    ? Set.of(new ManagedCronJob("unregistered-managed-job", true))
+                    : Set.of();
+        }
+
+        @Provides
+        @IntoSet
+        @Singleton
+        static ServiceContractContributor cronTicks(CronTickProbe probe) {
+            return config -> {
+                JsonObject fixture = config.getJsonObject("durableCron");
+                if (fixture == null || !fixture.getBoolean("enabled", false)) {
+                    return List.of();
+                }
+                return List.of(ServiceContractEntries.deployable()
+                        .contract(CronTickService.class)
+                        .serviceInstance(probe)
+                        .namespace("durable")
+                        .name("cron-tick-service")
+                        .operation("pulse")
+                        .method(method("pulse"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .operation("sweep")
+                        .method(method("sweep"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .operation("configured")
+                        .method(method("configured"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .operation("annotatedDisabled")
+                        .method(method("annotatedDisabled"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .operation("configDisabled")
+                        .method(method("configDisabled"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .operation("direct")
+                        .method(method("direct"))
+                        .returnType(Void.class)
+                        .param("context", ParamSource.DISPATCH_CONTEXT, JobDispatchContext.class)
+                        .done()
+                        .build());
+            };
         }
     }
 
@@ -342,11 +620,14 @@ public final class DurableNode {
         Vertx vertx = null;
         Pool pool = null;
         VertiqueApplicationHandle<RelayApplication> handle = null;
+        CronTimerSpy timerSpy = null;
         boolean ready = false;
         boolean processFailed = false;
         boolean cleanupFailed = false;
         try {
             vertx = Vertx.vertx();
+            timerSpy = new CronTimerSpy(vertx, Boolean.parseBoolean(System.getenv("DURABLE_CRON_HOLD_TIMERS")));
+            Vertx applicationVertx = timerSpy.forwardingVertx();
             PgConnectOptions connectOptions = newConnectOptions(applicationName);
             pool = PgBuilder.pool()
                     .with(new PoolOptions().setMaxSize(8))
@@ -354,10 +635,26 @@ public final class DurableNode {
                     .using(vertx)
                     .build();
             RelayApplication application = DaggerDurableNode_RelayApplication.builder()
-                    .vertxModule(new VertxModule(vertx, config))
+                    .vertxModule(new VertxModule(applicationVertx, config))
                     .relayInfrastructure(new RelayInfrastructure(pool, connectOptions))
                     .relayDestinationModule(new RelayDestinationModule(destination))
                     .build();
+            CronScheduler cronScheduler = application.cronScheduler();
+            timerSpy.scheduler(cronScheduler);
+            if (Boolean.parseBoolean(System.getenv("DURABLE_CRON_DIRECT"))) {
+                cronScheduler.register(new CronJobDefinition(
+                        "direct-every",
+                        new CronExpression("* * * * * *"),
+                        new CronTargetReference.ServiceTarget("durable.cron-tick-service.direct"),
+                        null,
+                        ExecutionMode.EVERY_INSTANCE,
+                        ZoneId.of("UTC"),
+                        null,
+                        OverlapPolicy.SKIP,
+                        true,
+                        Map.of(),
+                        MisfirePolicy.SKIP));
+            }
             Set<VerticleDeployment> deployments = application.deployments();
             String nodeId = requireNodeIdentity(application.jobNodeId());
             String descriptors = deploymentEvidence(deployments);
@@ -372,7 +669,8 @@ public final class DurableNode {
             ready = true;
             emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|" + nodeId + "|" + descriptors + "||"
                     + defaultsEvidence);
-            serveRelayCommands(mode, application);
+            emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + activeTimerSnapshot(cronScheduler));
+            serveRelayCommands(mode, application, timerSpy);
         } catch (Throwable failure) {
             processFailed = ready;
             emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
@@ -382,7 +680,8 @@ public final class DurableNode {
         return processFailed || cleanupFailed ? 1 : 0;
     }
 
-    private static void serveRelayCommands(String mode, RelayApplication application) throws Exception {
+    private static void serveRelayCommands(String mode, RelayApplication application, CronTimerSpy timerSpy)
+            throws Exception {
         Map<String, Promise<Void>> pendingCommits = new ConcurrentHashMap<>();
         try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String command;
@@ -391,10 +690,41 @@ public final class DurableNode {
                     return;
                 }
                 String[] parts = command.split("\\|", -1);
+                if (command.equals("CRON_STATUS")) {
+                    CronScheduler scheduler = application.cronScheduler();
+                    emit("CRON_STATUS|" + application.jobCoordinator().hasFreshHeartbeat() + "|"
+                            + scheduler.registeredJobCount() + "|" + activeTimerSnapshot(scheduler));
+                    continue;
+                }
+                if (command.equals("CRON_RELEASE")) {
+                    int released = timerSpy.releaseHeld();
+                    emit("CRON_RELEASED|" + released + "|" + timerSpy.releasedAtMs());
+                    continue;
+                }
+                if (command.equals("CRON_STOPPING")) {
+                    emit("CRON_STOPPING|" + activeTimerSnapshot(application.cronScheduler()));
+                    continue;
+                }
                 if (parts[0].equals("CHECK_RECEIPT") && parts.length == 2) {
                     boolean received =
                             application.billingProbe().withoutContext().contains(parts[1]);
                     emit("RECEIPT|" + parts[1] + "|" + received);
+                    continue;
+                }
+                if (parts[0].equals("ENQUEUE") && parts.length == 3 && mode.equals("api")) {
+                    try {
+                        DelayedJob job = DelayedJob.builder()
+                                .handler(HANDLER)
+                                .payload(new Receipt(parts[1]))
+                                .queue(parts[2])
+                                .maxAttempts(1)
+                                .build();
+                        var executionId = await(application.pool().withTransaction(
+                                connection -> application.delayedJobService().enqueue(job, connection)));
+                        emit("ENQUEUED|" + parts[1] + "|" + executionId);
+                    } catch (Throwable failure) {
+                        emit("COMMAND_FAILED|" + failure.getClass().getName());
+                    }
                     continue;
                 }
                 if (!mode.equals("api")) {
@@ -688,7 +1018,15 @@ public final class DurableNode {
                 return "STARTUP_FAILED|" + configurationFailure.getClass().getName() + "|" + path + "|VALUE_NOT_ECHOED";
             }
         }
-        return "STARTUP_FAILED|" + failure.getClass().getName();
+        Throwable diagnostic = failure;
+        while (diagnostic.getCause() != null && diagnostic.getCause() != diagnostic) {
+            diagnostic = diagnostic.getCause();
+        }
+        StackTraceElement[] frames = diagnostic.getStackTrace();
+        String frame = frames.length == 0
+                ? "NO_FRAME"
+                : frames[0].getClassName() + "#" + frames[0].getMethodName();
+        return "STARTUP_FAILED|" + diagnostic.getClass().getName() + "|" + frame;
     }
 
     private static String malformedSwitchValue(JsonObject config) {
@@ -696,6 +1034,13 @@ public final class DurableNode {
         JsonObject poller = delayed == null ? null : delayed.getJsonObject("poller");
         if (poller != null && poller.getValue("enabled") instanceof JsonObject enabled) {
             return enabled.getString("marker");
+        }
+        JsonObject cron = config.getJsonObject("cron");
+        for (String section : List.of("perInstanceJobs", "clusterJobs")) {
+            JsonObject cronSection = cron == null ? null : cron.getJsonObject(section);
+            if (cronSection != null && cronSection.getValue("enabled") instanceof JsonObject enabled) {
+                return enabled.getString("marker");
+            }
         }
         JsonObject inboxOutbox = config.getJsonObject("inboxOutbox");
         JsonObject relay = inboxOutbox == null ? null : inboxOutbox.getJsonObject("relay");
@@ -718,6 +1063,8 @@ public final class DurableNode {
                 continue;
             }
             for (String path : List.of(
+                    "cron.perInstanceJobs.enabled",
+                    "cron.clusterJobs.enabled",
                     "delayedJob.poller.enabled",
                     "delayedJob.poller",
                     "inboxOutbox.relay.enabled",

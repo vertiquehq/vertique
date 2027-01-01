@@ -70,6 +70,7 @@ public abstract class CronModule {
      * @param nodeId                this node's job-scheduling identity
      * @param management            cron administration settings, if included; selecting a job on this in-memory
      *                              scheduler fails startup
+     * @param localExecution        cron modes enabled on this node
      * @return the singleton cron scheduler
      */
     @Provides
@@ -81,7 +82,8 @@ public abstract class CronModule {
             EventBusClient eventBusClient,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
             @JobNodeId String nodeId,
-            Optional<CronManagement> management) {
+            Optional<CronManagement> management,
+            CronBaseModule.LocalExecution localExecution) {
         CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
@@ -93,14 +95,15 @@ public abstract class CronModule {
                 0L,
                 0L,
                 envelopeBuilder,
-                nodeId);
+                nodeId,
+                localExecution.modes());
         management.ifPresent(scheduler::enableAdministration);
         return scheduler;
     }
 
     /**
      * Parses the {@code cron} subtree of the root config into the typed {@link CronConfig} at the
-     * module boundary. This is the only {@code @VertxConfig JsonObject} site in cron scheduling:
+     * module boundary. {@link CronBaseModule} parses local execution separately.
      * {@link CronJobRegistrar} below depends on the typed {@link CronConfig}, never the raw root
      * config.
      *

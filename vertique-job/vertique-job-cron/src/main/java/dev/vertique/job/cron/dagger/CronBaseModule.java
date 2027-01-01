@@ -3,16 +3,28 @@
 
 package dev.vertique.job.cron.dagger;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import dagger.BindsOptionalOf;
 import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.IntoSet;
+import dev.vertique.core.VertxConfig;
+import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.config.JsonConfigPaths;
+import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.deploy.VerticleDeployment;
 import dev.vertique.job.cron.CronJobRegistrar;
 import dev.vertique.job.cron.CronManagement;
 import dev.vertique.job.cron.CronScheduler;
+import dev.vertique.job.cron.ExecutionMode;
 import dev.vertique.job.dagger.JobModule;
+import io.vertx.core.json.JsonObject;
+import jakarta.annotation.Nullable;
+import jakarta.inject.Singleton;
+import java.util.EnumSet;
+import java.util.Set;
 
 /**
  * INTERNAL framework seam — not an application contract and outside the maturity promise.
@@ -40,6 +52,46 @@ import dev.vertique.job.dagger.JobModule;
  */
 @Module(includes = JobModule.class)
 public abstract class CronBaseModule {
+
+    record CategoryConfig(boolean enabled) {
+        @JsonCreator
+        static CategoryConfig fromJson(@JsonProperty("enabled") @Nullable Boolean enabled) {
+            return enabled == null ? defaults() : new CategoryConfig(enabled);
+        }
+
+        static CategoryConfig defaults() {
+            return new CategoryConfig(true);
+        }
+    }
+
+    record LocalExecution(Set<ExecutionMode> modes) {
+        LocalExecution {
+            modes = Set.copyOf(modes);
+        }
+    }
+
+    @Provides
+    @Singleton
+    static LocalExecution localExecution(@VertxConfig JsonObject config, ConfigParser parser) {
+        EnumSet<ExecutionMode> modes = EnumSet.noneOf(ExecutionMode.class);
+        if (enabled(config, parser, "perInstanceJobs")) {
+            modes.add(ExecutionMode.EVERY_INSTANCE);
+        }
+        if (enabled(config, parser, "clusterJobs")) {
+            modes.add(ExecutionMode.SINGLE_INSTANCE);
+        }
+        return new LocalExecution(modes);
+    }
+
+    private static boolean enabled(JsonObject config, ConfigParser parser, String category) {
+        JsonObject section = JsonConfigPaths.navigateObject(config, "cron", category);
+        try {
+            return parser.parse(section, CategoryConfig.class).enabled();
+        } catch (ConfigurationException invalid) {
+            // Mapper causes can contain the rejected value.
+            throw new ConfigurationException("Invalid configuration at cron." + category + ".enabled");
+        }
+    }
 
     /**
      * Declares the administration settings as optional: absent unless {@link CronAdministrationModule} is included.

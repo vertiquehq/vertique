@@ -100,8 +100,8 @@ Supported syntax: `*` (all), `N` (specific), `A-B` (range), `A,B,C` (list), `*/N
 
 | Constant | Description |
 |----------|-------------|
-| `EVERY_INSTANCE` | The job fires independently on each instance. Tracking is best effort. If a coordinated worker has no heartbeat row, the job still runs without persisted history |
-| `SINGLE_INSTANCE` | Runs on exactly one node per cluster per fire time; uses INSERT ON CONFLICT leader election; requires `JobRepository`, `CronRepository` and `SKIP` overlap policy |
+| `EVERY_INSTANCE` | The job fires independently on each instance with per-instance jobs enabled. Tracking is best effort. If a coordinated worker has no heartbeat row, the job still runs without persisted history |
+| `SINGLE_INSTANCE` | Eligible nodes compete for one execution per cluster per fire time; uses INSERT ON CONFLICT leader election; requires `JobRepository`, `CronRepository` and `SKIP` overlap policy |
 
 ### `OverlapPolicy`
 
@@ -147,14 +147,14 @@ For annotated `@CronJob` methods on service implementations, the target is deriv
 
 ### `CronScheduler`
 
-Manages timer registrations and job dispatches. Each registered job gets its own self-rescheduling Vert.x one-shot timer: after each fire, the next fire time is computed and the timer is re-registered immediately.
+Manages timer registrations and job dispatches. Each locally eligible job has its own one-shot Vert.x timer. The scheduler arms the next timer before dispatching the current fire.
 
 **Concurrency controls:**
 
 - **Per-job overlap** — `OverlapPolicy` per job definition. `SKIP` drops fires when the previous execution is in progress. `QUEUE_ONE` stores the most-recent skipped time and dispatches it after the current execution completes.
 - **Global concurrency** — `maxConcurrentJobs` (default: 10, `CronScheduler.DEFAULT_MAX_CONCURRENT_JOBS`) limits total concurrent jobs across all definitions. Excess dispatches are queued in a `ConcurrentLinkedQueue` and run as slots open.
 
-**`SINGLE_INSTANCE` leader election:** All nodes race to insert a `JobExecution` row for the same `(jobId, scheduledAt)` via `CronRepository.electTick()`, or, for a job selected for administration, via `CronRepository.admitManagedTick()`, which first checks pause and the resume boundary under the schedule row lock. The `idx_job_executions_cron_dedup` unique index ensures only one node wins a tick. Both calls answer with a `CronRepository.TickOutcome` and only `ELECTED` is dispatched.
+**`SINGLE_INSTANCE` leader election:** Nodes with cluster jobs enabled race to insert a `JobExecution` row for the same `(jobId, scheduledAt)` via `CronRepository.electTick()`, or, for a job selected for administration, via `CronRepository.admitManagedTick()`, which first checks pause and the resume boundary under the schedule row lock. The `idx_job_executions_cron_dedup` unique index ensures only one node wins a tick. Both calls answer with a `CronRepository.TickOutcome` and only `ELECTED` is dispatched.
 
 **Per-execution features:**
 
@@ -213,7 +213,7 @@ One behavior worth knowing: a job whose handler or repository fails on every fir
 | Method | Description |
 |--------|-------------|
 | `register(CronJobDefinition)` | Registers a job definition |
-| `start()` | Schedules first timers for all registered jobs; runs misfire recovery |
+| `start()` | Arms timers and runs misfire recovery only for locally eligible jobs |
 | `stop()` | Cancels timers and missed fires waiting for a running job, unregisters reply consumers (except those whose reply must still release `SINGLE_INSTANCE` ownership) and takes a bounded cutoff drain of in-flight job logs. In parallel, allow up to two seconds for pending ownership releases and raw replies. Within that same deadline, the drain waits for terminal writes and scheduled fire-time updates from raw replies. Manual replies never advance the schedule. Persistent application shutdown runs this drain before service teardown, coordinator shutdown and pool closure. The deadline leaves uncertain ownership intact. Across managed and unmanaged jobs, a timer, recovery read, election or save that finishes after stop cannot dispatch through a later start. A write already in progress may still commit. |
 
 ### `CronJobRegistrar`
@@ -288,7 +288,7 @@ Pause, resume and manually run selected cron jobs from application code. Nothing
 | `CronControlNotFoundException` | The job is not selected for administration |
 | `CronControlConflictException` with `reason()` `STALE` | `expectedRevision` is not the current revision. Read again and decide again |
 | ... `PAUSED` | A manual run was requested for a paused job |
-| ... `DISABLED` | The job is selected without trigger permission |
+| ... `DISABLED` | The owner has disabled manual runs or this node has cluster jobs disabled |
 | ... `BUSY` | This node is already running the job or has no free concurrency slot, which is decided before the pause state is read, or the store reports that another execution owns the job. Manual runs never queue |
 | `CronControlUnavailableException` | The scheduler is not running, the target cannot be resolved, or the store failed, or the admission did not complete within 2 seconds (for a manual run this includes target resolution) |
 
@@ -299,6 +299,12 @@ do not change the revision.
 
 **What pause does not do.** Executions admitted before the pause keep running; pause does not cancel or interrupt
 them. Ticks that fall into the paused period are not caught up after `resume`, whatever the misfire policy.
+
+**Local trigger permission.** The `triggerEnabled` flag returned by `get`, `pause` and `resume` is true
+only when the owner allows triggers and the responding node has cluster jobs enabled. Inspection,
+pause and resume remain available on nodes that exclude cluster jobs. A trigger there fails with
+`DISABLED` before reservation or admission. Route manual requests to an eligible host. The scheduler
+does not forward them. Caller authorization, pause state and capacity still apply.
 
 **Manual runs.** A manual run is a `CRON` execution with no `scheduledAt`, the job's configured target, payload and
 parameters, and one attempt. It does not occupy a nominal tick and does not move the schedule's fire times.
@@ -345,6 +351,30 @@ a console) authorizes the caller first.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `cron.tracked` | boolean | `true` | Global default for whether executions are persisted |
+| `cron.perInstanceJobs.enabled` | boolean | `true` | Run `EVERY_INSTANCE` jobs on this node |
+| `cron.clusterJobs.enabled` | boolean | `true` | Compete for `SINGLE_INSTANCE` jobs and allow owner-approved manual triggers here |
+
+### Local execution
+
+Choose each category at startup. The same application build supports all four combinations.
+
+| Per-instance jobs | Cluster jobs | Local behavior |
+|---|---|---|
+| On | Off | Run local tasks such as cache refresh on each API replica |
+| Off | On | Compete for cluster tasks on dedicated schedulers |
+| Off | Off | Keep registrations and controls without running cron jobs here |
+| On | On | Run both categories, the default |
+
+The scheduler uses each registered job’s effective mode after overrides. A disabled category
+takes precedence over an enabled job, including direct registrations. Enabling a category
+cannot restore a job disabled by ID. Excluded jobs have no local timer, catch-up or election.
+The scheduler still starts, validates registrations and coordinator requirements, and provisions
+managed schedules. Keep the same management selections on all hosts.
+
+Delayed polling, outbox delivery and workflow execution have their own settings. For example,
+a worker can run consumers with both cron categories off. Keep a cluster-enabled host for
+outbox lease recovery and cleanup. Roll out compatible builds before changing settings, then
+restart and verify eligible hosts. Older versions can ignore these keys.
 
 ### Per-job overrides
 
