@@ -9,6 +9,7 @@ import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.auth.JWTOptions;
 import io.vertx.ext.auth.PubSecKeyOptions;
+import io.vertx.ext.auth.impl.jose.JWK;
 import io.vertx.ext.auth.jwt.JWTAuth;
 import io.vertx.ext.auth.jwt.JWTAuthOptions;
 import java.io.IOException;
@@ -21,6 +22,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -220,7 +224,7 @@ public final class JwtAuthFactory {
         Objects.requireNonNull(config, "config");
 
         String content = readLocation(vertx, location, classpathLoader);
-        return createFromJwksContent(vertx, content, config, warnOnMissingConstraints);
+        return createFromJwksContent(vertx, content, config, warnOnMissingConstraints, false);
     }
 
     /**
@@ -494,7 +498,11 @@ public final class JwtAuthFactory {
      * @return a configured {@link JWTAuth} instance attesting {@code config}
      */
     private static JWTAuth createFromJwksContent(
-            Vertx vertx, String content, JwtValidationConfig config, boolean warnOnMissingConstraints) {
+            Vertx vertx,
+            String content,
+            JwtValidationConfig config,
+            boolean warnOnMissingConstraints,
+            boolean publicOnly) {
         JsonObject jwksDoc;
         try {
             jwksDoc = new JsonObject(content);
@@ -513,8 +521,15 @@ public final class JwtAuthFactory {
         }
 
         JWTAuthOptions options = new JWTAuthOptions();
-        for (int i = 0; i < keys.size(); i++) {
-            options.addJwk(keys.getJsonObject(i));
+        int accepted = 0;
+        for (Object entry : keys) {
+            if (entry instanceof JsonObject key && usableForVerification(key, publicOnly)) {
+                options.addJwk(key);
+                accepted++;
+            }
+        }
+        if (accepted == 0) {
+            throw new IllegalArgumentException("JWKS document contains no usable verification key");
         }
 
         options.setJWTOptions(buildJwtOptions(config, warnOnMissingConstraints));
@@ -583,7 +598,7 @@ public final class JwtAuthFactory {
             return readClasspath(location.substring("classpath:".length()), classpathLoader);
         }
         if (location.startsWith("http://") || location.startsWith("https://")) {
-            return fetchHttp(location);
+            return fetchHttp(location, false);
         }
         return readFilesystem(vertx, location);
     }
@@ -607,7 +622,43 @@ public final class JwtAuthFactory {
         }
     }
 
-    private static String fetchHttp(String uri) {
+    // A provider with no usable verifier must never replace a working delegate.
+    private static boolean usableForVerification(JsonObject key, boolean publicOnly) {
+        if (key.containsKey("use") && !"sig".equals(key.getValue("use"))) {
+            return false;
+        }
+        if (key.containsKey("key_ops")
+                && (!(key.getValue("key_ops") instanceof JsonArray ops) || !ops.contains("verify"))) {
+            return false;
+        }
+        if (publicOnly && (key.containsKey("d") || key.containsKey("k"))) {
+            return false;
+        }
+        try {
+            String type = key.getString("kty");
+            if (type == null
+                    || !switch (type) {
+                        case "RSA" -> key.containsKey("n") && key.containsKey("e") || key.containsKey("x5c");
+                        case "EC" -> key.containsKey("x") && key.containsKey("y");
+                        case "OKP" -> key.containsKey("x");
+                        case "oct" -> !publicOnly && key.containsKey("k");
+                        default -> false;
+                    }) {
+                return false;
+            }
+            // Use the same key decoder as the JWT provider, including its supported algorithms.
+            new JWK(key);
+            return true;
+        } catch (RuntimeException invalidKey) {
+            return false;
+        }
+    }
+
+    static Future<JWTAuth> publicKeys(Vertx vertx, String url, JwtValidationConfig config, boolean initial) {
+        return vertx.executeBlocking(() -> createFromJwksContent(vertx, fetchHttp(url, true), config, initial, true));
+    }
+
+    private static String fetchHttp(String uri, boolean bounded) {
         if (uri.startsWith("http://")) {
             log.warn(
                     "Fetching JWKS over plain HTTP (no TLS): {}. "
@@ -633,7 +684,8 @@ public final class JwtAuthFactory {
                     .timeout(HTTP_TIMEOUT)
                     .GET()
                     .build();
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = exchange(
+                    client, request, bounded ? info -> new JwksBodySubscriber() : HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw new IOException("HTTP " + response.statusCode() + " fetching JWKS from: " + uri);
             }
@@ -643,6 +695,22 @@ public final class JwtAuthFactory {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new UncheckedIOException(new IOException("Interrupted fetching JWKS from: " + uri, e));
+        }
+    }
+
+    // On Java 21 the request timeout can expire before headers but leave a stalled body pending.
+    private static HttpResponse<String> exchange(
+            HttpClient client, HttpRequest request, HttpResponse.BodyHandler<String> handler)
+            throws IOException, InterruptedException {
+        var pending = client.sendAsync(request, handler);
+        try {
+            return pending.get(HTTP_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            throw new IOException("Timed out reading JWKS", timeout);
+        } catch (ExecutionException failed) {
+            throw new IOException("JWKS exchange failed", failed.getCause());
+        } finally {
+            pending.cancel(true);
         }
     }
 

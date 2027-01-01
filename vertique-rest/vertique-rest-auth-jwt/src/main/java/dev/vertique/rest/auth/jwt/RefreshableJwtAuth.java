@@ -13,6 +13,7 @@ import io.vertx.ext.auth.jwt.JWTAuth;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -66,7 +67,7 @@ public final class RefreshableJwtAuth implements JWTAuth, ValidationAttested {
     // --- State ---
 
     private final Vertx vertx;
-    private final String jwksLocation;
+    private final Supplier<Future<JWTAuth>> reload;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean refreshInProgress = new AtomicBoolean(false);
 
@@ -100,9 +101,10 @@ public final class RefreshableJwtAuth implements JWTAuth, ValidationAttested {
 
     // --- Constructor and factory ---
 
-    private RefreshableJwtAuth(Vertx vertx, String jwksLocation, JwtValidationConfig validation, JWTAuth initial) {
+    private RefreshableJwtAuth(
+            Vertx vertx, Supplier<Future<JWTAuth>> reload, JwtValidationConfig validation, JWTAuth initial) {
         this.vertx = vertx;
-        this.jwksLocation = jwksLocation;
+        this.reload = reload;
         this.validation = validation;
         this.delegate = unattested(initial);
     }
@@ -199,12 +201,35 @@ public final class RefreshableJwtAuth implements JWTAuth, ValidationAttested {
         Objects.requireNonNull(refreshInterval, "refreshInterval");
         Objects.requireNonNull(config, "config");
 
-        return JwtAuthFactory.fromJwksAsync(vertx, jwksLocation, config, warnOnInitialLoad)
-                .map(initial -> {
-                    RefreshableJwtAuth auth = new RefreshableJwtAuth(vertx, jwksLocation, config, initial);
-                    auth.timerId = vertx.setPeriodic(refreshInterval.toMillis(), auth::onRefreshTick);
-                    return auth;
-                });
+        return schedule(
+                vertx,
+                refreshInterval,
+                config,
+                JwtAuthFactory.fromJwksAsync(vertx, jwksLocation, config, warnOnInitialLoad),
+                () -> JwtAuthFactory.fromJwksAsync(vertx, jwksLocation, config, false));
+    }
+
+    static Future<RefreshableJwtAuth> createPublic(
+            Vertx vertx, String url, Duration interval, JwtValidationConfig config) {
+        return schedule(
+                vertx,
+                interval,
+                config,
+                JwtAuthFactory.publicKeys(vertx, url, config, true),
+                () -> JwtAuthFactory.publicKeys(vertx, url, config, false));
+    }
+
+    private static Future<RefreshableJwtAuth> schedule(
+            Vertx vertx,
+            Duration refreshInterval,
+            JwtValidationConfig config,
+            Future<JWTAuth> first,
+            Supplier<Future<JWTAuth>> reload) {
+        return first.map(initial -> {
+            RefreshableJwtAuth auth = new RefreshableJwtAuth(vertx, reload, config, initial);
+            auth.timerId = vertx.setPeriodic(refreshInterval.toMillis(), auth::onRefreshTick);
+            return auth;
+        });
     }
 
     /**
@@ -304,11 +329,11 @@ public final class RefreshableJwtAuth implements JWTAuth, ValidationAttested {
         if (closed.get() || !refreshInProgress.compareAndSet(false, true)) {
             return;
         }
-        JwtAuthFactory.fromJwksAsync(vertx, jwksLocation, validation, false)
+        reload.get()
                 .onSuccess(newAuth -> {
                     if (!closed.get()) {
                         delegate = unattested(newAuth);
-                        log.info("JWKS refreshed from {}", jwksLocation);
+                        log.info("JWKS refreshed");
                     }
                 })
                 .onFailure(err -> log.warn("JWKS refresh failed, keeping existing keys", err))
