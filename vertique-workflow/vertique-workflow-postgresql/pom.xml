@@ -23,16 +23,16 @@ SPDX-License-Identifier: EUPL-1.2
     <build>
         <plugins>
             <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-failsafe-plugin</artifactId>
-                <configuration>
-                    <!-- The largest IT suite in the reactor; it runs past the parent's 15-minute fork cap. -->
-                    <forkedProcessTimeoutInSeconds>1500</forkedProcessTimeoutInSeconds>
-                    <!-- Overlap deadline and lease waits. Each fork has its own SharedPostgresServer
-                         so that no two classes run concurrently against the same database. -->
-                    <forkCount>4</forkCount>
-                    <reuseForks>true</reuseForks>
-                </configuration>
+                <!-- Share the unit test fixtures with the separate integration suite. -->
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>test-jar</id>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>
@@ -161,11 +161,6 @@ SPDX-License-Identifier: EUPL-1.2
         </dependency>
         <dependency>
             <groupId>dev.vertique</groupId>
-            <artifactId>vertique-inbox-outbox-postgresql</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>dev.vertique</groupId>
             <artifactId>vertique-workflow-services</artifactId>
             <scope>test</scope>
         </dependency>
@@ -195,16 +190,6 @@ SPDX-License-Identifier: EUPL-1.2
         <dependency>
             <groupId>dev.vertique</groupId>
             <artifactId>vertique-correlation</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <!--
-          Test scope only: the upgrade proofs create the delayed-job tables with the job module's own
-          migration. No production code in this module depends on the job tables.
-        -->
-        <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-job-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -252,29 +237,6 @@ SPDX-License-Identifier: EUPL-1.2
         <dependency>
             <groupId>dev.vertique</groupId>
             <artifactId>vertique-inbox-outbox-services</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <!--
-          Test scope only: ExecutorMetricsIT proves the Micrometer bridge against the executor on managed PostgreSQL.
-          No production code in this module depends on the bridge.
-        -->
-        <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-micrometer-workflow</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>io.micrometer</groupId>
-            <artifactId>micrometer-core</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <!-- Annotation processing of the Dagger components that the integration tests declare. -->
-        <dependency>
-            <groupId>com.google.dagger</groupId>
-            <artifactId>dagger-compiler</artifactId>
-            <version>${dagger.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>

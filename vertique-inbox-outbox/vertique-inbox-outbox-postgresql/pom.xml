@@ -20,15 +20,6 @@ SPDX-License-Identifier: EUPL-1.2
     <name>Vertique Inbox Outbox PostgreSQL</name>
     <description>PostgreSQL-backed inbox/outbox persistence: PgInboxRepository, PgOutboxRepository, Flyway DDL, and Dagger module</description>
 
-    <build>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-failsafe-plugin</artifactId>
-            </plugin>
-        </plugins>
-    </build>
-
     <dependencies>
         <dependency>
             <groupId>dev.vertique</groupId>
@@ -110,16 +101,6 @@ SPDX-License-Identifier: EUPL-1.2
             <scope>test</scope>
         </dependency>
         <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-inbox-outbox-delayed-job</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-job-delayed</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
         </dependency>
@@ -143,11 +124,6 @@ SPDX-License-Identifier: EUPL-1.2
         <dependency>
             <groupId>dev.vertique</groupId>
             <artifactId>vertique-db-flyway</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>dev.vertique</groupId>
-            <artifactId>vertique-job-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

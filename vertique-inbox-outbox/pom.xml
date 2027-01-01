@@ -24,6 +24,7 @@ SPDX-License-Identifier: EUPL-1.2
     <modules>
         <module>vertique-inbox-outbox-core</module>
         <module>vertique-inbox-outbox-postgresql</module>
+        <module>vertique-inbox-outbox-postgresql-integration-tests</module>
         <module>vertique-inbox-outbox-services</module>
         <module>vertique-inbox-outbox-delayed-job</module>
         <module>vertique-inbox-outbox-kafka</module>

@@ -1436,6 +1436,12 @@ SPDX-License-Identifier: EUPL-1.2
                             <goals>
                                 <goal>prepare-agent</goal>
                             </goals>
+                            <configuration>
+                                <!-- Instrument project classes only. Keep report inputs unchanged. -->
+                                <includes>
+                                    <include>dev.vertique.*</include>
+                                </includes>
+                            </configuration>
                         </execution>
                         <execution>
                             <id>prepare-agent-integration</id>
@@ -1443,6 +1449,10 @@ SPDX-License-Identifier: EUPL-1.2
                                 <goal>prepare-agent-integration</goal>
                             </goals>
                             <configuration>
+                                <!-- Instrument project classes only. Keep report inputs unchanged. -->
+                                <includes>
+                                    <include>dev.vertique.*</include>
+                                </includes>
                                 <!-- Append to the same file as unit tests so coverage is aggregated -->
                                 <destFile>${project.build.directory}/jacoco.exec</destFile>
                                 <append>true</append>
