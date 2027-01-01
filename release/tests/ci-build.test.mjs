@@ -12,14 +12,26 @@ const script = resolve('scripts/ci-build.sh');
 function run(token, optional) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-build-'));
   try {
-    writeFileSync(join(dir, 'mvnw'), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'mvnw'), '#!/usr/bin/env bash\nprintf "%s\\n" "$@" "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS" "MAVEN_OPTS=$MAVEN_OPTS"\n', { mode: 0o755 });
     return spawnSync('bash', [script], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, SONAR_OPTIONAL: optional, SONAR_TOKEN: token },
+      cwd: dir, encoding: 'utf8',
+      env: {
+        ...process.env, SONAR_OPTIONAL: optional, SONAR_TOKEN: token,
+        JAVA_TOOL_OPTIONS: '-Dfile.encoding=UTF-8', MAVEN_OPTS: '-Xmx2g',
+      },
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('builds with four threads and appends distinct JVM compilation limits for forks and Maven', () => {
+  const result = run('', 'true');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^-T4$/m);
+  assert.match(result.stdout, /^JAVA_TOOL_OPTIONS=-Dfile\.encoding=UTF-8 -XX:TieredStopAtLevel=1$/m);
+  assert.match(result.stdout, /^MAVEN_OPTS=-Xmx2g -XX:TieredStopAtLevel=4$/m);
+});
 
 test('fork and Dependabot pull requests run verification without analysis when the token is unavailable', () => {
   const result = run('', 'true');
