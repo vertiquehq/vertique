@@ -21,6 +21,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -49,6 +50,8 @@ final class DurableProcesses implements AutoCloseable {
             PgTableNames.qualify(DbSchemas.empty(), "job", "job_schedules").toLowerCase(Locale.ROOT);
     private static final String CRON_OWNERS =
             PgTableNames.qualify(DbSchemas.empty(), "job", "job_cron_owners").toLowerCase(Locale.ROOT);
+    private static final String JOB_HEARTBEATS = PgTableNames.qualify(DbSchemas.empty(), "job", "job_server_heartbeats")
+            .toLowerCase(Locale.ROOT);
     private static final String OBSERVER_APPLICATION_NAME = "durable-test-observer";
 
     private final PostgresContainer database;
@@ -72,7 +75,13 @@ final class DurableProcesses implements AutoCloseable {
             Integer expectedMaxAttempts)
             throws IOException, InterruptedException {
         return startInternal(
-                mode, applicationName, config, false, destination, assertRelayDefaults ? expectedMaxAttempts : null, false);
+                mode,
+                applicationName,
+                config,
+                false,
+                destination,
+                assertRelayDefaults ? expectedMaxAttempts : null,
+                false);
     }
 
     Child startCron(String mode, String applicationName, JsonObject config, boolean directRegistration)
@@ -171,6 +180,14 @@ final class DurableProcesses implements AutoCloseable {
         return operationCount(applicationName, "OUTBOX_LISTEN");
     }
 
+    long outboxReclaimCount(String applicationName) {
+        return operationCount(applicationName, "OUTBOX_RECLAIM");
+    }
+
+    long jobRecoveryCount(String applicationName) {
+        return operationCount(applicationName, "JOB_RECOVERY_MARK");
+    }
+
     long cronScheduleReadCount(String applicationName) {
         return operationCount(applicationName, "CRON_SCHEDULE_READ");
     }
@@ -244,6 +261,22 @@ final class DurableProcesses implements AutoCloseable {
         awaitOperationCount(applicationName, "OUTBOX_CLAIM", expected, timeout);
     }
 
+    void awaitOutboxReclaimCount(String applicationName, long expected, Duration timeout) throws InterruptedException {
+        awaitOperationCount(applicationName, "OUTBOX_RECLAIM", expected, timeout);
+    }
+
+    void awaitCronSuccessCount(String jobId, long expected, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (cronSuccessCount(jobId) >= expected) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The eligible maintenance cron did not complete successfully");
+    }
+
     void awaitOutboxListenCount(String applicationName, long expected, Duration timeout) throws InterruptedException {
         awaitOperationCount(applicationName, "OUTBOX_LISTEN", expected, timeout);
     }
@@ -262,9 +295,9 @@ final class DurableProcesses implements AutoCloseable {
 
     OutboxSnapshot outboxSnapshot(String aggregateId) throws SQLException {
         try (Connection connection = observerConnection();
-                PreparedStatement query =
-                        connection.prepareStatement("SELECT state, max_attempts, destination, scope_key FROM " + OUTBOX
-                                + " WHERE aggregate_id = ?")) {
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT state, attempt, max_attempts, destination, scope_key, claimed_at, claimed_by, claim_token, available_at, published_at, last_error, error_type, clock_timestamp() AS database_now FROM "
+                                + OUTBOX + " WHERE aggregate_id = ?")) {
             query.setString(1, aggregateId);
             try (ResultSet result = query.executeQuery()) {
                 if (!result.next()) {
@@ -272,11 +305,94 @@ final class DurableProcesses implements AutoCloseable {
                 }
                 return new OutboxSnapshot(
                         result.getString("state"),
+                        result.getInt("attempt"),
                         result.getInt("max_attempts"),
                         result.getString("destination"),
-                        result.getString("scope_key"));
+                        result.getString("scope_key"),
+                        instant(result, "claimed_at"),
+                        result.getString("claimed_by"),
+                        (UUID) result.getObject("claim_token"),
+                        instant(result, "available_at"),
+                        instant(result, "published_at"),
+                        result.getString("last_error"),
+                        result.getString("error_type"),
+                        instant(result, "database_now"));
             }
         }
+    }
+
+    JobSnapshot jobSnapshot(String executionId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT state, attempt, max_attempts, locked_by, error_type, last_error, scope_key, scheduled_at, started_at, completed_at, clock_timestamp() AS database_now FROM "
+                                + JOB_EXECUTIONS + " WHERE id = ?")) {
+            query.setObject(1, UUID.fromString(executionId));
+            try (ResultSet result = query.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                return new JobSnapshot(
+                        result.getString("state"),
+                        result.getInt("attempt"),
+                        result.getInt("max_attempts"),
+                        result.getString("locked_by"),
+                        result.getString("error_type"),
+                        result.getString("last_error"),
+                        result.getString("scope_key"),
+                        instant(result, "scheduled_at"),
+                        instant(result, "started_at"),
+                        instant(result, "completed_at"),
+                        instant(result, "database_now"));
+            }
+        }
+    }
+
+    JobSnapshot awaitJobState(String executionId, String expectedState, int expectedAttempt, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            JobSnapshot snapshot = jobSnapshot(executionId);
+            if (snapshot != null && snapshot.state().equals(expectedState) && snapshot.attempt() == expectedAttempt) {
+                return snapshot;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The delayed execution did not reach the expected state and attempt");
+    }
+
+    long cronSuccessCount(String jobId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement("SELECT count(*) FROM " + JOB_EXECUTIONS
+                        + " WHERE job_type = 'CRON' AND job_id = ? AND state = 'SUCCEEDED'")) {
+            query.setString(1, jobId);
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        }
+    }
+
+    boolean heartbeatPresent(String nodeId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT count(*) FROM " + JOB_HEARTBEATS + " WHERE server_id = ?")) {
+            query.setString(1, nodeId);
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1) > 0;
+            }
+        }
+    }
+
+    void awaitHeartbeatRemoved(String nodeId, Duration timeout) throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (!heartbeatPresent(nodeId)) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The coordinator did not remove the dead worker heartbeat");
     }
 
     OutboxSnapshot awaitOutboxState(String aggregateId, String expectedState, Duration timeout)
@@ -290,6 +406,19 @@ final class DurableProcesses implements AutoCloseable {
             Thread.sleep(50);
         }
         throw new AssertionError("The outbox entry did not reach the expected committed state");
+    }
+
+    OutboxSnapshot awaitOutboxState(String aggregateId, String expectedState, int expectedAttempt, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            OutboxSnapshot snapshot = outboxSnapshot(aggregateId);
+            if (snapshot != null && snapshot.state().equals(expectedState) && snapshot.attempt() == expectedAttempt) {
+                return snapshot;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The outbox entry did not reach the expected state and attempt");
     }
 
     private long operationCount(String applicationName, String operation) {
@@ -311,7 +440,38 @@ final class DurableProcesses implements AutoCloseable {
         throw new AssertionError("The enabled outbox worker did not submit the expected operation");
     }
 
-    record OutboxSnapshot(String state, int maxAttempts, String destination, String scopeKey) {}
+    record OutboxSnapshot(
+            String state,
+            int attempt,
+            int maxAttempts,
+            String destination,
+            String scopeKey,
+            Instant claimedAt,
+            String claimedBy,
+            UUID claimToken,
+            Instant availableAt,
+            Instant publishedAt,
+            String lastError,
+            String errorType,
+            Instant databaseNow) {}
+
+    record JobSnapshot(
+            String state,
+            int attempt,
+            int maxAttempts,
+            String lockedBy,
+            String errorType,
+            String lastError,
+            String scopeKey,
+            Instant scheduledAt,
+            Instant startedAt,
+            Instant completedAt,
+            Instant databaseNow) {}
+
+    private static Instant instant(ResultSet result, String column) throws SQLException {
+        java.sql.Timestamp timestamp = result.getTimestamp(column);
+        return timestamp == null ? null : timestamp.toInstant();
+    }
 
     record CronExecutionSnapshot(String id, java.time.Instant scheduledAt, String state, String lockedBy) {}
 
@@ -432,6 +592,10 @@ final class DurableProcesses implements AutoCloseable {
             observations.add(new StatementObservation(applicationName, "CRON_OWNER_RESERVATION"));
         } else if (isOutboxClaim(sql)) {
             observations.add(new StatementObservation(applicationName, "OUTBOX_CLAIM"));
+        } else if (isOutboxReclaim(sql)) {
+            observations.add(new StatementObservation(applicationName, "OUTBOX_RECLAIM"));
+        } else if (isJobRecoveryMark(sql)) {
+            observations.add(new StatementObservation(applicationName, "JOB_RECOVERY_MARK"));
         } else if (isOutboxListen(sql)) {
             observations.add(new StatementObservation(applicationName, "OUTBOX_LISTEN"));
         } else {
@@ -503,6 +667,19 @@ final class DurableProcesses implements AutoCloseable {
                 && normalized.contains("update " + OUTBOX + " ")
                 && normalized.contains("set state = 'processing'")
                 && normalized.contains("returning outbox.*");
+    }
+
+    private static boolean isOutboxReclaim(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("update " + OUTBOX
+                        + " set state = 'pending', claimed_at = null, claimed_by = null, claim_token = null")
+                && normalized.contains("where state = 'processing'");
+    }
+
+    private static boolean isJobRecoveryMark(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("update " + JOB_EXECUTIONS + " set state = $2")
+                && normalized.contains("where id = $1 and state = 'processing' and locked_by = $6 and attempt = $7");
     }
 
     private static boolean isOutboxListen(String sql) {
@@ -628,13 +805,17 @@ final class DurableProcesses implements AutoCloseable {
 
         List<String> cronEffects(String jobId) {
             String prefix = "CRON_EFFECT|" + jobId + "|";
-            return transcript.stream().filter(line -> line.startsWith(prefix)).map(line -> line.substring(prefix.length()))
+            return transcript.stream()
+                    .filter(line -> line.startsWith(prefix))
+                    .map(line -> line.substring(prefix.length()))
                     .toList();
         }
 
         List<String> cronCompletions(String jobId) {
             String prefix = "CRON_COMPLETE|" + jobId + "|";
-            return transcript.stream().filter(line -> line.startsWith(prefix)).map(line -> line.substring(prefix.length()))
+            return transcript.stream()
+                    .filter(line -> line.startsWith(prefix))
+                    .map(line -> line.substring(prefix.length()))
                     .toList();
         }
 
@@ -655,7 +836,9 @@ final class DurableProcesses implements AutoCloseable {
         }
 
         boolean timerFiredAt(String jobId, java.time.Instant scheduledAt) {
-            return timerEvents(jobId, scheduledAt, "CRON_TIMER_FIRED|").stream().findAny().isPresent();
+            return timerEvents(jobId, scheduledAt, "CRON_TIMER_FIRED|").stream()
+                    .findAny()
+                    .isPresent();
         }
 
         boolean timerRearmedAt(String jobId, java.time.Instant scheduledAt, boolean beforeEffect) {
@@ -663,7 +846,9 @@ final class DurableProcesses implements AutoCloseable {
             for (TimerEvent fired : timerEvents(jobId, scheduledAt, "CRON_TIMER_FIRED|")) {
                 for (int index = 0; index < lines.size(); index++) {
                     String[] fields = lines.get(index).split("\\|", -1);
-                    if (fields.length < 4 || !fields[0].equals("CRON_TIMER_RETURNED") || !fields[1].equals(fired.id())) {
+                    if (fields.length < 4
+                            || !fields[0].equals("CRON_TIMER_RETURNED")
+                            || !fields[1].equals(fired.id())) {
                         continue;
                     }
                     if (!hasReplacementTimer(fields[3], jobId, fired.id())) {
@@ -704,8 +889,7 @@ final class DurableProcesses implements AutoCloseable {
         }
 
         private static boolean hasTimer(String snapshot, String jobId, long id) {
-            return java.util.Arrays.stream(snapshot.split(","))
-                    .anyMatch(timer -> timer.equals(jobId + "=" + id));
+            return java.util.Arrays.stream(snapshot.split(",")).anyMatch(timer -> timer.equals(jobId + "=" + id));
         }
 
         private static boolean hasReplacementTimer(String snapshot, String jobId, String previousId) {
@@ -803,7 +987,12 @@ final class DurableProcesses implements AutoCloseable {
         }
 
         String enqueue(String receiptId, String queue) throws IOException, InterruptedException {
-            send("ENQUEUE|" + receiptId + "|" + queue);
+            return enqueue(receiptId, queue, 1, "default");
+        }
+
+        String enqueue(String receiptId, String queue, int maxAttempts, String scopeKey)
+                throws IOException, InterruptedException {
+            send("ENQUEUE|" + receiptId + "|" + queue + "|" + maxAttempts + "|" + scopeKey);
             String result = awaitLine(
                     line -> line.startsWith("ENQUEUED|" + receiptId + "|") || line.startsWith("COMMAND_FAILED|"),
                     STARTUP_TIMEOUT);
@@ -838,6 +1027,47 @@ final class DurableProcesses implements AutoCloseable {
 
         boolean outputContains(String value) {
             return transcript.stream().anyMatch(line -> line.contains(value));
+        }
+
+        String awaitMarker(String prefix, Duration timeout) throws InterruptedException {
+            return awaitLine(line -> line.startsWith(prefix), timeout);
+        }
+
+        List<String> markers(String prefix) {
+            return transcript.stream().filter(line -> line.startsWith(prefix)).toList();
+        }
+
+        void releaseJob(String receiptId) throws IOException, InterruptedException {
+            send("JOB_RELEASE|" + receiptId);
+            String line = awaitLine(value -> value.startsWith("JOB_RELEASED|" + receiptId + "|"), STARTUP_TIMEOUT);
+            if (!line.endsWith("|true")) {
+                throw new AssertionError("The held delayed handler was not released");
+            }
+        }
+
+        void releaseBilling(String id) throws IOException, InterruptedException {
+            send("BILLING_RELEASE|" + id);
+            String line = awaitLine(value -> value.startsWith("BILLING_RELEASED|" + id + "|"), STARTUP_TIMEOUT);
+            if (!line.endsWith("|true")) {
+                throw new AssertionError("The held billing handler was not released");
+            }
+        }
+
+        boolean markDeadLetter(long entryId, String claimedBy, UUID token) throws IOException, InterruptedException {
+            send("MARK_DEAD_LETTER|" + entryId + "|" + claimedBy + "|" + token);
+            String line = awaitLine(value -> value.startsWith("DEAD_LETTER_RESULT|" + entryId + "|"), STARTUP_TIMEOUT);
+            return Boolean.parseBoolean(line.substring(line.lastIndexOf('|') + 1));
+        }
+
+        void killForcibly() throws InterruptedException {
+            if (!process.isAlive()) {
+                return;
+            }
+            process.destroyForcibly();
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("The child process survived bounded forced termination");
+            }
+            outputReader.join(1_000);
         }
 
         void awaitExit(Duration timeout) throws InterruptedException {

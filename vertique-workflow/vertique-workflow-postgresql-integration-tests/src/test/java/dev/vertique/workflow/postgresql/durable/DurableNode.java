@@ -24,22 +24,23 @@ import dev.vertique.inboxoutbox.DestinationType;
 import dev.vertique.inboxoutbox.OutboxAdmission;
 import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
+import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.OutboxService;
 import dev.vertique.inboxoutbox.postgresql.TransactionalMessagingPostgresqlModule;
 import dev.vertique.inboxoutbox.services.TransactionalMessagingServiceModule;
 import dev.vertique.job.JobContext;
 import dev.vertique.job.JobCoordinator;
 import dev.vertique.job.JobDispatchContext;
+import dev.vertique.job.JobNodeId;
 import dev.vertique.job.cron.CronExpression;
 import dev.vertique.job.cron.CronJob;
 import dev.vertique.job.cron.CronJobDefinition;
 import dev.vertique.job.cron.CronScheduler;
-import dev.vertique.job.cron.admin.ManagedCronJob;
 import dev.vertique.job.cron.CronTargetReference;
 import dev.vertique.job.cron.ExecutionMode;
 import dev.vertique.job.cron.MisfirePolicy;
 import dev.vertique.job.cron.OverlapPolicy;
-import dev.vertique.job.JobNodeId;
+import dev.vertique.job.cron.admin.ManagedCronJob;
 import dev.vertique.job.cron.dagger.CronPersistenceModule;
 import dev.vertique.job.delayed.DelayedJob;
 import dev.vertique.job.delayed.DelayedJobClient;
@@ -52,11 +53,11 @@ import dev.vertique.job.delayed.dagger.DelayedJobModule;
 import dev.vertique.job.delayed.dagger.DelayedJobs;
 import dev.vertique.job.postgresql.JobPostgresqlModule;
 import dev.vertique.services.DispatchModule;
-import dev.vertique.services.ServiceContractContributor;
 import dev.vertique.services.ServiceContract;
-import dev.vertique.services.ServiceOperation;
+import dev.vertique.services.ServiceContractContributor;
 import dev.vertique.services.ServiceContractEntries;
 import dev.vertique.services.ServiceContractRegistry;
+import dev.vertique.services.ServiceOperation;
 import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
 import dev.vertique.workflow.postgresql.engine.BillingProbe;
 import dev.vertique.workflow.postgresql.engine.BillingService;
@@ -69,12 +70,18 @@ import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Singleton;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -84,12 +91,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicReference;
-import java.time.ZoneId;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import org.mockito.Mockito;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.mockito.Mockito;
 
 /** Child-JVM application used by {@link DelayedDeploymentIT} to exercise real delayed-job wiring. */
 public final class DurableNode {
@@ -105,21 +112,69 @@ public final class DurableNode {
     interface ReceiptClient extends DelayedJobClient<Receipt> {}
 
     static final class ReceiptExecutor implements DelayedJobExecutor<Receipt, ReceiptClient> {
+        private final Map<String, String> modes = new ConcurrentHashMap<>();
+        private final Map<String, Promise<Void>> held = new ConcurrentHashMap<>();
+        private final Map<String, Integer> deliveries = new ConcurrentHashMap<>();
+
         @Override
         public Future<Void> execute(Receipt payload, JobContext context) {
-            System.out.println("RECEIVED|" + payload.receiptId());
-            System.out.flush();
+            String receiptId = payload.receiptId();
+            int delivery = deliveries.merge(receiptId, 1, Integer::sum);
+            String mode = modes.getOrDefault(receiptId, "success");
+            boolean failAfterHold = mode.equals("fail-first-hold-second") && delivery > 1;
+            emit("JOB_STARTED|" + receiptId + "|" + context.attemptNumber() + "|" + context.scopeKey() + "|"
+                    + Instant.now() + "|" + delivery + "|" + mode);
+            if (mode.equals("hold") || failAfterHold) {
+                Promise<Void> pending = Promise.promise();
+                held.put(receiptId, pending);
+                emit("JOB_HELD_READY|" + receiptId + "|" + context.attemptNumber() + "|" + delivery + "|"
+                        + Instant.now());
+                if (failAfterHold) {
+                    return pending.future()
+                            .compose(ignored -> Future.<Void>failedFuture(
+                                    new IllegalStateException("durable delayed delivery failure")))
+                            .onFailure(failure -> emit(
+                                    "JOB_FAILED|" + receiptId + "|" + context.attemptNumber() + "|" + Instant.now()));
+                }
+                return pending.future().onSuccess(ignored -> emit("RECEIVED|" + receiptId));
+            }
+            if (mode.equals("fail") || mode.equals("fail-first-hold-second")) {
+                emit("JOB_FAILED|" + receiptId + "|" + context.attemptNumber() + "|" + Instant.now());
+                return Future.failedFuture(new IllegalStateException("durable delayed delivery failure"));
+            }
+            emit("RECEIVED|" + receiptId);
             return Future.succeededFuture();
+        }
+
+        void configure(JsonObject configuredModes) {
+            if (configuredModes != null) {
+                configuredModes.forEach(entry -> modes.put(entry.getKey(), String.valueOf(entry.getValue())));
+            }
+        }
+
+        boolean release(String receiptId) {
+            Promise<Void> pending = held.remove(receiptId);
+            if (pending == null) {
+                return false;
+            }
+            pending.complete();
+            return true;
         }
     }
 
     @Module
     abstract static class ExecutorModule {
         @Provides
+        @Singleton
+        static ReceiptExecutor receiptExecutor() {
+            return new ReceiptExecutor();
+        }
+
+        @Provides
         @IntoSet
         @DelayedJobs
-        static Object receiptExecutor() {
-            return new ReceiptExecutor();
+        static Object receiptExecutorEntry(ReceiptExecutor executor) {
+            return executor;
         }
     }
 
@@ -160,6 +215,8 @@ public final class DurableNode {
         DelayedJobService delayedJobService();
 
         Pool pool();
+
+        ReceiptExecutor receiptExecutor();
 
         Set<VerticleDeployment> deployments();
 
@@ -216,10 +273,74 @@ public final class DurableNode {
         }
 
         @Provides
+        @Singleton
+        ControlledBillingService controlledBillingService(BillingProbe probe) {
+            return new ControlledBillingService(probe);
+        }
+
+        @Provides
         @IntoSet
         @Singleton
-        ServiceContractContributor destinationContributor(BillingProbe probe) {
-            return new RelayServiceContributor(destination, probe);
+        ServiceContractContributor destinationContributor(ControlledBillingService service) {
+            return new RelayServiceContributor(destination, service);
+        }
+    }
+
+    /** A local service decorator whose outcomes are controlled by the parent test process. */
+    static final class ControlledBillingService implements BillingService {
+        private final BillingProbe delegate;
+        private final Map<String, String> modes = new ConcurrentHashMap<>();
+        private final Map<String, Promise<Void>> held = new ConcurrentHashMap<>();
+        private final Map<String, Integer> deliveries = new ConcurrentHashMap<>();
+
+        ControlledBillingService(BillingProbe delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Future<Void> charge(BillingService.ChargeRequest request) {
+            String id = request.ref();
+            int delivery = deliveries.merge(id, 1, Integer::sum);
+            String mode = modes.getOrDefault(id, "success");
+            boolean failAfterHold = mode.equals("fail-first-hold-second");
+            emit("BILLING_STARTED|" + id + "|" + delivery + "|" + mode + "|" + Instant.now());
+            if (mode.equals("hold") || failAfterHold) {
+                Promise<Void> pending = Promise.promise();
+                held.put(id, pending);
+                emit((failAfterHold
+                                ? (delivery == 1 ? "BILLING_FAIL_READY|" : "BILLING_HELD_READY|")
+                                : "BILLING_HELD_READY|")
+                        + id + "|" + delivery + "|" + Instant.now());
+                if (failAfterHold) {
+                    return pending.future()
+                            .compose(ignored -> Future.<Void>failedFuture(
+                                    new IllegalStateException("durable relay delivery failure")))
+                            .onFailure(failure -> emit("BILLING_FAILED|" + id + "|" + delivery + "|" + Instant.now()));
+                }
+                return pending.future()
+                        .compose(ignored -> delegate.charge(request))
+                        .onSuccess(ignored -> emit("BILLING_SUCCEEDED|" + id + "|" + Instant.now()));
+            }
+            if (mode.equals("fail") || mode.equals("fail-first-hold-second")) {
+                emit("BILLING_FAILED|" + id + "|" + delivery + "|" + Instant.now());
+                return Future.failedFuture(new IllegalStateException("durable relay delivery failure"));
+            }
+            return delegate.charge(request).onSuccess(ignored -> emit("BILLING_SUCCEEDED|" + id + "|" + Instant.now()));
+        }
+
+        void configure(JsonObject configuredModes) {
+            if (configuredModes != null) {
+                configuredModes.forEach(entry -> modes.put(entry.getKey(), String.valueOf(entry.getValue())));
+            }
+        }
+
+        boolean release(String id) {
+            Promise<Void> pending = held.remove(id);
+            if (pending == null) {
+                return false;
+            }
+            pending.complete();
+            return true;
         }
     }
 
@@ -293,8 +414,8 @@ public final class DurableNode {
                 releasing = List.copyOf(heldTimers);
                 heldTimers.clear();
             }
-            releasing.forEach(timer -> timer.context().runOnContext(ignored ->
-                    fire(timer.id(), timer.handler(), timer.firedAtMs())));
+            releasing.forEach(timer ->
+                    timer.context().runOnContext(ignored -> fire(timer.id(), timer.handler(), timer.firedAtMs())));
             return releasing.size();
         }
 
@@ -303,13 +424,14 @@ public final class DurableNode {
         }
 
         private static boolean isCronTickRegistration() {
-            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                    frame.getClassName().equals(CronScheduler.class.getName()) && frame.getMethodName().equals("scheduleNext")));
+            return StackWalker.getInstance()
+                    .walk(frames ->
+                            frames.anyMatch(frame -> frame.getClassName().equals(CronScheduler.class.getName())
+                                    && frame.getMethodName().equals("scheduleNext")));
         }
 
         private void fire(Long id, io.vertx.core.Handler<Long> callback, long timerFiredAtMs) {
-            emit("CRON_TIMER_FIRED|" + id + "|" + timerFiredAtMs + "|"
-                    + activeTimerSnapshot(scheduler.get()));
+            emit("CRON_TIMER_FIRED|" + id + "|" + timerFiredAtMs + "|" + activeTimerSnapshot(scheduler.get()));
             callback.handle(id);
             emit("CRON_TIMER_RETURNED|" + id + "|" + System.currentTimeMillis() + "|"
                     + activeTimerSnapshot(scheduler.get()));
@@ -327,9 +449,10 @@ public final class DurableNode {
             activeTimers.setAccessible(true);
             @SuppressWarnings("unchecked")
             Map<String, Long> timers = (Map<String, Long>) activeTimers.get(scheduler);
-            return new TreeMap<>(timers).entrySet().stream()
-                    .map(entry -> entry.getKey() + "=" + entry.getValue())
-                    .collect(Collectors.joining(","));
+            return new TreeMap<>(timers)
+                    .entrySet().stream()
+                            .map(entry -> entry.getKey() + "=" + entry.getValue())
+                            .collect(Collectors.joining(","));
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("Could not inspect active cron timer identities", failure);
         }
@@ -363,6 +486,12 @@ public final class DurableNode {
         OutboxRelayConfig relayConfig();
 
         BillingProbe billingProbe();
+
+        ControlledBillingService controlledBillingService();
+
+        OutboxRepository outboxRepository();
+
+        ReceiptExecutor receiptExecutor();
 
         CronScheduler cronScheduler();
 
@@ -530,18 +659,18 @@ public final class DurableNode {
     private static final class RelayServiceContributor implements ServiceContractContributor {
         private static final java.lang.reflect.Method CHARGE = chargeMethod();
         private final String destination;
-        private final BillingProbe probe;
+        private final BillingService service;
 
-        private RelayServiceContributor(String destination, BillingProbe probe) {
+        private RelayServiceContributor(String destination, BillingService service) {
             this.destination = destination;
-            this.probe = probe;
+            this.service = service;
         }
 
         @Override
         public List<ServiceContractRegistry.ContractEntry<?>> contribute(JsonObject config) {
             return List.of(ServiceContractEntries.deployable()
                     .contract(BillingService.class)
-                    .serviceInstance(probe)
+                    .serviceInstance(service)
                     .name(destination)
                     .operation("charge")
                     .method(CHARGE)
@@ -591,6 +720,12 @@ public final class DurableNode {
                     .vertxModule(new VertxModule(vertx, config))
                     .infrastructure(new Infrastructure(pool))
                     .build();
+            application
+                    .receiptExecutor()
+                    .configure(
+                            config.getJsonObject("durableTest") == null
+                                    ? null
+                                    : config.getJsonObject("durableTest").getJsonObject("jobModes"));
             Set<VerticleDeployment> deployments = application.deployments();
             String nodeId = requireNodeIdentity(application.jobNodeId());
             String descriptors = deploymentEvidence(deployments);
@@ -604,7 +739,7 @@ public final class DurableNode {
             ready = true;
             emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|" + nodeId + "|" + descriptors + "|"
                     + defaultsEvidence);
-            serveCommands(mode, application.delayedJobService(), application.pool());
+            serveCommands(mode, application.delayedJobService(), application.pool(), application.receiptExecutor());
         } catch (Throwable failure) {
             processFailed = ready;
             emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
@@ -629,11 +764,11 @@ public final class DurableNode {
             timerSpy = new CronTimerSpy(vertx, Boolean.parseBoolean(System.getenv("DURABLE_CRON_HOLD_TIMERS")));
             Vertx applicationVertx = timerSpy.forwardingVertx();
             PgConnectOptions connectOptions = newConnectOptions(applicationName);
-            pool = PgBuilder.pool()
+            pool = forwardingPool(PgBuilder.pool()
                     .with(new PoolOptions().setMaxSize(8))
                     .connectingTo(connectOptions)
                     .using(vertx)
-                    .build();
+                    .build());
             RelayApplication application = DaggerDurableNode_RelayApplication.builder()
                     .vertxModule(new VertxModule(applicationVertx, config))
                     .relayInfrastructure(new RelayInfrastructure(pool, connectOptions))
@@ -641,6 +776,11 @@ public final class DurableNode {
                     .build();
             CronScheduler cronScheduler = application.cronScheduler();
             timerSpy.scheduler(cronScheduler);
+            JsonObject durableTest = config.getJsonObject("durableTest");
+            application.receiptExecutor().configure(durableTest == null ? null : durableTest.getJsonObject("jobModes"));
+            application
+                    .controlledBillingService()
+                    .configure(durableTest == null ? null : durableTest.getJsonObject("billingModes"));
             if (Boolean.parseBoolean(System.getenv("DURABLE_CRON_DIRECT"))) {
                 cronScheduler.register(new CronJobDefinition(
                         "direct-every",
@@ -670,7 +810,8 @@ public final class DurableNode {
             emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|" + nodeId + "|" + descriptors + "||"
                     + defaultsEvidence);
             emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + activeTimerSnapshot(cronScheduler));
-            serveRelayCommands(mode, application, timerSpy);
+            serveRelayCommands(
+                    mode, application, timerSpy, application.receiptExecutor(), application.controlledBillingService());
         } catch (Throwable failure) {
             processFailed = ready;
             emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
@@ -680,7 +821,12 @@ public final class DurableNode {
         return processFailed || cleanupFailed ? 1 : 0;
     }
 
-    private static void serveRelayCommands(String mode, RelayApplication application, CronTimerSpy timerSpy)
+    private static void serveRelayCommands(
+            String mode,
+            RelayApplication application,
+            CronTimerSpy timerSpy,
+            ReceiptExecutor receiptExecutor,
+            ControlledBillingService billingService)
             throws Exception {
         Map<String, Promise<Void>> pendingCommits = new ConcurrentHashMap<>();
         try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
@@ -690,6 +836,26 @@ public final class DurableNode {
                     return;
                 }
                 String[] parts = command.split("\\|", -1);
+                if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
+                    emit("JOB_RELEASED|" + parts[1] + "|" + receiptExecutor.release(parts[1]));
+                    continue;
+                }
+                if (parts[0].equals("BILLING_RELEASE") && parts.length == 2) {
+                    emit("BILLING_RELEASED|" + parts[1] + "|" + billingService.release(parts[1]));
+                    continue;
+                }
+                if (parts[0].equals("MARK_DEAD_LETTER") && parts.length == 4) {
+                    boolean updated = await(application
+                            .outboxRepository()
+                            .markDeadLetter(
+                                    Long.parseLong(parts[1]),
+                                    parts[2],
+                                    java.util.UUID.fromString(parts[3]),
+                                    "stale token proof",
+                                    "StaleTokenProofException"));
+                    emit("DEAD_LETTER_RESULT|" + parts[1] + "|" + updated);
+                    continue;
+                }
                 if (command.equals("CRON_STATUS")) {
                     CronScheduler scheduler = application.cronScheduler();
                     emit("CRON_STATUS|" + application.jobCoordinator().hasFreshHeartbeat() + "|"
@@ -711,16 +877,20 @@ public final class DurableNode {
                     emit("RECEIPT|" + parts[1] + "|" + received);
                     continue;
                 }
-                if (parts[0].equals("ENQUEUE") && parts.length == 3 && mode.equals("api")) {
+                if (parts[0].equals("ENQUEUE") && (parts.length == 3 || parts.length == 5) && mode.equals("api")) {
                     try {
+                        int maxAttempts = parts.length == 5 ? Integer.parseInt(parts[3]) : 1;
+                        String scopeKey = parts.length == 5 ? parts[4] : "default";
                         DelayedJob job = DelayedJob.builder()
                                 .handler(HANDLER)
                                 .payload(new Receipt(parts[1]))
                                 .queue(parts[2])
-                                .maxAttempts(1)
+                                .maxAttempts(maxAttempts)
+                                .scopeKey(scopeKey)
                                 .build();
-                        var executionId = await(application.pool().withTransaction(
-                                connection -> application.delayedJobService().enqueue(job, connection)));
+                        var executionId = await(application.pool().withTransaction(connection -> application
+                                .delayedJobService()
+                                .enqueue(job, connection)));
                         emit("ENQUEUED|" + parts[1] + "|" + executionId);
                     } catch (Throwable failure) {
                         emit("COMMAND_FAILED|" + failure.getClass().getName());
@@ -921,7 +1091,8 @@ public final class DurableNode {
         return cleanupFailed;
     }
 
-    private static void serveCommands(String mode, DelayedJobService service, Pool pool) throws Exception {
+    private static void serveCommands(String mode, DelayedJobService service, Pool pool, ReceiptExecutor executor)
+            throws Exception {
         try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String command;
             while ((command = input.readLine()) != null) {
@@ -933,7 +1104,11 @@ public final class DurableNode {
                     continue;
                 }
                 String[] parts = command.split("\\|", -1);
-                if (parts.length != 3 || !parts[0].equals("ENQUEUE")) {
+                if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
+                    emit("JOB_RELEASED|" + parts[1] + "|" + executor.release(parts[1]));
+                    continue;
+                }
+                if (!mode.equals("api") || !parts[0].equals("ENQUEUE") || (parts.length != 3 && parts.length != 5)) {
                     emit("COMMAND_REJECTED");
                     continue;
                 }
@@ -943,7 +1118,8 @@ public final class DurableNode {
                             .handler(HANDLER)
                             .payload(payload)
                             .queue(parts[2])
-                            .maxAttempts(1)
+                            .maxAttempts(parts.length == 5 ? Integer.parseInt(parts[3]) : 1)
+                            .scopeKey(parts.length == 5 ? parts[4] : "default")
                             .build();
                     var executionId = await(pool.withTransaction(connection -> service.enqueue(job, connection)));
                     emit("ENQUEUED|" + parts[1] + "|" + executionId);
@@ -956,11 +1132,89 @@ public final class DurableNode {
 
     private static Pool newPool(Vertx vertx, String applicationName) {
         PgConnectOptions options = newConnectOptions(applicationName);
-        return PgBuilder.pool()
+        return forwardingPool(PgBuilder.pool()
                 .with(new PoolOptions().setMaxSize(5))
                 .connectingTo(options)
                 .using(vertx)
-                .build();
+                .build());
+    }
+
+    /** Forwards every real pool operation and timestamps the retry statements at execute submission. */
+    private static Pool forwardingPool(Pool delegate) {
+        return (Pool) Proxy.newProxyInstance(
+                Pool.class.getClassLoader(), new Class<?>[] {Pool.class}, (proxy, method, args) -> {
+                    Object[] forwardedArgs = args;
+                    if ((method.getName().equals("withTransaction")
+                                    || method.getName().equals("withConnection"))
+                            && args != null
+                            && args.length > 0
+                            && args[0] instanceof Function<?, ?>) {
+                        forwardedArgs = args.clone();
+                        Function<?, ?> callback = (Function<?, ?>) args[0];
+                        forwardedArgs[0] = (Function<SqlConnection, Future<?>>) connection -> {
+                            @SuppressWarnings("unchecked")
+                            Function<SqlConnection, Future<?>> typed = (Function<SqlConnection, Future<?>>) callback;
+                            return typed.apply(forwardingConnection(connection));
+                        };
+                    }
+                    Object result = invoke(method, delegate, forwardedArgs);
+                    if (method.getName().equals("preparedQuery")
+                            && args != null
+                            && args.length > 0
+                            && args[0] instanceof String sql) {
+                        return forwardingPreparedQuery((PreparedQuery<?>) result, sql);
+                    }
+                    return result;
+                });
+    }
+
+    private static SqlConnection forwardingConnection(SqlConnection delegate) {
+        return (SqlConnection) Proxy.newProxyInstance(
+                SqlConnection.class.getClassLoader(), new Class<?>[] {SqlConnection.class}, (proxy, method, args) -> {
+                    Object result = invoke(method, delegate, args);
+                    if (method.getName().equals("preparedQuery")
+                            && args != null
+                            && args.length > 0
+                            && args[0] instanceof String sql) {
+                        return forwardingPreparedQuery((PreparedQuery<?>) result, sql);
+                    }
+                    return result;
+                });
+    }
+
+    private static PreparedQuery<?> forwardingPreparedQuery(PreparedQuery<?> delegate, String sql) {
+        String retryKind = retryWriteKind(sql);
+        if (retryKind == null) {
+            return delegate;
+        }
+        return (PreparedQuery<?>) Proxy.newProxyInstance(
+                PreparedQuery.class.getClassLoader(), new Class<?>[] {PreparedQuery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("execute")) {
+                        emit(retryKind + "_RETRY_WRITE_SUBMITTED|" + Instant.now());
+                    }
+                    return invoke(method, delegate, args);
+                });
+    }
+
+    private static String retryWriteKind(String sql) {
+        String normalized =
+                sql.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ").trim();
+        if (normalized.startsWith("update job_executions set state = 'enqueued'")
+                && normalized.contains("where id = $1 and state in ('failed', 'abandoned')")) {
+            return "JOB";
+        }
+        if (normalized.startsWith("update outbox set state = 'pending', attempt = $4")) {
+            return "OUTBOX";
+        }
+        return null;
+    }
+
+    private static Object invoke(java.lang.reflect.Method method, Object target, Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
     }
 
     private static void verifyDefaultQueueSupplier(Set<VerticleDeployment> deployments)
@@ -1023,9 +1277,7 @@ public final class DurableNode {
             diagnostic = diagnostic.getCause();
         }
         StackTraceElement[] frames = diagnostic.getStackTrace();
-        String frame = frames.length == 0
-                ? "NO_FRAME"
-                : frames[0].getClassName() + "#" + frames[0].getMethodName();
+        String frame = frames.length == 0 ? "NO_FRAME" : frames[0].getClassName() + "#" + frames[0].getMethodName();
         return "STARTUP_FAILED|" + diagnostic.getClass().getName() + "|" + frame;
     }
 
