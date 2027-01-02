@@ -440,6 +440,31 @@ public final class DurableNode {
         private record HeldTimer(Long id, io.vertx.core.Handler<Long> handler, Context context, long firedAtMs) {}
     }
 
+    private static String registeredJobSnapshot(CronScheduler scheduler) {
+        if (scheduler == null) {
+            return "";
+        }
+        try {
+            Field registeredJobs = CronScheduler.class.getDeclaredField("jobs");
+            registeredJobs.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<CronJobDefinition> jobs = (List<CronJobDefinition>) registeredJobs.get(scheduler);
+            return jobs.stream()
+                    .sorted(Comparator.comparing(CronJobDefinition::id))
+                    .map(job -> String.join(
+                            "~",
+                            job.id(),
+                            job.cronExpression().expression(),
+                            job.mode().name(),
+                            job.timezone().getId(),
+                            job.overlapPolicy().name(),
+                            job.misfirePolicy().name()))
+                    .collect(Collectors.joining(";"));
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not inspect registered cron definitions", failure);
+        }
+    }
+
     private static String activeTimerSnapshot(CronScheduler scheduler) {
         if (scheduler == null) {
             return "";
@@ -809,7 +834,8 @@ public final class DurableNode {
             ready = true;
             emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|" + nodeId + "|" + descriptors + "||"
                     + defaultsEvidence);
-            emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + activeTimerSnapshot(cronScheduler));
+            emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + registeredJobSnapshot(cronScheduler) + "|"
+                    + activeTimerSnapshot(cronScheduler));
             serveRelayCommands(
                     mode, application, timerSpy, application.receiptExecutor(), application.controlledBillingService());
         } catch (Throwable failure) {
@@ -859,7 +885,8 @@ public final class DurableNode {
                 if (command.equals("CRON_STATUS")) {
                     CronScheduler scheduler = application.cronScheduler();
                     emit("CRON_STATUS|" + application.jobCoordinator().hasFreshHeartbeat() + "|"
-                            + scheduler.registeredJobCount() + "|" + activeTimerSnapshot(scheduler));
+                            + scheduler.registeredJobCount() + "|" + registeredJobSnapshot(scheduler) + "|"
+                            + activeTimerSnapshot(scheduler));
                     continue;
                 }
                 if (command.equals("CRON_RELEASE")) {

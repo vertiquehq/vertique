@@ -537,7 +537,7 @@ final class DurableProcesses implements AutoCloseable {
         }
     }
 
-    record CronStatus(boolean freshHeartbeat, int registeredJobs, String activeTimers) {}
+    record CronStatus(boolean freshHeartbeat, int registeredJobs, String registeredDefinitions, String activeTimers) {}
 
     private Connection observerConnection() throws SQLException {
         Properties properties = new Properties();
@@ -762,7 +762,7 @@ final class DurableProcesses implements AutoCloseable {
             send("CRON_STATUS");
             String line = awaitLine(value -> value.startsWith("CRON_STATUS|"), STARTUP_TIMEOUT);
             String[] fields = line.split("\\|", -1);
-            return new CronStatus(Boolean.parseBoolean(fields[1]), Integer.parseInt(fields[2]), fields[3]);
+            return new CronStatus(Boolean.parseBoolean(fields[1]), Integer.parseInt(fields[2]), fields[3], fields[4]);
         }
 
         void awaitFreshHeartbeat(Duration timeout) throws IOException, InterruptedException {
