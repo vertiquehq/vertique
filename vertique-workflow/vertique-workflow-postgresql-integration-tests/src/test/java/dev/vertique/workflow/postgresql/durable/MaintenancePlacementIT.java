@@ -539,7 +539,8 @@ public class MaintenancePlacementIT {
             for (Instant scheduledAt : candidates) {
                 boolean completedEverywhere = children.stream()
                         .allMatch(child -> child.timerFiredAt(jobId, scheduledAt)
-                                && child.cronEffects(jobId).stream().anyMatch(scheduledAt.toString()::equals));
+                                && child.cronEffects(jobId).stream().anyMatch(scheduledAt.toString()::equals)
+                                && child.cronCompletions(jobId).stream().anyMatch(scheduledAt.toString()::equals));
                 if (completedEverywhere) {
                     return scheduledAt;
                 }

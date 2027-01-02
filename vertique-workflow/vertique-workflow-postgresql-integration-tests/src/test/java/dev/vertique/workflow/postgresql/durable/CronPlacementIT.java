@@ -500,6 +500,7 @@ public class CronPlacementIT {
             DurableProcesses.Child first, DurableProcesses.Child second, String jobId, Duration timeout)
             throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
+        Instant selected = null;
         while (System.nanoTime() < deadline) {
             Set<Instant> firstTimes = first.cronEffects(jobId).stream()
                     .map(Instant::parse)
@@ -511,8 +512,13 @@ public class CronPlacementIT {
                     .filter(instant -> second.timerFiredAt(jobId, instant))
                     .sorted()
                     .toList();
-            if (!common.isEmpty()) {
-                return common.getFirst();
+            if (selected == null && !common.isEmpty()) {
+                selected = common.getFirst();
+            }
+            if (selected != null
+                    && first.cronCompletions(jobId).contains(selected.toString())
+                    && second.cronCompletions(jobId).contains(selected.toString())) {
+                return selected;
             }
             Thread.sleep(25);
         }
@@ -530,14 +536,18 @@ public class CronPlacementIT {
     private static Instant awaitLiveEffect(DurableProcesses.Child child, String jobId, Duration timeout)
             throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
+        Instant selected = null;
         while (System.nanoTime() < deadline) {
             List<Instant> live = child.cronEffects(jobId).stream()
                     .map(Instant::parse)
                     .filter(instant -> child.timerFiredAt(jobId, instant))
                     .sorted()
                     .toList();
-            if (!live.isEmpty()) {
-                return live.getFirst();
+            if (selected == null && !live.isEmpty()) {
+                selected = live.getFirst();
+            }
+            if (selected != null && child.cronCompletions(jobId).contains(selected.toString())) {
+                return selected;
             }
             Thread.sleep(25);
         }
@@ -570,7 +580,8 @@ public class CronPlacementIT {
                     || !excluded.cronEffects("sweep").isEmpty()) {
                 throw new AssertionError("Excluded host attempted persisted cron recovery");
             }
-            if (eligible.cronEffects("sweep").size() >= expectedEffects) {
+            if (eligible.cronEffects("sweep").size() >= expectedEffects
+                    && eligible.cronCompletions("sweep").size() >= expectedEffects) {
                 return;
             }
             Thread.sleep(25);
@@ -581,6 +592,7 @@ public class CronPlacementIT {
     private static Instant awaitCommonSweepEffect(
             DurableProcesses.Child first, DurableProcesses.Child second, Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
+        Instant selected = null;
         while (System.nanoTime() < deadline) {
             List<Instant> firstEffects =
                     first.cronEffects("sweep").stream().map(Instant::parse).toList();
@@ -589,9 +601,22 @@ public class CronPlacementIT {
             List<Instant> candidates = new ArrayList<>();
             candidates.addAll(firstEffects);
             candidates.addAll(secondEffects);
-            for (Instant candidate : candidates) {
-                if (first.timerFiredAt("sweep", candidate) && second.timerFiredAt("sweep", candidate)) {
-                    return candidate;
+            if (selected == null) {
+                for (Instant candidate : candidates) {
+                    if (first.timerFiredAt("sweep", candidate) && second.timerFiredAt("sweep", candidate)) {
+                        selected = candidate;
+                        break;
+                    }
+                }
+            }
+            if (selected != null) {
+                String nominal = selected.toString();
+                boolean firstCompleted = first.cronEffects("sweep").contains(nominal)
+                        && first.cronCompletions("sweep").contains(nominal);
+                boolean secondCompleted = second.cronEffects("sweep").contains(nominal)
+                        && second.cronCompletions("sweep").contains(nominal);
+                if (firstCompleted || secondCompleted) {
+                    return selected;
                 }
             }
             Thread.sleep(25);
