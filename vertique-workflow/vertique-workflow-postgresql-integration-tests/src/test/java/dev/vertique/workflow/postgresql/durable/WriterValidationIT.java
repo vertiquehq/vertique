@@ -210,8 +210,8 @@ public class WriterValidationIT {
         assertThat(withInMemoryCron.status()).isEqualTo(Compilation.Status.FAILURE);
         assertOnlyMissingBindings(inMemoryErrors, Set.of(CronPersistenceMarker.class.getName()));
         assertThat(withPersistentCron.status())
-                .isEqualTo(Compilation.Status.SUCCESS)
-                .as(persistentErrors.toString());
+                .as("Persistent cron graph compilation errors: %s", persistentErrors)
+                .isEqualTo(Compilation.Status.SUCCESS);
         assertThat(persistentErrors).isEmpty();
     }
 
