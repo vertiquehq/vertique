@@ -13,6 +13,7 @@ import dev.vertique.application.VertiqueApplicationComponent;
 import dev.vertique.application.VertiqueApplicationHandle;
 import dev.vertique.application.VertiqueRuntime;
 import dev.vertique.config.parser.ConfigParsingModule;
+import dev.vertique.context.ContextRuntimeModule;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.VertxModule;
 import dev.vertique.core.exception.ConfigurationException;
@@ -26,6 +27,7 @@ import dev.vertique.inboxoutbox.OutboxEntry;
 import dev.vertique.inboxoutbox.OutboxRelayConfig;
 import dev.vertique.inboxoutbox.OutboxRepository;
 import dev.vertique.inboxoutbox.OutboxService;
+import dev.vertique.inboxoutbox.postgresql.PgInboxOutboxRepository;
 import dev.vertique.inboxoutbox.postgresql.TransactionalMessagingPostgresqlModule;
 import dev.vertique.inboxoutbox.services.TransactionalMessagingServiceModule;
 import dev.vertique.job.JobContext;
@@ -52,6 +54,7 @@ import dev.vertique.job.delayed.config.DelayedJobQueueConfig;
 import dev.vertique.job.delayed.dagger.DelayedJobModule;
 import dev.vertique.job.delayed.dagger.DelayedJobs;
 import dev.vertique.job.postgresql.JobPostgresqlModule;
+import dev.vertique.logging.LoggingContextModule;
 import dev.vertique.services.DispatchModule;
 import dev.vertique.services.ServiceContract;
 import dev.vertique.services.ServiceContractContributor;
@@ -59,8 +62,34 @@ import dev.vertique.services.ServiceContractEntries;
 import dev.vertique.services.ServiceContractRegistry;
 import dev.vertique.services.ServiceOperation;
 import dev.vertique.services.dispatch.ServiceMethodMeta.ParamSource;
+import dev.vertique.workflow.definition.callbacks.NamedStartStateMapper;
+import dev.vertique.workflow.definition.callbacks.NamedStateReducer;
+import dev.vertique.workflow.definition.callbacks.StartStateMapperContributor;
+import dev.vertique.workflow.definition.callbacks.StateReducerContributor;
+import dev.vertique.workflow.definition.di.WorkflowDefinitionModule;
+import dev.vertique.workflow.definition.it.fixture.InventoryReservedDoc;
+import dev.vertique.workflow.definition.it.fixture.OrderDocState;
+import dev.vertique.workflow.definition.it.fixture.PlaceOrderDoc;
+import dev.vertique.workflow.definition.parser.DocumentFormat;
+import dev.vertique.workflow.definition.service.WorkflowDefinitionService;
+import dev.vertique.workflow.definition.source.SourceMetadata;
+import dev.vertique.workflow.di.WorkflowDefinitionsConfigModule;
+import dev.vertique.workflow.di.WorkflowExecutorConfigModule;
+import dev.vertique.workflow.di.WorkflowRecordingConfigModule;
+import dev.vertique.workflow.ops.StartCommand;
+import dev.vertique.workflow.ops.TransactionalWorkflowOperations;
+import dev.vertique.workflow.ops.WorkflowInstanceId;
+import dev.vertique.workflow.ops.WorkflowOperations;
+import dev.vertique.workflow.plan.DefaultRaceSafetyTargetRegistry;
+import dev.vertique.workflow.plan.WorkflowPlanValidator;
 import dev.vertique.workflow.postgresql.engine.BillingProbe;
 import dev.vertique.workflow.postgresql.engine.BillingService;
+import dev.vertique.workflow.postgresql.engine.WorkflowPostgresqlModule;
+import dev.vertique.workflow.registry.store.DefinitionKey;
+import dev.vertique.workflow.schema.WorkflowSchemaModule;
+import dev.vertique.workflow.types.WorkflowTypeCatalog;
+import dev.vertique.workflow.types.WorkflowTypeCatalogEntry;
+import dev.vertique.workflow.types.WorkflowTypeCatalogEntry.Kind;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -71,6 +100,7 @@ import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.PreparedQuery;
+import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import jakarta.inject.Singleton;
@@ -80,6 +110,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
@@ -102,6 +133,8 @@ import org.mockito.Mockito;
 public final class DurableNode {
 
     static final String HANDLER = "durable-receipt";
+    private static volatile JsonObject databaseBootstrap;
+    private static BufferedReader processInput;
 
     private DurableNode() {}
 
@@ -484,6 +517,37 @@ public final class DurableNode {
     }
 
     /** A real Dagger graph with delayed jobs, persistent cron, and transactional service messaging. */
+    interface RelayGraph extends VertiqueApplicationComponent {
+        DelayedJobService delayedJobService();
+
+        OutboxService outboxService();
+
+        OutboxRelayConfig relayConfig();
+
+        BillingProbe billingProbe();
+
+        ControlledBillingService controlledBillingService();
+
+        OutboxRepository outboxRepository();
+
+        PgInboxOutboxRepository pgInboxOutboxRepository();
+
+        ReceiptExecutor receiptExecutor();
+
+        CronScheduler cronScheduler();
+
+        JobCoordinator jobCoordinator();
+
+        CronTickProbe cronTickProbe();
+
+        Pool pool();
+
+        Set<VerticleDeployment> deployments();
+
+        @JobNodeId
+        String jobNodeId();
+    }
+
     @Singleton
     @Component(
             modules = {
@@ -503,34 +567,7 @@ public final class DurableNode {
                 CronFixtureModule.class,
                 dev.vertique.job.cron.dagger.CronAdministrationModule.class
             })
-    interface RelayApplication extends VertiqueApplicationComponent {
-        DelayedJobService delayedJobService();
-
-        OutboxService outboxService();
-
-        OutboxRelayConfig relayConfig();
-
-        BillingProbe billingProbe();
-
-        ControlledBillingService controlledBillingService();
-
-        OutboxRepository outboxRepository();
-
-        ReceiptExecutor receiptExecutor();
-
-        CronScheduler cronScheduler();
-
-        JobCoordinator jobCoordinator();
-
-        CronTickProbe cronTickProbe();
-
-        Pool pool();
-
-        Set<VerticleDeployment> deployments();
-
-        @JobNodeId
-        String jobNodeId();
-
+    interface RelayApplication extends RelayGraph {
         @Component.Builder
         interface Builder {
             Builder vertxModule(VertxModule module);
@@ -540,6 +577,172 @@ public final class DurableNode {
             Builder relayDestinationModule(RelayDestinationModule module);
 
             RelayApplication build();
+        }
+    }
+
+    @Singleton
+    @Component(
+            modules = {
+                VertxModule.class,
+                ConfigParsingModule.class,
+                DeployerModule.class,
+                CoreLifecycleStepsModule.class,
+                DispatchModule.class,
+                DelayedJobModule.class,
+                ExecutorModule.class,
+                TransactionalMessagingPostgresqlModule.class,
+                TransactionalMessagingServiceModule.class,
+                CronPersistenceModule.class,
+                JobPostgresqlModule.class,
+                RelayInfrastructure.class,
+                RelayDestinationModule.class,
+                CronFixtureModule.class,
+                dev.vertique.job.cron.dagger.CronAdministrationModule.class
+            })
+    interface BApplication extends RelayGraph {
+        @Component.Builder
+        interface Builder {
+            Builder vertxModule(VertxModule module);
+
+            Builder relayInfrastructure(RelayInfrastructure module);
+
+            Builder relayDestinationModule(RelayDestinationModule module);
+
+            BApplication build();
+        }
+    }
+
+    @Singleton
+    @Component(
+            modules = {
+                VertxModule.class,
+                ConfigParsingModule.class,
+                DeployerModule.class,
+                CoreLifecycleStepsModule.class,
+                DispatchModule.class,
+                DelayedJobModule.class,
+                ExecutorModule.class,
+                TransactionalMessagingPostgresqlModule.class,
+                TransactionalMessagingServiceModule.class,
+                CronPersistenceModule.class,
+                JobPostgresqlModule.class,
+                FullInfrastructure.class,
+                RelayDestinationModule.class,
+                CronFixtureModule.class,
+                dev.vertique.job.cron.dagger.CronAdministrationModule.class,
+                WorkflowDefinitionsConfigModule.class,
+                WorkflowExecutorConfigModule.class,
+                WorkflowRecordingConfigModule.class,
+                WorkflowPostgresqlModule.class,
+                WorkflowDefinitionModule.class,
+                ContextRuntimeModule.class,
+                LoggingContextModule.class,
+                WorkflowDefinitionFixtureModule.class,
+                WorkflowSchemaModule.class,
+                dev.vertique.workflow.postgresql.registry.ManagedDefinitionDatabase.SchemaBindings.class,
+                WorkflowTypeCatalogFixtureModule.class
+            })
+    interface FullApplication extends RelayGraph {
+        WorkflowOperations workflowOperations();
+
+        TransactionalWorkflowOperations<SqlClient> transactionalWorkflowOperations();
+
+        WorkflowDefinitionService workflowDefinitionService();
+
+        @Component.Builder
+        interface Builder {
+            Builder vertxModule(VertxModule module);
+
+            Builder fullInfrastructure(FullInfrastructure module);
+
+            Builder relayDestinationModule(RelayDestinationModule module);
+
+            FullApplication build();
+        }
+    }
+
+    @Module
+    static final class WorkflowDefinitionFixtureModule {
+        @Provides
+        @IntoSet
+        static StartStateMapperContributor startStateMapper() {
+            return builder -> builder.register(new NamedStartStateMapper<>(
+                    "doc.order.fromPlaceOrder", PlaceOrderDoc.class, OrderDocState.class, OrderDocState::fromPayload));
+        }
+
+        @Provides
+        @IntoSet
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        static StateReducerContributor stateReducers() {
+            return builder -> builder.register(new NamedStateReducer<>(
+                    "doc.order.applyInventoryReserved",
+                    OrderDocState.class,
+                    (state, signal) -> OrderDocState.applyInventoryReserved(
+                            (OrderDocState) state,
+                            signal instanceof InventoryReservedDoc reserved
+                                    ? reserved
+                                    : io.vertx.core.json.Json.decodeValue(
+                                            io.vertx.core.json.Json.encode(signal), InventoryReservedDoc.class))));
+        }
+    }
+
+    @Module
+    static final class WorkflowTypeCatalogFixtureModule {
+        @Provides
+        @IntoSet
+        static WorkflowTypeCatalog workflowTypeCatalog() {
+            List<WorkflowTypeCatalogEntry> entries = List.of(
+                    new WorkflowTypeCatalogEntry(
+                            Kind.CONTRACT,
+                            dev.vertique.workflow.postgresql.registry.RecordingOnlyNodeIT.DocumentContract.class
+                                    .getName(),
+                            dev.vertique.workflow.postgresql.registry.RecordingOnlyNodeIT.DocumentContract.class),
+                    new WorkflowTypeCatalogEntry(Kind.TYPE, PlaceOrderDoc.class.getName(), PlaceOrderDoc.class),
+                    new WorkflowTypeCatalogEntry(Kind.TYPE, OrderDocState.class.getName(), OrderDocState.class),
+                    new WorkflowTypeCatalogEntry(
+                            Kind.TYPE, InventoryReservedDoc.class.getName(), InventoryReservedDoc.class));
+            return () -> entries;
+        }
+    }
+
+    @Module
+    static final class FullInfrastructure {
+        private final Pool pool;
+        private final PgConnectOptions connectOptions;
+
+        FullInfrastructure(Pool pool, PgConnectOptions connectOptions) {
+            this.pool = pool;
+            this.connectOptions = connectOptions;
+        }
+
+        @Provides
+        @Singleton
+        Pool pool() {
+            return pool;
+        }
+
+        @Provides
+        @Singleton
+        PgConnectOptions connectOptions() {
+            return connectOptions;
+        }
+
+        @Provides
+        @Singleton
+        Clock clock() {
+            return Clock.systemUTC();
+        }
+
+        @Provides
+        @Singleton
+        WorkflowPlanValidator planValidator() {
+            return new WorkflowPlanValidator(new DefaultRaceSafetyTargetRegistry(Set.of()));
+        }
+
+        @Provides
+        @Singleton
+        PgDbExceptionMapper pgDbExceptionMapper() {
+            return new PgDbExceptionMapper();
         }
     }
 
@@ -716,11 +919,40 @@ public final class DurableNode {
         }
     }
 
-    /** Starts the node, serves test commands on stdin, and exits only after planned shutdown. */
+    /** Starts the node, reads its private database bootstrap frame, and serves test commands. */
     public static void main(String[] args) {
-        int result = run();
+        exitAfter(runFromBootstrap(false));
+    }
+
+    /** Separate JVM entry point for the compatible B application. */
+    public static final class ApplicationBMain {
+        private ApplicationBMain() {}
+
+        public static void main(String[] args) {
+            exitAfter(runFromBootstrap(true));
+        }
+    }
+
+    private static void exitAfter(int result) {
         if (result != 0) {
             System.exit(result);
+        }
+    }
+
+    private static int runFromBootstrap(boolean applicationB) {
+        try {
+            processInput = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            String frame = processInput.readLine();
+            if (frame == null || !frame.startsWith("DURABLE_BOOTSTRAP|")) {
+                throw new IllegalStateException("Missing durable process bootstrap frame");
+            }
+            databaseBootstrap = new JsonObject(frame.substring("DURABLE_BOOTSTRAP|".length()));
+            return applicationB
+                    ? runB(requiredEnvironment("DURABLE_MODE"), new JsonObject(requiredEnvironment("DURABLE_CONFIG")))
+                    : run();
+        } catch (Throwable failure) {
+            emit("STARTUP_FAILED|" + failure.getClass().getName() + "|BOOTSTRAP_NOT_AVAILABLE");
+            return 1;
         }
     }
 
@@ -728,6 +960,9 @@ public final class DurableNode {
         String mode = requiredEnvironment("DURABLE_MODE");
         String applicationName = requiredEnvironment("DURABLE_APPLICATION_NAME");
         JsonObject config = new JsonObject(requiredEnvironment("DURABLE_CONFIG"));
+        if (Boolean.parseBoolean(System.getenv("DURABLE_WORKFLOW_GRAPH"))) {
+            return runFull(mode, config);
+        }
         if (Boolean.parseBoolean(System.getenv("DURABLE_RELAY_GRAPH"))) {
             return runRelay(mode, config);
         }
@@ -837,7 +1072,12 @@ public final class DurableNode {
             emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + registeredJobSnapshot(cronScheduler) + "|"
                     + activeTimerSnapshot(cronScheduler));
             serveRelayCommands(
-                    mode, application, timerSpy, application.receiptExecutor(), application.controlledBillingService());
+                    mode,
+                    application,
+                    timerSpy,
+                    application.receiptExecutor(),
+                    application.controlledBillingService(),
+                    null);
         } catch (Throwable failure) {
             processFailed = ready;
             emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
@@ -847,151 +1087,348 @@ public final class DurableNode {
         return processFailed || cleanupFailed ? 1 : 0;
     }
 
+    private static int runB(String mode, JsonObject config) {
+        String applicationName = requiredEnvironment("DURABLE_APPLICATION_NAME");
+        String destination = requiredEnvironment("DURABLE_DESTINATION");
+        Vertx vertx = null;
+        Pool pool = null;
+        VertiqueApplicationHandle<BApplication> handle = null;
+        CronTimerSpy timerSpy = null;
+        boolean ready = false;
+        boolean processFailed = false;
+        boolean cleanupFailed = false;
+        try {
+            vertx = Vertx.vertx();
+            timerSpy = new CronTimerSpy(vertx, Boolean.parseBoolean(System.getenv("DURABLE_CRON_HOLD_TIMERS")));
+            PgConnectOptions connectOptions = newConnectOptions(applicationName);
+            pool = forwardingPool(PgBuilder.pool()
+                    .with(new PoolOptions().setMaxSize(8))
+                    .connectingTo(connectOptions)
+                    .using(vertx)
+                    .build());
+            BApplication application = DaggerDurableNode_BApplication.builder()
+                    .vertxModule(new VertxModule(timerSpy.forwardingVertx(), config))
+                    .relayInfrastructure(new RelayInfrastructure(pool, connectOptions))
+                    .relayDestinationModule(new RelayDestinationModule(destination))
+                    .build();
+            timerSpy.scheduler(application.cronScheduler());
+            JsonObject durableTest = config.getJsonObject("durableTest");
+            application.receiptExecutor().configure(durableTest == null ? null : durableTest.getJsonObject("jobModes"));
+            application
+                    .controlledBillingService()
+                    .configure(durableTest == null ? null : durableTest.getJsonObject("billingModes"));
+            if (Boolean.parseBoolean(System.getenv("DURABLE_CRON_DIRECT"))) {
+                application
+                        .cronScheduler()
+                        .register(new CronJobDefinition(
+                                "direct-every",
+                                new CronExpression("* * * * * *"),
+                                new CronTargetReference.ServiceTarget("durable.cron-tick-service.direct"),
+                                null,
+                                ExecutionMode.EVERY_INSTANCE,
+                                ZoneId.of("UTC"),
+                                null,
+                                OverlapPolicy.SKIP,
+                                true,
+                                Map.of(),
+                                MisfirePolicy.SKIP));
+            }
+            Set<VerticleDeployment> deployments = application.deployments();
+            handle = await(
+                    VertiqueApplicationBootstrap.start(VertiqueRuntime.of(vertx, config), ignored -> application));
+            ready = true;
+            emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|"
+                    + requireNodeIdentity(application.jobNodeId()) + "|" + deploymentEvidence(deployments) + "||");
+            emit("CRON_READY|" + application.cronScheduler().registeredJobCount() + "|"
+                    + registeredJobSnapshot(application.cronScheduler()) + "|"
+                    + activeTimerSnapshot(application.cronScheduler()));
+            serveRelayCommands(
+                    mode,
+                    application,
+                    timerSpy,
+                    application.receiptExecutor(),
+                    application.controlledBillingService(),
+                    null);
+        } catch (Throwable failure) {
+            processFailed = ready;
+            emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
+        } finally {
+            cleanupFailed = shutdown(handle, pool, vertx, ready);
+        }
+        return processFailed || cleanupFailed ? 1 : 0;
+    }
+
+    private static int runFull(String mode, JsonObject config) {
+        String applicationName = requiredEnvironment("DURABLE_APPLICATION_NAME");
+        String destination = requiredEnvironment("DURABLE_DESTINATION");
+        Vertx vertx = null;
+        Pool pool = null;
+        VertiqueApplicationHandle<FullApplication> handle = null;
+        CronTimerSpy timerSpy = null;
+        boolean ready = false;
+        boolean processFailed = false;
+        boolean cleanupFailed = false;
+        try {
+            vertx = Vertx.vertx();
+            timerSpy = new CronTimerSpy(vertx, Boolean.parseBoolean(System.getenv("DURABLE_CRON_HOLD_TIMERS")));
+            PgConnectOptions connectOptions = newConnectOptions(applicationName);
+            pool = forwardingPool(PgBuilder.pool()
+                    .with(new PoolOptions().setMaxSize(8))
+                    .connectingTo(connectOptions)
+                    .using(vertx)
+                    .build());
+            FullApplication application = DaggerDurableNode_FullApplication.builder()
+                    .vertxModule(new VertxModule(timerSpy.forwardingVertx(), config))
+                    .fullInfrastructure(new FullInfrastructure(pool, connectOptions))
+                    .relayDestinationModule(new RelayDestinationModule(destination))
+                    .build();
+            emit("RELAY_BASE|" + application.pgInboxOutboxRepository().nodeId());
+            CronScheduler cronScheduler = application.cronScheduler();
+            timerSpy.scheduler(cronScheduler);
+            JsonObject durableTest = config.getJsonObject("durableTest");
+            application.receiptExecutor().configure(durableTest == null ? null : durableTest.getJsonObject("jobModes"));
+            application
+                    .controlledBillingService()
+                    .configure(durableTest == null ? null : durableTest.getJsonObject("billingModes"));
+            Set<VerticleDeployment> deployments = application.deployments();
+            handle = await(
+                    VertiqueApplicationBootstrap.start(VertiqueRuntime.of(vertx, config), ignored -> application));
+            ready = true;
+            emit("READY|" + mode + "|" + ProcessHandle.current().pid() + "|"
+                    + requireNodeIdentity(application.jobNodeId()) + "|" + deploymentEvidence(deployments) + "||");
+            emit("CRON_READY|" + cronScheduler.registeredJobCount() + "|" + registeredJobSnapshot(cronScheduler) + "|"
+                    + activeTimerSnapshot(cronScheduler));
+            serveRelayCommands(
+                    mode,
+                    application,
+                    timerSpy,
+                    application.receiptExecutor(),
+                    application.controlledBillingService(),
+                    application);
+        } catch (Throwable failure) {
+            processFailed = ready;
+            emit(ready ? "PROCESS_FAILED|" + failure.getClass().getName() : startupFailureMarker(failure, config));
+        } finally {
+            cleanupFailed = shutdown(handle, pool, vertx, ready);
+        }
+        return processFailed || cleanupFailed ? 1 : 0;
+    }
+
+    static void seedActiveDocument(
+            Vertx vertx, Pool pool, PgConnectOptions connectOptions, JsonObject config, String id) throws Exception {
+        FullApplication observer = DaggerDurableNode_FullApplication.builder()
+                .vertxModule(new VertxModule(vertx, config))
+                .fullInfrastructure(new FullInfrastructure(pool, connectOptions))
+                .relayDestinationModule(new RelayDestinationModule("red"))
+                .build();
+        byte[] source = ("""
+                definitionId: %s
+                definitionVersion: 1
+                stateType: %s
+                contract: %s
+                startPayloadType: %s
+                initialStateMapper: doc.order.fromPlaceOrder
+                initialStep: wait-paid
+                steps:
+                  - id: wait-paid
+                    type: wait-signal
+                    signal: inventory.reserved
+                    payloadType: %s
+                    stateReducer: doc.order.applyInventoryReserved
+                    next: done
+                  - id: done
+                    type: complete
+                """)
+                .formatted(
+                        id,
+                        OrderDocState.class.getName(),
+                        dev.vertique.workflow.postgresql.registry.RecordingOnlyNodeIT.DocumentContract.class.getName(),
+                        PlaceOrderDoc.class.getName(),
+                        InventoryReservedDoc.class.getName())
+                .getBytes(StandardCharsets.UTF_8);
+        SourceMetadata metadata =
+                new SourceMetadata("durable-test", "durable-placement", null, null, null, Instant.now());
+        var reference =
+                await(observer.workflowDefinitionService().load("default", source, DocumentFormat.YAML, metadata));
+        DefinitionKey key = new DefinitionKey("default", reference.definitionId(), reference.definitionVersion());
+        await(observer.workflowDefinitionService().publish(key));
+        await(observer.workflowDefinitionService().activate("default", id, "default", reference.definitionVersion()));
+    }
+
     private static void serveRelayCommands(
             String mode,
-            RelayApplication application,
+            RelayGraph application,
             CronTimerSpy timerSpy,
             ReceiptExecutor receiptExecutor,
-            ControlledBillingService billingService)
+            ControlledBillingService billingService,
+            FullApplication fullApplication)
             throws Exception {
-        Map<String, Promise<Void>> pendingCommits = new ConcurrentHashMap<>();
-        try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-            String command;
-            while ((command = input.readLine()) != null) {
-                if (command.equals("STOP")) {
-                    return;
-                }
-                String[] parts = command.split("\\|", -1);
-                if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
-                    emit("JOB_RELEASED|" + parts[1] + "|" + receiptExecutor.release(parts[1]));
-                    continue;
-                }
-                if (parts[0].equals("BILLING_RELEASE") && parts.length == 2) {
-                    emit("BILLING_RELEASED|" + parts[1] + "|" + billingService.release(parts[1]));
-                    continue;
-                }
-                if (parts[0].equals("MARK_DEAD_LETTER") && parts.length == 4) {
-                    boolean updated = await(application
-                            .outboxRepository()
-                            .markDeadLetter(
-                                    Long.parseLong(parts[1]),
-                                    parts[2],
-                                    java.util.UUID.fromString(parts[3]),
-                                    "stale token proof",
-                                    "StaleTokenProofException"));
-                    emit("DEAD_LETTER_RESULT|" + parts[1] + "|" + updated);
-                    continue;
-                }
-                if (command.equals("CRON_STATUS")) {
-                    CronScheduler scheduler = application.cronScheduler();
-                    emit("CRON_STATUS|" + application.jobCoordinator().hasFreshHeartbeat() + "|"
-                            + scheduler.registeredJobCount() + "|" + registeredJobSnapshot(scheduler) + "|"
-                            + activeTimerSnapshot(scheduler));
-                    continue;
-                }
-                if (command.equals("CRON_RELEASE")) {
-                    int released = timerSpy.releaseHeld();
-                    emit("CRON_RELEASED|" + released + "|" + timerSpy.releasedAtMs());
-                    continue;
-                }
-                if (command.equals("CRON_STOPPING")) {
-                    emit("CRON_STOPPING|" + activeTimerSnapshot(application.cronScheduler()));
-                    continue;
-                }
-                if (parts[0].equals("CHECK_RECEIPT") && parts.length == 2) {
-                    boolean received =
-                            application.billingProbe().withoutContext().contains(parts[1]);
-                    emit("RECEIPT|" + parts[1] + "|" + received);
-                    continue;
-                }
-                if (parts[0].equals("ENQUEUE") && (parts.length == 3 || parts.length == 5) && mode.equals("api")) {
-                    try {
-                        int maxAttempts = parts.length == 5 ? Integer.parseInt(parts[3]) : 1;
-                        String scopeKey = parts.length == 5 ? parts[4] : "default";
-                        DelayedJob job = DelayedJob.builder()
-                                .handler(HANDLER)
-                                .payload(new Receipt(parts[1]))
-                                .queue(parts[2])
-                                .maxAttempts(maxAttempts)
-                                .scopeKey(scopeKey)
-                                .build();
-                        var executionId = await(application.pool().withTransaction(connection -> application
-                                .delayedJobService()
-                                .enqueue(job, connection)));
-                        emit("ENQUEUED|" + parts[1] + "|" + executionId);
-                    } catch (Throwable failure) {
-                        emit("COMMAND_FAILED|" + failure.getClass().getName());
-                    }
-                    continue;
-                }
-                if (!mode.equals("api")) {
-                    emit("COMMAND_REJECTED");
-                    continue;
-                }
-                if (parts[0].equals("PUBLISH_PENDING") && parts.length == 4) {
-                    beginOutboxPublish(application, pendingCommits, parts[1], parts[2], parts[3]);
-                    continue;
-                }
-                if (parts[0].equals("COMMIT") && parts.length == 2) {
-                    Promise<Void> pending = pendingCommits.get(parts[1]);
-                    if (pending == null) {
-                        emit("PUBLISH_FAILED|" + parts[1]);
-                    } else {
-                        pending.complete();
-                    }
-                    continue;
-                }
-                if (parts[0].equals("PUBLISH_PAIR") && parts.length == 7) {
-                    try {
-                        Integer firstMaxAttempts = parts[5].equals("-") ? null : Integer.valueOf(parts[5]);
-                        Integer secondMaxAttempts = parts[6].equals("-") ? null : Integer.valueOf(parts[6]);
-                        List<OutboxAdmission> admissions = await(publishOutboxPair(
-                                application.pool(),
-                                application.outboxService(),
-                                parts[1],
-                                parts[2],
-                                parts[3],
-                                parts[4],
-                                firstMaxAttempts,
-                                secondMaxAttempts));
-                        emit("PUBLISH_COMMITTED|" + parts[1] + "|"
-                                + admissions.get(0).entryId());
-                        emit("PUBLISH_COMMITTED|" + parts[2] + "|"
-                                + admissions.get(1).entryId());
-                    } catch (Throwable failure) {
-                        emit("PUBLISH_FAILED|" + parts[1]);
-                        emit("PUBLISH_FAILED|" + parts[2]);
-                    }
-                    continue;
-                }
-                if (parts[0].equals("PUBLISH") && parts.length == 5) {
-                    try {
-                        Integer maxAttempts = parts[4].equals("-") ? null : Integer.valueOf(parts[4]);
-                        OutboxAdmission admission = await(publishOutbox(
-                                application.pool(),
-                                application.outboxService(),
-                                parts[1],
-                                parts[2],
-                                parts[3],
-                                maxAttempts));
-                        emit("PUBLISH_COMMITTED|" + parts[1] + "|" + admission.entryId());
-                    } catch (Throwable failure) {
-                        emit("PUBLISH_FAILED|" + parts[1]);
-                    }
-                    continue;
-                }
-                emit("COMMAND_REJECTED");
+        Map<String, Promise<Boolean>> pendingTransactions = new ConcurrentHashMap<>();
+        BufferedReader input = processInput;
+        String command;
+        while ((command = input.readLine()) != null) {
+            if (command.equals("STOP")) {
+                pendingTransactions.values().forEach(gate -> gate.complete(false));
+                return;
             }
+            String[] parts = command.split("\\|", -1);
+            if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
+                emit("JOB_RELEASED|" + parts[1] + "|" + receiptExecutor.release(parts[1]));
+                continue;
+            }
+            if (parts[0].equals("BILLING_RELEASE") && parts.length == 2) {
+                emit("BILLING_RELEASED|" + parts[1] + "|" + billingService.release(parts[1]));
+                continue;
+            }
+            if (parts[0].equals("MARK_DEAD_LETTER") && parts.length == 4) {
+                boolean updated = await(application
+                        .outboxRepository()
+                        .markDeadLetter(
+                                Long.parseLong(parts[1]),
+                                parts[2],
+                                java.util.UUID.fromString(parts[3]),
+                                "stale token proof",
+                                "StaleTokenProofException"));
+                emit("DEAD_LETTER_RESULT|" + parts[1] + "|" + updated);
+                continue;
+            }
+            if (command.equals("CRON_STATUS")) {
+                CronScheduler scheduler = application.cronScheduler();
+                emit("CRON_STATUS|" + application.jobCoordinator().hasFreshHeartbeat() + "|"
+                        + scheduler.registeredJobCount() + "|" + registeredJobSnapshot(scheduler) + "|"
+                        + activeTimerSnapshot(scheduler));
+                continue;
+            }
+            if (command.equals("CRON_RELEASE")) {
+                int released = timerSpy.releaseHeld();
+                emit("CRON_RELEASED|" + released + "|" + timerSpy.releasedAtMs());
+                continue;
+            }
+            if (command.equals("CRON_STOPPING")) {
+                emit("CRON_STOPPING|" + activeTimerSnapshot(application.cronScheduler()));
+                continue;
+            }
+            if (parts[0].equals("CHECK_RECEIPT") && parts.length == 2) {
+                boolean received = application.billingProbe().withoutContext().contains(parts[1]);
+                emit("RECEIPT|" + parts[1] + "|" + received);
+                continue;
+            }
+            if (parts[0].equals("ENQUEUE") && (parts.length == 3 || parts.length == 5) && mode.equals("api")) {
+                try {
+                    int maxAttempts = parts.length == 5 ? Integer.parseInt(parts[3]) : 1;
+                    String scopeKey = parts.length == 5 ? parts[4] : "default";
+                    DelayedJob job = DelayedJob.builder()
+                            .handler(HANDLER)
+                            .payload(new Receipt(parts[1]))
+                            .queue(parts[2])
+                            .maxAttempts(maxAttempts)
+                            .scopeKey(scopeKey)
+                            .build();
+                    var executionId = await(application.pool().withTransaction(connection -> application
+                            .delayedJobService()
+                            .enqueue(job, connection)));
+                    emit("ENQUEUED|" + parts[1] + "|" + executionId);
+                } catch (Throwable failure) {
+                    emit("COMMAND_FAILED|" + failure.getClass().getName());
+                }
+                continue;
+            }
+            if (!mode.equals("api")) {
+                emit("COMMAND_REJECTED");
+                continue;
+            }
+            if (parts[0].equals("PUBLISH_PENDING") && parts.length == 4) {
+                beginOutboxPublish(application, pendingTransactions, parts[1], parts[2], parts[3]);
+                continue;
+            }
+            if (parts[0].equals("RECORD_PENDING") && parts.length == 5 && fullApplication != null) {
+                beginFullWrite(fullApplication, pendingTransactions, parts[1], parts[2], parts[3], parts[4]);
+                continue;
+            }
+            if (parts[0].equals("WORKFLOW_START") && parts.length == 5 && fullApplication != null) {
+                try {
+                    WorkflowInstanceId instance = await(fullApplication
+                            .workflowOperations()
+                            .start(startCommand(parts[1], parts[2], parts[3], parts[4])));
+                    emit("WORKFLOW_STARTED|" + parts[1] + "|" + instance.value());
+                } catch (Throwable failure) {
+                    emit("WORKFLOW_START_FAILED|" + parts[1] + "|"
+                            + failure.getClass().getName());
+                }
+                continue;
+            }
+            if (parts[0].equals("WORKFLOW_SIGNAL") && parts.length == 4 && fullApplication != null) {
+                try {
+                    WorkflowInstanceId instance = new WorkflowInstanceId(java.util.UUID.fromString(parts[1]));
+                    await(fullApplication
+                            .workflowOperations()
+                            .signal(instance, "inventory.reserved", new InventoryReservedDoc(parts[2]), parts[3]));
+                    emit("WORKFLOW_SIGNALLED|" + parts[1]);
+                } catch (Throwable failure) {
+                    emit("WORKFLOW_SIGNAL_FAILED|" + parts[1] + "|"
+                            + failure.getClass().getName());
+                }
+                continue;
+            }
+            if ((parts[0].equals("COMMIT") || parts[0].equals("ROLLBACK")) && parts.length == 2) {
+                Promise<Boolean> pending = pendingTransactions.get(parts[1]);
+                if (pending == null) {
+                    emit("TRANSACTION_FAILED|" + parts[1]);
+                } else {
+                    pending.complete(parts[0].equals("COMMIT"));
+                }
+                continue;
+            }
+            if (parts[0].equals("PUBLISH_PAIR") && parts.length == 7) {
+                try {
+                    Integer firstMaxAttempts = parts[5].equals("-") ? null : Integer.valueOf(parts[5]);
+                    Integer secondMaxAttempts = parts[6].equals("-") ? null : Integer.valueOf(parts[6]);
+                    List<OutboxAdmission> admissions = await(publishOutboxPair(
+                            application.pool(),
+                            application.outboxService(),
+                            parts[1],
+                            parts[2],
+                            parts[3],
+                            parts[4],
+                            firstMaxAttempts,
+                            secondMaxAttempts));
+                    emit("PUBLISH_COMMITTED|" + parts[1] + "|"
+                            + admissions.get(0).entryId());
+                    emit("PUBLISH_COMMITTED|" + parts[2] + "|"
+                            + admissions.get(1).entryId());
+                } catch (Throwable failure) {
+                    emit("PUBLISH_FAILED|" + parts[1]);
+                    emit("PUBLISH_FAILED|" + parts[2]);
+                }
+                continue;
+            }
+            if (parts[0].equals("PUBLISH") && parts.length == 5) {
+                try {
+                    Integer maxAttempts = parts[4].equals("-") ? null : Integer.valueOf(parts[4]);
+                    OutboxAdmission admission = await(publishOutbox(
+                            application.pool(),
+                            application.outboxService(),
+                            parts[1],
+                            parts[2],
+                            parts[3],
+                            maxAttempts));
+                    emit("PUBLISH_COMMITTED|" + parts[1] + "|" + admission.entryId());
+                } catch (Throwable failure) {
+                    emit("PUBLISH_FAILED|" + parts[1]);
+                }
+                continue;
+            }
+            emit("COMMAND_REJECTED");
         }
     }
 
     private static void beginOutboxPublish(
-            RelayApplication application,
-            Map<String, Promise<Void>> pendingCommits,
+            RelayGraph application,
+            Map<String, Promise<Boolean>> pendingTransactions,
             String aggregateId,
             String destination,
             String scopeKey) {
-        Promise<Void> gate = Promise.promise();
+        Promise<Boolean> gate = Promise.promise();
         Future<OutboxAdmission> transaction = application.pool().withTransaction(connection -> connection
                 .preparedQuery("INSERT INTO durable_business_rows (id, destination) VALUES ($1, $2)")
                 .execute(Tuple.of(aggregateId, destination))
@@ -999,18 +1436,93 @@ public final class DurableNode {
                         .outboxService()
                         .publish(connection, outboxEntry(aggregateId, destination, scopeKey, null)))
                 .compose(admission -> {
-                    pendingCommits.put(aggregateId, gate);
+                    pendingTransactions.put(aggregateId, gate);
                     emit("PUBLISH_PENDING|" + aggregateId + "|" + admission.entryId());
-                    return gate.future().map(admission);
+                    return gate.future()
+                            .compose(commit -> commit
+                                    ? Future.succeededFuture(admission)
+                                    : Future.failedFuture(new IllegalStateException("test transaction rollback")));
                 }));
         transaction.onComplete(result -> {
-            pendingCommits.remove(aggregateId);
+            pendingTransactions.remove(aggregateId);
             if (result.succeeded()) {
                 emit("PUBLISH_COMMITTED|" + aggregateId + "|" + result.result().entryId());
+            } else if (gate.future().isComplete()
+                    && Boolean.FALSE.equals(gate.future().result())) {
+                emit("PUBLISH_ROLLED_BACK|" + aggregateId);
             } else {
                 emit("PUBLISH_FAILED|" + aggregateId);
             }
         });
+    }
+
+    private record FullWrite(WorkflowInstanceId workflowId, java.util.UUID jobId, long outboxId) {}
+
+    private static void beginFullWrite(
+            FullApplication application,
+            Map<String, Promise<Boolean>> pendingTransactions,
+            String aggregateId,
+            String destination,
+            String scopeKey,
+            String definitionId) {
+        Promise<Boolean> gate = Promise.promise();
+        DelayedJob delayedJob = DelayedJob.builder()
+                .handler(HANDLER)
+                .payload(new Receipt(aggregateId + "-job"))
+                .queue("default")
+                .maxAttempts(1)
+                .scopeKey(scopeKey)
+                .build();
+        Future<FullWrite> transaction = application.pool().withTransaction(connection -> connection
+                .preparedQuery("INSERT INTO durable_business_rows (id, destination) VALUES ($1, $2)")
+                .execute(Tuple.of(aggregateId, destination))
+                .compose(ignored -> application
+                        .transactionalWorkflowOperations()
+                        .start(startCommand(definitionId, aggregateId, scopeKey, aggregateId), connection))
+                .compose(workflowId -> application
+                        .delayedJobService()
+                        .enqueue(delayedJob, connection)
+                        .map(jobId -> new FullWrite(workflowId, jobId, -1L)))
+                .compose(partial -> application
+                        .outboxService()
+                        .publish(connection, outboxEntry(aggregateId, destination, scopeKey, null))
+                        .map(admission -> new FullWrite(partial.workflowId(), partial.jobId(), admission.entryId())))
+                .compose(write -> {
+                    pendingTransactions.put(aggregateId, gate);
+                    emit("RECORD_PENDING|" + aggregateId + "|"
+                            + write.workflowId().value() + "|" + write.jobId() + "|" + write.outboxId());
+                    return gate.future()
+                            .compose(commit -> commit
+                                    ? Future.succeededFuture(write)
+                                    : Future.failedFuture(new IllegalStateException("test transaction rollback")));
+                }));
+        transaction.onComplete(result -> {
+            pendingTransactions.remove(aggregateId);
+            if (result.succeeded()) {
+                FullWrite write = result.result();
+                emit("RECORD_COMMITTED|" + aggregateId + "|"
+                        + write.workflowId().value() + "|" + write.jobId() + "|" + write.outboxId());
+            } else if (gate.future().isComplete()
+                    && Boolean.FALSE.equals(gate.future().result())) {
+                emit("RECORD_ROLLED_BACK|" + aggregateId);
+            } else {
+                emit("RECORD_FAILED|" + aggregateId);
+            }
+        });
+    }
+
+    private static StartCommand startCommand(
+            String definitionId, String idempotencyKey, String scopeKey, String orderId) {
+        return new StartCommand(
+                definitionId,
+                dev.vertique.workflow.postgresql.registry.RecordingOnlyNodeIT.DocumentContract.class.getName(),
+                new PlaceOrderDoc(orderId),
+                "start-" + idempotencyKey,
+                null,
+                null,
+                null,
+                scopeKey,
+                null);
     }
 
     private static Future<OutboxAdmission> publishOutbox(
@@ -1066,12 +1578,16 @@ public final class DurableNode {
     }
 
     private static PgConnectOptions newConnectOptions(String applicationName) {
+        JsonObject settings = databaseBootstrap;
+        if (settings == null) {
+            throw new IllegalStateException("Missing durable process database settings");
+        }
         PgConnectOptions options = new PgConnectOptions()
-                .setHost(requiredEnvironment("DURABLE_DB_HOST"))
-                .setPort(Integer.parseInt(requiredEnvironment("DURABLE_DB_PORT")))
-                .setDatabase(requiredEnvironment("DURABLE_DB_NAME"))
-                .setUser(requiredEnvironment("DURABLE_DB_USER"))
-                .setPassword(requiredEnvironment("DURABLE_DB_PASSWORD"));
+                .setHost(settings.getString("host"))
+                .setPort(settings.getInteger("port"))
+                .setDatabase(settings.getString("database"))
+                .setUser(settings.getString("user"))
+                .setPassword(settings.getString("password"));
         options.addProperty("application_name", applicationName);
         return options;
     }
@@ -1120,39 +1636,38 @@ public final class DurableNode {
 
     private static void serveCommands(String mode, DelayedJobService service, Pool pool, ReceiptExecutor executor)
             throws Exception {
-        try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-            String command;
-            while ((command = input.readLine()) != null) {
-                if (command.equals("STOP")) {
-                    return;
-                }
-                if (!mode.equals("api")) {
-                    emit("COMMAND_REJECTED");
-                    continue;
-                }
-                String[] parts = command.split("\\|", -1);
-                if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
-                    emit("JOB_RELEASED|" + parts[1] + "|" + executor.release(parts[1]));
-                    continue;
-                }
-                if (!mode.equals("api") || !parts[0].equals("ENQUEUE") || (parts.length != 3 && parts.length != 5)) {
-                    emit("COMMAND_REJECTED");
-                    continue;
-                }
-                Receipt payload = new Receipt(parts[1]);
-                try {
-                    DelayedJob job = DelayedJob.builder()
-                            .handler(HANDLER)
-                            .payload(payload)
-                            .queue(parts[2])
-                            .maxAttempts(parts.length == 5 ? Integer.parseInt(parts[3]) : 1)
-                            .scopeKey(parts.length == 5 ? parts[4] : "default")
-                            .build();
-                    var executionId = await(pool.withTransaction(connection -> service.enqueue(job, connection)));
-                    emit("ENQUEUED|" + parts[1] + "|" + executionId);
-                } catch (Throwable failure) {
-                    emit("COMMAND_FAILED|" + failure.getClass().getName());
-                }
+        BufferedReader input = processInput;
+        String command;
+        while ((command = input.readLine()) != null) {
+            if (command.equals("STOP")) {
+                return;
+            }
+            if (!mode.equals("api")) {
+                emit("COMMAND_REJECTED");
+                continue;
+            }
+            String[] parts = command.split("\\|", -1);
+            if (parts[0].equals("JOB_RELEASE") && parts.length == 2) {
+                emit("JOB_RELEASED|" + parts[1] + "|" + executor.release(parts[1]));
+                continue;
+            }
+            if (!mode.equals("api") || !parts[0].equals("ENQUEUE") || (parts.length != 3 && parts.length != 5)) {
+                emit("COMMAND_REJECTED");
+                continue;
+            }
+            Receipt payload = new Receipt(parts[1]);
+            try {
+                DelayedJob job = DelayedJob.builder()
+                        .handler(HANDLER)
+                        .payload(payload)
+                        .queue(parts[2])
+                        .maxAttempts(parts.length == 5 ? Integer.parseInt(parts[3]) : 1)
+                        .scopeKey(parts.length == 5 ? parts[4] : "default")
+                        .build();
+                var executionId = await(pool.withTransaction(connection -> service.enqueue(job, connection)));
+                emit("ENQUEUED|" + parts[1] + "|" + executionId);
+            } catch (Throwable failure) {
+                emit("COMMAND_FAILED|" + failure.getClass().getName());
             }
         }
     }

@@ -16,8 +16,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.time.temporal.ChronoUnit;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -203,8 +203,9 @@ public class CronPlacementIT {
                     .isPositive();
             assertThat(processes.cronOwnerReservationCount(bName) + processes.cronOwnerReservationCount(xName))
                     .isPositive();
-            assertThat(processes.cronExecutions("sweep")).noneMatch(row ->
-                    row.lockedBy().equals(a.nodeId()) || row.lockedBy().equals(w.nodeId()));
+            assertThat(processes.cronExecutions("sweep"))
+                    .noneMatch(row ->
+                            row.lockedBy().equals(a.nodeId()) || row.lockedBy().equals(w.nodeId()));
             assertThat(processes.outboxClaimCount(aName)).isZero();
             assertThat(processes.outboxClaimCount(bName)).isZero();
             assertThat(processes.outboxClaimCount(wName)).isPositive();
@@ -215,7 +216,8 @@ public class CronPlacementIT {
     }
 
     @Test
-    @DisplayName("mode overrides, configuration-only jobs, disabled IDs, and direct registration use one effective selection")
+    @DisplayName(
+            "mode overrides, configuration-only jobs, disabled IDs, and direct registration use one effective selection")
     void usesResolvedModesForEveryRegistration() throws Exception {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String perInstanceName = "cron-effective-per-" + suffix;
@@ -239,7 +241,8 @@ public class CronPlacementIT {
         JsonObject cluster = persistentCronConfig(false, null, false, false, true, withMaintenanceDisabled(jobs));
 
         try (DurableProcesses processes = new DurableProcesses(database)) {
-            // Given identical persistent definitions whose effective modes include annotation overrides and direct registration
+            // Given identical persistent definitions whose effective modes include annotation overrides and direct
+            // registration
             DurableProcesses.Child a = processes.startCron("api", perInstanceName, perInstance, true);
             DurableProcesses.Child x = processes.startCron("api", clusterName, cluster, true);
             assertThat(a.statusLine()).startsWith("READY|");
@@ -269,7 +272,9 @@ public class CronPlacementIT {
                             .filter(directAt.toString()::equals)
                             .toList())
                     .isEmpty();
-            assertThat(aTimers).contains("sweep=", "configured=", "direct-every=").doesNotContain("pulse=");
+            assertThat(aTimers)
+                    .contains("sweep=", "configured=", "direct-every=")
+                    .doesNotContain("pulse=");
             assertThat(xTimers).contains("pulse=").doesNotContain("sweep=", "configured=", "direct-every=");
             awaitEffects(a, Set.of("sweep", "configured"), STATE_TIMEOUT);
             awaitEffects(x, Set.of("pulse"), STATE_TIMEOUT);
@@ -316,7 +321,8 @@ public class CronPlacementIT {
         try (DurableProcesses processes = new DurableProcesses(database)) {
             // Given malformed values for the independent category switches
             for (String section : List.of("perInstanceJobs", "clusterJobs")) {
-                String applicationName = "cron-invalid-" + section + "-" + UUID.randomUUID().toString().substring(0, 8);
+                String applicationName = "cron-invalid-" + section + "-"
+                        + UUID.randomUUID().toString().substring(0, 8);
                 JsonObject config = persistentCronConfig(false, false, false, false, false, baseDisabledJobs());
                 String rejectedValue = "private-cron-value-" + section;
                 config.getJsonObject("cron")
@@ -356,14 +362,20 @@ public class CronPlacementIT {
                                     false,
                                     false,
                                     false,
-                                    new JsonObject().put(
-                                            "sweep", new JsonObject().put("cron", "* * * * * *").put("mode", "SINGLE_INSTANCE")))
+                                    new JsonObject()
+                                            .put(
+                                                    "sweep",
+                                                    new JsonObject()
+                                                            .put("cron", "* * * * * *")
+                                                            .put("mode", "SINGLE_INSTANCE")))
                             .put("job", new JsonObject().put("coordinator", new JsonObject().put("enabled", false))));
             assertRejectedBeforeTimers(
                     processes,
                     "cron-missing-selection",
                     persistentCronConfig(false, false, false, false, false, new JsonObject())
-                            .put("durableCron", new JsonObject().put("enabled", true).put("managedMissing", true)));
+                            .put(
+                                    "durableCron",
+                                    new JsonObject().put("enabled", true).put("managedMissing", true)));
             processes.awaitShutdownBarrier(SHUTDOWN_TIMEOUT);
         }
     }
@@ -433,7 +445,10 @@ public class CronPlacementIT {
             awaitEligibleRecovery(processes, aAllName, aAll, xAll, 2, STATE_TIMEOUT);
             assertThat(xAll.cronEffects("sweep")).hasSize(2);
             assertThat(xAll.cronCompletions("sweep")).hasSize(2);
-            List<Instant> fireAllAt = xAll.cronEffects("sweep").stream().map(Instant::parse).limit(2).toList();
+            List<Instant> fireAllAt = xAll.cronEffects("sweep").stream()
+                    .map(Instant::parse)
+                    .limit(2)
+                    .toList();
             assertThat(fireAllAt).hasSize(2).isSorted();
             processes.awaitCronExecutionsAt("sweep", fireAllAt, STATE_TIMEOUT);
             assertThat(aAll.cronEffects("sweep")).isEmpty();
@@ -453,12 +468,7 @@ public class CronPlacementIT {
     }
 
     private static JsonObject persistentCronConfig(
-            Boolean perInstance,
-            Boolean cluster,
-            boolean poller,
-            boolean relay,
-            boolean holdTimers,
-            JsonObject jobs) {
+            Boolean perInstance, Boolean cluster, boolean poller, boolean relay, boolean holdTimers, JsonObject jobs) {
         JsonObject cron = new JsonObject().put("jobs", jobs);
         if (perInstance != null) {
             cron.put("perInstanceJobs", new JsonObject().put("enabled", perInstance));
@@ -511,8 +521,10 @@ public class CronPlacementIT {
 
     private static void assertSingleEffectAt(DurableProcesses.Child child, String jobId, Instant scheduledAt) {
         String nominal = scheduledAt.toString();
-        assertThat(child.cronEffects(jobId).stream().filter(nominal::equals).toList()).hasSize(1);
-        assertThat(child.cronCompletions(jobId).stream().filter(nominal::equals).toList()).hasSize(1);
+        assertThat(child.cronEffects(jobId).stream().filter(nominal::equals).toList())
+                .hasSize(1);
+        assertThat(child.cronCompletions(jobId).stream().filter(nominal::equals).toList())
+                .hasSize(1);
     }
 
     private static Instant awaitLiveEffect(DurableProcesses.Child child, String jobId, Duration timeout)
@@ -533,7 +545,11 @@ public class CronPlacementIT {
     }
 
     private static void awaitNominalTickSettled(Instant scheduledAt) throws InterruptedException {
-        long settleAtMs = scheduledAt.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1).plusMillis(300).toEpochMilli();
+        long settleAtMs = scheduledAt
+                .truncatedTo(ChronoUnit.SECONDS)
+                .plusSeconds(1)
+                .plusMillis(300)
+                .toEpochMilli();
         long remainingMs = settleAtMs - System.currentTimeMillis();
         if (remainingMs > 0) {
             Thread.sleep(remainingMs);
@@ -566,8 +582,10 @@ public class CronPlacementIT {
             DurableProcesses.Child first, DurableProcesses.Child second, Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         while (System.nanoTime() < deadline) {
-            List<Instant> firstEffects = first.cronEffects("sweep").stream().map(Instant::parse).toList();
-            List<Instant> secondEffects = second.cronEffects("sweep").stream().map(Instant::parse).toList();
+            List<Instant> firstEffects =
+                    first.cronEffects("sweep").stream().map(Instant::parse).toList();
+            List<Instant> secondEffects =
+                    second.cronEffects("sweep").stream().map(Instant::parse).toList();
             List<Instant> candidates = new ArrayList<>();
             candidates.addAll(firstEffects);
             candidates.addAll(secondEffects);
@@ -635,19 +653,22 @@ public class CronPlacementIT {
         }
     }
 
-
     private static JsonObject recoveryJobs(String expression, String misfirePolicy) {
-        return withMaintenanceDisabled(new JsonObject().put(
-                "sweep",
-                new JsonObject()
-                        .put("cron", expression)
-                        .put("mode", "SINGLE_INSTANCE")
-                        .put("misfirePolicy", misfirePolicy)));
+        return withMaintenanceDisabled(new JsonObject()
+                .put(
+                        "sweep",
+                        new JsonObject()
+                                .put("cron", expression)
+                                .put("mode", "SINGLE_INSTANCE")
+                                .put("misfirePolicy", misfirePolicy)));
     }
 
     private static RecoverySchedule recoverySchedule(int missedCount) {
         Instant now = Instant.now();
-        LocalTime time = now.atZone(ZoneOffset.UTC).plusHours(12).truncatedTo(ChronoUnit.MINUTES).toLocalTime();
+        LocalTime time = now.atZone(ZoneOffset.UTC)
+                .plusHours(12)
+                .truncatedTo(ChronoUnit.MINUTES)
+                .toLocalTime();
         LocalDate today = now.atZone(ZoneOffset.UTC).toLocalDate();
         Instant nextTick = today.atTime(time).toInstant(ZoneOffset.UTC);
         if (!nextTick.isAfter(now)) {
@@ -661,12 +682,12 @@ public class CronPlacementIT {
     }
 
     private static void seedCronSchedule(String jobId, RecoverySchedule schedule) throws Exception {
-        try (Connection connection = DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password());
-                PreparedStatement insert = connection.prepareStatement(
-                        "INSERT INTO " + JOB_SCHEDULES
-                                + " (job_id, cron_expression, target, execution_mode, timezone, enabled, overlap_policy,"
-                                + " tracked, last_fired_at, next_fire_at) VALUES (?, ?, ?, 'SINGLE_INSTANCE', 'UTC', TRUE,"
-                                + " 'SKIP', TRUE, ?, ?)")) {
+        try (Connection connection =
+                        DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password());
+                PreparedStatement insert = connection.prepareStatement("INSERT INTO " + JOB_SCHEDULES
+                        + " (job_id, cron_expression, target, execution_mode, timezone, enabled, overlap_policy,"
+                        + " tracked, last_fired_at, next_fire_at) VALUES (?, ?, ?, 'SINGLE_INSTANCE', 'UTC', TRUE,"
+                        + " 'SKIP', TRUE, ?, ?)")) {
             insert.setString(1, jobId);
             insert.setString(2, schedule.expression());
             insert.setString(3, "service:durable.cron-tick-service.sweep");
@@ -680,9 +701,10 @@ public class CronPlacementIT {
 
     private static void clearCronRows(String jobId) throws Exception {
         try (Connection connection =
-                        DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password())) {
+                DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password())) {
             for (String table : List.of(CRON_OWNERS, JOB_EXECUTIONS, JOB_SCHEDULES)) {
-                try (PreparedStatement delete = connection.prepareStatement("DELETE FROM " + table + " WHERE job_id = ?")) {
+                try (PreparedStatement delete =
+                        connection.prepareStatement("DELETE FROM " + table + " WHERE job_id = ?")) {
                     delete.setString(1, jobId);
                     delete.executeUpdate();
                 }

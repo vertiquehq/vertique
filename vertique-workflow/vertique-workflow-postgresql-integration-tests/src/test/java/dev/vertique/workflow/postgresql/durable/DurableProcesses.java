@@ -11,7 +11,6 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -52,6 +51,23 @@ final class DurableProcesses implements AutoCloseable {
             PgTableNames.qualify(DbSchemas.empty(), "job", "job_cron_owners").toLowerCase(Locale.ROOT);
     private static final String JOB_HEARTBEATS = PgTableNames.qualify(DbSchemas.empty(), "job", "job_server_heartbeats")
             .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_INSTANCES = PgTableNames.qualify(
+                    DbSchemas.empty(), "workflow", "workflow_instances")
+            .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_COMMANDS = PgTableNames.qualify(
+                    DbSchemas.empty(), "workflow", "workflow_commands")
+            .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_COMMAND_QUEUES = PgTableNames.qualify(
+                    DbSchemas.empty(), "workflow", "workflow_command_queues")
+            .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_DEDUP = PgTableNames.qualify(DbSchemas.empty(), "workflow", "workflow_dedup")
+            .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_DEFINITIONS = PgTableNames.qualify(
+                    DbSchemas.empty(), "workflow", "workflow_definitions")
+            .toLowerCase(Locale.ROOT);
+    private static final String WORKFLOW_ACTIVATIONS = PgTableNames.qualify(
+                    DbSchemas.empty(), "workflow", "workflow_definition_activations")
+            .toLowerCase(Locale.ROOT);
     private static final String OBSERVER_APPLICATION_NAME = "durable-test-observer";
 
     private final PostgresContainer database;
@@ -63,7 +79,7 @@ final class DurableProcesses implements AutoCloseable {
 
     Child start(String mode, String applicationName, JsonObject config, boolean assertDefaultSupplier)
             throws IOException, InterruptedException {
-        return startInternal(mode, applicationName, config, assertDefaultSupplier, null, null, false);
+        return startInternal(mode, applicationName, config, assertDefaultSupplier, null, null, false, false, false);
     }
 
     Child startRelay(
@@ -81,12 +97,24 @@ final class DurableProcesses implements AutoCloseable {
                 false,
                 destination,
                 assertRelayDefaults ? expectedMaxAttempts : null,
+                false,
+                false,
                 false);
     }
 
     Child startCron(String mode, String applicationName, JsonObject config, boolean directRegistration)
             throws IOException, InterruptedException {
-        return startInternal(mode, applicationName, config, false, "red", null, directRegistration);
+        return startInternal(mode, applicationName, config, false, "red", null, directRegistration, false, false);
+    }
+
+    Child startFull(String mode, String applicationName, JsonObject config, String destination)
+            throws IOException, InterruptedException {
+        return startInternal(mode, applicationName, config, false, destination, null, false, true, false);
+    }
+
+    Child startB(String applicationName, JsonObject config, String destination)
+            throws IOException, InterruptedException {
+        return startInternal("api", applicationName, config, false, destination, null, false, false, true);
     }
 
     private Child startInternal(
@@ -96,25 +124,25 @@ final class DurableProcesses implements AutoCloseable {
             boolean assertDefaultSupplier,
             String destination,
             Integer expectedMaxAttempts,
-            boolean directRegistration)
+            boolean directRegistration,
+            boolean workflowGraph,
+            boolean bGraph)
             throws IOException, InterruptedException {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        ProcessBuilder builder = new ProcessBuilder(java, "-cp", classpath, DurableNode.class.getName());
+        String mainClass = bGraph ? DurableNode.ApplicationBMain.class.getName() : DurableNode.class.getName();
+        ProcessBuilder builder = new ProcessBuilder(java, "-cp", classpath, mainClass);
         builder.redirectErrorStream(true);
         var environment = builder.environment();
         environment.put("DURABLE_MODE", mode);
         environment.put("DURABLE_APPLICATION_NAME", applicationName);
         environment.put("DURABLE_CONFIG", config.encode());
-        environment.put("DURABLE_DB_HOST", database.toPoolConfig().host());
-        environment.put(
-                "DURABLE_DB_PORT", Integer.toString(database.toPoolConfig().port()));
-        environment.put("DURABLE_DB_NAME", database.toPoolConfig().database());
-        environment.put("DURABLE_DB_USER", database.toPoolConfig().user());
-        environment.put("DURABLE_DB_PASSWORD", database.toPoolConfig().password());
         environment.put("DURABLE_ASSERT_DEFAULTS", Boolean.toString(assertDefaultSupplier));
         environment.put(
                 "DURABLE_CRON_HOLD_TIMERS", Boolean.toString(config.getBoolean("durableCronHoldTimers", false)));
+        if (workflowGraph) {
+            environment.put("DURABLE_WORKFLOW_GRAPH", "true");
+        }
         if (destination != null) {
             environment.put("DURABLE_RELAY_GRAPH", "true");
             environment.put("DURABLE_DESTINATION", destination);
@@ -125,7 +153,19 @@ final class DurableProcesses implements AutoCloseable {
             }
         }
 
-        Child child = new Child(applicationName, builder.start());
+        Process process = builder.start();
+        JsonObject databaseSettings = new JsonObject()
+                .put("host", database.toPoolConfig().host())
+                .put("port", database.toPoolConfig().port())
+                .put("database", database.toPoolConfig().database())
+                .put("user", database.toPoolConfig().user())
+                .put("password", database.toPoolConfig().password());
+        var input =
+                new BufferedWriter(new java.io.OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
+        input.write("DURABLE_BOOTSTRAP|" + databaseSettings.encode());
+        input.newLine();
+        input.flush();
+        Child child = new Child(applicationName, process, input);
         children.add(child);
         child.statusLine = child.awaitLine(
                 line -> line.startsWith("READY|")
@@ -321,10 +361,140 @@ final class DurableProcesses implements AutoCloseable {
         }
     }
 
+    WorkflowInstanceSnapshot workflowInstanceSnapshot(String workflowId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT status, scope_key, definition_scope_key, definition_id, definition_version, plan_hash FROM "
+                                + WORKFLOW_INSTANCES + " WHERE id = ?")) {
+            query.setObject(1, UUID.fromString(workflowId));
+            try (ResultSet result = query.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                return new WorkflowInstanceSnapshot(
+                        result.getString("status"),
+                        result.getString("scope_key"),
+                        result.getString("definition_scope_key"),
+                        result.getString("definition_id"),
+                        result.getLong("definition_version"),
+                        result.getString("plan_hash"));
+            }
+        }
+    }
+
+    long workflowCommandRowCount(String workflowId) throws SQLException {
+        return workflowRowCount(WORKFLOW_COMMANDS, workflowId);
+    }
+
+    long workflowCommandQueueRowCount(String workflowId) throws SQLException {
+        return workflowRowCount(WORKFLOW_COMMAND_QUEUES, workflowId);
+    }
+
+    long workflowDedupRowCount(String workflowId) throws SQLException {
+        return workflowRowCount(WORKFLOW_DEDUP, workflowId);
+    }
+
+    private long workflowRowCount(String table, String workflowId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query =
+                        connection.prepareStatement("SELECT count(*) FROM " + table + " WHERE workflow_id = ?")) {
+            query.setObject(1, UUID.fromString(workflowId));
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        }
+    }
+
+    WorkflowCommandSnapshot workflowStartCommand(String workflowId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT id, kind, state, claimed_by, attempts, deferral_count FROM " + WORKFLOW_COMMANDS
+                                + " WHERE workflow_id = ? AND kind = 'START' ORDER BY seq LIMIT 1")) {
+            query.setObject(1, UUID.fromString(workflowId));
+            try (ResultSet result = query.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                return new WorkflowCommandSnapshot(
+                        result.getLong("id"),
+                        result.getString("kind"),
+                        result.getString("state"),
+                        result.getString("claimed_by"),
+                        result.getInt("attempts"),
+                        result.getInt("deferral_count"));
+            }
+        }
+    }
+
+    WorkflowInstanceSnapshot awaitWorkflowState(String workflowId, String expectedState, Duration timeout)
+            throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            WorkflowInstanceSnapshot snapshot = workflowInstanceSnapshot(workflowId);
+            if (snapshot != null && snapshot.state().equals(expectedState)) {
+                return snapshot;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The recorded workflow did not reach the expected state");
+    }
+
+    long workflowHeadReadCount(String applicationName) {
+        return operationCount(applicationName, "WORKFLOW_HEAD_READ");
+    }
+
+    long workflowClaimLookupCount(String applicationName) {
+        return operationCount(applicationName, "WORKFLOW_CLAIM_LOOKUP");
+    }
+
+    long workflowClaimUpdateCount(String applicationName) {
+        return operationCount(applicationName, "WORKFLOW_CLAIM_UPDATE");
+    }
+
+    long workflowIntakeSampleCount(String applicationName) {
+        return operationCount(applicationName, "WORKFLOW_INTAKE_SAMPLE");
+    }
+
+    long workflowDefinitionWriteCount(String applicationName) {
+        return operationCount(applicationName, "WORKFLOW_DEFINITION_WRITE");
+    }
+
+    long workflowCommandCount(String applicationName) {
+        return workflowHeadReadCount(applicationName)
+                + workflowClaimLookupCount(applicationName)
+                + workflowClaimUpdateCount(applicationName);
+    }
+
+    boolean activeWorkflowDocument(String definitionId) throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement("SELECT count(*) FROM " + WORKFLOW_DEFINITIONS
+                        + " d JOIN " + WORKFLOW_ACTIVATIONS + " a ON a.target_scope_key = d.scope_key"
+                        + " AND a.definition_id = d.definition_id AND a.definition_version = d.definition_version"
+                        + " WHERE d.definition_id = ? AND d.kind = 'DOCUMENT' AND d.status = 'AVAILABLE'")) {
+            query.setString(1, definitionId);
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1) == 1;
+            }
+        }
+    }
+
+    long workflowCodeDefinitionCount() throws SQLException {
+        try (Connection connection = observerConnection();
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT count(*) FROM " + WORKFLOW_DEFINITIONS + " WHERE kind = 'CODE'")) {
+            try (ResultSet result = query.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        }
+    }
+
     JobSnapshot jobSnapshot(String executionId) throws SQLException {
         try (Connection connection = observerConnection();
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT state, attempt, max_attempts, locked_by, error_type, last_error, scope_key, scheduled_at, started_at, completed_at, clock_timestamp() AS database_now FROM "
+                        "SELECT state, queue, attempt, max_attempts, locked_by, error_type, last_error, scope_key, scheduled_at, started_at, completed_at, clock_timestamp() AS database_now FROM "
                                 + JOB_EXECUTIONS + " WHERE id = ?")) {
             query.setObject(1, UUID.fromString(executionId));
             try (ResultSet result = query.executeQuery()) {
@@ -333,6 +503,7 @@ final class DurableProcesses implements AutoCloseable {
                 }
                 return new JobSnapshot(
                         result.getString("state"),
+                        result.getString("queue"),
                         result.getInt("attempt"),
                         result.getInt("max_attempts"),
                         result.getString("locked_by"),
@@ -440,6 +611,16 @@ final class DurableProcesses implements AutoCloseable {
         throw new AssertionError("The enabled outbox worker did not submit the expected operation");
     }
 
+    record WorkflowInstanceSnapshot(
+            String state,
+            String scopeKey,
+            String definitionScopeKey,
+            String definitionId,
+            long definitionVersion,
+            String planHash) {}
+
+    record WorkflowCommandSnapshot(long id, String kind, String state, String claimedBy, int attempts, int deferrals) {}
+
     record OutboxSnapshot(
             String state,
             int attempt,
@@ -457,6 +638,7 @@ final class DurableProcesses implements AutoCloseable {
 
     record JobSnapshot(
             String state,
+            String queue,
             int attempt,
             int maxAttempts,
             String lockedBy,
@@ -579,7 +761,17 @@ final class DurableProcesses implements AutoCloseable {
             return;
         }
         String sql = statement.toString();
-        if (isClaimSelect(sql)) {
+        if (isWorkflowHeadRead(sql)) {
+            observations.add(new StatementObservation(applicationName, "WORKFLOW_HEAD_READ"));
+        } else if (isWorkflowClaimLookup(sql)) {
+            observations.add(new StatementObservation(applicationName, "WORKFLOW_CLAIM_LOOKUP"));
+        } else if (isWorkflowClaimUpdate(sql)) {
+            observations.add(new StatementObservation(applicationName, "WORKFLOW_CLAIM_UPDATE"));
+        } else if (isWorkflowIntakeSample(sql)) {
+            observations.add(new StatementObservation(applicationName, "WORKFLOW_INTAKE_SAMPLE"));
+        } else if (isWorkflowDefinitionWrite(sql)) {
+            observations.add(new StatementObservation(applicationName, "WORKFLOW_DEFINITION_WRITE"));
+        } else if (isClaimSelect(sql)) {
             observations.add(new StatementObservation(applicationName, "CLAIM_SELECT"));
         } else if (isCronScheduleRead(sql)) {
             observations.add(new StatementObservation(applicationName, "CRON_SCHEDULE_READ"));
@@ -629,6 +821,42 @@ final class DurableProcesses implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private static boolean isWorkflowHeadRead(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("select c.id, c.workflow_id, c.kind, i.definition_scope_key")
+                && normalized.contains(" from (select c.* from " + WORKFLOW_COMMANDS + " c where c.state in (");
+    }
+
+    private static boolean isWorkflowClaimLookup(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("select c.state, c.attempts, c.kind, i.status as instance_status")
+                && normalized.contains(" from " + WORKFLOW_COMMANDS + " c join " + WORKFLOW_INSTANCES + " i")
+                && normalized.contains("where c.id = $1")
+                && normalized.endsWith("for update of c");
+    }
+
+    private static boolean isWorkflowClaimUpdate(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith(
+                "update " + WORKFLOW_COMMANDS + " set state = 'claimed', attempts = attempts + 1,");
+    }
+
+    private static boolean isWorkflowIntakeSample(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return normalized.startsWith("select count(*) from (select 1 from " + WORKFLOW_COMMANDS
+                + " c where c.state in ('pending','deferred') and c.available_at <= now()");
+    }
+
+    private static boolean isWorkflowDefinitionWrite(String sql) {
+        String normalized = WHITESPACE.matcher(sql.toLowerCase(Locale.ROOT)).replaceAll(" ");
+        return (normalized.startsWith("insert into " + WORKFLOW_DEFINITIONS)
+                || normalized.startsWith("update " + WORKFLOW_DEFINITIONS)
+                || normalized.startsWith("delete from " + WORKFLOW_DEFINITIONS)
+                || normalized.startsWith("insert into " + WORKFLOW_ACTIVATIONS)
+                || normalized.startsWith("update " + WORKFLOW_ACTIVATIONS)
+                || normalized.startsWith("delete from " + WORKFLOW_ACTIVATIONS));
     }
 
     private static boolean isClaimSelect(String sql) {
@@ -711,10 +939,10 @@ final class DurableProcesses implements AutoCloseable {
         private volatile long cronReleaseAtMs;
         private String statusLine;
 
-        private Child(String applicationName, Process process) {
+        private Child(String applicationName, Process process, BufferedWriter input) {
             this.applicationName = applicationName;
             this.process = process;
-            this.input = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
+            this.input = input;
             this.outputReader = Thread.ofVirtual()
                     .name("durable-child-output-" + process.pid())
                     .start(this::readOutput);
@@ -921,6 +1149,79 @@ final class DurableProcesses implements AutoCloseable {
             return result.split("\\|", -1)[2];
         }
 
+        String rollbackPublish(String aggregateId) throws IOException, InterruptedException {
+            send("ROLLBACK|" + aggregateId);
+            String result = awaitLine(
+                    line -> line.startsWith("PUBLISH_ROLLED_BACK|" + aggregateId)
+                            || line.startsWith("PUBLISH_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("PUBLISH_ROLLED_BACK|")) {
+                throw new AssertionError("The API child did not roll back the staged outbox transaction");
+            }
+            return result;
+        }
+
+        String recordPending(String aggregateId, String destination, String scopeKey, String definitionId)
+                throws IOException, InterruptedException {
+            send("RECORD_PENDING|" + aggregateId + "|" + destination + "|" + scopeKey + "|" + definitionId);
+            String result = awaitLine(
+                    line -> line.startsWith("RECORD_PENDING|" + aggregateId + "|")
+                            || line.startsWith("RECORD_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("RECORD_PENDING|")) {
+                throw new AssertionError("The API child did not stage the workflow, delayed, business and outbox rows");
+            }
+            return result;
+        }
+
+        String rollbackRecord(String aggregateId) throws IOException, InterruptedException {
+            send("ROLLBACK|" + aggregateId);
+            String result = awaitLine(
+                    line -> line.startsWith("RECORD_ROLLED_BACK|" + aggregateId)
+                            || line.startsWith("RECORD_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("RECORD_ROLLED_BACK|")) {
+                throw new AssertionError("The API child did not roll back the staged workflow transaction");
+            }
+            return result;
+        }
+
+        void commitRecord(String aggregateId) throws IOException, InterruptedException {
+            send("COMMIT|" + aggregateId);
+            String result = awaitLine(
+                    line -> line.startsWith("RECORD_COMMITTED|" + aggregateId + "|")
+                            || line.startsWith("RECORD_FAILED|" + aggregateId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("RECORD_COMMITTED|")) {
+                throw new AssertionError("The API child did not commit the staged workflow transaction");
+            }
+        }
+
+        String startWorkflow(String definitionId, String idempotencyKey, String scopeKey, String orderId)
+                throws IOException, InterruptedException {
+            send("WORKFLOW_START|" + definitionId + "|" + idempotencyKey + "|" + scopeKey + "|" + orderId);
+            String result = awaitLine(
+                    line -> line.startsWith("WORKFLOW_STARTED|" + definitionId + "|")
+                            || line.startsWith("WORKFLOW_START_FAILED|" + definitionId),
+                    STARTUP_TIMEOUT);
+            if (!result.startsWith("WORKFLOW_STARTED|")) {
+                throw new AssertionError("The API child did not record the workflow control");
+            }
+            return result.substring(result.lastIndexOf('|') + 1);
+        }
+
+        void signalWorkflow(String workflowId, String reservationId) throws IOException, InterruptedException {
+            String dedupKey = "signal-" + reservationId;
+            send("WORKFLOW_SIGNAL|" + workflowId + "|" + reservationId + "|" + dedupKey);
+            String result = awaitLine(
+                    line -> line.equals("WORKFLOW_SIGNALLED|" + workflowId)
+                            || line.startsWith("WORKFLOW_SIGNAL_FAILED|" + workflowId + "|"),
+                    STARTUP_TIMEOUT);
+            if (!result.equals("WORKFLOW_SIGNALLED|" + workflowId)) {
+                throw new AssertionError("The API child did not record the workflow signal");
+            }
+        }
+
         void publishPair(
                 String firstAggregateId,
                 String secondAggregateId,
@@ -1008,17 +1309,27 @@ final class DurableProcesses implements AutoCloseable {
 
         void awaitReceipts(List<String> receiptIds, Duration timeout) throws InterruptedException {
             Set<String> remaining = new HashSet<>(receiptIds);
+            List<String> deferred = new ArrayList<>();
             long deadline = System.nanoTime() + timeout.toNanos();
-            while (!remaining.isEmpty() && System.nanoTime() < deadline) {
-                String line = pollLine(deadline);
-                if (line == null) {
-                    break;
+            try {
+                while (!remaining.isEmpty() && System.nanoTime() < deadline) {
+                    String line = pollLine(deadline);
+                    if (line == null) {
+                        break;
+                    }
+                    if (line.startsWith("RECEIVED|")) {
+                        String receiptId = line.substring("RECEIVED|".length());
+                        if (!remaining.remove(receiptId)) {
+                            deferred.add(line);
+                        }
+                    } else if (line.startsWith("PROCESS_FAILED|") || line.startsWith("CLEANUP_FAILED")) {
+                        throw new AssertionError("The worker process failed before it delivered every receipt");
+                    } else {
+                        deferred.add(line);
+                    }
                 }
-                if (line.startsWith("RECEIVED|")) {
-                    remaining.remove(line.substring("RECEIVED|".length()));
-                } else if (line.startsWith("PROCESS_FAILED|") || line.startsWith("CLEANUP_FAILED")) {
-                    throw new AssertionError("The worker process failed before it delivered every receipt");
-                }
+            } finally {
+                deferredLines.addAll(deferred);
             }
             if (!remaining.isEmpty()) {
                 throw new AssertionError("The enabled worker did not report every synthetic receipt");
