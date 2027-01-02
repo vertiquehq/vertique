@@ -48,7 +48,9 @@ public class DelayedDeploymentIT {
         return postgres;
     }
 
+    // Two bounded child-process lifecycles plus the five-second default poll need an aggregate CI deadline.
     @Test
+    @Timeout(value = 150, unit = TimeUnit.SECONDS)
     @DisplayName("an API without configured queues writes while the enabled default worker completes the job")
     void defaultQueueHandsOff() throws Exception {
         String apiName = "durable-default-api";
