@@ -100,6 +100,7 @@ public abstract class CronPersistenceModule {
      * @param nodeId                this node's job-scheduling identity, stamped as {@code locked_by}
      *                              on tracked executions so the coordinator can recover them
      * @param management            cron administration settings, if included
+     * @param localExecution        cron modes enabled on this node
      * @return the singleton cron scheduler
      */
     @Provides
@@ -115,7 +116,8 @@ public abstract class CronPersistenceModule {
             JobCoordinator coordinator,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
             @JobNodeId String nodeId,
-            Optional<CronManagement> management) {
+            Optional<CronManagement> management,
+            CronBaseModule.LocalExecution localExecution) {
         CronScheduler scheduler = new CronScheduler(
                 vertx,
                 interceptors,
@@ -127,7 +129,8 @@ public abstract class CronPersistenceModule {
                 config.executionTimeoutMs(),
                 config.progressFlushIntervalMs(),
                 envelopeBuilder,
-                nodeId);
+                nodeId,
+                localExecution.modes());
         management.ifPresent(scheduler::enableAdministration);
         scheduler.enableOwnershipRecovery(coordinator);
         return scheduler;
@@ -148,7 +151,7 @@ public abstract class CronPersistenceModule {
 
     /**
      * Parses the {@code cron} subtree of the root config into the typed {@link CronConfig} at the
-     * module boundary. This is the only {@code @VertxConfig JsonObject} site in cron scheduling:
+     * module boundary. {@link CronBaseModule} parses local execution separately.
      * {@link CronJobRegistrar} below depends on the typed {@link CronConfig}, never the raw root
      * config.
      *

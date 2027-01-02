@@ -3,6 +3,8 @@
 
 package dev.vertique.job.delayed.dagger;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import dagger.Lazy;
 import dagger.Module;
 import dagger.Provides;
@@ -11,8 +13,10 @@ import dagger.multibindings.IntoSet;
 import dagger.multibindings.Multibinds;
 import dev.vertique.core.VertxConfig;
 import dev.vertique.core.config.ConfigParser;
+import dev.vertique.core.config.JsonConfigPaths;
 import dev.vertique.core.context.ContextHolder;
 import dev.vertique.core.eventbus.EventBusClient;
+import dev.vertique.core.exception.ConfigurationException;
 import dev.vertique.core.lifecycle.LifecyclePhase;
 import dev.vertique.deploy.VerticleDeployment;
 import dev.vertique.job.JobCompletionHandler;
@@ -38,6 +42,7 @@ import dev.vertique.services.ServiceContractContributor;
 import dev.vertique.services.ServiceContractRegistry;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.json.JsonObject;
+import jakarta.annotation.Nullable;
 import jakarta.inject.Singleton;
 import java.util.Collection;
 import java.util.HashSet;
@@ -63,11 +68,12 @@ import java.util.Set;
  *   <li>{@link ServiceContractContributor} via {@code @IntoSet} — registers typed
  *       {@link dev.vertique.job.delayed.DelayedJobExecutor} instances as service contract entries</li>
  *   <li>{@link Set}&lt;{@link VerticleDeployment}&gt; via {@link ElementsIntoSet} — one
- *       {@link DelayedJobPoller} verticle deployment per configured queue</li>
+ *       {@link DelayedJobPoller} verticle deployment per configured queue when polling is enabled</li>
  * </ul>
  *
  * <p>Queue configuration is read from {@code delayedJob.queues} in the application config.
- * If no queues are configured, a single {@code "default"} queue is created with default settings.
+ * Polling defaults to a single {@code "default"} queue when no queues are configured.
+ * Set {@code delayedJob.poller.enabled=false} to enqueue without polling locally.
  *
  * <p>Include this module in your application Dagger component to enable delayed job scheduling:
  * <pre>{@code
@@ -109,6 +115,29 @@ public abstract class DelayedJobModule {
     @Singleton
     static DelayedJobsConfig delayedJobsConfig(@VertxConfig JsonObject config, ConfigParser parser) {
         return DelayedJobsConfig.fromConfig(config, parser);
+    }
+
+    record PollerConfig(boolean enabled) {
+        @JsonCreator
+        static PollerConfig fromJson(@JsonProperty("enabled") @Nullable Boolean enabled) {
+            return enabled == null ? defaults() : new PollerConfig(enabled);
+        }
+
+        static PollerConfig defaults() {
+            return new PollerConfig(true);
+        }
+    }
+
+    @Provides
+    @Singleton
+    static PollerConfig pollerConfig(@VertxConfig JsonObject config, ConfigParser parser) {
+        JsonObject section = JsonConfigPaths.navigateObject(config, "delayedJob", "poller");
+        try {
+            return parser.parse(section, PollerConfig.class);
+        } catch (ConfigurationException invalid) {
+            // Mapper causes can contain the rejected value.
+            throw new ConfigurationException("Invalid configuration at delayedJob.poller.enabled");
+        }
     }
 
     /**
@@ -194,7 +223,8 @@ public abstract class DelayedJobModule {
      * @param registrar          the handler registrar supplying each handler's declared payload type;
      *                           lazy so that collecting the deployments does not build the contract
      *                           registry
-     * @return the set of poller deployment descriptors
+     * @param pollerConfig      whether this node polls delayed jobs
+     * @return the set of poller deployment descriptors, empty when local polling is disabled
      */
     @Provides
     @ElementsIntoSet
@@ -207,7 +237,12 @@ public abstract class DelayedJobModule {
             JobCoordinatorConfig coordinatorConfig,
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
             dev.vertique.context.DurableContextPropagator propagator,
-            Lazy<DelayedJobHandlerRegistrar> registrar) {
+            Lazy<DelayedJobHandlerRegistrar> registrar,
+            PollerConfig pollerConfig) {
+        if (!pollerConfig.enabled()) {
+            return Set.of();
+        }
+
         Map<String, DelayedJobQueueConfig> queues = delayedJobsConfig.queueIndex();
 
         Set<VerticleDeployment> deployments = new HashSet<>();

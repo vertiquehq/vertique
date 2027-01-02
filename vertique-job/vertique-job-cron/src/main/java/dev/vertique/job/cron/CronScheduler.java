@@ -27,6 +27,7 @@ import io.vertx.core.Vertx;
 import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -42,9 +43,9 @@ import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Manages timer-based scheduling for all registered {@link CronJobDefinition}s.
+ * Manages timer-based scheduling for locally eligible {@link CronJobDefinition}s.
  *
- * <p>Each job gets its own Vert.x timer that fires once at the computed next fire time. After
+ * <p>Each eligible job gets its own Vert.x timer that fires once at the computed next fire time. After
  * firing, the next timer is scheduled immediately, creating a self-rescheduling loop.
  *
  * <p>Concurrency is controlled at two levels:
@@ -59,7 +60,7 @@ import lombok.extern.slf4j.Slf4j;
  *       dispatches are queued and run as slots become available.
  * </ul>
  *
- * <p>{@link ExecutionMode#EVERY_INSTANCE} jobs fire on every application instance independently.
+ * <p>{@link ExecutionMode#EVERY_INSTANCE} jobs fire independently on each eligible instance.
  * {@link ExecutionMode#SINGLE_INSTANCE} jobs use INSERT ON CONFLICT leader election via a
  * {@link CronRepository} — only one node per cluster executes the job per fire time. Jobs selected
  * for administration are elected through {@link CronRepository#admitManagedTick} instead. The same
@@ -156,6 +157,7 @@ public class CronScheduler {
     private final CronRepository cronRepository;
 
     private final String nodeId;
+    private final Set<ExecutionMode> enabledModes;
     private final ServiceTargetResolver serviceTargetResolver;
     private final List<CronJobDefinition> jobs = new ArrayList<>();
     private final Map<String, Long> activeTimers = new ConcurrentHashMap<>();
@@ -310,6 +312,39 @@ public class CronScheduler {
     }
 
     /**
+     * INTERNAL framework seam for the cron modules to select local execution modes.
+     * Registration, validation and shared management still cover every definition.
+     */
+    public CronScheduler(
+            Vertx vertx,
+            Set<JobInterceptor> interceptors,
+            JobRepository repository,
+            CronRepository cronRepository,
+            ServiceTargetResolver serviceTargetResolver,
+            EventBusClient eventBusClient,
+            int maxConcurrentJobs,
+            long executionTimeoutMs,
+            long progressFlushIntervalMs,
+            dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
+            String nodeId,
+            Set<ExecutionMode> enabledModes) {
+        this(
+                vertx,
+                interceptors,
+                repository,
+                cronRepository,
+                serviceTargetResolver,
+                eventBusClient,
+                maxConcurrentJobs,
+                executionTimeoutMs,
+                progressFlushIntervalMs,
+                envelopeBuilder,
+                new SystemCronTickPlanner(),
+                nodeId,
+                enabledModes);
+    }
+
+    /**
      * Test seam constructor: the public full constructor's parameter list with the
      * {@link CronTickPlanner} inserted before the node identity.
      *
@@ -352,6 +387,36 @@ public class CronScheduler {
             dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
             CronTickPlanner tickPlanner,
             String nodeId) {
+        this(
+                vertx,
+                interceptors,
+                repository,
+                cronRepository,
+                serviceTargetResolver,
+                eventBusClient,
+                maxConcurrentJobs,
+                executionTimeoutMs,
+                progressFlushIntervalMs,
+                envelopeBuilder,
+                tickPlanner,
+                nodeId,
+                EnumSet.allOf(ExecutionMode.class));
+    }
+
+    private CronScheduler(
+            Vertx vertx,
+            Set<JobInterceptor> interceptors,
+            JobRepository repository,
+            CronRepository cronRepository,
+            ServiceTargetResolver serviceTargetResolver,
+            EventBusClient eventBusClient,
+            int maxConcurrentJobs,
+            long executionTimeoutMs,
+            long progressFlushIntervalMs,
+            dev.vertique.context.DispatchEnvelopeBuilder envelopeBuilder,
+            CronTickPlanner tickPlanner,
+            String nodeId,
+            Set<ExecutionMode> enabledModes) {
         if (maxConcurrentJobs <= 0) {
             throw new IllegalArgumentException("maxConcurrentJobs must be positive, got: " + maxConcurrentJobs);
         }
@@ -370,6 +435,7 @@ public class CronScheduler {
             throw new IllegalArgumentException("nodeId must not be null or blank");
         }
         this.nodeId = nodeId;
+        this.enabledModes = Set.copyOf(enabledModes);
         List<JobInterceptor> sortedInterceptors =
                 interceptors.stream().sorted(OrderedExtension.comparator()).toList();
         this.concurrency = new CronConcurrencyManager(maxConcurrentJobs);
@@ -567,7 +633,7 @@ public class CronScheduler {
     }
 
     /**
-     * Starts the scheduler by setting up the initial timer for each registered job and running
+     * Starts the scheduler by setting up the initial timer for each locally eligible job and running
      * misfire recovery for eligible jobs.
      *
      * <p>Misfire recovery is fire-and-forget: it loads {@code last_fired_at} (for a selected job,
@@ -647,16 +713,22 @@ public class CronScheduler {
         return ownershipRecovery != null && ownershipRecovery.ready().getAsBoolean();
     }
 
+    boolean isLocallyEligible(CronJobDefinition job) {
+        return enabledModes.contains(job.mode());
+    }
+
     private void armAndRecover() {
+        List<CronJobDefinition> eligible =
+                jobs.stream().filter(this::isLocallyEligible).toList();
         long lifecycle = generation.get();
         // Register before testing readiness so a racing first confirmation cannot be missed.
         var catchUpStarted = new AtomicBoolean();
         Runnable catchUp = () -> {
-            if (canAdmit() && catchUpStarted.compareAndSet(false, true)) {
-                recoverMissed(lifecycle);
+            if (!eligible.isEmpty() && canAdmit() && catchUpStarted.compareAndSet(false, true)) {
+                recoverMissed(lifecycle, eligible);
             }
         };
-        if (ownershipRecovery != null && ownershipRecovery.coordinatorEnabled()) {
+        if (!eligible.isEmpty() && ownershipRecovery != null && ownershipRecovery.coordinatorEnabled()) {
             // Heartbeats arrive on the coordinator's context; scheduler state is only touched on this one.
             Context context = owner;
             heartbeatRegistration = ownershipRecovery
@@ -667,7 +739,7 @@ public class CronScheduler {
                         }
                     }));
         }
-        for (CronJobDefinition job : jobs) {
+        for (CronJobDefinition job : eligible) {
             scheduleNext(lifecycle, job, null);
         }
         catchUp.run();
@@ -678,11 +750,11 @@ public class CronScheduler {
                 maxConcurrentJobs);
     }
 
-    private void recoverMissed(long lifecycle) {
+    private void recoverMissed(long lifecycle, List<CronJobDefinition> eligible) {
         if (misfireRecovery != null) {
             try {
                 misfireRecovery.recover(
-                        jobs,
+                        eligible,
                         (job, scheduledAt) -> fireMissed(lifecycle, job, scheduledAt),
                         this::recoverAfter,
                         () -> isCurrent(lifecycle));

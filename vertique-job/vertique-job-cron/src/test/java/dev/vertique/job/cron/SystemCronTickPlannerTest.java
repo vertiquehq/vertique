@@ -97,6 +97,26 @@ class SystemCronTickPlannerTest {
     }
 
     @Test
+    @DisplayName("both default maintenance schedules plan the six-hour UTC boundary")
+    void plansDefaultMaintenanceBoundary() {
+        // Given the default stale-lease and cleanup expressions just before 06:00 UTC
+        Instant now = Instant.parse("2026-08-07T05:59:59.750Z");
+        CronJobDefinition staleLease = CompressedCronTickPlannerTest.jobFiring("*/30 * * * * *");
+        CronJobDefinition cleanup = CompressedCronTickPlannerTest.jobFiring("0 0 */6 * * *");
+
+        // When production planning calculates each next tick
+        CronTickPlanner.Tick staleTick = planner.plan(staleLease, null, now);
+        CronTickPlanner.Tick cleanupTick = planner.plan(cleanup, null, now);
+
+        // Then both defaults meet at 06:00:00 UTC, 250ms after the fixed observation
+        Instant boundary = Instant.parse("2026-08-07T06:00:00Z");
+        assertEquals(boundary, staleTick.scheduledAt());
+        assertEquals(boundary, cleanupTick.scheduledAt());
+        assertEquals(250L, staleTick.delayMs());
+        assertEquals(250L, cleanupTick.delayMs());
+    }
+
+    @Test
     @DisplayName("a previousScheduledAt left ahead of now by a backward clock step does not delay the next tick")
     void previousScheduledAtAheadAfterABackwardClockStepIsIgnored() {
         CronJobDefinition job = CompressedCronTickPlannerTest.jobFiring("* * * * * *");

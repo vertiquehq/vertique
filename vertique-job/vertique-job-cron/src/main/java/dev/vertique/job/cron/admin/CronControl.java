@@ -13,8 +13,8 @@ import java.time.Instant;
  * @param scopeKey       the scope the job's executions run in; always {@code default}
  * @param paused         whether new admissions are stopped
  * @param revision       the control revision; advances when a pause or resume changes the job's state
- * @param triggerEnabled whether the application allows manual runs of the job; says nothing about the caller's
- *                       permissions or free capacity
+ * @param triggerEnabled whether the owner permits manual runs and this node runs cluster jobs.
+ *                       Caller permissions, pause state and capacity are checked separately
  * @param resumedAt      database time of the latest resume, or {@code null} if the job was never resumed
  */
 public record CronControl(

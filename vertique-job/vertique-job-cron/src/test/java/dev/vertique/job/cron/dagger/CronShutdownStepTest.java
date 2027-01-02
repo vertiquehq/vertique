@@ -241,7 +241,9 @@ class CronShutdownStepTest {
                 coordinator,
                 DispatchEnvelopeBuilder.forTesting(),
                 "test-node",
-                Optional.empty()));
+                Optional.empty(),
+                new CronBaseModule.LocalExecution(
+                        Set.of(ExecutionMode.EVERY_INSTANCE, ExecutionMode.SINGLE_INSTANCE))));
         CompletableFuture<Void> stopBegun = new CompletableFuture<>();
         doAnswer(inv -> {
                     Object outcome = inv.callRealMethod();
