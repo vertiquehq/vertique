@@ -13,9 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyCollection;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -31,8 +30,8 @@ import dagger.Module;
 import dagger.Provides;
 import dagger.multibindings.IntoSet;
 import dev.vertique.config.parser.ConfigParsingModule;
-import dev.vertique.core.VertxConfig;
 import dev.vertique.context.DispatchEnvelopeBuilder;
+import dev.vertique.core.VertxConfig;
 import dev.vertique.core.eventbus.DispatchEnvelope;
 import dev.vertique.core.eventbus.EventBusClient;
 import dev.vertique.core.eventbus.EventBusExceptionMapper;
@@ -58,11 +57,11 @@ import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
-import jakarta.inject.Singleton;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonObject;
+import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -80,8 +79,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.slf4j.LoggerFactory;
 import org.mockito.Mockito;
+import org.slf4j.LoggerFactory;
 
 /** Verifies that parsed local cron eligibility gates in-memory timers, managed controls, and recovery. */
 @ExtendWith(io.vertx.junit5.VertxExtension.class)
@@ -97,7 +96,8 @@ class CronEligibilityTest {
     void deniesLocalManualAdmission(Vertx vertx) throws Exception {
         // Given a parsed Dagger graph with both cron categories disabled and the same managed selections
         ManagedRepository store = new ManagedRepository();
-        PersistentGraph graph = persistentGraph(vertx, modeConfig(false, false), mock(JobRepository.class), store.repository());
+        PersistentGraph graph =
+                persistentGraph(vertx, modeConfig(false, false), mock(JobRepository.class), store.repository());
         registerManagedDefinitions(graph.scheduler());
         await(graph.scheduler().start());
 
@@ -138,13 +138,14 @@ class CronEligibilityTest {
 
         // And an eligible cluster owner can still opt into manual work, while owner consent remains an upper bound
         ManagedRepository eligibleStore = new ManagedRepository();
-        PersistentGraph eligible = persistentGraph(
-                vertx, modeConfig(false, true), mock(JobRepository.class), eligibleStore.repository());
+        PersistentGraph eligible =
+                persistentGraph(vertx, modeConfig(false, true), mock(JobRepository.class), eligibleStore.repository());
         registerManagedDefinitions(eligible.scheduler());
         await(eligible.scheduler().start());
         try {
             CronControl enabled = await(eligible.administration().get(ALLOWED_JOB));
-            CronControl ownerDeniedOnEligibleNode = await(eligible.administration().get(OWNER_DENIED_JOB));
+            CronControl ownerDeniedOnEligibleNode =
+                    await(eligible.administration().get(OWNER_DENIED_JOB));
             assertTrue(enabled.triggerEnabled());
             assertFalse(ownerDeniedOnEligibleNode.triggerEnabled());
         } finally {
@@ -271,12 +272,7 @@ class CronEligibilityTest {
             // When the real coordinator confirms membership and startup recovery fails
             await(coordinator.start());
             scheduler.register(definition(
-                    "pulse",
-                    "* * * * * *",
-                    pulseAddress,
-                    ExecutionMode.EVERY_INSTANCE,
-                    false,
-                    MisfirePolicy.SKIP));
+                    "pulse", "* * * * * *", pulseAddress, ExecutionMode.EVERY_INSTANCE, false, MisfirePolicy.SKIP));
             scheduler.register(definition(
                     "catch-up",
                     "* * * * * *",
@@ -375,11 +371,12 @@ class CronEligibilityTest {
     }
 
     private static JsonObject modeConfig(boolean perInstance, boolean cluster) {
-        return new JsonObject().put(
-                "cron",
-                new JsonObject()
-                        .put("perInstanceJobs", new JsonObject().put("enabled", perInstance))
-                        .put("clusterJobs", new JsonObject().put("enabled", cluster)));
+        return new JsonObject()
+                .put(
+                        "cron",
+                        new JsonObject()
+                                .put("perInstanceJobs", new JsonObject().put("enabled", perInstance))
+                                .put("clusterJobs", new JsonObject().put("enabled", cluster)));
     }
 
     private static void registerDispatchCodec(Vertx vertx) {
@@ -394,13 +391,17 @@ class CronEligibilityTest {
         Object body = message.body();
         if (body instanceof DispatchEnvelope<?> envelope) {
             envelope.replyAddress().ifPresent(address -> vertx.eventBus()
-                    .send(address, DispatchEnvelope.of("done"), new DeliveryOptions().setCodecName("dispatch.envelope")));
+                    .send(
+                            address,
+                            DispatchEnvelope.of("done"),
+                            new DeliveryOptions().setCodecName("dispatch.envelope")));
         }
     }
 
     private static JobRepository liveJobRepository() {
         JobRepository repository = mock(JobRepository.class);
-        when(repository.save(any(JobExecution.class))).thenAnswer(invocation -> Future.succeededFuture(UUID.randomUUID()));
+        when(repository.save(any(JobExecution.class)))
+                .thenAnswer(invocation -> Future.succeededFuture(UUID.randomUUID()));
         when(repository.completeExecution(any(UUID.class), any(JobState.class), any(), any(), any()))
                 .thenReturn(Future.succeededFuture(Optional.empty()));
         when(repository.saveLogs(any(), any())).thenReturn(Future.succeededFuture());
@@ -413,7 +414,8 @@ class CronEligibilityTest {
     }
 
     private static void stubLiveCronAdmission(CronRepository repository) {
-        when(repository.electTick(any(JobExecution.class))).thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
+        when(repository.electTick(any(JobExecution.class)))
+                .thenReturn(Future.succeededFuture(CronRepository.TickOutcome.ELECTED));
         when(repository.activate(anyString(), any(UUID.class))).thenReturn(Future.succeededFuture(true));
         when(repository.updateScheduleFireTimes(anyString(), any(Instant.class), any(Instant.class)))
                 .thenReturn(Future.succeededFuture());
@@ -480,8 +482,9 @@ class CronEligibilityTest {
                 }
                 return Future.<Void>succeededFuture();
             });
-            when(repository.findSchedule(anyString(), any(Duration.class))).thenAnswer(invocation ->
-                    Future.succeededFuture(Optional.ofNullable(schedules.get(invocation.getArgument(0)))));
+            when(repository.findSchedule(anyString(), any(Duration.class)))
+                    .thenAnswer(invocation ->
+                            Future.succeededFuture(Optional.ofNullable(schedules.get(invocation.getArgument(0)))));
             when(repository.change(anyString(), anyLong(), anyBoolean(), any(Duration.class)))
                     .thenAnswer(invocation -> {
                         String jobId = invocation.getArgument(0);
@@ -500,7 +503,8 @@ class CronEligibilityTest {
                     });
         }
 
-        private static CronJobSchedule managed(CronJobSchedule schedule, boolean enabled, long revision, Instant resumedAt) {
+        private static CronJobSchedule managed(
+                CronJobSchedule schedule, boolean enabled, long revision, Instant resumedAt) {
             return new CronJobSchedule(
                     schedule.jobId(),
                     schedule.cronExpression(),
@@ -592,15 +596,17 @@ class CronEligibilityTest {
         }
 
         private static boolean isCronTickRegistration() {
-            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                    frame.getClassName().equals(CronScheduler.class.getName()) && frame.getMethodName().equals("scheduleNext")));
+            return StackWalker.getInstance()
+                    .walk(frames ->
+                            frames.anyMatch(frame -> frame.getClassName().equals(CronScheduler.class.getName())
+                                    && frame.getMethodName().equals("scheduleNext")));
         }
 
         private record HeldTimer(Long id, Handler<Long> callback, Context owner) {}
     }
 
     @Module
-    static abstract class TestBindings {
+    abstract static class TestBindings {
         @Provides
         static EventBusClient eventBusClient(Vertx vertx) {
             return new EventBusClient(vertx, new EventBusExceptionMapper());
@@ -623,7 +629,7 @@ class CronEligibilityTest {
     }
 
     @Module
-    static abstract class ManagedSelections {
+    abstract static class ManagedSelections {
         @Provides
         @IntoSet
         static ManagedCronJob triggerAllowed() {
@@ -638,13 +644,14 @@ class CronEligibilityTest {
     }
 
     @Singleton
-    @Component(modules = {
-        ConfigParsingModule.class,
-        CronPersistenceModule.class,
-        CronAdministrationModule.class,
-        ManagedSelections.class,
-        TestBindings.class
-    })
+    @Component(
+            modules = {
+                ConfigParsingModule.class,
+                CronPersistenceModule.class,
+                CronAdministrationModule.class,
+                ManagedSelections.class,
+                TestBindings.class
+            })
     interface PersistentGraph {
         CronScheduler scheduler();
 
